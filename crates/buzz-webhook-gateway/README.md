@@ -422,7 +422,7 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
 ## Experimental channel-name fallback
 
 Run the gateway migrations before starting the new binary. To enable the
-prototype for one signed `internal` integration, set both
+fallback for one signed `internal` integration, set both
 `BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
 `BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY` (trusted relay public key).
 Check the key against the community relay’s NIP-11 `self` at setup and
@@ -442,11 +442,21 @@ UUID before saving the binding. Later sends use that UUID for the same
 community, integration, agent and normalized name, even after a rename
 or reuse of the old name. The normal membership and posting checks still
 apply. To target the replacement explicitly, supply its UUID. There is no
-automatic remapping or administrative reset in this prototype.
+automatic remapping or administrative reset for these bindings.
 
-Each lookup has a 30-second deadline. A scan is limited to 50 pages of
-200 events and fails closed if the last page is full. Multi-page misses
-are scanned once more. A first binding depends on the relay’s latest
+Only enable this for a trusted sender that authorizes the requested
+destination. A name is a routing hint, not an authorization check.
+The gateway keeps up to 1,024 positive bindings per process. Concurrent
+requests for the same new name share a successful lookup in that process.
+A cache miss checks PostgreSQL first. Each process remembers up to 64
+recent misses for five seconds. During that window a newly created
+channel may still appear missing. Distinct unknown names can each trigger
+a full scan. Prefer IDs for high-volume senders with many distinct
+destinations.
+
+Each lookup has eight seconds, including time waiting for other lookups.
+A scan is limited to 50 pages of 200 events and fails closed if the last
+page is full. Multi-page misses are scanned once more. A first binding depends on the relay’s latest
 published metadata. No check makes the read and a concurrent rename atomic.
 Use a UUID for sensitive destinations or when a precise binding is required.
 

@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 c.relay_auth_scheme,
                 integration,
                 relay_pubkey,
-            )?,
+            ),
         ))
     } else {
         fanout

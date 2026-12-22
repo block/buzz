@@ -384,7 +384,7 @@ async fn evaluate_delivery(
     if let Some(names) = channel_names {
         match fallback_name(&delivery, names.integration) {
             Ok(Some(name)) => match tokio::time::timeout(
-                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(8),
                 names.resolve(&delivery, &name),
             )
             .await

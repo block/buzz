@@ -15,6 +15,7 @@ use std::{
 use uuid::Uuid;
 
 type Key = (String, Uuid, String, String);
+const MISS_TTL: Duration = Duration::from_secs(5);
 const PAGE_SIZE: usize = 200;
 const MAX_PAGES: usize = 50;
 
@@ -27,10 +28,11 @@ pub struct ChannelNames {
     pub(crate) integration: Uuid,
     relay_pubkey: PublicKey,
     cache: Mutex<HashMap<Key, Uuid>>,
-    flights: Vec<tokio::sync::Mutex<()>>,
+    flights: Vec<tokio::sync::Mutex<Option<(Key, tokio::time::Instant)>>>,
 }
 
 impl ChannelNames {
+    /// Bind one integration to its trusted relay metadata signer.
     pub fn new(
         pool: PgPool,
         signer: Arc<dyn MessageSigner>,
@@ -38,8 +40,8 @@ impl ChannelNames {
         auth_scheme: Option<RelayScheme>,
         integration: Uuid,
         relay_pubkey: PublicKey,
-    ) -> Result<Self, reqwest::Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             pool,
             signer,
             scheme,
@@ -47,9 +49,10 @@ impl ChannelNames {
             integration,
             relay_pubkey,
             cache: Mutex::new(HashMap::new()),
-            flights: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
-        })
+            flights: (0..64).map(|_| tokio::sync::Mutex::new(None)).collect(),
+        }
     }
+
     fn cached(&self, key: &Key) -> Result<Option<Uuid>, SignerError> {
         Ok(self
             .cache
@@ -58,7 +61,9 @@ impl ChannelNames {
             .get(key)
             .copied())
     }
-    pub async fn resolve(
+
+    // The caller bounds the entire operation, including lock and database waits.
+    pub(crate) async fn resolve(
         &self,
         delivery: &ClaimedDelivery,
         name: &str,
@@ -83,23 +88,36 @@ impl ChannelNames {
         }
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hash);
-        let _flight = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.flights[hash.finish() as usize % self.flights.len()].lock(),
-        )
-        .await
-        .map_err(|_| SignerError::Unavailable("channel lookup busy".into()))?;
+        let mut last_miss = self.flights[hash.finish() as usize % self.flights.len()]
+            .lock()
+            .await;
         if let Some(id) = self.cached(&key)? {
             return Ok(id);
         }
+        // One recent miss per lock keeps a burst of typos from serially
+        // scanning the directory. Never remember transport or storage failures.
+        let missing = || SignerError::Unconfigured("channel name not found".into());
+        if last_miss
+            .as_ref()
+            .is_some_and(|(k, at)| k == &key && at.elapsed() < MISS_TTL)
+        {
+            return Err(missing());
+        }
+        let unavailable = |_| SignerError::Unavailable("channel binding store unavailable".into());
         let read = || {
-            sqlx::query_scalar::<_, Uuid>("SELECT channel_id FROM webhook_gateway_channel_name_bindings WHERE community_host=$1 AND integration_id=$2 AND agent=$3 AND channel_name=$4")
-            .bind(&key.0).bind(key.1).bind(&key.2).bind(&key.3)
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT channel_id FROM webhook_gateway_channel_name_bindings
+                 WHERE community_host=$1 AND integration_id=$2 AND agent=$3 AND channel_name=$4",
+            )
+            .bind(&key.0)
+            .bind(key.1)
+            .bind(&key.2)
+            .bind(&key.3)
         };
         let existing = read()
             .fetch_optional(&self.pool)
             .await
-            .map_err(|_| SignerError::Unavailable("channel binding store unavailable".into()))?;
+            .map_err(unavailable)?;
         let id = if let Some(id) = existing {
             id
         } else {
@@ -115,18 +133,29 @@ impl ChannelNames {
             .map_err(|_| {
                 SignerError::Unavailable("channel listing connection unavailable".into())
             })?;
-            let id = tokio::time::timeout(
-                Duration::from_secs(60),
-                lookup(&mut relay, &key.3, self.relay_pubkey),
+            let Some(id) = lookup(&mut relay, &key.3, self.relay_pubkey).await? else {
+                *last_miss = Some((key, tokio::time::Instant::now()));
+                return Err(missing());
+            };
+            // Other gateway instances may have resolved the same name in parallel.
+            // Only the first binding wins, even if the channel was renamed meanwhile.
+            let inserted = sqlx::query_scalar::<_, Uuid>(
+                "INSERT INTO webhook_gateway_channel_name_bindings
+                 (community_host, integration_id, agent, channel_name, channel_id)
+                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING channel_id",
             )
+            .bind(&key.0)
+            .bind(key.1)
+            .bind(&key.2)
+            .bind(&key.3)
+            .bind(id)
+            .fetch_optional(&self.pool)
             .await
-            .map_err(|_| SignerError::Unavailable("channel listing timed out".into()))??;
-            sqlx::query("INSERT INTO webhook_gateway_channel_name_bindings (community_host,integration_id,agent,channel_name,channel_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
-                .bind(&key.0).bind(key.1).bind(&key.2).bind(&key.3).bind(id).execute(&self.pool).await.map_err(|_| SignerError::Unavailable("channel binding store unavailable".into()))?;
-            read()
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|_| SignerError::Unavailable("channel binding store unavailable".into()))?
+            .map_err(unavailable)?;
+            match inserted {
+                Some(id) => id,
+                None => read().fetch_one(&self.pool).await.map_err(unavailable)?,
+            }
         };
         let mut cache = self
             .cache
@@ -144,18 +173,18 @@ async fn lookup(
     relay: &mut RelaySession,
     name: &str,
     author: PublicKey,
-) -> Result<Uuid, SignerError> {
+) -> Result<Option<Uuid>, SignerError> {
     for attempt in 0..2 {
         let (found, pages) = scan(relay, name, author).await?;
         if let Some((id, event_id)) = found {
             confirm(relay, name, author, id, event_id).await?;
-            return Ok(id);
+            return Ok(Some(id));
         }
         if pages == 1 || attempt == 1 {
             break;
         }
     }
-    Err(SignerError::Unconfigured("channel name not found".into()))
+    Ok(None)
 }
 
 async fn scan(
@@ -308,21 +337,17 @@ fn valid_confirmation(
 }
 
 fn eligible(event: &Event, name: &str) -> Option<Uuid> {
-    let tags: Vec<_> = event.tags.iter().map(|tag| tag.as_slice()).collect();
+    let tags = || event.tags.iter().map(|tag| tag.as_slice());
     let value = |key: &str| {
-        tags.iter()
+        tags()
             .find(|tag| tag.first().is_some_and(|v| v == key))
             .and_then(|tag| tag.get(1))
             .map(String::as_str)
     };
     if event.kind.as_u16() != 39000
         || value("name").is_none_or(|v| !v.eq_ignore_ascii_case(name))
-        || !tags
-            .iter()
-            .any(|t| t.first().is_some_and(|v| v == "public"))
-        || tags
-            .iter()
-            .any(|t| t.first().is_some_and(|v| v == "unlisted" || v == "private"))
+        || !tags().any(|t| t.first().is_some_and(|v| v == "public"))
+        || tags().any(|t| t.first().is_some_and(|v| v == "unlisted" || v == "private"))
         || value("archived") == Some("true")
         || !matches!(value("t"), Some("stream" | "forum"))
     {
@@ -332,7 +357,10 @@ fn eligible(event: &Event, name: &str) -> Option<Uuid> {
 }
 
 #[cfg(test)]
-mod tests {
+mod tests;
+
+#[cfg(test)]
+mod metadata_tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 

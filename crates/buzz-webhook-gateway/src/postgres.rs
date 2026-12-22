@@ -371,6 +371,10 @@ impl Store for PostgresStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM webhook_gateway_channel_name_bindings WHERE integration_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM webhook_gateway_delivery_quotas WHERE integration_id = $1")
             .bind(id)
             .execute(&mut *tx)
