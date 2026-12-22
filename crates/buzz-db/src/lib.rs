@@ -144,9 +144,9 @@ pub use store::{
     artifact_sync, audit, audit_log, backfill, channel, channel_import, channel_members, community,
     community_auth, deletion, dm, entity_deletion, event, feed, git_evidence, git_grants, git_land,
     git_receipts, git_repo, git_visibility, governance, group_discovery, leader_lock, media,
-    media_backfill, membership_authority, membership_snapshot, moderation,
-    moderation_home_backfill, nip_fi_binding, nip_fi_disconnect, operator_listener, outbox,
-    partition, personal_read, pins, product_feedback, push, reaction, read_state,
+    media_backfill, membership_authority, membership_authority_requests, membership_snapshot,
+    moderation, moderation_home_backfill, nip_fi_binding, nip_fi_disconnect, operator_listener,
+    outbox, partition, personal_read, pins, product_feedback, push, reaction, read_state,
     relay_admin_actions, relay_invite, relay_members, relay_operators, reminder, replaceable,
     scheduled_send, search, search_backfill, search_index, search_outbox, storage_accounting,
     thread, thread_window, user, user_deletion, user_deletion_fences, user_mentions, workflow,
@@ -162,8 +162,8 @@ pub use community::{
 };
 pub use concurrency_gate::{ConcurrencyGate, GatePermit};
 pub use error::{DbError, Result};
+pub use event::{is_request_read_kind, EventQuery, OutsideScope, DEFAULT_MAX_PAGE_LIMIT};
 pub use event::{ChannelHeadPrecondition, ChannelHeadWriteStatus, DeletionTarget};
-pub use event::{EventQuery, DEFAULT_MAX_PAGE_LIMIT};
 pub use grant_set::GrantSet;
 pub use leader_lock::SessionLeader;
 pub use nip_fi_binding::{NipFiBindingRecord, NipFiUnbind, RowCapExceeded};

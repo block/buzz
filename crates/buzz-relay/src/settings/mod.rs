@@ -555,6 +555,12 @@ pub static MEMBERSHIP_AUTHORITY_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_MEMBERSHIP_AUTHORITY_ENABLED", false),
     "Let new channels name a membership authority (NIP-MA). Keep this off until all old writers have drained. This release tags new metadata publications only. Historical tagging and validation must precede NIP-MA advertisement.",
 );
+pub static MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY: Startup<u32> = startup(
+    "BUZZ_MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY",
+    ACCESS,
+    Parse::Lenient(20, positive),
+    "Pending membership requests one key may have in a channel with a membership authority (NIP-MA).",
+);
 pub static AUDIT_ENABLED: Startup<bool> = startup(
     "BUZZ_AUDIT_ENABLED",
     ACCESS,
@@ -1828,6 +1834,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GROUPS_ENABLED,
     &MENTIONABLE_GROUPS,
     &MEMBERSHIP_AUTHORITY_ENABLED,
+    &MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY,
     &AUDIT_ENABLED,
     &WORKFLOW_AGENT_MENTIONS,
     &MESH_ENABLED,

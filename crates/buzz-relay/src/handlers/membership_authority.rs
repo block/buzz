@@ -11,9 +11,11 @@
 use std::sync::Arc;
 
 use buzz_core::channel::ChannelType;
+use buzz_core::membership_authority::decision::{parse_decision, Decision};
 use buzz_core::membership_authority::{is_lower_hex_key, MEMBERSHIP_AUTHORITY_TAG};
 use buzz_core::TenantContext;
 use buzz_db::membership_authority::AuthorityListWrite;
+use buzz_db::membership_authority_requests::DecisionWrite;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
@@ -26,21 +28,31 @@ use crate::state::AppState;
 pub(crate) const NOT_A_RELAY_MEMBER: &str = "restricted: not a relay member";
 
 /// The kinds a key that is no community member may publish as the named
-/// authority of a channel (NIP-MA): the channel's member list. The routing of
-/// each limits it to a channel the signer is the authority of.
+/// authority of a channel (NIP-MA): the channel's member list and its decisions
+/// on membership requests. The routing of each limits it to a channel the
+/// signer is the authority of.
 pub(crate) fn authority_only_may_write(kind: u32) -> bool {
-    matches!(kind, buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    matches!(
+        kind,
+        buzz_core::kind::KIND_NIP29_GROUP_MEMBERS | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
+    )
 }
 
 /// The kinds a key that is no community member may read as the named authority
-/// of a channel: the channel's metadata (it needs it to sign a list) and its
-/// member list. What it reads of them is limited to its own channels by the
-/// grants, since it has no channel access of its own.
+/// of a channel: the channel's metadata (it needs it to sign a list), its member
+/// list, its pending requests and its own kind:9023 decisions, which it reads
+/// back to know what it decided. What it reads of them is limited to its own
+/// channels by the grants, since it has no channel access of its own, and a
+/// decision is further limited to the ones it signed: the read's SQL matches
+/// the reader's own pubkey in the channels it is the live authority of, so a
+/// filter need not name any author.
 pub(crate) fn authority_only_may_read(kind: u32) -> bool {
     matches!(
         kind,
-        buzz_core::kind::KIND_NIP29_GROUP_METADATA | buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
-    )
+        buzz_core::kind::KIND_NIP29_GROUP_METADATA
+            | buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+            | buzz_core::kind::KIND_NIP29_REQUEST_DECISION
+    ) || buzz_core::membership_authority::decision::is_request_kind(kind)
 }
 
 /// What a key admitted only as a channel's named authority is told when a read
@@ -118,15 +130,6 @@ pub(crate) const AUTHORITY_IMMUTABLE: &str = "a channel's membership authority c
 const HANDOFF_NOT_SUPPORTED: &str =
     "restricted: changing a membership authority is not supported yet";
 
-/// The `restricted:` rejection for kind:9000, 9001, 9021 and 9022 on a channel
-/// with a membership authority.
-pub(crate) fn membership_set_by_authority() -> String {
-    format!(
-        "restricted: {}",
-        buzz_core::membership_authority::MEMBERSHIP_SET_BY_AUTHORITY
-    )
-}
-
 /// Refusal for a kind:5 or kind:9005 that targets the current member list
 /// (kind:39002) of a channel with a membership authority. Such a list is
 /// replaced by a newer one from its authority, never removed: deleting it
@@ -159,6 +162,140 @@ pub(crate) async fn refuse_member_list_deletion(
         Ok(_) | Err(buzz_db::DbError::ChannelNotFound(_)) => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Refusal for a kind:9005 that targets a request the authority has not yet
+/// decided. Only its requester can take a pending request back, with a
+/// kind:5: a channel admin removing it would decide it unseen.
+pub(crate) const PENDING_REQUEST_UNREMOVABLE: &str =
+    "a pending membership request can't be removed";
+
+/// Refusal for a kind:5 or kind:9005 that targets a request the authority
+/// has decided, or a decision. The relay keeps both for the life of the
+/// channel. (NIP-MA forbids only removing a pending request; refusing these
+/// too is this relay's reading of "keeps a request and its decision".)
+pub(crate) const REQUEST_RECORD_UNDELETABLE: &str =
+    "a decided membership request and its decision can't be deleted";
+
+/// Refusal for a kind:5 by anyone but the requester of a pending request: an
+/// agent's owner may delete the agent's events, but the request is the
+/// requester's to take back, not its owner's.
+pub(crate) const WITHDRAWAL_NOT_BY_REQUESTER: &str =
+    "only the requester can withdraw a pending membership request";
+
+/// Who asks to delete a request record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestRecordDeleter {
+    /// A kind:5. The deletion path has already established that the sender may
+    /// delete the target (its author, or its agent's owner); a pending request
+    /// is taken back only by the key that stored it.
+    Author,
+    /// A kind:9005 by a channel admin.
+    Admin,
+}
+
+/// The request-record rules for deleting `target`, in the channel it was
+/// stored in:
+///
+/// - a kind:9023 decision is never deleted;
+/// - a decided request is never deleted;
+/// - a pending request is deleted only by its requester: the key stored with
+///   it, which must be `actor` ([`RequestRecordDeleter::Author`]).
+///
+/// Any other event, and a request that has no row (it was withdrawn, or the
+/// channel has no membership authority and keeps no rows), pass. Callers run
+/// it after they have decided the sender may delete the target.
+pub(crate) async fn refuse_request_record_deletion(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target: &buzz_core::StoredEvent,
+    by: RequestRecordDeleter,
+    actor: &[u8],
+) -> anyhow::Result<()> {
+    use buzz_core::membership_authority::decision::is_request_kind;
+    let kind = u32::from(target.event.kind.as_u16());
+    let is_decision = kind == buzz_core::kind::KIND_NIP29_REQUEST_DECISION;
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| is_decision || is_request_kind(kind))
+    else {
+        return Ok(());
+    };
+    if is_decision {
+        anyhow::bail!(REQUEST_RECORD_UNDELETABLE);
+    }
+    match state
+        .db
+        .get_membership_request(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
+    {
+        None => Ok(()),
+        Some(request) if request.decided => anyhow::bail!(REQUEST_RECORD_UNDELETABLE),
+        Some(_) if by == RequestRecordDeleter::Admin => {
+            anyhow::bail!(PENDING_REQUEST_UNREMOVABLE)
+        }
+        Some(request) if request.pubkey.as_slice() != actor => {
+            anyhow::bail!(WITHDRAWAL_NOT_BY_REQUESTER)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+/// Whether `actor` withdraws its own pending request by deleting `target`:
+/// the request is `actor`'s own and still pending (only a channel with a
+/// membership authority has such a request). Such a deletion needs no channel membership, since a
+/// request that waits for the authority may outlive the requester's access
+/// (it can be removed from a private channel while its request stands).
+pub(crate) async fn is_own_pending_request(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    target: &buzz_core::StoredEvent,
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    let kind = u32::from(target.event.kind.as_u16());
+    let Some(channel) = target
+        .channel_id
+        .filter(|_| buzz_core::membership_authority::decision::is_request_kind(kind))
+    else {
+        return Ok(false);
+    };
+    if target.event.pubkey.to_bytes().as_slice() != actor {
+        return Ok(false);
+    }
+    Ok(state
+        .db
+        .get_membership_request(
+            buzz_db::Scope::Channel(community, channel),
+            target.event.id.as_bytes(),
+        )
+        .await?
+        .is_some_and(|request| !request.decided))
+}
+
+/// Whether a kind:5 naming `targets` takes back only its sender's own pending
+/// requests: every target is one. A kind:5 that names anything else too (an
+/// ordinary message, another person's request) faces the channel's membership
+/// gate for the whole event, so the withdrawal can't carry it past the gate.
+/// (Ingest takes one target per kind:5 today; this keeps the gate right if
+/// that changes.)
+pub(crate) async fn withdraws_only_own_requests(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    targets: &[buzz_core::StoredEvent],
+    actor: &[u8],
+) -> anyhow::Result<bool> {
+    if targets.is_empty() {
+        return Ok(false);
+    }
+    for target in targets {
+        if !is_own_pending_request(state, community, target, actor).await? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The refusal for every kind:39002 that is not an accepted authority list.
@@ -288,6 +425,79 @@ pub(crate) async fn accept_list(
     )
     .await;
 
+    Ok(IngestResult {
+        event_id: event.id.to_hex(),
+        accepted: true,
+        message: String::new(),
+    })
+}
+
+/// Refusal for a kind:9023 whose signer is not the channel's membership
+/// authority, or that names no channel this community has.
+const NOT_THE_AUTHORITY: &str =
+    "restricted: only a channel's membership authority can decide its requests";
+
+/// A kind:9023 that is well formed, or the refusal.
+pub(crate) fn parse(event: &Event) -> Result<Decision, IngestError> {
+    parse_decision(event).map_err(|error| IngestError::Rejected(format!("invalid: {error}")))
+}
+
+/// Accept the kind:9023 `event`, the authority's decision on a pending
+/// request: check it against the request and the lists the channel kept,
+/// store it and settle the request in one transaction, and fan the decision
+/// out to the people it concerns. Nothing about the channel's membership
+/// changes: only the authority's list does that, and the decision cites the
+/// one that did. The caller checked the signature, the signer's
+/// authentication and the write gates.
+pub(crate) async fn accept_decision(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: &Event,
+    decision: &Decision,
+) -> Result<IngestResult, IngestError> {
+    let channel_id = decision.channel;
+    match super::ingest::load_channel_for_write(tenant, state, channel_id).await? {
+        Some(channel) if channel.membership_authority_key() == Some(event.pubkey) => {}
+        _ => return Err(IngestError::Rejected(NOT_THE_AUTHORITY.into())),
+    }
+    let write = state
+        .db
+        .decide_membership_request(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            event,
+            decision,
+        )
+        .await
+        .map_err(|error| {
+            IngestError::Internal(format!(
+                "error: membership decision failed: {}",
+                error.kind()
+            ))
+        })?;
+    let stored = match write {
+        DecisionWrite::Decided(stored) => stored,
+        DecisionWrite::Duplicate(_) => {
+            return Ok(IngestResult {
+                event_id: event.id.to_hex(),
+                accepted: true,
+                message: "duplicate:".into(),
+            });
+        }
+        DecisionWrite::Refused(reason) => {
+            return Err(IngestError::Rejected(format!("invalid: {reason}")));
+        }
+        DecisionWrite::NotAuthorityChannel => {
+            return Err(IngestError::Rejected(NOT_THE_AUTHORITY.into()));
+        }
+    };
+    deliver_persistent_event(
+        tenant,
+        state,
+        &stored,
+        buzz_core::kind::KIND_NIP29_REQUEST_DECISION,
+        &event.pubkey.to_hex(),
+    )
+    .await;
     Ok(IngestResult {
         event_id: event.id.to_hex(),
         accepted: true,

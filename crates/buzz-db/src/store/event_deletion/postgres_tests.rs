@@ -555,6 +555,7 @@ async fn production_known_target_deletion_locks_one_partition() {
             Some(timestamp(&ev)),
             None,
             None,
+            crate::store::membership_authority_requests::Removal::Member,
         )
         .await
         .expect("production deletion");

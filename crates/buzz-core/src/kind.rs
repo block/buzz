@@ -440,6 +440,9 @@ pub const KIND_NIP29_CREATE_INVITE: u32 = 9009;
 pub const KIND_NIP29_JOIN_REQUEST: u32 = 9021;
 /// NIP-29: Request to leave a group.
 pub const KIND_NIP29_LEAVE_REQUEST: u32 = 9022;
+/// NIP-MA: The membership authority's decision on a pending membership
+/// request. A placeholder number until the NIP is accepted.
+pub const KIND_NIP29_REQUEST_DECISION: u32 = 9023;
 
 /// Buzz: Conditionally change the role of an existing Solo member.
 pub const KIND_SOLO_MEMBER_ROLE: u32 = 9050;
@@ -827,6 +830,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_NIP29_CREATE_INVITE,
     KIND_NIP29_JOIN_REQUEST,
     KIND_NIP29_LEAVE_REQUEST,
+    KIND_NIP29_REQUEST_DECISION,
     KIND_SOLO_MEMBER_ROLE,
     KIND_MODERATION_BAN,
     KIND_MODERATION_UNBAN,

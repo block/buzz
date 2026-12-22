@@ -43,6 +43,10 @@ mod event_hydration;
 pub mod git_visibility;
 /// Applying a membership authority's member list (NIP-MA).
 pub mod membership_authority;
+/// The lists a membership authority's channel accepted, kept for decisions.
+pub(crate) mod membership_authority_lists;
+/// The requests a membership authority's channel holds for it to decide.
+pub mod membership_authority_requests;
 /// Per-community NIP-FI issuer bindings.
 pub mod nip_fi_binding;
 /// Operator-global NIP-FI command replay seen-set and durable disconnect store.
@@ -177,6 +181,12 @@ mod authority_metadata;
 
 #[cfg(test)]
 mod authority_metadata_postgres_tests;
+
+#[cfg(test)]
+mod membership_authority_lists_postgres_tests;
+
+#[cfg(test)]
+mod membership_authority_requests_postgres_tests;
 
 #[cfg(test)]
 mod row_id_postgres_tests;

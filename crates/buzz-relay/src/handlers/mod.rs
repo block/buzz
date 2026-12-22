@@ -75,6 +75,8 @@ pub(crate) mod membership_authority;
 #[cfg(test)]
 mod membership_authority_authority_only_postgres_tests;
 #[cfg(test)]
+mod membership_authority_authority_only_requests_postgres_tests;
+#[cfg(test)]
 mod membership_authority_effects_postgres_tests;
 #[cfg(test)]
 mod membership_authority_list_grants_postgres_tests;
@@ -87,7 +89,16 @@ mod membership_authority_starter_postgres_tests;
 #[cfg(test)]
 mod membership_authority_token_postgres_tests;
 #[cfg(test)]
+mod membership_decision_postgres_tests;
+#[cfg(test)]
 mod membership_notice_postgres_tests;
+pub(crate) mod membership_request;
+#[cfg(test)]
+mod membership_request_postgres_tests;
+#[cfg(test)]
+mod membership_request_read_postgres_tests;
+#[cfg(test)]
+mod membership_request_store_postgres_tests;
 #[cfg(test)]
 mod mentionable_groups_postgres_tests;
 /// Community moderation authorization seam (capability helper).
