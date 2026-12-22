@@ -112,6 +112,9 @@ nothing. The ordinary stage never claims such a job again, so a reclaim after a
 shutdown or a lost claim cannot match the ordinary leases a second time: either
 the transaction did not commit and nothing was recorded, or the pass is
 recorded. A mute lifted since then cannot wake a phone for the earlier message.
+Both stages claim through one index, `push_match_queue_due_stage`, keyed on the
+stage and then on due order, so a backlog in one stage adds no work to the
+other stage's claims.
 The transaction also verifies the claim before it inserts anything: it locks
 the queue rows of the jobs it names while its claim still holds them, and a
 wake for a job it no longer holds is not inserted. A worker that stalled past

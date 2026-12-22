@@ -965,6 +965,37 @@ pub enum MatchStage {
     Group,
 }
 
+// Both statements filter on `COALESCE(q.ordinary_done, false) = <stage>` and
+// order by `(next_attempt_at, created_at)`, which is exactly the key of
+// `push_match_queue_due_stage`: a claim reads only its own stage's due rows, in
+// order, and never walks the other stage's backlog. Change the predicate and
+// that index together; a Postgres test pins both plans.
+// scope-lint: fleet: picks the next community with due push work
+const MATCH_CANDIDATE_SQL: &str = "SELECT q.community_id FROM push_match_queue q \
+     JOIN communities c ON c.id = q.community_id \
+     WHERE q.attempts < $1 AND q.next_attempt_at <= now() \
+       AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
+       AND COALESCE(q.ordinary_done, false) = $3 \
+       AND c.deletion_state = 'active' AND c.deleted_at IS NULL \
+       AND q.community_id <> ALL($2) \
+     ORDER BY q.next_attempt_at, q.created_at LIMIT 1";
+const MATCH_CLAIM_SQL: &str = "WITH candidates AS ( \
+        SELECT q.community_id, q.event_id \
+        FROM push_match_queue q \
+        WHERE q.community_id = $5 AND q.attempts < $3 \
+          AND q.next_attempt_at <= now() \
+          AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
+          AND COALESCE(q.ordinary_done, false) = $6 \
+        ORDER BY q.next_attempt_at, q.created_at \
+        FOR UPDATE OF q SKIP LOCKED \
+        LIMIT $4 \
+     ) \
+     UPDATE push_match_queue q \
+     SET state='matching', claim_id=$1, lease_until=$2, attempts=q.attempts+1 \
+     FROM candidates c \
+     WHERE q.community_id=c.community_id AND q.event_id=c.event_id \
+     RETURNING q.community_id, q.event_id, q.attempts";
+
 /// Exclusively claim up to `limit` due matcher jobs from ONE community and
 /// load their non-deleted events in a single query (T2b).
 ///
@@ -1019,22 +1050,12 @@ where
             acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
                 .await?;
         // Exclude fenced tenants so they cannot occupy the queue head.
-        // scope-lint: fleet: picks the next community with due push work
-        let candidate: Option<Uuid> = sqlx::query_scalar(
-            "SELECT q.community_id FROM push_match_queue q \
-             JOIN communities c ON c.id = q.community_id \
-             WHERE q.attempts < $1 AND q.next_attempt_at <= now() \
-               AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
-               AND COALESCE(q.ordinary_done, false) = $3 \
-               AND c.deletion_state = 'active' AND c.deleted_at IS NULL \
-               AND q.community_id <> ALL($2) \
-             ORDER BY q.next_attempt_at, q.created_at LIMIT 1",
-        )
-        .bind(MAX_MATCH_ATTEMPTS)
-        .bind(&refused)
-        .bind(handed_off)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let candidate: Option<Uuid> = sqlx::query_scalar(MATCH_CANDIDATE_SQL)
+            .bind(MAX_MATCH_ATTEMPTS)
+            .bind(&refused)
+            .bind(handed_off)
+            .fetch_optional(&mut *connection)
+            .await?;
         drop(connection);
         let Some(id) = candidate else {
             break;
@@ -1050,34 +1071,15 @@ where
             refused.push(id);
             continue;
         };
-        let rows = sqlx::query(
-            r#"
-        WITH candidates AS (
-            SELECT q.community_id, q.event_id
-            FROM push_match_queue q
-            WHERE q.community_id = $5 AND q.attempts < $3
-              AND q.next_attempt_at <= now()
-              AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now()))
-              AND COALESCE(q.ordinary_done, false) = $6
-            ORDER BY q.next_attempt_at, q.created_at
-            FOR UPDATE OF q SKIP LOCKED
-            LIMIT $4
-        )
-        UPDATE push_match_queue q
-        SET state='matching', claim_id=$1, lease_until=$2, attempts=q.attempts+1
-        FROM candidates c
-        WHERE q.community_id=c.community_id AND q.event_id=c.event_id
-        RETURNING q.community_id, q.event_id, q.attempts
-        "#,
-        )
-        .bind(claim_id)
-        .bind(lease_until)
-        .bind(MAX_MATCH_ATTEMPTS)
-        .bind(limit)
-        .bind(community.as_uuid())
-        .bind(handed_off)
-        .fetch_all(tx.conn())
-        .await?;
+        let rows = sqlx::query(MATCH_CLAIM_SQL)
+            .bind(claim_id)
+            .bind(lease_until)
+            .bind(MAX_MATCH_ATTEMPTS)
+            .bind(limit)
+            .bind(community.as_uuid())
+            .bind(handed_off)
+            .fetch_all(tx.conn())
+            .await?;
         tx.commit().await?;
         claimed = Some((community, rows));
         break;
@@ -1989,6 +1991,10 @@ mod scope_tests {
 #[cfg(test)]
 #[path = "push/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
+
+#[cfg(test)]
+#[path = "push/match_queue_plan_postgres_tests.rs"]
+mod match_queue_plan_postgres_tests;
 
 #[cfg(test)]
 mod postgres_tests {
