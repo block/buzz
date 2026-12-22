@@ -586,6 +586,9 @@ pub(crate) async fn nip11_document(
             info.supported_extensions
                 .get_or_insert_default()
                 .push("buzz-v1-carry-state".to_owned());
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-v1-follow-sync".to_owned());
             if state.config.buzz_v1_read_state_signal_enabled {
                 info.supported_extensions
                     .get_or_insert_default()
