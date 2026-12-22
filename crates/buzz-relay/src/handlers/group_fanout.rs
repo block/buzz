@@ -362,22 +362,28 @@ mod tests {
         StoredEvent::new(event, Some(Uuid::new_v4()))
     }
 
-    fn counted(snapshotter: &metrics_util::debugging::Snapshotter, name: &str) -> u64 {
-        snapshotter
-            .snapshot()
-            .into_vec()
-            .into_iter()
-            .filter(|(key, ..)| key.key().name() == name)
-            .map(|(.., value)| match value {
-                metrics_util::debugging::DebugValue::Counter(n) => n,
-                other => panic!("expected a counter, got {other:?}"),
-            })
-            .sum()
+    fn counted(snapshotter: &metrics_util::debugging::Snapshotter) -> HashMap<String, u64> {
+        let mut counts = HashMap::new();
+        for (key, _, _, value) in snapshotter.snapshot().into_vec() {
+            if let metrics_util::debugging::DebugValue::Counter(n) = value {
+                *counts.entry(key.key().name().to_owned()).or_default() += n;
+            }
+        }
+        counts
     }
 
     fn closed(message: Message) -> bool {
         matches!(message, Message::Text(text)
             if text.contains("CLOSED") && text.contains(crate::addressed::LINK_LOST))
+    }
+
+    /// Read the CLOSED for a loss. Bounded, so a close that never comes fails
+    /// the test instead of hanging it.
+    async fn expect_closed(frames: &mut mpsc::Receiver<Message>) {
+        let frame = tokio::time::timeout(MAX_DELIVERY_ATTEMPT * 3, frames.recv())
+            .await
+            .expect("a CLOSED in time");
+        assert!(closed(frame.expect("a CLOSED")));
     }
 
     /// Every event the queue has no room for is counted, each subscription
@@ -397,10 +403,16 @@ mod tests {
                 enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
             }
         });
-        assert_eq!(counted(&snapshotter, "buzz_group_fanout_lost_total"), 3);
+        // One snapshot: taking it resets the counters.
+        let counts = counted(&snapshotter);
+        assert_eq!(counts["buzz_group_fanout_lost_total"], 3);
+        assert_eq!(
+            counts["buzz_group_fanout_loss_closes_total"], 10,
+            "one close for each subscription, not one for each loss"
+        );
 
         for frames in &mut readers {
-            assert!(closed(frames.recv().await.expect("a CLOSED")));
+            expect_closed(frames).await;
         }
         let last = start.elapsed();
         assert!(
@@ -455,7 +467,7 @@ mod tests {
         spawn(&state);
         let start = Instant::now();
         enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
-        assert!(closed(frames.recv().await.expect("a CLOSED")));
+        expect_closed(&mut frames).await;
         assert!(start.elapsed() >= MAX_DELIVERY_ATTEMPT);
     }
 
@@ -471,7 +483,7 @@ mod tests {
         tokio::time::sleep(MAX_DELIVERY_ATTEMPT).await;
         let taken = Instant::now();
         spawn(&state);
-        assert!(closed(frames.recv().await.expect("a CLOSED")));
+        expect_closed(&mut frames).await;
         assert!(taken.elapsed() < Duration::from_secs(5));
     }
 }
