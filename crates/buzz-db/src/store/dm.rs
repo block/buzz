@@ -1103,6 +1103,10 @@ pub const DM_CONVERSION_PEOPLE_ROLE: MemberRole = MemberRole::Member;
 /// channel. A 1:1 DM never does.
 pub const MIN_CONVERTIBLE_DM_MEMBERS: usize = 3;
 
+/// Bound the roster scan and the number of accounts locked by one conversion.
+/// Agents do not count toward MAX_DM_PEOPLE, and former members retain rows.
+pub const MAX_DM_CONVERSION_MEMBERS: usize = 1_000;
+
 /// The refusal of a conversion by someone who is not a person in the DM.
 const ONLY_PEOPLE_CONVERT: &str = "only a person in this DM can make it a channel";
 
@@ -1129,6 +1133,56 @@ pub struct DmConversion {
     pub group_state: Vec<buzz_core::StoredEvent>,
 }
 
+struct ConversionRoster {
+    members: Vec<Vec<u8>>,
+    reset: Vec<Vec<u8>>,
+}
+
+/// Read at most one row past the limit, including old departures. Filtering
+/// them in SQL could scan an unbounded history. Membership is stable until
+/// commit, so this one read supplies both the current roster and every reset.
+async fn conversion_roster(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+) -> Result<ConversionRoster> {
+    // A marker from before an older departure has expired. A later marker
+    // came from a read that already dropped the DM.
+    let window = crate::activity::HORIZON_SECONDS + crate::activity::COMMIT_SKEW_SECONDS;
+    let rows = sqlx::query_as::<_, (Vec<u8>, bool, bool)>(
+        "SELECT pubkey, removed_at IS NULL, \
+                removed_at IS NULL OR removed_at >= NOW() - make_interval(secs => $3) \
+         FROM channel_members WHERE community_id = $1 AND channel_id = $2 LIMIT $4",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(window as f64)
+    .bind((MAX_DM_CONVERSION_MEMBERS + 1) as i64)
+    .fetch_all(conn)
+    .await?;
+    if rows.len() > MAX_DM_CONVERSION_MEMBERS {
+        return Err(DbError::AccessDenied(format!(
+            "this conversation has had more than {MAX_DM_CONVERSION_MEMBERS} members over time, so it can't become a channel"
+        )));
+    }
+
+    let mut members = Vec::new();
+    let mut reset = Vec::new();
+    for (pubkey, active, needs_reset) in rows {
+        if active {
+            members.push(pubkey.clone());
+        }
+        if needs_reset {
+            reset.push(pubkey);
+        }
+    }
+    if !members.iter().any(|m| m == actor) {
+        return Err(DbError::AccessDenied("not a member of this DM".to_string()));
+    }
+    Ok(ConversionRoster { members, reset })
+}
+
 /// Make the group DM `channel_id` a private stream, in place: same id, members
 /// and history. The caller holds the channel's membership lock and row lock
 /// (a settings write that changes admission) and has refused an archived
@@ -1137,7 +1191,10 @@ pub struct DmConversion {
 /// - the channel is still a DM, and not the relay's moderation DM (one that
 ///   holds `relay_pubkey`);
 /// - `actor` is an active member and a person, not an agent;
-/// - it has at least [`MIN_CONVERTIBLE_DM_MEMBERS`] active members.
+/// - it has at least [`MIN_CONVERTIBLE_DM_MEMBERS`] active members and at
+///   most [`MAX_DM_CONVERSION_MEMBERS`] current and former members.
+///
+/// The caller must reset the returned accounts last, just before commit.
 ///
 /// Then `actor` becomes owner, every other person [`DM_CONVERSION_PEOPLE_ROLE`]
 /// (agents keep their role), no member has it hidden, and it gives up its DM
@@ -1146,20 +1203,20 @@ pub struct DmConversion {
 /// was created with, which are those of a new private channel (`admin_adds`
 /// off included). A channel never becomes a DM again.
 pub(crate) async fn convert_dm_in_transaction(
-    conn: &mut sqlx::PgConnection,
-    community_id: CommunityId,
-    channel_id: Uuid,
+    locked: &mut crate::channel::ChannelSettingsWriter<'_>,
     actor: &[u8],
     relay_pubkey: &[u8],
-) -> Result<DmConversion> {
-    // A channel that is no longer a DM was converted by someone else first: a
-    // refusal, not a retryable failure.
-    let members = locked_dm_members(&mut *conn, community_id, channel_id, actor)
-        .await
-        .map_err(|error| match error {
-            DbError::InvalidData(_) => DbError::AccessDenied(NOT_A_DM.to_string()),
-            error => error,
-        })?;
+) -> Result<(DmConversion, Vec<Vec<u8>>)> {
+    // Use the row read under the membership lock. A concurrent conversion
+    // that won the lock first leaves a stream, so refuse this command.
+    if locked.name_and_type().1 != "dm" {
+        return Err(DbError::AccessDenied(NOT_A_DM.to_string()));
+    }
+    let community_id = locked.tx().community();
+    let channel_id = locked.channel_id();
+    let conn = locked.tx().conn();
+    let ConversionRoster { members, reset } =
+        conversion_roster(conn, community_id, channel_id, actor).await?;
     if members.iter().any(|m| m.as_slice() == relay_pubkey) {
         return Err(DbError::AccessDenied(
             "this DM cannot be changed".to_string(),
@@ -1212,59 +1269,16 @@ pub(crate) async fn convert_dm_in_transaction(
     // Sorted, as `unhide_dm_for_recipients` does: the caller takes each
     // viewer's visibility lock in this order, the order a DM send takes them.
     unhidden.sort();
-    Ok(DmConversion {
-        members,
-        unhidden,
-        snapshots: Vec::new(),
-        notice: None,
-        group_state: Vec::new(),
-    })
-}
-
-/// The most former members whose activity list a conversion resets, newest
-/// departure first. The time window in [`reset_activity_for_conversion`]
-/// already leaves out only people who need no reset; this caps the account
-/// rows one conversion locks. A DM holds few people, so only heavy churn could
-/// reach it. Someone past it who has not read since they left is told a
-/// channel was removed, not a DM, so their client may list the old DM, with
-/// what it had already loaded, until they load the list again. They can read
-/// nothing new.
-const MAX_FORMER_MEMBER_RESETS: i64 = 1000;
-
-/// Make everyone who may still list the DM `channel_id` load their activity
-/// list again, on the transaction that converted it. A `since` read cannot
-/// say that a row changed kind, and `removed` would name the channel's new
-/// kind, so both a member and someone who left without reading since then
-/// would keep the DM.
-///
-/// `members` are the active members. A former member needs this only if they
-/// left within the activity horizon: a marker from before an earlier
-/// departure has expired and resets by itself, and a later marker comes after
-/// a read that already dropped the DM. The caller holds the channel's
-/// membership lock, so nobody joins or leaves meanwhile, and calls this last:
-/// it locks people's account rows, which their own reads and marks wait for.
-pub(crate) async fn reset_activity_for_conversion(
-    tx: &mut crate::CommunityTx,
-    channel_id: Uuid,
-    members: &[Vec<u8>],
-) -> Result<()> {
-    let community_id = tx.community();
-    let window = crate::activity::HORIZON_SECONDS + crate::activity::COMMIT_SKEW_SECONDS;
-    // DMs refuse the writer role, so every former DM member could read it.
-    let mut actors: Vec<Vec<u8>> = sqlx::query_scalar(
-        "SELECT pubkey FROM channel_members \
-         WHERE community_id = $1 AND channel_id = $2 \
-           AND removed_at >= NOW() - make_interval(secs => $3) \
-         ORDER BY removed_at DESC, pubkey LIMIT $4",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
-    .bind(window as f64)
-    .bind(MAX_FORMER_MEMBER_RESETS)
-    .fetch_all(tx.conn())
-    .await?;
-    actors.extend_from_slice(members);
-    crate::activity::force_reset(tx, &actors).await
+    Ok((
+        DmConversion {
+            members,
+            unhidden,
+            snapshots: Vec::new(),
+            notice: None,
+            group_state: Vec::new(),
+        },
+        reset,
+    ))
 }
 
 /// [`DmGrowth::Existing`] for `actor`, who must be an active member of that

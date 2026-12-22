@@ -273,7 +273,7 @@ async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
 /// the same people now get a new DM. A resend is a duplicate, not a refusal.
 /// Mutations: skip the type change, the role update, the agents' exception,
 /// the unhide or the identity release in `convert_dm_in_transaction`, or the
-/// active members in `reset_activity_for_conversion` → RED.
+/// active members in `conversion_roster` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_person_converts_a_group_dm_in_place() {
@@ -611,7 +611,7 @@ async fn a_member_removed_after_a_conversion_rebuilds_the_list() {
 /// departure or has expired.
 ///
 /// Mutations: reset only the active members in
-/// `reset_activity_for_conversion` → RED for C; drop its time window → RED
+/// `conversion_roster` → RED for C; drop its time window → RED
 /// for D.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -648,11 +648,110 @@ async fn a_member_who_left_before_a_conversion_rebuilds_the_list() {
     assert!(!page.reset, "D left before any live marker was issued");
 }
 
+/// Count every membership, even an agent or an expired departure. At the
+/// limit the same command must reset every eligible account, without a cutoff.
+/// Mutations: filter expired rows before LIMIT, read only LIMIT rows, refuse
+/// at equality, or omit any member from the reset → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn conversion_at_the_membership_limit_resets_every_account() {
+    use buzz_db::channel::{ChannelMetadataEdit, ChannelUpdate, DmConversionRequest};
+    use buzz_db::dm::MAX_DM_CONVERSION_MEMBERS as LIMIT;
+
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-limit").await;
+    let (a, b, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &agent, &a).await;
+    let dm = open_dm(&state, &tenant, &a, &[&b, &agent]).await;
+    let pool = state.db.pool();
+    // Three active members, LIMIT - 3 recent departures and one older one.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, joined_at, removed_at)
+         SELECT $1, $2, decode(lpad(to_hex(n), 64, '0'), 'hex'), NOW() - INTERVAL '40 days',
+                NOW() - CASE WHEN n = 0 THEN INTERVAL '31 days' ELSE INTERVAL '1 day' END
+         FROM generate_series(0, $3::int) n",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(dm)
+    .bind((LIMIT - 3) as i32)
+    .execute(pool)
+    .await
+    .expect("membership history");
+    // Existing accounts contend with read marks. Prepare them outside the timer.
+    sqlx::query(
+        "INSERT INTO personal_read_accounts (community_id, actor, started_at)
+         SELECT community_id, pubkey, NOW() FROM channel_members WHERE channel_id = $1
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(dm)
+    .execute(pool)
+    .await
+    .expect("accounts");
+    let resets = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM channel_members m JOIN personal_read_accounts a
+             ON (a.community_id, a.actor) = (m.community_id, m.pubkey)
+             WHERE m.channel_id = $1 AND a.reset_seq > 0",
+        )
+        .bind(dm)
+        .fetch_one(pool)
+        .await
+        .expect("reset count")
+    };
+
+    let name = "Launch planning";
+    let notice = notice(&a, dm, name);
+    let command = conversion_with(&a, &conversion_tags(dm, name), &notice, None);
+    refused(
+        send(&state, &tenant, &a, command.clone()).await,
+        &format!("invalid: this conversation has had more than {LIMIT} members over time, so it can't become a channel"),
+    );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+    assert_eq!(stored_copies(&state, &command).await, 0);
+    assert_eq!(stored_copies(&state, &notice).await, 0);
+    assert_eq!(resets().await, 0);
+
+    sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND pubkey = $2")
+        .bind(dm)
+        .bind(&[0u8; 32][..])
+        .execute(pool)
+        .await
+        .expect("remove only the expired departure");
+    let edit = ChannelMetadataEdit {
+        columns: ChannelUpdate {
+            name: Some(name.into()),
+            description: Some(String::new()),
+            ..Default::default()
+        },
+        convert_dm: Some(DmConversionRequest {
+            relay_keys: state.relay_keypair.clone(),
+            notice,
+            mentionable_groups: state.config.mentionable_groups,
+        }),
+        ..Default::default()
+    };
+    // Time checkout through commit, an upper bound on account lock duration.
+    // Report the measurement without making CI speed a pass/fail condition.
+    let start = std::time::Instant::now();
+    let write = state
+        .db
+        .apply_channel_metadata_event(Scope::Channel(tenant.community(), dm), &command, edit, &[])
+        .await
+        .expect("convert at the limit");
+    eprintln!(
+        "DM conversion at {LIMIT} accounts, checkout through commit: {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    assert_eq!(write.converted.expect("conversion").members.len(), 3);
+    assert_eq!(channel_type(&state, &tenant, dm).await, "stream");
+    assert_eq!(resets().await, LIMIT as i64);
+}
+
 /// The resets commit with the conversion, or neither does: a conversion that
 /// fails at its commit resets nobody and leaves the DM a DM, and a resend
 /// converts it and resets them then.
 ///
-/// Mutation: call `reset_activity_for_conversion` on its own transaction,
+/// Mutation: call `force_reset` on its own transaction,
 /// before or after the conversion's → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]

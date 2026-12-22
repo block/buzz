@@ -1560,6 +1560,10 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
 }
 
 impl ChannelSettingsWriter<'_> {
+    pub(crate) fn channel_id(&self) -> Uuid {
+        self.channel_id
+    }
+
     /// The channel's visibility when the lock was taken (`"open"` or `"private"`).
     pub(crate) fn previous_visibility(&self) -> &str {
         &self.previous_visibility
@@ -2327,16 +2331,9 @@ pub(crate) async fn apply_channel_metadata_event(
     let mut group_state_request = None;
     let converted = match convert_dm {
         Some(request) => {
-            let community_id = locked.tx().community();
             let relay_pubkey = request.relay_keys.public_key().to_bytes();
-            let mut conversion = crate::dm::convert_dm_in_transaction(
-                locked.tx().conn(),
-                community_id,
-                channel_id,
-                &actor,
-                &relay_pubkey,
-            )
-            .await?;
+            let (mut conversion, reset) =
+                crate::dm::convert_dm_in_transaction(&mut locked, &actor, &relay_pubkey).await?;
             // Each unhiding member's snapshot commits with the conversion, so
             // none can still list the channel as a hidden DM: a resend is a
             // duplicate that changes nothing, and could not repair it.
@@ -2363,7 +2360,7 @@ pub(crate) async fn apply_channel_metadata_event(
                 ));
             }
             conversion.notice = Some(notice);
-            group_state_request = Some((request.relay_keys, request.mentionable_groups));
+            group_state_request = Some((request.relay_keys, request.mentionable_groups, reset));
             Some(conversion)
         }
         None => None,
@@ -2392,14 +2389,14 @@ pub(crate) async fn apply_channel_metadata_event(
     // The group lists commit with the conversion, after its rename: a read
     // never finds the channel converted while its 39000 still says DM.
     let mut converted = converted;
-    if let (Some(conversion), Some((relay_keys, mentionable_groups))) =
+    if let (Some(conversion), Some((relay_keys, mentionable_groups, reset))) =
         (converted.as_mut(), group_state_request)
     {
         conversion.group_state =
             replace_converted_group_state(locked.tx(), channel_id, &relay_keys, mentionable_groups)
                 .await?;
-        crate::dm::reset_activity_for_conversion(locked.tx(), channel_id, &conversion.members)
-            .await?;
+        // Take account locks last. Marks in other conversations use them too.
+        crate::activity::force_reset(locked.tx(), &reset).await?;
     }
     tx.commit().await?;
     Ok(ChannelMetadataWrite {
