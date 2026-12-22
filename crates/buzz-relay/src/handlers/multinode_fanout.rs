@@ -147,6 +147,7 @@ impl Dispatcher {
                 .sub_registry
                 .has_addressed_interest(community_id, &stored)
         {
+            // Counts an event read only through groups too: the group queue has it.
             metrics::counter!("buzz_multinode_fanout_addressed_skipped_total").increment(1);
             return;
         }
