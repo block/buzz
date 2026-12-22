@@ -15,6 +15,8 @@ use crate::{
 
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
+// A write's response can name each intent's target and its conversation.
+const _: () = assert!(2 * crate::store::personal_read::MAX_INTENTS <= MAX_NAMED);
 
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
@@ -69,7 +71,7 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
         AND f.through_timestamp = f.unread_from_at \
         THEN f.unread_from_message_id END AS unread_from_id";
 
-// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f binds community_id = $1
+// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, and tm and t in read_in_thread, bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
 /// move it. The row shows no preview while its message, or the latest edit
@@ -88,7 +90,8 @@ fn conversations_sql() -> String {
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                            COALESCE($4::timestamptz, 'infinity'))
+                        AND NOT {read_in_thread})) AS unread,
                 COALESCE(f.state, 'default') AS state, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -106,8 +109,20 @@ fn conversations_sql() -> String {
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        read_in_thread = HEAD_READ_IN_THREAD,
     )
 }
+
+/// Whether the conversation's head `h` in channel `c` is a broadcast reply
+/// that the person's thread position has reached. The channel's own position
+/// stays put, so the next message is unread as usual.
+const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
+        JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
+            AND t.channel_id = c.id AND t.root_id = tm.root_event_id
+        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+            AND tm.event_id = h.head_id AND tm.channel_id = c.id
+            AND tm.depth = 1 AND tm.broadcast
+            AND t.through_timestamp >= h.head_received_at)";
 
 // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
@@ -224,7 +239,7 @@ fn mentioned_since_sql() -> String {
     )
 }
 
-// scope-lint: manual: both branches: cm/f, c, h, f bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: every branch: cm/f, c, h, f and tm bind community_id = $1; legacy adds a constant type list
 /// The conversations and threads of the person's list that changed since a
 /// marker: `(channel, thread root or '', whether they joined it)`.
 ///
@@ -238,12 +253,14 @@ fn mentioned_since_sql() -> String {
 /// arrived since the marker reports it too. Only channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
-/// shows it.
+/// shows it. A conversation also changed when the person's position in its
+/// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch
+/// finds that from the moved thread rows, so an idle read probes no thread
+/// per channel.
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
-        cm.sync_modified_at >= $4 AS joined,
-        c.channel_type::text <> 'dm' AND c.updated_at >= $4 AS edited
+        cm.sync_modified_at >= $4 AS joined
     FROM channel_members cm
     JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id AND c.deleted_at IS NULL
         AND {legacy}
@@ -255,7 +272,7 @@ fn changed_sql() -> String {
             OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
-    (SELECT f.channel_id, f.root_id, false AS joined, false AS edited
+    (SELECT f.channel_id, f.root_id, false AS joined
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -264,6 +281,20 @@ fn changed_sql() -> String {
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
+    LIMIT $5)
+    UNION ALL
+    (SELECT f.channel_id, ''::bytea AS root_id, false AS joined
+    FROM personal_read_frontiers f
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = f.channel_id
+    JOIN thread_metadata tm ON tm.community_id = $1 AND tm.event_created_at = h.head_created_at
+        AND tm.event_id = h.head_id AND tm.channel_id = f.channel_id
+        AND tm.root_event_id = f.root_id AND tm.depth = 1 AND tm.broadcast
+    WHERE $6 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+        AND (f.seq > $3 OR f.through_timestamp >= $4)
     LIMIT $5)"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
     )
@@ -479,9 +510,6 @@ struct Changed {
     roots: Vec<Vec<u8>>,
     /// Channels the person joined, whose threads are all new to the client.
     joined: Vec<Uuid>,
-    /// Changed channels that are not DMs and whose row was edited since the
-    /// marker: the only ones a DM conversion since then can be in.
-    edited: Vec<Uuid>,
 }
 
 impl Changed {
@@ -520,12 +548,10 @@ async fn changed(
         if row.try_get("joined")? && threads {
             changed.joined.push(channel);
         }
-        if row.try_get("edited")? {
-            changed.edited.push(channel);
-        }
         if !root.is_empty() {
             changed.roots.push(root);
-        } else if conversations {
+        } else if conversations && !changed.channels.contains(&channel) {
+            // The first and third branches can both report a conversation.
             changed.channels.push(channel);
         }
     }
@@ -659,7 +685,9 @@ impl Db {
         let since = match &query.select {
             Select::Since(since) => {
                 let at = micros(since.micros)?;
-                if at < horizon || since.seq > snapshot.seq {
+                // A marker from before a forced reset rebuilds the list once:
+                // the fresh marker carries the newer counter.
+                if at < horizon || since.seq > snapshot.seq || since.seq < snapshot.reset_seq {
                     return Ok(reset());
                 }
                 Some(Since {
@@ -674,22 +702,12 @@ impl Db {
         let changed = match since {
             Some(since) => {
                 match changed(&mut tx, community, &actor_bytes, since, &query.kinds).await? {
-                    Some(changed) => {
-                        if changed.channels.len() + changed.roots.len() > MAX_SINCE_ROWS {
-                            return Ok(reset());
-                        }
-                        Some(changed)
-                    }
+                    Some(changed) => Some(changed),
                     None => return Ok(reset()),
                 }
             }
             None => None,
         };
-        // Channels a DM conversion since the marker may be in; see below.
-        let mut edited = changed
-            .as_ref()
-            .map(|changed| changed.edited.clone())
-            .unwrap_or_default();
         let (cursor, limit) = match &query.select {
             Select::Page { before, limit } => (before.as_ref(), Some(*limit)),
             Select::Since(_) => (None, Some(MAX_SINCE_ROWS)),
@@ -793,31 +811,6 @@ impl Db {
             // More removals than one read returns: the client reads again.
             if page.removed.len() > MAX_SINCE_ROWS {
                 return Ok(reset());
-            }
-            // A group DM made a channel since the marker changed its row's
-            // kind, and `removed` cannot say so: a client drops a removed
-            // conversation's thread and mention rows with it, though the
-            // person still has them, and a client that never saw the
-            // conversion keeps the DM's row when the person left the channel
-            // before or after it. So the client rebuilds its list. Only a
-            // changed or left channel that is no longer a DM can hold one,
-            // so a read where neither has one makes no extra query. The
-            // skewed marker that catches a late commit may repeat the rebuild
-            // once within `COMMIT_SKEW_SECONDS`; conversions are rare. A view
-            // without conversations has no row to change.
-            if wants(0) {
-                for gone in &page.removed {
-                    if matches!(gone.kind, RowKind::Channel | RowKind::Solo) {
-                        if let Ok(id) = gone.id.parse() {
-                            edited.push(id);
-                        }
-                    }
-                }
-                if !edited.is_empty()
-                    && converted_since(&mut tx, community, &edited, since.at).await?
-                {
-                    return Ok(reset());
-                }
             }
         }
         // A `since` read that found nothing has nothing new to count. A
@@ -1058,7 +1051,8 @@ async fn snapshot(
     actor: &[u8; 32],
 ) -> Result<Snapshot> {
     let row = sqlx::query(
-        "SELECT now() AS now, a.started_at, COALESCE(a.seq, 0) AS seq
+        "SELECT now() AS now, a.started_at, COALESCE(a.seq, 0) AS seq,
+            COALESCE(a.reset_seq, 0) AS reset_seq
          FROM (SELECT 1) one LEFT JOIN personal_read_accounts a
             ON a.community_id=$1 AND a.actor=$2",
     )
@@ -1069,6 +1063,7 @@ async fn snapshot(
     Ok(Snapshot {
         started_at: row.try_get("started_at")?,
         seq: row.try_get("seq")?,
+        reset_seq: row.try_get("reset_seq")?,
         now: row.try_get("now")?,
     })
 }
@@ -1113,42 +1108,6 @@ async fn totals(
 /// thread and mention rows go with them: a client drops rows by channel. A
 /// member demoted to `writer` can no longer read the conversation, so it is
 /// reported as left; promotion back bumps `sync_modified_at` and lists it again.
-/// Whether one of `channels`, the person's changed or left conversations,
-/// stopped being a DM since `since`: its
-/// kind:9002 conversion (`["channel_type", "stream"]`) arrived after it, by
-/// the relay's `received_at`, not the signer's `created_at`: a converter's
-/// clock may lag by as much as ingest allows. The `created_at` bound
-/// ([`fill::LATE_ARRIVAL`], ingest's drift limit) only prunes partitions. A
-/// conversion also moves the channel's `updated_at`, so only channels edited
-/// since then look for one.
-async fn converted_since(
-    conn: &mut PgConnection,
-    community: CommunityId,
-    channels: &[Uuid],
-    since: DateTime<Utc>,
-) -> Result<bool> {
-    // scope-lint: manual: c binds community_id = $1, e binds community_id = $1; late is a constant interval
-    let converted = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        r#"SELECT EXISTS (SELECT 1 FROM channels c
-            WHERE c.community_id = $1 AND c.id = ANY($2)
-                AND c.channel_type::text <> 'dm' AND c.updated_at >= $3
-                AND EXISTS (SELECT 1 FROM events e
-                    WHERE e.community_id = $1 AND e.channel_id = c.id
-                        AND e.received_at >= $3
-                        AND e.created_at >= $3::timestamptz - {late}
-                        AND e.kind = $4
-                        AND e.tags @> '[["channel_type", "stream"]]'::jsonb))"#,
-        late = fill::LATE_ARRIVAL,
-    )))
-    .bind(community.as_uuid())
-    .bind(channels)
-    .bind(since)
-    .bind(buzz_core::kind::KIND_NIP29_EDIT_METADATA as i32)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok(converted)
-}
-
 async fn removed(
     conn: &mut PgConnection,
     community: CommunityId,
