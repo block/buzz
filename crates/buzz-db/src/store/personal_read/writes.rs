@@ -348,8 +348,10 @@ enum Change<'a> {
 /// changed: the counter is stamped either way, so `since` repeats the row.
 ///
 /// A state set with no time of its own is the newest choice, so it is stamped
-/// at least a second past the one it replaces, which a fast clock may have
-/// dated ahead: a retry of that one never undoes it.
+/// at least a second past the one it replaces (capped at
+/// [`MAX_FOLLOW_LEAD_SECONDS`] ahead of the relay's clock), which a fast clock
+/// may have dated ahead: a retry of that one never undoes it, and a retry storm
+/// cannot push the stamp past the clock-lead ceiling.
 ///
 /// A follow fills a missing engagement time with the epoch and keeps a real
 /// one. A relay older than follows computes a thread's unread from
@@ -385,7 +387,8 @@ async fn write(
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
             state_set_at=CASE WHEN $8 IS NULL THEN f.state_set_at
-                ELSE GREATEST(now(), f.state_set_at + interval '1 second') END,
+                ELSE LEAST(GREATEST(now(), f.state_set_at + interval '1 second'),
+                           now() + make_interval(secs => $10)) END,
             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq"
     ))
@@ -398,6 +401,7 @@ async fn write(
     .bind(unread)
     .bind(state)
     .bind(account.seq)
+    .bind(MAX_FOLLOW_LEAD_SECONDS as f64)
     .fetch_one(tx.conn())
     .await
     .map_err(Into::into)
@@ -437,7 +441,8 @@ async fn carry_state(
 
 /// A follow made at `at`: applies only over a choice made before it, so the
 /// order writes arrive in does not matter. `state_set_at` keeps the newest
-/// choice's time. Of two made at once an unfollow wins, as NIP-RS merges them.
+/// choice's time. Of two made at once, `unfollowed` beats `followed` which
+/// beats `auto`, extending NIP-RS's merge rule to a total order.
 /// A stored time is compared as `/me/follows` reports it, rounded up to a
 /// second, so the relay and its clients agree on which choice is newer.
 /// `engaged_at` is filled as in [`write`].
@@ -464,7 +469,8 @@ async fn follow_at(
                 < EXCLUDED.state_set_at
             OR (date_trunc('second', f.state_set_at + interval '999999 microseconds')
                     = EXCLUDED.state_set_at
-                AND EXCLUDED.state = 'muted' AND f.state <> 'muted')"
+                AND ((EXCLUDED.state = 'muted' AND f.state <> 'muted')
+                  OR (EXCLUDED.state = 'followed' AND f.state = 'default')))"
     ))
     .bind(account.community.as_uuid())
     .bind(account.actor)

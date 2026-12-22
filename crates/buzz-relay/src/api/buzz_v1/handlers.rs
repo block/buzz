@@ -733,6 +733,11 @@ mod tests {
                 after: i64::MIN,
                 channels: BTreeSet::new(),
             }),
+            follow_changes: Some(FollowChanges {
+                after: i64::MAX,
+                next: i64::MAX,
+                changed: true,
+            }),
             ..page(&text, Some(&largest))
         };
         let bytes = body(fullest, &filter, Shape::Since, since).unwrap_or_else(|_| panic!("body"));

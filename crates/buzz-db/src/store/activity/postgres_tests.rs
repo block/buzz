@@ -972,6 +972,9 @@ async fn activity_a_dated_follow_never_undoes_a_newer_choice() {
         (Auto, 50, true, (Auto, 50)),
         // The same choice made again later moves only its time.
         (Auto, 60, false, (Auto, 60)),
+        // Same-second total order: unfollowed > followed > auto, in any arrival order.
+        (Followed, 60, true, (Followed, 60)),
+        (Auto, 60, false, (Followed, 60)),
     ] {
         assert_eq!(
             f.follow_at(&root, follow, at).await,
@@ -1040,11 +1043,31 @@ async fn activity_a_retried_follow_never_undoes_a_later_mute() {
     };
     let ahead = Timestamp::now().as_secs() as i64 + 60;
     assert!(f.changed(follow(ahead)).await);
-    assert!(f.changed(mute).await);
+    assert!(f.changed(mute.clone()).await);
     assert!(!f.changed(follow(ahead)).await);
     let stands = f.follows(0).await.0;
     assert_eq!(stands[0].1, Follow::Unfollowed);
     assert!(stands[0].2 > ahead);
+
+    // Repeated undated state writes cannot push `state_set_at` past the 120 s
+    // clock-lead ceiling.
+    let ceiling = Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET state_set_at = to_timestamp($3) \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(ceiling as f64)
+    .execute(&f.pool)
+    .await
+    .expect("at lead ceiling");
+    for _ in 0..5 {
+        let _ = f.changed(mute.clone()).await;
+    }
+    let after_storm =
+        Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS + 1;
+    assert!(f.follows(0).await.0[0].2 <= after_storm);
 
     // As a relay before this rule stored it.
     let second = (f.base + 100) as i64;
