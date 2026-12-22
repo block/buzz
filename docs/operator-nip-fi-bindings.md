@@ -357,9 +357,17 @@ What this covers, and what it does not:
     the active entries from PostgreSQL on a timer and applies any it does not
     hold: it closes the target's open sessions and refuses the target at
     admission from then on. The delay between two rereads is the configured
-    value, shortened at random by up to 20% so pods do not read together.
-    Until its next reread, for up to the configured value plus the time the
-    read takes, the pod still admits the target. Each reread is one query
+    value, shortened at random by up to 20% so pods do not read together,
+    and it starts when a reread ends. A disconnect stored just after a
+    reread has read its issuer waits for the rest of that reread, the delay,
+    and the next reread's reads up to that issuer. So the pod still admits
+    the target for up to the configured value plus the time two rereads
+    take. A reread recovers only entries that are still active when it
+    reads. A disconnect whose `until` had already passed when it was
+    accepted is not stored as an active entry, and an entry whose `until`
+    passes before the next successful reread is no longer returned: on a pod
+    that missed either publication, the target's open sessions are not
+    closed by a reread. Each reread is one query
     per configured issuer on every pod, and two on a shadow pod or one that
     sets `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`, which read both the
     enforce and the shadow entries. Each query returns that issuer's active
@@ -368,27 +376,53 @@ What this covers, and what it does not:
     `operation="load_active_nip_fi_denies"` counts the queries and times
     them. While a reread is reading, the pod keeps applying disconnects that
     arrive over pub/sub and still notices a lost subscription, so a slow
-    database delays only the reread. The next delay starts when a reread
-    ends. A value outside the range refuses startup. The setting is read at
-    startup and logged once when the pod starts consuming disconnects.
+    database delays only the reread. PostgreSQL ends a query at the
+    session's `statement_timeout` (`BUZZ_DB_STATEMENT_TIMEOUT_MS`, at most
+    300 seconds); the pod itself gives up on a query that has not answered
+    after 330 seconds, so a connection that has gone silent cannot stop the
+    rereads. A value outside the range refuses startup. The setting is read
+    at startup and logged once when the pod starts consuming disconnects.
+  - **Reread metrics:** `buzz_nip_fi_deny_rereads_total` counts the rereads
+    that ended, failed or not. While the setting is on it keeps rising on
+    every restored pod, so alert when it stops.
     `buzz_nip_fi_deny_reread_applied_total` counts the entries a reread
-    applied; a rising value means publications are being lost, so check Redis
-    and `buzz_nip_fi_disconnect_propagation_failures_total`.
+    added or extended on the pod. A rising value usually means publications
+    are being lost, so check Redis and
+    `buzz_nip_fi_disconnect_propagation_failures_total`. It also rises with
+    no lost publication when a stored `until` is later than the pod accepts,
+    which is now plus the issuer's `skew_seconds` and
+    `maximum_assertion_age_seconds`. The pod holds such an entry with
+    `until` cut to that limit, the limit moves forward with the clock, and
+    every reread extends the same entry and counts it again. This happens
+    while a rollout lowers either value, or when the pod's clock is behind
+    the clock of the pod that accepted the disconnect. A count that rises by
+    the same amount at every reread, with no propagation failures, points to
+    this.
 - **A reread that fails:** `buzz_nip_fi_deny_reread_failures_total{reason}`
-  increases. With `reason="store"` PostgreSQL could not be read: the pod keeps
-  the entries it has, keeps admitting, and tries again at the next reread, so
-  a missed disconnect stays missed for as long as the reads fail. With
+  increases. With `reason="store"` PostgreSQL could not be read, or a query
+  did not answer within the 330 seconds above: the pod keeps the entries it
+  has, keeps admitting, and tries again at the next reread, so a missed
+  disconnect stays missed for as long as the reads fail. With
   `reason="unreadable"` or `reason="capacity"` the reread found an entry the
   pod could not decode or hold: the pod closes admission and restores, as
   described in the next items. It closes admission when it finds that entry,
   before it reads the next issuer or store, so a slow read cannot leave the
   target admitted meanwhile; the counter increases and the restore begins
-  when the reread's remaining reads end.
+  when the reread's remaining reads end, each within the 330 seconds above.
+  Closed admission is not limited to that entry's issuer or target: the pod
+  refuses assertion-bearing connections for every configured issuer until a
+  restore succeeds. Every pod that rereads finds the same stored entry, so
+  with the setting on, one unreadable row or one entry that does not fit
+  closes admission on each of them at its next reread, and keeps it closed
+  until the row is repaired or the entries fit. Without the setting, a pod
+  finds such an entry only when it restores, or when an entry that does not
+  fit reaches it over pub/sub.
 - **Redis or PostgreSQL down at startup:** if Redis is completely unreachable
   at boot, the relay exits before it binds, and the process supervisor restarts
-  it. If the restore query from PostgreSQL fails, the pod runs and refuses
-  assertion-bearing connections with `503` (authorization unavailable) until
-  it has restored. Watch `buzz_nip_fi_deny_restore_failures_total{reason}`.
+  it. If the restore query from PostgreSQL fails, or does not answer within
+  330 seconds, the pod runs and refuses assertion-bearing connections with
+  `503` (authorization unavailable) until it has restored. Watch
+  `buzz_nip_fi_deny_restore_failures_total{reason}`.
 - **Unreadable deny record:** `reason="unreadable"` means PostgreSQL answered
   but an active row could not be decoded (for example, an out-of-range
   `until_secs` or `revoke_through` timestamp written outside the relay). The
@@ -399,7 +433,17 @@ What this covers, and what it does not:
   fails with `503` until that row is repaired.
 - **Deny set over capacity on a pod:** if a revocation this pod receives does
   not fit its `deny_set_capacity`, the pod closes admission the same way and
-  restores until its active entries fit.
+  restores until its active entries fit. This needs no bad row. PostgreSQL
+  applies `deny_set_capacity` to an issuer's enforce entries and to its
+  shadow entries separately, while a shadow pod, or one that sets
+  `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`, holds both in one map of that
+  size per issuer. Before setting
+  `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` on such pods, check that each
+  issuer's active enforce and shadow targets together fit
+  `deny_set_capacity` (see [Capacity](#capacity)). An entry that does not
+  fit closes admission on a pod that receives it over pub/sub or restores;
+  with the setting on it also closes admission, at the next reread, on
+  every pod that missed it.
 
 ### Disconnect responses
 

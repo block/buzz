@@ -312,7 +312,9 @@ pub fn restore_sources(
 /// failsafe close as live delivery.  A failure does not end the pass: every
 /// remaining entry, issuer and source is still merged or closed, and one
 /// failure is returned: the first that leaves the map incomplete (an
-/// unreadable record or a capacity miss), else a store error.
+/// unreadable record or a capacity miss), else a store error.  A load that
+/// does not answer within [`DENY_LOAD_DEADLINE`] is a store error, so the
+/// pass always ends.
 ///
 /// The caller has closed admission with `begin_restore` and reopens it only
 /// after `Ok`.
@@ -367,6 +369,20 @@ fn record_restore_failure(result: &mut Result<(), &'static str>, reason: &'stati
     }
 }
 
+/// How long one load of stored denies may take.  A load that has not
+/// answered by then counts as a store that could not be read
+/// ([`STORE_FAILED`]), so the pass ends and its caller retries.  Without it
+/// a load that never answers would hold a restore, or a timed reread and
+/// every reread after it, forever.
+///
+/// PostgreSQL cancels a statement at the session's `statement_timeout`,
+/// which is never above [`buzz_db::MAX_STATEMENT_TIMEOUT_MS`], but only a
+/// server that is still answering can do that.  This deadline is the
+/// client's own, set above that maximum and the wait for a pooled
+/// connection, so it ends only a load the server would not have ended.
+const DENY_LOAD_DEADLINE: std::time::Duration =
+    std::time::Duration::from_millis(buzz_db::MAX_STATEMENT_TIMEOUT_MS + 30_000);
+
 async fn merge_stored_denies(
     state: &crate::state::AppState,
     deny_map: &buzz_auth::NipFiDenyMap,
@@ -393,14 +409,28 @@ async fn merge_stored_denies(
     for source in sources {
         for issuer in deny_map.issuers() {
             let now = chrono::Utc::now();
-            let entries = match source.load_denies(&issuer, now).await {
-                Ok(entries) => entries,
-                Err(buzz_auth::LoadDeniesError::Store(_)) => {
+            // Each load has its own deadline: one over the whole pass would
+            // end it before the stores after a slow one were read.
+            let load = tokio::time::timeout(DENY_LOAD_DEADLINE, source.load_denies(&issuer, now));
+            let entries = match load.await {
+                Ok(Ok(entries)) => entries,
+                Ok(Err(buzz_auth::LoadDeniesError::Store(_))) => {
+                    record_restore_failure(&mut result, STORE_FAILED);
+                    continue;
+                }
+                // No answer: nothing was learned from this store.  A failure
+                // found earlier in the pass, and the admission it closed,
+                // stand.
+                Err(_) => {
+                    tracing::warn!(
+                        deadline_secs = DENY_LOAD_DEADLINE.as_secs(),
+                        "nip-fi: a load of stored denies did not answer in time"
+                    );
                     record_restore_failure(&mut result, STORE_FAILED);
                     continue;
                 }
                 // Apply the records that decoded; the restore still fails.
-                Err(buzz_auth::LoadDeniesError::Unreadable { readable, .. }) => {
+                Ok(Err(buzz_auth::LoadDeniesError::Unreadable { readable, .. })) => {
                     incomplete(&mut result, "unreadable");
                     readable
                 }
@@ -637,7 +667,8 @@ fn deny_reread_delay(interval: std::time::Duration, jitter_unit: f64) -> std::ti
 /// the map is still complete; `false` sends the consumer back to a restore.
 /// Safe to drop at any await: see [`restore_nip_fi_denies`].
 ///
-/// A store that cannot be read leaves the map and admission as they were:
+/// A store that cannot be read, or that does not answer within
+/// [`DENY_LOAD_DEADLINE`], leaves the map and admission as they were:
 /// the pod knows nothing new, the next reread retries, and a database outage
 /// does not close admission on every pod.  A stored deny this pod could not
 /// decode or hold is the same incomplete map as at a restore: admission is
@@ -648,6 +679,9 @@ async fn reread_nip_fi_denies(
     sources: &[Arc<dyn buzz_auth::CommandReplayGuard>],
 ) -> bool {
     let (applied, result) = restore_stored_denies(state, sources, Admission::Open).await;
+    // Every reread that ends, failed or not: a pod that rereads keeps this
+    // rising, at least once per interval plus the time its loads may take.
+    metrics::counter!("buzz_nip_fi_deny_rereads_total").increment(1);
     if applied > 0 {
         // Usually a publication this pod never received; rarely one still on
         // its way when the reread ran.
@@ -4790,6 +4824,40 @@ pub(crate) mod route_integration_tests {
         (pod, tx, sub_tx, consumer)
     }
 
+    /// What the test's thread added to each counter since `recorder` was
+    /// installed with `metrics::set_default_local_recorder`, by metric name
+    /// and `reason` label (`""` for a counter without one).  Reading resets
+    /// the counters, so read once.
+    fn counted(
+        recorder: &metrics_util::debugging::DebuggingRecorder,
+    ) -> impl Fn(&str, &str) -> u64 {
+        use metrics_util::debugging::DebugValue;
+        let mut counters = std::collections::HashMap::new();
+        for (key, _, _, value) in recorder.snapshotter().snapshot().into_vec() {
+            let DebugValue::Counter(count) = value else {
+                continue;
+            };
+            let key = key.key();
+            let reason = key
+                .labels()
+                .find(|label| label.key() == "reason")
+                .map(|label| label.value().to_owned())
+                .unwrap_or_default();
+            *counters.entry((key.name().to_owned(), reason)).or_insert(0) += count;
+        }
+        move |name, reason| {
+            counters
+                .get(&(name.to_owned(), reason.to_owned()))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    const REREADS: &str = "buzz_nip_fi_deny_rereads_total";
+    const REREAD_APPLIED: &str = "buzz_nip_fi_deny_reread_applied_total";
+    const REREAD_FAILURES: &str = "buzz_nip_fi_deny_reread_failures_total";
+    const RESTORE_FAILURES: &str = "buzz_nip_fi_deny_restore_failures_total";
+
     /// Just past the longest delay between two rereads.
     const PAST_REREAD: std::time::Duration =
         REREAD_INTERVAL.saturating_add(std::time::Duration::from_millis(100));
@@ -4816,9 +4884,12 @@ pub(crate) mod route_integration_tests {
     /// Mutations: without the reread the target stays admitted; a timer
     /// restarted by each message never fires; a delay that ignores the
     /// configured interval rereads too early; a reread that opened a new
-    /// generation would load a third time.
+    /// generation would load a third time; a reread that does not count
+    /// what it applied leaves the operator's only signal at zero.
     #[tokio::test]
     async fn reread_applies_a_deny_whose_publication_was_lost() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _recording = metrics::set_default_local_recorder(&recorder);
         let source = Arc::new(FailingReplayGuard::default());
         let (revoked, bystander, other) = (
             nostr::Keys::generate().public_key(),
@@ -4856,6 +4927,14 @@ pub(crate) mod route_integration_tests {
         assert!(is_denied(&pod, &other), "traffic was applied meanwhile");
         assert!(deny_map.is_restored(), "a reread keeps admission open");
         assert_eq!(loads(), 2, "one reread, no new generation");
+        let counted = counted(&recorder);
+        assert_eq!(
+            counted(REREAD_APPLIED, ""),
+            1,
+            "the missed deny, not traffic"
+        );
+        assert_eq!(counted(REREADS, ""), 1);
+        assert_eq!(counted(REREAD_FAILURES, "store"), 0);
         consumer.abort();
     }
 
@@ -4895,9 +4974,12 @@ pub(crate) mod route_integration_tests {
     /// A reread that cannot read the store changes nothing: admission stays
     /// open and no restore starts.  The next reread applies the missed deny.
     /// Mutations: handling a store failure as an incomplete map closes
-    /// admission and reloads every second.
+    /// admission and reloads every second; a failed reread that is not
+    /// counted under `store` fails the counter check.
     #[tokio::test]
     async fn reread_store_failure_keeps_admission_open_and_retries() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _recording = metrics::set_default_local_recorder(&recorder);
         let source = Arc::new(FailingReplayGuard::default());
         let (revoked, bystander) = (
             nostr::Keys::generate().public_key(),
@@ -4930,6 +5012,60 @@ pub(crate) mod route_integration_tests {
         session.assert_closed("the next reread found the stored deny");
         assert!(is_denied(&pod, &revoked));
         assert!(deny_map.is_restored());
+        let counted = counted(&recorder);
+        assert_eq!(counted(REREAD_FAILURES, "store"), 1);
+        assert_eq!(counted(REREADS, ""), 2, "the failed reread and the next");
+        assert_eq!(counted(REREAD_APPLIED, ""), 1);
+        assert_eq!(counted(RESTORE_FAILURES, "store"), 0, "no restore ran");
+        consumer.abort();
+    }
+
+    /// A load that never answers does not end rereads.  The reread gives up
+    /// on it at [`DENY_LOAD_DEADLINE`] and counts a `store` failure;
+    /// admission stays open, and the next reread, on a store that answers
+    /// again, applies the missed deny.
+    /// Mutations: without the deadline the reread never ends, no reread
+    /// follows it and the deny is never applied; a deadline handled as an
+    /// incomplete map closes admission.
+    #[tokio::test]
+    async fn reread_gives_up_on_a_load_that_never_answers_and_retries() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let source = Arc::new(FailingReplayGuard::default());
+        let (revoked, bystander) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        let (pod, _tx, _sub_tx, consumer) = restored_consumer(10, &source).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let session = IssuerSessions::register(&pod, TEST_ISS, &revoked);
+        let loads = || source.loads.load(SeqCst);
+        store_deny(&source.inner, &revoked).await;
+
+        source.load_hangs.store(true, SeqCst);
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(loads(), 2, "the reread's load, which never answers");
+        // The reread began at most `REREAD_INTERVAL` after the restore.
+        tokio::time::sleep(DENY_LOAD_DEADLINE).await;
+        assert_eq!(loads(), 2, "the next reread is not due yet");
+        assert!(
+            deny_map.is_restored() && !is_denied(&pod, &bystander),
+            "an unanswered load keeps admission open"
+        );
+        session.assert_open("the deny is still unknown to this pod");
+
+        // The store answers again.  The load above is still unanswered.
+        source.load_hangs.store(false, SeqCst);
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(loads(), 3, "a reread followed the one that gave up");
+        session.assert_closed("the next reread found the stored deny");
+        assert!(is_denied(&pod, &revoked));
+        assert!(deny_map.is_restored());
+        let counted = counted(&recorder);
+        assert_eq!(counted(REREAD_FAILURES, "store"), 1, "the deadline");
+        assert_eq!(counted(REREADS, ""), 2);
+        assert_eq!(counted(REREAD_APPLIED, ""), 1);
         consumer.abort();
     }
 
@@ -5027,6 +5163,67 @@ pub(crate) mod route_integration_tests {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         assert!(deny_map.is_restored(), "a successful restore reopens");
         assert!(!is_denied(&pod, &bystander));
+        consumer.abort();
+    }
+
+    /// A timed reread finds a deny this pod cannot hold in `first`, closes
+    /// admission, and its load of `second` never answers.  The reread gives
+    /// up on that load at [`DENY_LOAD_DEADLINE`] and still reports the
+    /// capacity miss, so the consumer restores; the restore's own unanswered
+    /// load ends the same way, and admission reopens once the entries fit
+    /// and `second` answers.
+    /// Mutations: without the deadline the reread never returns, no restore
+    /// starts and admission stays closed for good; a deadline that replaces
+    /// the capacity miss with a store failure reports a complete map, so no
+    /// restore starts either.
+    #[tokio::test]
+    async fn reread_capacity_miss_then_an_unanswered_load_still_restores() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let (first, second) = (
+            Arc::new(FailingReplayGuard::default()),
+            Arc::new(FailingReplayGuard::default()),
+        );
+        let (held, missed, bystander) = (
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+            nostr::Keys::generate().public_key(),
+        );
+        store_deny(&first.inner, &held).await;
+        let (pod, _tx, _sub_tx, consumer) =
+            restored_consumer_over(1, &[&first, &second], Some(REREAD_INTERVAL)).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let session = IssuerSessions::register(&pod, TEST_ISS, &missed);
+        let loads = || (first.loads.load(SeqCst), second.loads.load(SeqCst));
+        let second_deadline = std::time::Duration::from_secs(2);
+
+        store_deny(&first.inner, &missed).await;
+        second.load_hangs.store(true, SeqCst);
+        tokio::time::sleep(PAST_REREAD).await;
+        assert_eq!(loads(), (2, 2), "the reread is waiting on the second");
+        assert!(!deny_map.is_restored(), "closed at the capacity miss");
+        session.assert_closed("a deny that does not fit still closes its sessions");
+
+        // The reread gives up on the second store; the restore starts and
+        // waits on the same store in turn.
+        tokio::time::sleep(DENY_LOAD_DEADLINE + second_deadline).await;
+        assert_eq!(loads(), (3, 3), "the reread ended and a restore began");
+        assert!(!deny_map.is_restored() && is_denied(&pod, &bystander));
+
+        // The entries fit and the second store answers again.  The restore
+        // above is still waiting on its unanswered load.
+        first.load_empty.store(true, SeqCst);
+        second.load_hangs.store(false, SeqCst);
+        tokio::time::sleep(DENY_LOAD_DEADLINE + second_deadline).await;
+        assert_eq!(loads(), (4, 4), "one more restore");
+        assert!(deny_map.is_restored(), "a successful restore reopens");
+        assert!(!is_denied(&pod, &bystander));
+        let counted = counted(&recorder);
+        assert_eq!(counted(REREAD_FAILURES, "capacity"), 1);
+        assert_eq!(counted(REREAD_FAILURES, "store"), 0, "the miss came first");
+        assert_eq!(counted(REREADS, ""), 1);
+        assert_eq!(counted(RESTORE_FAILURES, "capacity"), 1);
         consumer.abort();
     }
 
@@ -5783,6 +5980,9 @@ pub(crate) mod route_integration_tests {
         load_stall_secs: std::sync::atomic::AtomicU64,
         /// Answers loads with no entries, as once every stored deny expired.
         load_empty: std::sync::atomic::AtomicBool,
+        /// Never answers a load that starts while this is set, as a
+        /// connection whose server has gone silent.
+        load_hangs: std::sync::atomic::AtomicBool,
     }
 
     impl buzz_auth::CommandReplayGuard for FailingReplayGuard {
@@ -5813,6 +6013,9 @@ pub(crate) mod route_integration_tests {
             now: chrono::DateTime<chrono::Utc>,
         ) -> buzz_auth::LoadDenies<'a> {
             self.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.load_hangs.load(std::sync::atomic::Ordering::SeqCst) {
+                return Box::pin(std::future::pending());
+            }
             let stall = self
                 .load_stall_secs
                 .load(std::sync::atomic::Ordering::SeqCst);
