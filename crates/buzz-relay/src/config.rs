@@ -1101,10 +1101,16 @@ impl Config {
 
         let buzz_v1_enabled = env.get(&settings::V1_ENABLED).map_err(get)?;
         // Like every v1 setting, ignored while v1 is off.
-        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled
-            && env
-                .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
-                .map_err(get)?;
+        let signal_requested = env
+            .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
+            .map_err(get)?;
+        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled && signal_requested;
+        if signal_requested && !buzz_v1_enabled {
+            warn!(
+                "BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true is ignored because BUZZ_V1_ENABLED is \
+                 not true: no read-state signal is sent"
+            );
+        }
         // Read only when enabled: a disabled relay ignores every v1 setting.
         let buzz_v1_retention_seconds =
             match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {

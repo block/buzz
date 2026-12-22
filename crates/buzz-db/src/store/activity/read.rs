@@ -27,11 +27,11 @@ const COUNTED: &str = "(c.archived_at IS NULL \
 
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
-/// floor. Stops counting one past the largest total reported.
+/// floor. [`mention_total_sql`] counts them and [`mention_list_sql`] names
+/// them.
 fn unread_mentions_sql() -> String {
     format!(
-        r#"SELECT count(*) FROM (
-    SELECT 1
+        r#"SELECT m.event_id, m.channel_id, m.received_at, {counted} AS counted
     FROM (
         SELECT event_id, event_created_at, channel_id, root_id, received_at, read_at
         FROM event_mentions
@@ -50,12 +50,31 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns} AND {counted}
-    LIMIT $18
-) unread"#,
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         earns = earns_attention_sql("e.tags"),
         counted = COUNTED,
+    )
+}
+
+// scope-lint: manual: wraps unread_mentions_sql, filtered on community_id = $1
+/// The unread mention total. Stops counting at `$18`.
+fn mention_total_sql() -> String {
+    format!(
+        "SELECT count(*) FROM (SELECT 1 FROM ({}) q WHERE q.counted LIMIT $18) unread",
+        unread_mentions_sql()
+    )
+}
+
+// scope-lint: manual: wraps unread_mentions_sql, filtered on community_id = $1
+/// The newest `$18` unread mentions, each with the total over all of them. It
+/// names those the total leaves out too, since the feed shows them unread.
+fn mention_list_sql() -> String {
+    format!(
+        "SELECT q.event_id, q.channel_id, q.received_at, \
+            count(*) FILTER (WHERE q.counted) OVER () AS total FROM ({}) q \
+            ORDER BY q.received_at DESC, q.event_id LIMIT $18",
+        unread_mentions_sql()
     )
 }
 
@@ -79,7 +98,30 @@ const ANCHOR_COLUMNS: &str = "true AS anchored, \
         AND f.through_timestamp = f.unread_from_at \
         THEN f.unread_from_message_id END AS unread_from_id";
 
-// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, and tm and t in read_in_thread, bind community_id = $1
+/// Messages that arrived after this are unread: the read position in frontier
+/// `f`, or the account's start `$4` if that is later. Until the account starts
+/// it is infinity, so nothing is unread.
+const POSITION: &str = "GREATEST(COALESCE(f.through_timestamp, '-infinity'), \
+    COALESCE($4::timestamptz, 'infinity'))";
+
+/// Only the head's author needs the alternate, and a live post usually
+/// advanced their position past it. An older relay can leave an alternate
+/// by the reader, or a pre-upgrade agents-only thread reply, so check its
+/// author, liveness and attention eligibility.
+/// OFFSET 0 keeps PostgreSQL from hashing all live events for this EXISTS.
+fn unread_from_others_sql(at: &str, pubkey: &str) -> String {
+    format!(
+        "CASE WHEN h.{pubkey} <> $2 THEN h.{at} > {POSITION}
+            WHEN h.{pubkey} = $2 AND h.other_received_at > {POSITION} THEN EXISTS (
+                SELECT 1 FROM events o WHERE o.community_id = $1
+                    AND o.created_at = h.other_created_at AND o.id = h.other_id
+                    AND o.deleted_at IS NULL AND o.pubkey <> $2 AND {earns} OFFSET 0)
+            ELSE false END",
+        earns = earns_attention_sql("o.tags"),
+    )
+}
+
+// scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, o, and tm and t in read_in_thread, bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
 /// move it. The row shows no preview while its message, or the latest edit
@@ -96,9 +138,7 @@ fn conversations_sql() -> String {
                 h.head_pubkey AS preview_pubkey, h.head_created_at AS preview_created_at,
                 h.head_text AS preview_text,
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
-                    OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
-                        GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                            COALESCE($4::timestamptz, 'infinity'))
+                    OR (e.id IS NOT NULL AND {others}
                         AND NOT {read_in_thread})) AS unread,
                 COALESCE(f.state, 'default') AS state, {counted} AS counted, {anchor}
             FROM channel_members cm
@@ -115,6 +155,7 @@ fn conversations_sql() -> String {
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
+        others = unread_from_others_sql("head_received_at", "head_pubkey"),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         read_in_thread = HEAD_READ_IN_THREAD,
@@ -122,18 +163,23 @@ fn conversations_sql() -> String {
     )
 }
 
-/// Whether the conversation's head `h` in channel `c` is a broadcast reply
-/// that the person's thread position has reached. The channel's own position
-/// stays put, so the next message is unread as usual.
+/// Whether the newest message in row `h` by someone other than `$2` is a
+/// broadcast reply that the person's thread position has reached. The
+/// channel's own position stays put, so the next message is unread as usual.
 const HEAD_READ_IN_THREAD: &str = "EXISTS (SELECT 1 FROM thread_metadata tm
         JOIN personal_read_frontiers t ON t.community_id = $1 AND t.actor = $2
             AND t.channel_id = c.id AND t.root_id = tm.root_event_id
-        WHERE tm.community_id = $1 AND tm.event_created_at = h.head_created_at
-            AND tm.event_id = h.head_id AND tm.channel_id = c.id
+        WHERE tm.community_id = $1
+            AND tm.event_created_at = CASE WHEN h.head_pubkey = $2
+                THEN h.other_created_at ELSE h.head_created_at END
+            AND tm.event_id = CASE WHEN h.head_pubkey = $2
+                THEN h.other_id ELSE h.head_id END
+            AND tm.channel_id = c.id
             AND tm.depth = 1 AND tm.broadcast
-            AND t.through_timestamp >= h.head_received_at)";
+            AND t.through_timestamp >= CASE WHEN h.head_pubkey = $2
+                THEN h.other_received_at ELSE h.head_received_at END)";
 
-// scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
+// scope-lint: manual: f, cm, c, h, e, o all bind community_id = $1; legacy adds a constant type list
 /// Threads the person followed, muted, flagged, or was part of within the
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history; a followed thread
@@ -147,9 +193,7 @@ fn threads_sql() -> String {
         h.activity_text AS preview_text,
         f.state <> 'muted' AND (f.marked_unread
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
-                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
-                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
-                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
+                AND e.id IS NOT NULL AND {others})) AS unread,
         f.state, {counted} AS counted, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -164,6 +208,7 @@ fn threads_sql() -> String {
         AND (f.state <> 'default' OR f.marked_unread
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
+        others = unread_from_others_sql("activity_at", "activity_pubkey"),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         counted = COUNTED,
@@ -304,8 +349,12 @@ fn changed_sql() -> String {
     JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
         AND {legacy}
     JOIN channel_heads h ON h.community_id = $1 AND h.channel_id = f.channel_id
-    JOIN thread_metadata tm ON tm.community_id = $1 AND tm.event_created_at = h.head_created_at
-        AND tm.event_id = h.head_id AND tm.channel_id = f.channel_id
+    JOIN thread_metadata tm ON tm.community_id = $1
+        AND tm.event_created_at = CASE WHEN h.head_pubkey = $2
+            THEN h.other_created_at ELSE h.head_created_at END
+        AND tm.event_id = CASE WHEN h.head_pubkey = $2
+            THEN h.other_id ELSE h.head_id END
+        AND tm.channel_id = f.channel_id
         AND tm.root_event_id = f.root_id AND tm.depth = 1 AND tm.broadcast
     WHERE $6 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND (f.seq > $3 OR f.through_timestamp >= $4)
@@ -381,7 +430,7 @@ impl Binds<'_> {
         sql: String,
         scope: Scope<'q>,
     ) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
-        // scope-lint: manual: callers pass select_sql, totals_sql or unread_mentions_sql; $1 is the read's community
+        // scope-lint: manual: callers pass select_sql, totals_sql, mention_total_sql or mention_list_sql; $1 is the read's community
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(self.community)
             .bind(self.actor.as_slice())
@@ -845,8 +894,16 @@ impl Db {
             }
             _ => false,
         };
+        // `counted` misses a change in a group `kinds` leaves out.
+        let mut mention_total = None;
+        if since.is_some() && (counted || !(wants(0) && wants(1))) {
+            let (unread, total) = unread_mentions(&mut tx, &binds).await?;
+            page.unread_mentions = Some(unread);
+            mention_total = Some(total);
+        }
         if counted {
-            page.totals = Some(totals(&mut tx, &binds, &conversations, &threads).await?);
+            page.totals =
+                Some(totals(&mut tx, &binds, &conversations, &threads, mention_total).await?);
         }
         tx.commit().await?;
         Ok(page)
@@ -1079,11 +1136,70 @@ async fn snapshot(
     })
 }
 
+/// The person's newest unread mentions and the unread mention total.
+async fn unread_mentions(
+    conn: &mut PgConnection,
+    binds: &Binds<'_>,
+) -> Result<(UnreadMentions, i64)> {
+    let scope = Scope {
+        limit: Some(MAX_UNREAD_MENTIONS as i64 + 1),
+        ..Scope::default()
+    };
+    let mut rows = binds
+        .bind(mention_list_sql(), scope)
+        .fetch_all(&mut *conn)
+        .await?;
+    let total = match rows.first() {
+        Some(row) => row.try_get("total")?,
+        None => 0,
+    };
+    // Nothing before the account's start is unread, so nothing is scanned.
+    let floor = binds
+        .mention_floor
+        .max(binds.snapshot.started_at.unwrap_or(binds.snapshot.now));
+    let last = if rows.len() > MAX_UNREAD_MENTIONS {
+        rows.truncate(MAX_UNREAD_MENTIONS);
+        rows.last()
+            .map(|row| row.try_get("received_at"))
+            .transpose()?
+    } else {
+        // The last mention the scan reached, when it ran to its bound.
+        sqlx::query(MENTIONS_SCANNED)
+            .bind(binds.community)
+            .bind(binds.actor_hex)
+            .bind(floor)
+            .bind(ELIGIBLE_KINDS.to_vec())
+            .bind(None::<DateTime<Utc>>)
+            .bind(None::<&[u8]>)
+            .bind(MENTION_SCAN - 1)
+            .fetch_optional(&mut *conn)
+            .await?
+            .map(|row| row.try_get("received_at"))
+            .transpose()?
+    };
+    let ids = rows
+        .iter()
+        .map(|row| Ok(hex::encode(row.try_get::<Vec<u8>, _>("event_id")?)))
+        .collect::<Result<_>>()?;
+    let channels = rows
+        .iter()
+        .map(|row| row.try_get("channel_id"))
+        .collect::<std::result::Result<_, _>>()?;
+    let unread = UnreadMentions {
+        ids,
+        after: last.unwrap_or(floor).timestamp(),
+        channels,
+    };
+    Ok((unread, total))
+}
+
+/// `mention` is the unread mention total, when the read already has it.
 async fn totals(
     conn: &mut PgConnection,
     binds: &Binds<'_>,
     conversations: &str,
     threads: &str,
+    mention: Option<i64>,
 ) -> Result<Totals> {
     let mut totals = Totals::default();
     for base in [conversations, threads] {
@@ -1102,15 +1218,20 @@ async fn totals(
             }
         }
     }
-    let scope = Scope {
-        limit: Some(i64::from(MAX_MENTIONS) + 1),
-        ..Scope::default()
+    let unread = match mention {
+        Some(unread) => unread,
+        None => {
+            let scope = Scope {
+                limit: Some(i64::from(MAX_MENTIONS) + 1),
+                ..Scope::default()
+            };
+            binds
+                .bind(mention_total_sql(), scope)
+                .fetch_one(&mut *conn)
+                .await?
+                .try_get(0)?
+        }
     };
-    let unread: i64 = binds
-        .bind(unread_mentions_sql(), scope)
-        .fetch_one(&mut *conn)
-        .await?
-        .try_get(0)?;
     totals.mention = count(unread, MAX_MENTIONS);
     Ok(totals)
 }
