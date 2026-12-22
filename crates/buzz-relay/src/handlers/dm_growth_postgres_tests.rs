@@ -489,6 +489,62 @@ async fn an_agent_cannot_share_a_dms_history() {
     );
 }
 
+/// Someone who left a DM and is added again starts a new membership: the
+/// add stamps `member_since`, and `joined_at` keeps the first join.
+/// Mutation: drop the `member_since` assignment from the grow writer → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn adding_someone_who_left_a_dm_starts_a_new_membership() {
+    let state = state().await;
+    let tenant = community(&state, "dm-rejoin-since").await;
+    let (a, b, agent) = (Keys::generate(), Keys::generate(), Keys::generate());
+    make_agent(&state, &tenant, &agent, &a, "anyone").await;
+    let dm = open(&state, &tenant, &a, &[&b]).await.expect("open");
+    add(&state, &tenant, &a, dm, &[&agent], true)
+        .await
+        .expect("add agent");
+    let row = || async {
+        sqlx::query_as::<
+            _,
+            (
+                chrono::DateTime<chrono::Utc>,
+                Option<chrono::DateTime<chrono::Utc>>,
+            ),
+        >(
+            "SELECT joined_at, member_since FROM channel_members \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(dm)
+        .bind(agent.public_key().to_bytes().to_vec())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("member row")
+    };
+    let (joined, since) = row().await;
+    assert_eq!(since, None, "a first join leaves member_since unset");
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = clock_timestamp() \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(dm)
+    .bind(agent.public_key().to_bytes().to_vec())
+    .execute(state.db.pool())
+    .await
+    .expect("leave");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    add(&state, &tenant, &a, dm, &[&agent], true)
+        .await
+        .expect("add the agent again");
+
+    let (kept, since) = row().await;
+    assert_eq!(kept, joined, "joined_at keeps the first join");
+    assert!(since.expect("the rejoin stamps member_since") > joined);
+}
+
 /// Growing a DM never reveals another DM the actor is not in.
 /// Mutation: return `Existing` without checking membership → the agent
 /// learns the people's DM → RED.

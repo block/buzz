@@ -10,7 +10,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
     activity::{
-        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, DEFAULT_LIMIT, MAX_LIMIT,
+        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, UnreadMentions,
+        DEFAULT_LIMIT, MAX_LIMIT,
     },
     personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
 };
@@ -151,6 +152,7 @@ struct Listing<'a> {
     next: Option<String>,
     marker: Option<String>,
     reset: bool,
+    unread_mentions: Option<&'a UnreadMentions>,
 }
 
 /// A page of the mention feed: only rows and where they continue.
@@ -171,14 +173,21 @@ enum Shape {
 /// The most a row's read anchor adds to its serialized row: both ids and the
 /// longest `at`.
 const ANCHOR_BYTES: usize = 196;
+/// The most `unread_mentions` adds to a response: each quoted id and its
+/// comma, and the object around them.
+const UNREAD_MENTIONS_BYTES: usize = activity::MAX_UNREAD_MENTIONS * 67 + 64;
 
 impl Shape {
     /// The response limit. A `since` read has room for every changed row's
-    /// read anchor on top of the usual limit, so a delta does not start over
-    /// only because its rows carry anchors.
+    /// read anchor and the unread mentions on top of the usual limit, so a
+    /// delta does not start over only because it carries them.
     fn limit(self) -> usize {
         match self {
-            Shape::Since => auth::MAX_RESPONSE_BYTES + activity::MAX_SINCE_ROWS * ANCHOR_BYTES,
+            Shape::Since => {
+                auth::MAX_RESPONSE_BYTES
+                    + activity::MAX_SINCE_ROWS * ANCHOR_BYTES
+                    + UNREAD_MENTIONS_BYTES
+            }
             Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
         }
     }
@@ -205,6 +214,7 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 next,
                 marker: page.marker.map(Marker::encode),
                 reset: page.reset,
+                unread_mentions: page.unread_mentions.as_ref(),
             }),
         }
         .map_err(|_| Error::unavailable())?;
@@ -265,9 +275,7 @@ pub(super) async fn mentions(
     .map_err(|_| Error::unavailable())?
 }
 
-/// Read rows and release them only after admission and the actor's
-/// membership of every row's channel are rechecked outside the read's
-/// snapshot.
+/// Read rows and [`release`] them.
 async fn read(
     state: &AppState,
     headers: &HeaderMap,
@@ -289,11 +297,28 @@ async fn read(
             }
             _ => Error::unavailable(),
         })?;
+    release(state, headers, principal, page).await
+}
+
+/// Release a page only after admission and the actor's membership of the
+/// channel of every row and unread mention are rechecked outside the read's
+/// snapshot.
+pub(super) async fn release(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    page: Page,
+) -> Result<Page, Error> {
     auth::recheck(state, headers, principal).await?;
+    let mentioned = page
+        .unread_mentions
+        .iter()
+        .flat_map(|unread| &unread.channels);
     let channels: Vec<Uuid> = page
         .rows
         .iter()
         .map(|row| row.channel_id)
+        .chain(mentioned.copied())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -399,10 +424,15 @@ pub(super) async fn write(
     // One signal per request that changed read state, to every connection
     // of this person that asked for it, the writing device's included. An
     // `applied` intent that changed nothing tells no other device anything.
-    if changed {
-        super::signal::spawn(&state, &principal.tenant, principal.actor);
-    }
+    let signal = changed
+        .then(|| super::signal::spawn(&state, &principal.tenant, principal.actor))
+        .flatten();
     let mut body = json!({ "outcomes": outcomes });
+    // The content of the signal that covers this request and no other, so
+    // the device that sent it can tell its own.
+    if let Some(signal) = signal {
+        body["signal"] = json!(signal);
+    }
     // Committed outcomes stand even when their rows cannot be read in the
     // remaining budget: omit them. The person's other devices learn of the
     // change from their next `since` read.
@@ -536,7 +566,7 @@ mod tests {
         assert_eq!(
             since,
             json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
-                "reset":true})
+                "reset":true,"unread_mentions":null})
         );
 
         // The mention feed is only rows and where they continue, cut the same way.
@@ -605,10 +635,18 @@ mod tests {
         };
         assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
 
-        // A `since` read returns every row, each with the largest anchor.
+        // A `since` read returns every row, each with the largest anchor, and
+        // as many unread mentions as it names.
         let since = Shape::Since.limit();
-        let bytes = body(page(&text, Some(&largest)), &filter, Shape::Since, since)
-            .unwrap_or_else(|_| panic!("body"));
+        let fullest = Page {
+            unread_mentions: Some(UnreadMentions {
+                ids: vec!["ab".repeat(32); activity::MAX_UNREAD_MENTIONS],
+                after: i64::MIN,
+                channels: BTreeSet::new(),
+            }),
+            ..page(&text, Some(&largest))
+        };
+        let bytes = body(fullest, &filter, Shape::Since, since).unwrap_or_else(|_| panic!("body"));
         let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(parsed["reset"], json!(false));
         assert_eq!(
@@ -638,7 +676,7 @@ mod tests {
             })
             .collect();
         let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
-        let body = json!({ "outcomes": outcomes, "rows": rows });
+        let body = json!({ "outcomes": outcomes, "rows": rows, "signal": "ab".repeat(16) });
         let bytes = serde_json::to_vec(&body).unwrap().len();
         assert!(bytes <= auth::MAX_RESPONSE_BYTES, "{bytes} bytes");
     }
