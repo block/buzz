@@ -348,9 +348,11 @@ cannot match. `signal` is also missing when nothing changed or the relay does
 not send signals.
 
 The response has no `totals` and no `unread_mentions`. So a device that shows
-the mention badge still reads `since`, without `kinds`, once after its own
-writes settle, with or without the signal. It cannot work the badge out from
-the mentions it holds: a total of 99 may mean 99 or more.
+the mention badge or an open mention feed still reads `since`, without `kinds`,
+once after its own writes settle, with or without the signal. It cannot work
+either out from what it holds: a total of 99 may mean 99 or more, and two
+messages can share an `at`, which is in whole seconds, while the relay compares
+exact arrival times.
 
 An intent changed read state when it moved a read position, set a state, a
 follow or the unread flag, read a mention that was unread, or made mentions
