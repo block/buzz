@@ -123,9 +123,11 @@ async fn matcher_loop(state: &AppState, stage: MatchStage, handed_off: &tokio::s
                 idle_delay = IDLE_POLL_FLOOR;
                 match stage {
                     MatchStage::Ordinary => {
-                        process_match_batch(state, batch).await;
-                        // Wake the group loop on this pod for what was handed off.
-                        handed_off.notify_one();
+                        // Wake the group loop on this pod only for a handoff
+                        // that committed.
+                        if process_match_batch(state, batch).await {
+                            handed_off.notify_one();
+                        }
                     }
                     MatchStage::Group => process_group_batch(state, batch).await,
                 }
@@ -472,10 +474,12 @@ fn record_match_queue_seconds(job: &buzz_db::push::BatchedMatch) {
 /// final attempt is not handed off (the group stage cannot claim it): every
 /// lease matches on literal `p` tags and the job is finished. This stage never
 /// reads group members.
-async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) {
+///
+/// Returns whether a handoff to the group stage committed.
+async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatchBatch) -> bool {
     let community = batch.community;
     let Some(context) = load_context_or_release(state, &batch).await else {
-        return;
+        return false;
     };
     let mut completed = Vec::new();
     let mut retry = Vec::new();
@@ -525,7 +529,9 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         to_group: &to_group,
         finished: &finished_ids,
     };
-    if enqueue_wakes(state, community, &wakes, &settled).await {
+    let committed = enqueue_wakes(state, community, &wakes, &settled).await;
+    let handed_off = committed && !to_group.is_empty();
+    if committed {
         for (job, matched) in passed {
             let result = if to_group.contains(&job_id(job)) {
                 "handed_to_group"
@@ -547,6 +553,7 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
     }
     complete_jobs(state, &batch, &completed).await;
     retry_jobs(state, &batch, &retry).await;
+    handed_off
 }
 
 /// The group stage: match the jobs the ordinary stage handed off, on the
@@ -4551,7 +4558,10 @@ mod postgres_tests {
             .claim(&state, MatchStage::Ordinary)
             .await
             .expect("job");
-        super::process_match_batch(&state, batch).await;
+        assert!(
+            super::process_match_batch(&state, batch).await,
+            "a committed handoff is reported so the group loop is woken"
+        );
 
         world
             .attempts(&event, buzz_db::push::MAX_MATCH_ATTEMPTS - 1)
@@ -4597,7 +4607,10 @@ mod postgres_tests {
             .await
             .expect("job");
         assert_eq!(batch.jobs[0].attempt, buzz_db::push::MAX_MATCH_ATTEMPTS);
-        super::process_match_batch(&state, batch).await;
+        assert!(
+            !super::process_match_batch(&state, batch).await,
+            "a job finished on its final attempt is not a handoff"
+        );
         assert_eq!(
             world.woken(&event).await,
             who(&[&world.legacy, &world.direct]),
@@ -4676,7 +4689,10 @@ mod postgres_tests {
 
         let event = world.send(vec![direct_tag()]).await;
         let batch = world.claim(&on, MatchStage::Ordinary).await.expect("job");
-        super::process_match_batch(&on, batch).await;
+        assert!(
+            super::process_match_batch(&on, batch).await,
+            "a committed handoff is reported so the group loop is woken"
+        );
         assert_eq!(world.woken(&event).await, who(&[&world.legacy]));
 
         // A read on the other pod would hang: it must not be tried.
