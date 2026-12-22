@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::authority_metadata_postgres_tests::{count, http_read, live_reader};
 use super::group_state_postgres_tests::{community, group_state_tags, http_auth, state};
 use super::membership_authority_postgres_tests::{
-    count_events, member_rows, refused_with, with_flag,
+    count_events, member_rows, refused_with, try_publish, with_flag,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -514,64 +514,637 @@ async fn channel_state(
     )
 }
 
-/// A list that names another key or `none` as the next authority is a
-/// handoff, which the relay does not apply yet. It is refused whole, with
-/// the same text for both: no membership, no stored list and no change to
-/// the channel's kind:39000, and the authority's next ordinary list is
-/// still accepted.
-/// Mutation: remove the `Handoff` guard in `apply_authority_list` (or map it
-/// to anything but the refusal) → both rows go RED.
+pub(super) fn naming(next: &str) -> impl FnOnce(&mut Vec<Vec<String>>) + '_ {
+    move |tags| tags.push(vec!["membership_authority".into(), next.into()])
+}
+
+/// An ordinary open channel whose creator (its owner) holds the key. The
+/// `Sealed` is only a carrier for the list builders: its authority is the
+/// creator until an upgrade names another key.
+pub(super) async fn ordinary_of(state: &Arc<AppState>, tenant: &TenantContext) -> Sealed {
+    let creator = Keys::generate();
+    let channel =
+        super::group_state_postgres_tests::create_channel(state, tenant, &creator, &[]).await;
+    Sealed {
+        authority: creator.clone(),
+        creator,
+        channel,
+    }
+}
+
+/// An owner upgrades an ordinary channel through ingest: the list is accepted
+/// whole, the membership is the list, kind:39000 names the new key, the relay's
+/// own list is gone and the new key's lists are the channel's from then on.
+/// The owner's next list is refused as any stranger's is.
+/// Mutation: drop the upgrade branch of `list_channel`, or pass
+/// `allow_upgrade: false` in `accept_list` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_handoff_is_refused_whole_and_changes_nothing() {
+async fn an_owner_upgrades_a_channel_by_listing_an_authority() {
     let state = with_flag(&state().await, true);
-    let tenant = community(&state, "authority-list-handoff").await;
+    let tenant = community(&state, "authority-list-upgrade").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let (service, member) = (Keys::generate(), key());
+    let (service_hex, owner) = (
+        service.public_key().to_hex(),
+        channel.creator.public_key().to_hex(),
+    );
+    // The relay's own list is dated now; the upgrade must be newer.
+    let t = now() + 100;
+    assert_eq!(
+        count_events(&state, &tenant, channel.channel, 39002).await,
+        1
+    );
+
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        t,
+        &[(&owner, "owner"), (&member, "member")],
+        naming(&service_hex),
+    );
+    publish(&state, &tenant, &channel.creator, upgrade.clone())
+        .await
+        .expect("the owner's upgrade is accepted");
+
+    let mut expected = vec![
+        (owner.clone(), "owner".into()),
+        (member.clone(), "member".into()),
+    ];
+    expected.sort();
+    assert_eq!(roster(&state, &tenant, channel.channel).await, expected);
+    let metadata = group_state_tags(&state, &tenant, channel.channel, 39000).await;
+    assert!(
+        metadata
+            .iter()
+            .any(|tag| tag[..] == ["membership_authority", service_hex.as_str()]),
+        "kind:39000 names the authority: {metadata:?}"
+    );
+    assert_eq!(
+        lists_of(&state, &tenant, channel.channel).await,
+        vec![(owner.clone(), upgrade.id.as_bytes().to_vec())],
+        "the owner's list is the only one served; the relay's is retired"
+    );
+
+    // The owner is no longer the channel's list signer.
+    let later = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        t + 10,
+        &[(&owner, "owner")],
+        |_| {},
+    );
+    refused_with(
+        publish(&state, &tenant, &channel.creator, later).await,
+        "restricted: relay-only kind",
+    );
+    let service_sealed = Sealed {
+        authority: service.clone(),
+        creator: channel.creator.clone(),
+        channel: channel.channel,
+    };
+    publish(
+        &state,
+        &tenant,
+        &service,
+        list(&tenant, &service_sealed, t + 20, &[(&owner, "owner")]),
+    )
+    .await
+    .expect("the new authority publishes");
+    assert_eq!(roster(&state, &tenant, channel.channel).await.len(), 1);
+}
+
+/// A membership change whose roster re-sign failed, then an upgrade: the CLI
+/// reads the channel's current kind:39002 from the writer (`consistency:
+/// "strong"`) and builds the upgrade list from it. The relay compares its
+/// roster with `channel_members` first, so no queued retry is needed (none is
+/// left here): while the re-sign cannot be done the read fails rather than
+/// answer the stale roster; once it can, it answers the roster re-signed from
+/// the table, and the upgrade built from it leaves the removed key out, as it
+/// stays out of the channel after the upgrade applies. `by_leave` makes the
+/// change the member's own kind:9022, which removes through `Db::remove_member`
+/// and queues no retry at all; otherwise it is the owner's kind:9001.
+async fn an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(by_leave: bool) {
+    use super::membership_authority_effects_postgres_tests::{
+        command, inject_roster_fault, lift_roster_fault, members_table, strong_roster,
+    };
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "upgrade-after-failed-re-sign").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let (removed, service) = (Keys::generate(), Keys::generate());
+    let removed_hex = removed.public_key().to_hex();
+    let owner = channel.creator.public_key().to_hex();
+    publish(
+        &state,
+        &tenant,
+        &channel.creator,
+        command(9000, channel.channel, &channel.creator, &removed),
+    )
+    .await
+    .expect("the add");
+    // No follow-up is left: the retries were used up, or never queued.
+    sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+        .bind(channel.channel)
+        .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+        .execute(state.db.pool())
+        .await
+        .expect("the add's item is done");
+    inject_roster_fault(&state).await;
+    let (signer, change) = if by_leave {
+        let leave = EventBuilder::new(Kind::Custom(9022), "")
+            .tags([Tag::parse(["h", &channel.channel.to_string()]).expect("h tag")])
+            .sign_with_keys(&removed)
+            .expect("sign");
+        (&removed, leave)
+    } else {
+        (
+            &channel.creator,
+            command(9001, channel.channel, &channel.creator, &removed),
+        )
+    };
+    publish(&state, &tenant, signer, change)
+        .await
+        .expect("the change commits though its roster could not be signed");
+    if by_leave {
+        sqlx::query("DELETE FROM outbox WHERE channel_id = $1 AND kind = $2")
+            .bind(channel.channel)
+            .bind(buzz_db::membership_authority::AUTHORITY_DISCOVERY_KIND)
+            .execute(state.db.pool())
+            .await
+            .expect("none left");
+    }
+    assert!(!members_table(&state, &tenant, channel.channel)
+        .await
+        .contains(&removed_hex));
+
+    // The base of the upgrade, as the CLI reads it.
+    assert!(
+        strong_roster(&state, &tenant, &channel.creator, channel.channel)
+            .await
+            .is_err(),
+        "the stale roster is not served while the refresh cannot be done"
+    );
+    lift_roster_fault(&state).await;
+    let base = strong_roster(&state, &tenant, &channel.creator, channel.channel)
+        .await
+        .expect("the strong read");
+    assert!(
+        !base.iter().any(|(key, _)| *key == removed_hex),
+        "the base names the departed key: {base:?}"
+    );
+
+    let service_hex = service.public_key().to_hex();
+    let members: Vec<(&str, &str)> = base
+        .iter()
+        .map(|(key, role)| (key.as_str(), role.as_str()))
+        .collect();
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        now() + 100,
+        &members,
+        naming(&service_hex),
+    );
+    publish(&state, &tenant, &channel.creator, upgrade)
+        .await
+        .expect("the upgrade is accepted");
+    assert_eq!(
+        roster(&state, &tenant, channel.channel).await,
+        vec![(owner, "owner".to_owned())],
+        "the departed key stays out after the upgrade"
+    );
+}
+
+/// An owner's removal (kind:9001) whose roster re-sign failed.
+/// Mutation: skip the refresh in `refresh_stale_member_lists` → the strong
+/// read returns the removed key and the upgrade restores it (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_built_from_a_strong_read_never_restores_a_removed_key() {
+    an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(false).await;
+}
+
+/// A member's own leave (kind:9022) whose roster re-sign failed: nothing
+/// queued a retry, and the upgrade still does not restore the leaver.
+/// Mutation: as above, or compare only a pending outbox item → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_built_from_a_strong_read_never_restores_a_key_that_left() {
+    an_upgrade_after_a_failed_re_sign_keeps_the_departed_key_out(true).await;
+}
+
+/// An upgrade changes nobody's right to delete the channel: the upgrade list
+/// names its owners, so only they can, as in any channel with a list, and the
+/// creator, once the list demotes it, can't (NIP-MA lets a creator delete a
+/// channel only until the authority's first list, and an upgraded channel never
+/// needs it). The owner the list names can.
+/// Mutation: drop the `NOT EXISTS` list test of
+/// `creator_may_delete_authority_channel` → the demoted creator deletes → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgraded_channels_creator_deletes_it_only_as_a_listed_owner() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-upgrade-delete").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let (service, successor) = (Keys::generate(), Keys::generate());
+    let creator = channel.creator.public_key().to_hex();
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        now() + 100,
+        &[
+            (&successor.public_key().to_hex(), "owner"),
+            (&creator, "member"),
+        ],
+        naming(&service.public_key().to_hex()),
+    );
+    publish(&state, &tenant, &channel.creator, upgrade)
+        .await
+        .expect("the owner upgrades the channel and steps down");
+    let delete = |keys: &Keys| {
+        let event = EventBuilder::new(Kind::Custom(9008), "")
+            .tags([Tag::parse(["h", &channel.channel.to_string()]).expect("h tag")])
+            .sign_with_keys(keys)
+            .expect("sign delete");
+        (state.clone(), tenant.clone(), keys.clone(), event)
+    };
+    let (s, t, k, e) = delete(&channel.creator);
+    let refused = publish(&s, &t, &k, e).await;
+    assert!(refused.is_err(), "the demoted creator: {refused:?}");
+    let deleted = |state: &Arc<AppState>| {
+        let (state, tenant, channel) = (state.clone(), tenant.clone(), channel.channel);
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT deleted_at IS NOT NULL FROM channels WHERE community_id = $1 AND id = $2",
+            )
+            .bind(tenant.community().as_uuid())
+            .bind(channel)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("channel row")
+        }
+    };
+    assert!(!deleted(&state).await);
+    let (s, t, k, e) = delete(&successor);
+    publish(&s, &t, &k, e)
+        .await
+        .expect("the owner the list names deletes the channel");
+    assert!(deleted(&state).await);
+}
+
+/// A relay with the flag off takes no upgrade, answering as it always has for a
+/// kind:39002 of an ordinary channel, but still takes a handoff: the flag gates
+/// what a channel may become, never what a channel with an authority may do.
+/// Mutation: ignore the flag in `list_channel` or in `accept_list` → the first
+/// half goes RED; gate the handoff on the flag → the second half goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_flag_gates_an_upgrade_and_never_a_handoff() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&off, "authority-list-flag").await;
+    let channel = ordinary_of(&on, &tenant).await;
+    let owner = channel.creator.public_key().to_hex();
+    // The relay's own list is dated now; the upgrade must be newer.
+    let t = now() + 100;
+    let service = Keys::generate();
+    let service_hex = service.public_key().to_hex();
+    let before = channel_state(&off, &tenant, channel.channel).await;
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        t,
+        &[(&owner, "owner")],
+        naming(&service_hex),
+    );
+    refused_with(
+        publish(&off, &tenant, &channel.creator, upgrade.clone()).await,
+        "restricted: relay-only kind",
+    );
+    assert_eq!(channel_state(&off, &tenant, channel.channel).await, before);
+
+    // The same list is taken once the flag is on, so the refusal was the flag.
+    publish(&on, &tenant, &channel.creator, upgrade)
+        .await
+        .expect("accepted with the flag on");
+
+    // With the flag off the authority still hands the channel on.
+    let carrier = Sealed {
+        authority: service.clone(),
+        creator: channel.creator.clone(),
+        channel: channel.channel,
+    };
+    let back = list_signed(
+        &tenant,
+        &carrier,
+        &service,
+        t + 20,
+        &[(&owner, "owner")],
+        naming("none"),
+    );
+    publish(&off, &tenant, &service, back)
+        .await
+        .expect("a handoff is taken with the flag off");
+    let metadata = group_state_tags(&off, &tenant, channel.channel, 39000).await;
+    assert!(!metadata.iter().any(|tag| tag[0] == "membership_authority"));
+}
+
+/// An upgrade naming `none`, or a key that is no point on the curve, is
+/// malformed input: `invalid:` with the reason, as the rest of ingest answers
+/// it, and nothing is written. A refusal that depends on the channel or the
+/// signer stays `restricted:`.
+/// Mutation: answer every refusal `restricted:` again → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_naming_no_usable_authority_is_invalid_input() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-invalid").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let owner = channel.creator.public_key().to_hex();
+    let t = now() + 100;
+    let before = channel_state(&state, &tenant, channel.channel).await;
+    for (at, value, reason) in [
+        (
+            t,
+            "none".to_string(),
+            "invalid: a channel without a membership authority can't be handed to none",
+        ),
+        (
+            t + 1,
+            "0".repeat(64),
+            "invalid: membership_authority must name a valid public key",
+        ),
+    ] {
+        let event = list_signed(
+            &tenant,
+            &channel,
+            &channel.creator,
+            at,
+            &[(&owner, "owner")],
+            naming(&value),
+        );
+        refused_with(
+            publish(&state, &tenant, &channel.creator, event).await,
+            reason,
+        );
+        assert_eq!(
+            channel_state(&state, &tenant, channel.channel).await,
+            before
+        );
+    }
+}
+
+/// Right after a handoff to `none` is acknowledged, the channel's owner reads
+/// the relay's re-signed kind:39000, through REQ and through `/query`, for a
+/// private channel and an open one. The re-sign commits with the change, so
+/// there is no moment at which the channel's metadata is missing or still
+/// names the old authority.
+/// Mutation: skip the re-sign in the `HandedOff { to: None }` arm of
+/// `apply_authority_list` → the metadata read is still the old one, which names
+/// the authority, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_owner_reads_the_re_signed_metadata_right_after_a_handoff_to_none() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-handoff-metadata").await;
+    for visibility in ["private", "open"] {
+        let sealed = sealed_of(&state, &tenant, "stream", visibility).await;
+        let owner = Keys::generate();
+        let owner_hex = owner.public_key().to_hex();
+        let t = now();
+        publish(
+            &state,
+            &tenant,
+            &sealed.authority,
+            list(&tenant, &sealed, t - 100, &[(&owner_hex, "owner")]),
+        )
+        .await
+        .expect("first list");
+        let filter = serde_json::json!({
+            "kinds": [39000],
+            "#d": [sealed.channel.to_string()],
+        });
+        let before = super::group_state_postgres_tests::req_event_ids(
+            &state,
+            &tenant,
+            &owner,
+            filter.clone(),
+        )
+        .await;
+        assert_eq!(before.len(), 1, "{visibility}: the owner reads it before");
+        let named = group_state_tags(&state, &tenant, sealed.channel, 39000).await;
+        assert!(
+            named.iter().any(|tag| tag[0] == "membership_authority"),
+            "{visibility}: kind:39000 names the authority first"
+        );
+
+        let handoff = list_signed(
+            &tenant,
+            &sealed,
+            &sealed.authority,
+            t - 90,
+            &[(&owner_hex, "owner")],
+            naming("none"),
+        );
+        publish(&state, &tenant, &sealed.authority, handoff)
+            .await
+            .expect("handoff to none");
+
+        // Read at once, as the owner: the relay's re-signed event, not the old
+        // one and not nothing.
+        let over_req = super::group_state_postgres_tests::req_event_ids(
+            &state,
+            &tenant,
+            &owner,
+            filter.clone(),
+        )
+        .await;
+        let (over_query, _) = http_read(&state, &tenant, &owner, filter).await;
+        assert_eq!(over_req.len(), 1, "{visibility}: REQ reads the metadata");
+        assert_eq!(over_query, over_req, "{visibility}: /query agrees");
+        assert_ne!(over_req, before, "{visibility}: it is the re-signed event");
+        let after = group_state_tags(&state, &tenant, sealed.channel, 39000).await;
+        assert!(
+            !after.iter().any(|tag| tag[0] == "membership_authority"),
+            "{visibility}: kind:39000 names no authority: {after:?}"
+        );
+    }
+}
+
+/// A handoff moves the channel's kind:39000 grant at once: right after it is
+/// acknowledged, the outgoing authority's unnamed metadata read no longer
+/// returns the channel's kind:39000 and the incoming authority's does, with no
+/// wait for a cached entry to age out. Both keys read first, so each holds a
+/// cached answer the handoff must drop (the outgoing key's grant, the incoming
+/// key's empty one).
+/// Mutation: skip the grant drops for a changed authority in `accept_list` →
+/// the outgoing key still reads it and the incoming key does not (RED).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_moves_the_metadata_grant_without_waiting_for_the_cache() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-handoff-grant").await;
     let sealed = sealed(&state, &tenant).await;
-    let (owner, member) = (key(), key());
+    let (owner, incoming) = (Keys::generate(), Keys::generate());
+    let owner_hex = owner.public_key().to_hex();
     let t = now();
     publish(
         &state,
         &tenant,
         &sealed.authority,
-        list(&tenant, &sealed, t - 100, &[(&owner, "owner")]),
+        list(&tenant, &sealed, t - 100, &[(&owner_hex, "owner")]),
     )
     .await
-    .expect("seed list");
-    let before = channel_state(&state, &tenant, sealed.channel).await;
-    let metadata = &before.2;
+    .expect("first list");
+    let unnamed = serde_json::json!({"kinds": [39000]});
+    let read = |who: Keys| {
+        let (state, tenant, unnamed) = (state.clone(), tenant.clone(), unnamed.clone());
+        async move {
+            let (ids, _) = http_read(&state, &tenant, &who, unnamed.clone()).await;
+            let over_req =
+                super::group_state_postgres_tests::req_event_ids(&state, &tenant, &who, unnamed)
+                    .await;
+            (ids, over_req)
+        }
+    };
+    let before =
+        super::authority_metadata_postgres_tests::metadata_id(&state, &tenant, sealed.channel)
+            .await;
+    let (outgoing_before, _) = read(sealed.authority.clone()).await;
+    assert_eq!(outgoing_before, vec![before], "the authority reads it");
+    let (incoming_before, _) = read(incoming.clone()).await;
     assert!(
-        metadata.iter().any(|tag| tag[..]
-            == [
-                "membership_authority",
-                &sealed.authority.public_key().to_hex()
-            ]),
-        "kind:39000 names the authority: {metadata:?}"
+        incoming_before.is_empty(),
+        "the incoming key reads nothing yet"
     );
 
-    let next = key();
-    for (label, value) in [("another key", next.as_str()), ("none", "none")] {
-        // A list that, accepted, would add a member and change the roster.
-        let handoff = list_signed(
-            &tenant,
-            &sealed,
-            &sealed.authority,
-            t - 50,
-            &[(&owner, "owner"), (&member, "member")],
-            |tags| tags.push(vec!["membership_authority".into(), value.into()]),
-        );
-        refused_with(
-            publish(&state, &tenant, &sealed.authority, handoff).await,
-            "restricted: changing a membership authority is not supported yet",
-        );
-        assert_eq!(
-            channel_state(&state, &tenant, sealed.channel).await,
-            before,
-            "{label}"
-        );
-        assert_eq!(member_rows(&state, &tenant, sealed.channel).await, 1);
-    }
+    let handoff = list_signed(
+        &tenant,
+        &sealed,
+        &sealed.authority,
+        t - 90,
+        &[(&owner_hex, "owner")],
+        naming(&incoming.public_key().to_hex()),
+    );
+    publish(&state, &tenant, &sealed.authority, handoff)
+        .await
+        .expect("the handoff");
+    let current =
+        super::authority_metadata_postgres_tests::metadata_id(&state, &tenant, sealed.channel)
+            .await;
+    let (outgoing_http, outgoing_req) = read(sealed.authority.clone()).await;
+    assert!(
+        outgoing_http.is_empty() && outgoing_req.is_empty(),
+        "the outgoing key reads nothing at once: {outgoing_http:?} {outgoing_req:?}"
+    );
+    let (incoming_http, incoming_req) = read(incoming).await;
+    assert_eq!(incoming_http, vec![current.clone()], "/query");
+    assert_eq!(incoming_req, vec![current], "REQ");
+}
 
-    // The channel still has its authority: its next ordinary list applies.
+/// A kind:39002 that cannot be an upgrade (no `membership_authority` tag, or a
+/// relay with the flag off) is turned away by the route, without the channel's
+/// row lock the write takes. Held by the test, the lock makes the difference
+/// visible: the refusal still comes at once, while an upgrade that could apply
+/// waits for it.
+/// Mutation: drop the tag condition or the flag condition from the upgrade arm
+/// of `list_channel` → the matching refusal waits on the lock, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_list_that_cannot_be_an_upgrade_never_waits_on_the_channel() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-list-route").await;
+    let channel = ordinary_of(&on, &tenant).await;
+    let owner = channel.creator.public_key().to_hex();
+    let t = now() + 100;
+    let stranger = Keys::generate();
+    let carrier = Sealed {
+        authority: stranger.clone(),
+        creator: channel.creator.clone(),
+        channel: channel.channel,
+    };
+    let plain = list_signed(
+        &tenant,
+        &carrier,
+        &stranger,
+        t,
+        &[(&owner, "owner")],
+        |_| {},
+    );
+    let naming_one = |at: u64| {
+        list_signed(
+            &tenant,
+            &carrier,
+            &stranger,
+            at,
+            &[(&owner, "owner")],
+            naming(&key()),
+        )
+    };
+
+    let mut holder = state_pool_tx(&on).await;
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR UPDATE")
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .fetch_all(&mut *holder)
+        .await
+        .expect("hold the channel row");
+    let within = |state: &Arc<AppState>, event: Event| {
+        let (state, tenant, stranger) = (state.clone(), tenant.clone(), stranger.clone());
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                publish(&state, &tenant, &stranger, event),
+            )
+            .await
+        }
+    };
+    let no_tag = within(&on, plain).await.expect("no wait without a tag");
+    refused_with(no_tag, "restricted: relay-only kind");
+    let flag_off = within(&off, naming_one(t + 1))
+        .await
+        .expect("no wait with the flag off");
+    refused_with(flag_off, "restricted: relay-only kind");
+    assert!(
+        within(&on, naming_one(t + 2)).await.is_err(),
+        "an upgrade that could apply reaches the channel's lock"
+    );
+    holder.rollback().await.expect("release");
+
+    // Once it can run, a stranger's upgrade learns no more than any other
+    // list for a channel that is not its own.
+    refused_with(
+        publish(&on, &tenant, &stranger, naming_one(t + 3)).await,
+        "restricted: relay-only kind",
+    );
+    assert_eq!(roster(&on, &tenant, channel.channel).await.len(), 1);
+}
+
+/// The authority hands the channel to another key and then to the relay, all
+/// through ingest: the outgoing key is out, the next key's lists apply, the
+/// handoff lists stay served, and a hand-back to `none` returns the channel to
+/// the relay, which signs its own list again, newer than the handoff list.
+/// Mutation: skip the re-sign in the handoff arm of `apply_authority_list`
+/// → the kind:39000 assertion goes RED; leave `list_channel` routing only the
+/// authority's ordinary lists → the first handoff goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_authority_hands_the_channel_on_and_back_to_the_relay() {
+    let on = with_flag(&state().await, true);
+    let state = with_flag(&on, false);
+    let tenant = community(&state, "authority-list-handoff").await;
+    let sealed = sealed(&on, &tenant).await;
+    let (owner, member) = (key(), key());
+    let next = Keys::generate();
+    let t = now();
+    let reader = Keys::generate();
+    let reader_hex = reader.public_key().to_hex();
     publish(
         &state,
         &tenant,
@@ -579,13 +1152,750 @@ async fn a_handoff_is_refused_whole_and_changes_nothing() {
         list(
             &tenant,
             &sealed,
-            t - 40,
-            &[(&owner, "owner"), (&member, "member")],
+            t - 100,
+            &[(&owner, "owner"), (&reader_hex, "member")],
         ),
     )
     .await
-    .expect("the authority still publishes lists");
-    assert_eq!(member_rows(&state, &tenant, sealed.channel).await, 2);
+    .expect("seed list");
+    let filter = serde_json::json!({"kinds": [39000, 39001], "#d": [sealed.channel.to_string()]});
+    let mut live = live_reader(&state, &tenant, &reader, filter).await;
+
+    // Dated ahead, so a re-sign is dated one second past what it replaces and
+    // the number of re-signs shows in the date.
+    sqlx::query(
+        "UPDATE events SET created_at = created_at + interval '300 seconds' \
+         WHERE community_id = $1 AND channel_id = $2 AND kind IN (39000, 39001) \
+         AND deleted_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(sealed.channel)
+    .execute(state.db.pool())
+    .await
+    .expect("date group state ahead");
+    let (before_39000, before_39001) = (
+        created(&state, &tenant, sealed.channel, 39000).await,
+        created(&state, &tenant, sealed.channel, 39001).await,
+    );
+
+    // To another key, with the flag off.
+    let handoff = list_signed(
+        &tenant,
+        &sealed,
+        &sealed.authority,
+        t - 90,
+        &[
+            (&owner, "owner"),
+            (&member, "member"),
+            (&reader_hex, "member"),
+        ],
+        naming(&next.public_key().to_hex()),
+    );
+    publish(&state, &tenant, &sealed.authority, handoff.clone())
+        .await
+        .expect("a handoff is accepted");
+    assert_eq!(roster(&state, &tenant, sealed.channel).await.len(), 3);
+    // The relay's re-signed group state reaches a member's live subscription.
+    let kinds_seen = live_frames(&mut live).await;
+    assert_eq!(
+        kinds_seen
+            .iter()
+            .filter(|(verb, _)| verb == "EVENT")
+            .count(),
+        2,
+        "kind:39000 and kind:39001 follow the handoff: {kinds_seen:?}"
+    );
+    let metadata = group_state_tags(&state, &tenant, sealed.channel, 39000).await;
+    assert!(
+        metadata
+            .iter()
+            .any(|tag| tag[..] == ["membership_authority", next.public_key().to_hex().as_str()]),
+        "{metadata:?}"
+    );
+    // One re-sign each, made in the handoff's own transaction and not again
+    // after it.
+    assert_eq!(
+        created(&state, &tenant, sealed.channel, 39000).await,
+        before_39000 + 1
+    );
+    assert_eq!(
+        created(&state, &tenant, sealed.channel, 39001).await,
+        before_39001 + 1
+    );
+    // The outgoing key is out.
+    refused_with(
+        publish(
+            &state,
+            &tenant,
+            &sealed.authority,
+            list(&tenant, &sealed, t - 80, &[(&owner, "owner")]),
+        )
+        .await,
+        "restricted: relay-only kind",
+    );
+
+    // The next key hands the channel to the relay.
+    let carrier = Sealed {
+        authority: next.clone(),
+        creator: sealed.creator.clone(),
+        channel: sealed.channel,
+    };
+    let to_none = list_signed(
+        &tenant,
+        &carrier,
+        &next,
+        t - 70,
+        &[(&owner, "owner"), (&reader_hex, "member")],
+        naming("none"),
+    );
+    publish(&state, &tenant, &next, to_none.clone())
+        .await
+        .expect("a handoff to none is accepted");
+    assert_eq!(
+        created(&state, &tenant, sealed.channel, 39000).await,
+        before_39000 + 2
+    );
+    let metadata = group_state_tags(&state, &tenant, sealed.channel, 39000).await;
+    assert!(
+        !metadata.iter().any(|tag| tag[0] == "membership_authority"),
+        "kind:39000 names no authority: {metadata:?}"
+    );
+    let relay_hex = state.relay_keypair.public_key().to_hex();
+    let lists = lists_of(&state, &tenant, sealed.channel).await;
+    let relays: Vec<_> = lists
+        .iter()
+        .filter(|(signer, _)| *signer == relay_hex)
+        .collect();
+    assert_eq!(relays.len(), 1, "the relay signs its list again: {lists:?}");
+    assert!(
+        lists.iter().any(|(_, id)| id == to_none.id.as_bytes()),
+        "the handoff list stays served"
+    );
+    let relay_created: i64 = sqlx::query_scalar(
+        "SELECT created_at::bigint FROM (SELECT EXTRACT(EPOCH FROM created_at) AS created_at \
+         FROM events WHERE id = $1) e",
+    )
+    .bind(&relays[0].1)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("relay list time");
+    assert!(
+        relay_created > to_none.created_at.as_secs() as i64,
+        "the relay's list is newer than the handoff list"
+    );
+    assert_eq!(roster(&state, &tenant, sealed.channel).await.len(), 2);
+}
+
+/// Every live kind:39002 of the channel that `reader` finds by `#d` over REQ,
+/// over `/query` and over `/count`, sorted; each route must agree.
+async fn lists_read_by(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    reader: &Keys,
+    channel: Uuid,
+    label: &str,
+) -> Vec<String> {
+    let channel = channel.to_string();
+    let mut by_req = list_ids(state, tenant, reader, "#d", &channel).await;
+    by_req.sort();
+    let (over_http, counted) = http_read(
+        state,
+        tenant,
+        reader,
+        serde_json::json!({"kinds": [39002], "#d": [channel]}),
+    )
+    .await;
+    assert_eq!(over_http, by_req, "{label}: /query agrees with REQ");
+    assert_eq!(counted, by_req.len() as u64, "{label}: /count agrees");
+    by_req
+}
+
+fn sorted_ids(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+/// A private channel serves every list it keeps for a key besides the relay,
+/// to the readers each list's own rule gives: after a handoff the outgoing
+/// key's list and the new authority's are both served, and a key reads the
+/// lists that name it or that removed it, the authority reads all, a writer
+/// (named, or removed while one) none. Over REQ, `/query` and `/count`, by `#d`
+/// and by author.
+/// Mutation: serve only the current authority's list again (the signer test in
+/// `push_pubkey_filter`) → the handoff list goes missing, RED; drop the id
+/// narrowing from the member-list arm of `push_channel_scope` → the second
+/// list leaks to the key that only the first names, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_list_is_served_to_its_own_readers() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-handoff-reads").await;
+    let sealed = sealed(&state, &tenant).await;
+    let b = Keys::generate();
+    let carrier = Sealed {
+        authority: b.clone(),
+        creator: sealed.creator.clone(),
+        channel: sealed.channel,
+    };
+    let (owner, kept, dropped, dropped_writer, named_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    let t = now();
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(
+            &tenant,
+            &sealed,
+            t - 100,
+            &[
+                (&hex(&owner), "owner"),
+                (&hex(&kept), "member"),
+                (&hex(&dropped), "member"),
+                (&hex(&dropped_writer), "writer"),
+            ],
+        ),
+    )
+    .await
+    .expect("first list");
+    let handoff = list_signed(
+        &tenant,
+        &sealed,
+        &sealed.authority,
+        t - 90,
+        &[
+            (&hex(&owner), "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&named_writer), "writer"),
+        ],
+        naming(&hex(&b)),
+    );
+    publish(&state, &tenant, &sealed.authority, handoff.clone())
+        .await
+        .expect("handoff");
+    let channel = sealed.channel;
+    let h = handoff.id.to_hex();
+    let read = |who: &Keys, label: &'static str| {
+        let (state, tenant, who) = (state.clone(), tenant.clone(), who.clone());
+        async move { lists_read_by(&state, &tenant, &who, channel, label).await }
+    };
+    assert_eq!(read(&b, "new authority").await, vec![h.clone()]);
+    assert_eq!(read(&owner, "owner").await, vec![h.clone()]);
+    assert_eq!(read(&kept, "member").await, vec![h.clone()]);
+    assert_eq!(read(&dropped, "removed").await, vec![h.clone()]);
+    for (who, label) in [
+        (&dropped_writer, "removed writer"),
+        (&named_writer, "named writer"),
+        (&sealed.authority, "outgoing authority"),
+        (&stranger, "stranger"),
+    ] {
+        assert!(read(who, label).await.is_empty(), "{label}");
+    }
+
+    // By author: the outgoing key's list, found where a reader pinned to it
+    // looks.
+    let by_author = |who: &Keys| {
+        let (state, tenant, who) = (state.clone(), tenant.clone(), who.clone());
+        let author = hex(&sealed.authority);
+        async move {
+            sorted_ids(
+                super::group_state_postgres_tests::req_event_ids(
+                    &state,
+                    &tenant,
+                    &who,
+                    serde_json::json!({"kinds": [39002], "authors": [author]}),
+                )
+                .await,
+            )
+        }
+    };
+    assert_eq!(by_author(&dropped).await, vec![h.clone()]);
+    assert!(by_author(&stranger).await.is_empty());
+
+    // B publishes a list that drops `kept`: the handoff list is no longer the
+    // current one, so a read that names no author is served B's alone, and the
+    // handoff list is found by its author, as a reader pinned to the outgoing
+    // key looks.
+    let current = list_signed(
+        &tenant,
+        &carrier,
+        &b,
+        t - 80,
+        &[(&hex(&owner), "owner")],
+        |_| {},
+    );
+    publish(&state, &tenant, &b, current.clone())
+        .await
+        .expect("the new authority's list");
+    let c = current.id.to_hex();
+    assert_eq!(read(&b, "authority").await, vec![c.clone()]);
+    assert_eq!(read(&owner, "owner").await, vec![c.clone()]);
+    assert_eq!(
+        read(&kept, "removed by the current list, named by the other").await,
+        vec![c.clone()]
+    );
+    assert!(
+        read(&dropped, "removed by the handoff list")
+            .await
+            .is_empty(),
+        "the handoff list is no longer current, and the current list does not name it"
+    );
+    assert_eq!(by_author(&dropped).await, vec![h.clone()]);
+    // Without a `d` the read finds the same current list, each reader its own.
+    let unnamed = |who: &Keys| {
+        let (state, tenant, who) = (state.clone(), tenant.clone(), who.clone());
+        async move {
+            sorted_ids(
+                super::group_state_postgres_tests::req_event_ids(
+                    &state,
+                    &tenant,
+                    &who,
+                    serde_json::json!({"kinds": [39002]}),
+                )
+                .await,
+            )
+        }
+    };
+    assert_eq!(unnamed(&b).await, vec![c.clone()]);
+    assert_eq!(unnamed(&owner).await, vec![c.clone()]);
+    assert!(unnamed(&dropped).await.is_empty());
+    assert!(unnamed(&stranger).await.is_empty());
+    assert!(read(&named_writer, "named writer").await.is_empty());
+    assert!(read(&sealed.authority, "outgoing authority")
+        .await
+        .is_empty());
+}
+
+/// An owner's upgrade naming another key is kept like a handoff list: once the
+/// new authority has published, the owner's list is still live in the owner's
+/// own coordinate, so it stays served, to the readers its own rule gives (the
+/// keys it names and the keys it removed, never a writer, and the authority as
+/// it is now), and it cannot be deleted by a kind:5 or a kind:9005.
+/// Mutation: record an upgrade as an ordinary row (`handoff: false` for
+/// `AuthorityChange::Upgraded`) → the row is pruned once the service publishes,
+/// the upgrade list is no longer served or protected, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_list_is_served_and_protected_after_the_service_publishes() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-upgrade-kept").await;
+    let creator = Keys::generate();
+    let channel_id = super::group_state_postgres_tests::create_channel(
+        &state,
+        &tenant,
+        &creator,
+        &[&["visibility", "private"]],
+    )
+    .await;
+    let channel = Sealed {
+        authority: creator.clone(),
+        creator: creator.clone(),
+        channel: channel_id,
+    };
+    let (service, kept, dropped, named_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    for who in [&kept, &dropped] {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'member')",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel_id)
+        .bind(who.public_key().to_bytes().as_slice())
+        .execute(state.db.pool())
+        .await
+        .expect("plant member");
+    }
+    let owner = hex(&creator);
+    let t = now() + 100;
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &creator,
+        t,
+        &[
+            (&owner, "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&named_writer), "writer"),
+        ],
+        naming(&hex(&service)),
+    );
+    publish(&state, &tenant, &creator, upgrade.clone())
+        .await
+        .expect("upgrade");
+    let carrier = Sealed {
+        authority: service.clone(),
+        creator: creator.clone(),
+        channel: channel_id,
+    };
+    let current = list_signed(
+        &tenant,
+        &carrier,
+        &service,
+        t + 20,
+        &[(&owner, "owner")],
+        |_| {},
+    );
+    publish(&state, &tenant, &service, current.clone())
+        .await
+        .expect("the service's list");
+
+    let (u, c) = (upgrade.id.to_hex(), current.id.to_hex());
+    let read = |who: &Keys, label: &'static str| {
+        let (state, tenant, who) = (state.clone(), tenant.clone(), who.clone());
+        async move { lists_read_by(&state, &tenant, &who, channel_id, label).await }
+    };
+    // A read that names no author is served the current list (the service's)
+    // alone, to the keys that list rules; the upgrade list behind it is read by
+    // its author's name.
+    assert_eq!(read(&service, "the authority").await, vec![c.clone()]);
+    assert_eq!(read(&creator, "the owner").await, vec![c.clone()]);
+    assert_eq!(
+        read(&kept, "named by one, removed by the other").await,
+        vec![c.clone()]
+    );
+    assert!(
+        read(&dropped, "removed by the upgrade").await.is_empty(),
+        "the upgrade list is no longer current"
+    );
+    let upgrade_by_author = super::group_state_postgres_tests::req_event_ids(
+        &state,
+        &tenant,
+        &dropped,
+        serde_json::json!({
+            "kinds": [39002],
+            "authors": [creator.public_key().to_hex()],
+            "#d": [channel_id.to_string()]
+        }),
+    )
+    .await;
+    assert_eq!(upgrade_by_author, vec![u.clone()]);
+    assert!(read(&named_writer, "named writer").await.is_empty());
+    assert!(read(&stranger, "stranger").await.is_empty());
+
+    // The owner signed it and is an owner: only the rule refuses.
+    let refusal = format!(
+        "invalid: {}",
+        super::membership_authority::MEMBER_LIST_UNDELETABLE
+    );
+    let channel_text = channel_id.to_string();
+    let coordinate = format!("39002:{owner}:{channel_text}");
+    refused_with(
+        try_publish(&state, &tenant, &creator, 5, &[&["e", &u]]).await,
+        &refusal,
+    );
+    refused_with(
+        try_publish(&state, &tenant, &creator, 5, &[&["a", &coordinate]]).await,
+        &refusal,
+    );
+    refused_with(
+        try_publish(
+            &state,
+            &tenant,
+            &creator,
+            9005,
+            &[&["h", &channel_text], &["e", &u]],
+        )
+        .await,
+        &refusal,
+    );
+}
+
+/// A handoff reaches the people it concerns live: a key the handoff list
+/// removed hears it, and the key it hands the channel to hears it before it
+/// has published anything. The outgoing key, a stranger and a writer the list
+/// removed hear nothing.
+/// Mutation: read the authority from the signer instead of the channel's
+/// column in `Db::member_list_readers` → the new authority hears nothing, RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_list_reaches_the_incoming_authority_live() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-handoff-live").await;
+    let sealed = sealed(&state, &tenant).await;
+    let b = Keys::generate();
+    let (owner, dropped, dropped_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    let t = now();
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(
+            &tenant,
+            &sealed,
+            t - 100,
+            &[
+                (&hex(&owner), "owner"),
+                (&hex(&dropped), "member"),
+                (&hex(&dropped_writer), "writer"),
+            ],
+        ),
+    )
+    .await
+    .expect("first list");
+    let filter = serde_json::json!({"kinds": [39002], "#d": [sealed.channel.to_string()]});
+    let mut incoming = live_reader(&state, &tenant, &b, filter.clone()).await;
+    let mut removed = live_reader(&state, &tenant, &dropped, filter.clone()).await;
+    let mut writer = live_reader(&state, &tenant, &dropped_writer, filter.clone()).await;
+    let mut outgoing = live_reader(&state, &tenant, &sealed.authority, filter.clone()).await;
+    let mut other = live_reader(&state, &tenant, &stranger, filter).await;
+
+    let handoff = list_signed(
+        &tenant,
+        &sealed,
+        &sealed.authority,
+        t - 90,
+        &[(&hex(&owner), "owner")],
+        naming(&hex(&b)),
+    );
+    publish(&state, &tenant, &sealed.authority, handoff.clone())
+        .await
+        .expect("handoff");
+    let heard = |frames: Vec<(String, String)>| {
+        frames
+            .into_iter()
+            .filter(|(verb, _)| verb == "EVENT")
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        heard(live_frames(&mut incoming).await),
+        vec![handoff.id.to_hex()]
+    );
+    assert_eq!(
+        heard(live_frames(&mut removed).await),
+        vec![handoff.id.to_hex()]
+    );
+    assert!(heard(live_frames(&mut writer).await).is_empty());
+    assert!(heard(live_frames(&mut outgoing).await).is_empty());
+    assert!(heard(live_frames(&mut other).await).is_empty());
+}
+
+/// An owner's upgrade reaches the people it concerns live, by the rule of a
+/// handoff list: the key it names as the authority, a key it removed and a key
+/// it names. A writer it names or removed, and a stranger, hear nothing.
+/// Mutation: deliver the list to no reader in `Db::member_list_readers`, or
+/// read the authority from the signer instead of the channel's column → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_upgrade_list_reaches_its_readers_live() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-upgrade-live").await;
+    let creator = Keys::generate();
+    let channel_id = super::group_state_postgres_tests::create_channel(
+        &state,
+        &tenant,
+        &creator,
+        &[&["visibility", "private"]],
+    )
+    .await;
+    let channel = Sealed {
+        authority: creator.clone(),
+        creator: creator.clone(),
+        channel: channel_id,
+    };
+    let (service, kept, dropped, dropped_writer, named_writer, stranger) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    for (who, role) in [
+        (&kept, "member"),
+        (&dropped, "member"),
+        (&dropped_writer, "writer"),
+    ] {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, $4::member_role)",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel_id)
+        .bind(who.public_key().to_bytes().as_slice())
+        .bind(role)
+        .execute(state.db.pool())
+        .await
+        .expect("plant member");
+    }
+    let filter = serde_json::json!({"kinds": [39002], "#d": [channel_id.to_string()]});
+    let mut incoming = live_reader(&state, &tenant, &service, filter.clone()).await;
+    let mut named = live_reader(&state, &tenant, &kept, filter.clone()).await;
+    let mut removed = live_reader(&state, &tenant, &dropped, filter.clone()).await;
+    let mut removed_writer = live_reader(&state, &tenant, &dropped_writer, filter.clone()).await;
+    let mut listed_writer = live_reader(&state, &tenant, &named_writer, filter.clone()).await;
+    let mut other = live_reader(&state, &tenant, &stranger, filter).await;
+
+    let owner = hex(&creator);
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &creator,
+        now() + 100,
+        &[
+            (&owner, "owner"),
+            (&hex(&kept), "member"),
+            (&hex(&named_writer), "writer"),
+        ],
+        naming(&hex(&service)),
+    );
+    publish(&state, &tenant, &creator, upgrade.clone())
+        .await
+        .expect("upgrade");
+    let heard = |frames: Vec<(String, String)>| {
+        frames
+            .into_iter()
+            .filter(|(verb, _)| verb == "EVENT")
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>()
+    };
+    let id = upgrade.id.to_hex();
+    assert_eq!(heard(live_frames(&mut incoming).await), vec![id.clone()]);
+    assert_eq!(heard(live_frames(&mut named).await), vec![id.clone()]);
+    assert_eq!(heard(live_frames(&mut removed).await), vec![id]);
+    assert!(heard(live_frames(&mut removed_writer).await).is_empty());
+    assert!(heard(live_frames(&mut listed_writer).await).is_empty());
+    assert!(heard(live_frames(&mut other).await).is_empty());
+}
+
+/// A list the channel keeps for an authority is never deleted, whoever signed
+/// it and whoever is the authority now: not by its signer (a kind:5 naming its
+/// id or its coordinate), not by an owner (a kind:9005). That holds for the
+/// outgoing key's handoff list after the new authority publishes, for the new
+/// authority's lists, and for a channel handed back to the relay. A deletion of
+/// the relay's own list in an ordinary channel is as it was.
+/// Mutation: answer from the channel's current authority instead of what the
+/// channel keeps (`Db::is_authority_list`, `Db::has_authority_list`) → the
+/// outgoing key's rows go RED; drop the check from the kind:5 `e` branch, the
+/// kind:5 `a` branch or the kind:9005 arm → that row goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_handoff_list_cannot_be_deleted_either() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-handoff-deletion").await;
+    let sealed = sealed(&state, &tenant).await;
+    let b = Keys::generate();
+    let carrier = Sealed {
+        authority: b.clone(),
+        creator: sealed.creator.clone(),
+        channel: sealed.channel,
+    };
+    let owner = Keys::generate();
+    let hex = |k: &Keys| k.public_key().to_hex();
+    // Every list names both authorities as owners, so each may delete its own
+    // events and only the rule can refuse them.
+    let everyone = [
+        (hex(&owner), "owner"),
+        (hex(&sealed.authority), "owner"),
+        (hex(&b), "owner"),
+    ];
+    let everyone: Vec<(&str, &str)> = everyone.iter().map(|(k, r)| (k.as_str(), *r)).collect();
+    let t = now();
+    publish(
+        &state,
+        &tenant,
+        &sealed.authority,
+        list(&tenant, &sealed, t - 100, &everyone),
+    )
+    .await
+    .expect("first list");
+    let handoff = list_signed(
+        &tenant,
+        &sealed,
+        &sealed.authority,
+        t - 90,
+        &everyone,
+        naming(&hex(&b)),
+    );
+    publish(&state, &tenant, &sealed.authority, handoff.clone())
+        .await
+        .expect("handoff");
+    let refusal = format!(
+        "invalid: {}",
+        super::membership_authority::MEMBER_LIST_UNDELETABLE
+    );
+    let channel = sealed.channel.to_string();
+    let attempts = |_label: &'static str, signer: Keys, list: Event| {
+        let (state, tenant, refusal, channel) = (
+            state.clone(),
+            tenant.clone(),
+            refusal.clone(),
+            channel.clone(),
+        );
+        let owner = owner.clone();
+        async move {
+            let (id, coordinate) = (
+                list.id.to_hex(),
+                format!("39002:{}:{channel}", list.pubkey.to_hex()),
+            );
+            refused_with(
+                try_publish(&state, &tenant, &signer, 5, &[&["e", &id]]).await,
+                &refusal,
+            );
+            refused_with(
+                try_publish(&state, &tenant, &signer, 5, &[&["a", &coordinate]]).await,
+                &refusal,
+            );
+            let nine_thousand_five: &[&[&str]] = &[&["h", &channel], &["e", &id]];
+            refused_with(
+                try_publish(&state, &tenant, &owner, 9005, nine_thousand_five).await,
+                &refusal,
+            );
+        }
+    };
+
+    attempts(
+        "handoff list, new authority silent",
+        sealed.authority.clone(),
+        handoff.clone(),
+    )
+    .await;
+
+    let current = list_signed(&tenant, &carrier, &b, t - 80, &everyone, |_| {});
+    publish(&state, &tenant, &b, current.clone())
+        .await
+        .expect("the new authority's list");
+    attempts(
+        "handoff list, new authority published",
+        sealed.authority.clone(),
+        handoff.clone(),
+    )
+    .await;
+    attempts("current list", b.clone(), current).await;
+
+    // Back with the relay, both of those lists are still kept.
+    let to_none = list_signed(&tenant, &carrier, &b, t - 70, &everyone, naming("none"));
+    publish(&state, &tenant, &b, to_none.clone())
+        .await
+        .expect("handoff to none");
+    attempts("handoff to none", b.clone(), to_none).await;
+    attempts(
+        "first handoff list after none",
+        sealed.authority.clone(),
+        handoff,
+    )
+    .await;
 }
 
 /// A tag naming the channel's current authority changes nothing, so the list
@@ -636,6 +1946,431 @@ async fn a_tag_naming_the_current_authority_is_an_ordinary_list() {
                 &sealed.authority.public_key().to_hex()
             ]),
         "the channel keeps its authority: {metadata:?}"
+    );
+}
+
+/// A creator that is its channel's authority tags every list it signs with its
+/// own key. Such a list is an ordinary one, flag on or off: it applies the
+/// membership and nothing else. The column stays, kind:39000 and kind:39001 are
+/// not signed again for a list that changes nothing, the list's history row is not a handoff, and a pending
+/// request is untouched.
+/// Mutation: route a list that names its own signer through the upgrade arm of
+/// `list_channel` (or count it as a change in `apply_authority_list`) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_creator_authority_naming_itself_publishes_an_ordinary_list() {
+    let on = with_flag(&state().await, true);
+    let off = with_flag(&on, false);
+    let tenant = community(&on, "authority-list-creator-self").await;
+    let channel = ordinary_of(&on, &tenant).await;
+    let creator = channel.creator.clone();
+    let owner = creator.public_key().to_hex();
+    let (member, other) = (key(), key());
+    let t = now() + 100;
+    // The creator becomes its own authority by an upgrade naming itself.
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &creator,
+        t,
+        &[(&owner, "owner")],
+        naming(&owner),
+    );
+    publish(&on, &tenant, &creator, upgrade)
+        .await
+        .expect("the creator upgrades to itself");
+
+    // A request waits for the authority to decide it.
+    let joiner = Keys::generate();
+    let channel_text = channel.channel.to_string();
+    try_publish(&on, &tenant, &joiner, 9021, &[&["h", &channel_text]])
+        .await
+        .expect("a join is stored as pending");
+    let pending = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM membership_authority_requests \
+             WHERE community_id = $1 AND channel_id = $2 AND decision_id IS NULL",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .fetch_one(on.db.pool())
+        .await
+        .expect("pending requests")
+    };
+    assert_eq!(pending().await, 1);
+    let live_state = || async {
+        sqlx::query_as::<_, (i32, Vec<u8>)>(
+            "SELECT kind, id FROM events WHERE community_id = $1 AND channel_id = $2 \
+               AND kind IN (39000, 39001) AND deleted_at IS NULL ORDER BY kind",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .fetch_all(on.db.pool())
+        .await
+        .expect("live group state")
+    };
+    assert_eq!(live_state().await.len(), 2);
+
+    let mut roster_now = vec![(owner.clone(), "owner")];
+    for (state, at, who, label) in [
+        (&on, t + 10, &member, "flag on"),
+        (&off, t + 20, &other, "flag off"),
+    ] {
+        let state_before = live_state().await;
+        // The same roster, newer: nothing changes, so nothing is signed again.
+        let same = list_signed(
+            &tenant,
+            &channel,
+            &creator,
+            at,
+            &roster_now
+                .iter()
+                .map(|(k, r)| (k.as_str(), *r))
+                .collect::<Vec<_>>(),
+            naming(&owner),
+        );
+        publish(state, &tenant, &creator, same)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: an ordinary list: {error}"));
+        assert_eq!(live_state().await, state_before, "{label}: no re-sign");
+
+        // A list that adds a member applies it as any authority's list does.
+        let tagged = list_signed(
+            &tenant,
+            &channel,
+            &creator,
+            at + 1,
+            &roster_now
+                .iter()
+                .map(|(k, r)| (k.as_str(), *r))
+                .chain([(who.as_str(), "member")])
+                .collect::<Vec<_>>(),
+            naming(&owner),
+        );
+        publish(state, &tenant, &creator, tagged.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{label}: an ordinary list: {error}"));
+        assert!(
+            roster(state, &tenant, channel.channel)
+                .await
+                .iter()
+                .any(|(key, _)| key == who),
+            "{label}: the membership applies"
+        );
+        let column: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT membership_authority FROM channels WHERE community_id = $1 AND id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .fetch_one(on.db.pool())
+        .await
+        .expect("column");
+        assert_eq!(
+            column,
+            Some(creator.public_key().to_bytes().to_vec()),
+            "{label}: the authority stays"
+        );
+        let metadata = group_state_tags(state, &tenant, channel.channel, 39000).await;
+        assert!(
+            metadata
+                .iter()
+                .any(|tag| tag[..] == ["membership_authority", owner.as_str()]),
+            "{label}: kind:39000 still names the creator: {metadata:?}"
+        );
+        let row: (bool,) = sqlx::query_as(
+            "SELECT handoff FROM membership_authority_lists \
+             WHERE community_id = $1 AND channel_id = $2 AND list_id = $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .bind(tagged.id.as_bytes().as_slice())
+        .fetch_one(on.db.pool())
+        .await
+        .expect("kept row");
+        assert!(!row.0, "{label}: not a handoff row");
+        assert_eq!(pending().await, 1, "{label}: the request is untouched");
+        roster_now.push((who.clone(), "member"));
+    }
+}
+
+/// A private channel its creator X created with X as the authority, and the
+/// creator's lists as a carrier for the builders.
+async fn creator_authority_channel(state: &Arc<AppState>, tenant: &TenantContext) -> Sealed {
+    let creator = Keys::generate();
+    let channel = super::group_state_postgres_tests::create_channel(
+        state,
+        tenant,
+        &creator,
+        &[
+            &["channel_type", "stream"],
+            &["visibility", "private"],
+            &["membership_authority", &creator.public_key().to_hex()],
+        ],
+    )
+    .await;
+    Sealed {
+        authority: creator.clone(),
+        creator,
+        channel,
+    }
+}
+
+/// The channel's authority column, in hex.
+async fn authority_column(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+) -> Option<String> {
+    sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT membership_authority FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("column")
+    .map(hex::encode)
+}
+
+/// The ids of the channel's live kind:39000 and kind:39001, by kind.
+async fn live_metadata_ids(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+) -> Vec<(i32, Vec<u8>)> {
+    sqlx::query_as::<_, (i32, Vec<u8>)>(
+        "SELECT kind, id FROM events WHERE community_id = $1 AND channel_id = $2 \
+         AND kind IN (39000, 39001) AND deleted_at IS NULL ORDER BY kind",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_all(state.db.pool())
+    .await
+    .expect("live group state")
+}
+
+/// A creator that is its channel's authority self-tags every list but a
+/// handoff, whose tag names the next key. The relay does not enforce the
+/// self-tag, and a handoff is a handoff whoever the authority is: the column
+/// becomes the next key, kind:39000 and kind:39001 are signed again, the
+/// creator's later lists are refused, and the next key's list applies.
+/// Mutation: treat a creator-authority's tagged list as always ordinary (never
+/// a handoff) in `apply_authority_list` → this and the hand-back test go RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_creator_authority_hands_the_channel_to_another_key() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-creator-handoff").await;
+    let channel = creator_authority_channel(&state, &tenant).await;
+    let (creator, next) = (channel.creator.clone(), Keys::generate());
+    let (owner, member, added) = (creator.public_key().to_hex(), key(), key());
+    let t = now();
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        list_signed(
+            &tenant,
+            &channel,
+            &creator,
+            t - 100,
+            &[(&owner, "owner"), (&member, "member")],
+            naming(&owner),
+        ),
+    )
+    .await
+    .expect("a self-tagged list is an ordinary list");
+    assert_eq!(
+        authority_column(&state, &tenant, channel.channel).await,
+        Some(owner.clone())
+    );
+    let before = live_metadata_ids(&state, &tenant, channel.channel).await;
+
+    let handoff = list_signed(
+        &tenant,
+        &channel,
+        &creator,
+        t - 90,
+        &[(&owner, "owner"), (&member, "member")],
+        naming(&next.public_key().to_hex()),
+    );
+    publish(&state, &tenant, &creator, handoff.clone())
+        .await
+        .expect("the creator's handoff is accepted");
+    assert_eq!(
+        authority_column(&state, &tenant, channel.channel).await,
+        Some(next.public_key().to_hex()),
+        "the column is the next key"
+    );
+    let after = live_metadata_ids(&state, &tenant, channel.channel).await;
+    assert_eq!(after.len(), 2);
+    for ((kind, was), (_, now_id)) in before.iter().zip(&after) {
+        assert_ne!(was, now_id, "kind:{kind} is signed again");
+    }
+    let metadata = group_state_tags(&state, &tenant, channel.channel, 39000).await;
+    assert!(
+        metadata
+            .iter()
+            .any(|tag| tag[..] == ["membership_authority", next.public_key().to_hex().as_str()]),
+        "kind:39000 names the next key: {metadata:?}"
+    );
+    assert!(
+        lists_of(&state, &tenant, channel.channel)
+            .await
+            .iter()
+            .any(|(_, id)| id == handoff.id.as_bytes()),
+        "the handoff list stays served"
+    );
+
+    // The creator is no longer the authority.
+    refused_with(
+        publish(
+            &state,
+            &tenant,
+            &creator,
+            list_signed(
+                &tenant,
+                &channel,
+                &creator,
+                t - 80,
+                &[(&owner, "owner")],
+                naming(&owner),
+            ),
+        )
+        .await,
+        "restricted: relay-only kind",
+    );
+    // The next key's list applies.
+    let carrier = Sealed {
+        authority: next.clone(),
+        creator: creator.clone(),
+        channel: channel.channel,
+    };
+    publish(
+        &state,
+        &tenant,
+        &next,
+        list_signed(
+            &tenant,
+            &carrier,
+            &next,
+            t - 70,
+            &[(&owner, "owner"), (&added, "member")],
+            naming(&next.public_key().to_hex()),
+        ),
+    )
+    .await
+    .expect("the next key's list applies");
+    let mut expected = vec![
+        (owner.clone(), "owner".to_string()),
+        (added, "member".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(roster(&state, &tenant, channel.channel).await, expected);
+}
+
+/// A creator that is its channel's authority hands the channel back to the
+/// relay: the channel is the relay's again, and the relay's first kind:39002
+/// is signed in the same step, with the handoff list's members and roles,
+/// dated past it, and with no `membership_authority` tag.
+/// Mutation: as `a_creator_authority_hands_the_channel_to_another_key`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_creator_authority_hands_the_channel_back_to_the_relay() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-list-creator-none").await;
+    let channel = creator_authority_channel(&state, &tenant).await;
+    let creator = channel.creator.clone();
+    let (owner, member) = (creator.public_key().to_hex(), key());
+    let t = now();
+    publish(
+        &state,
+        &tenant,
+        &creator,
+        list_signed(
+            &tenant,
+            &channel,
+            &creator,
+            t - 100,
+            &[(&owner, "owner")],
+            naming(&owner),
+        ),
+    )
+    .await
+    .expect("a self-tagged list");
+    let before_metadata = live_metadata_ids(&state, &tenant, channel.channel).await;
+
+    let handoff = list_signed(
+        &tenant,
+        &channel,
+        &creator,
+        t - 90,
+        &[(&owner, "owner"), (&member, "member")],
+        naming("none"),
+    );
+    let started = now();
+    publish(&state, &tenant, &creator, handoff.clone())
+        .await
+        .expect("the creator's handoff to none is accepted");
+    let finished = now();
+    assert_eq!(
+        authority_column(&state, &tenant, channel.channel).await,
+        None,
+        "the channel is the relay's again"
+    );
+    let after = live_metadata_ids(&state, &tenant, channel.channel).await;
+    for ((kind, was), (_, now_id)) in before_metadata.iter().zip(&after) {
+        assert_ne!(was, now_id, "kind:{kind} is signed again");
+    }
+    let metadata = group_state_tags(&state, &tenant, channel.channel, 39000).await;
+    assert!(
+        !metadata.iter().any(|tag| tag[0] == "membership_authority"),
+        "kind:39000 names no authority: {metadata:?}"
+    );
+
+    // The relay's list, in the same step: not the creator's, dated
+    // max(now, handoff + 1), the handoff list's members and roles.
+    let relay_list: (Vec<Vec<String>>, i64) = {
+        let (tags, created): (serde_json::Value, i64) = sqlx::query_as(
+            "SELECT tags, EXTRACT(EPOCH FROM created_at)::bigint FROM events \
+             WHERE community_id = $1 AND channel_id = $2 AND kind = 39002 \
+               AND deleted_at IS NULL AND pubkey <> $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel.channel)
+        .bind(creator.public_key().to_bytes().as_slice())
+        .fetch_one(state.db.pool())
+        .await
+        .expect("the relay's first list");
+        (serde_json::from_value(tags).expect("tags"), created)
+    };
+    let (tags, created) = relay_list;
+    let handoff_at = handoff.created_at.as_secs() as i64;
+    assert!(
+        created >= (started as i64).max(handoff_at + 1)
+            && created <= (finished as i64).max(handoff_at + 1),
+        "dated max(now, handoff + 1): {created}"
+    );
+    assert!(!tags.iter().any(|tag| tag[0] == "membership_authority"));
+    assert!(!tags.iter().any(|tag| tag[0] == "valid_until"));
+    let mut listed: Vec<(String, String)> = tags
+        .iter()
+        .filter(|tag| tag[0] == "p")
+        .map(|tag| (tag[1].clone(), tag[3].clone()))
+        .collect();
+    listed.sort();
+    let mut expected = vec![
+        (owner.clone(), "owner".to_string()),
+        (member, "member".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert!(
+        lists_of(&state, &tenant, channel.channel)
+            .await
+            .iter()
+            .any(|(_, id)| id == handoff.id.as_bytes()),
+        "the handoff list stays served"
     );
 }
 
@@ -1818,6 +3553,11 @@ async fn a_late_eviction_leaves_a_key_a_later_list_put_back() {
             buzz_db::Scope::Channel(tenant.community(), channel),
             &one,
             now(),
+            buzz_db::membership_authority::AuthorityListPolicy {
+                relay_keys: &state.relay_keypair,
+                allow_upgrade: false,
+                mentionable_groups: false,
+            },
         )
         .await
         .expect("list one commits");
@@ -1855,6 +3595,7 @@ async fn a_late_eviction_leaves_a_key_a_later_list_put_back() {
         &sealed.authority.public_key().to_bytes(),
         &applied.channel_type,
         &applied.changes,
+        &applied.resigned,
     )
     .await;
 
@@ -2069,4 +3810,22 @@ async fn the_authority_receives_its_channels_lists_live_without_being_a_member()
         vec![("EVENT".to_owned(), first.id.to_hex())]
     );
     assert!(live_frames(&mut stranger).await.is_empty());
+}
+
+async fn state_pool_tx(state: &AppState) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    state.db.pool().begin().await.expect("begin")
+}
+
+/// The live relay-signed `kind` of `channel`, as its `created_at` in seconds.
+async fn created(state: &AppState, tenant: &TenantContext, channel: Uuid, kind: i32) -> i64 {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXTRACT(EPOCH FROM created_at)::bigint FROM events WHERE community_id = $1 \
+         AND channel_id = $2 AND kind = $3 AND deleted_at IS NULL",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .bind(kind)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("live group state")
 }

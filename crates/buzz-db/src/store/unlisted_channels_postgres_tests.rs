@@ -332,9 +332,9 @@ async fn group_metadata_publishes_the_stored_unlisted_flag() {
         f.db.get_channel(Scope::Channel(f.community, chat))
             .await
             .expect("channel");
-    assert!(!crate::channel::group_metadata_tags(&before, &[]).contains(&flag));
+    assert!(!crate::channel::group_metadata_tags(&before, &[], true).contains(&flag));
     let after = f.set_unlisted(chat, true).await;
-    assert!(crate::channel::group_metadata_tags(&after, &[]).contains(&flag));
+    assert!(crate::channel::group_metadata_tags(&after, &[], true).contains(&flag));
 }
 
 /// A channel can start unlisted (kind:9007 `["unlisted", "true"]`), through

@@ -43,6 +43,8 @@ mod event_hydration;
 pub mod git_visibility;
 /// Applying a membership authority's member list (NIP-MA).
 pub mod membership_authority;
+/// What changing a channel's membership authority writes.
+pub(crate) mod membership_authority_change;
 /// The lists a membership authority's channel accepted, kept for decisions.
 pub(crate) mod membership_authority_lists;
 /// The requests a membership authority's channel holds for it to decide.
@@ -83,6 +85,12 @@ mod moderation_home_backfill_postgres_tests;
 
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
+
+/// Backfill: the community tag on historical channel metadata.
+pub mod channel_metadata_community_tag_backfill;
+
+#[cfg(test)]
+mod channel_metadata_community_tag_backfill_postgres_tests;
 
 /// Home feed queries.
 pub mod feed;
@@ -187,6 +195,11 @@ mod membership_authority_lists_postgres_tests;
 
 #[cfg(test)]
 mod membership_authority_requests_postgres_tests;
+
+#[cfg(test)]
+mod membership_authority_change_postgres_tests;
+#[cfg(test)]
+mod membership_authority_plan_postgres_tests;
 
 #[cfg(test)]
 mod row_id_postgres_tests;

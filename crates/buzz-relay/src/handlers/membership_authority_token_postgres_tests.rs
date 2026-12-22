@@ -5,7 +5,9 @@ use nostr::Keys;
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{community, state};
-use super::membership_authority_list_postgres_tests::{key, list, lists_of, now, publish, Sealed};
+use super::membership_authority_list_postgres_tests::{
+    key, list, list_signed, lists_of, naming, now, publish, Sealed,
+};
 use super::membership_authority_postgres_tests::with_flag;
 use super::membership_request_postgres_tests::plant_request;
 use super::membership_request_store_postgres_tests::{hex as keyhex, pending, send};
@@ -254,4 +256,105 @@ async fn a_channel_scoped_token_reads_no_other_channels_requests_by_grant() {
     );
     assert_eq!(live_events(&mut unscoped).await.len(), 1, "unscoped live");
     assert!(live_events(&mut scoped).await.is_empty(), "scoped live");
+}
+
+/// The same bound holds for the lists a channel keeps after its authority
+/// handed it on: the incoming authority and a key the handoff list removed read
+/// that list outside the channel, with an unscoped token but not Y's with one
+/// limited to X, over REQ (by `#d` and by author) and COUNT.
+/// Mutation: return the lists unnarrowed from `MemberListReads::within_token_scope`
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_scoped_token_reads_no_other_channels_handoff_list_by_grant() {
+    use super::authority_metadata_postgres_tests::{count_scoped, req_ids_scoped};
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-handoff-token").await;
+    let (creator, outgoing, incoming, dropped) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let hex = |k: &Keys| k.public_key().to_hex();
+    let owner = key();
+    let t = now();
+    let mut channels = Vec::new();
+    let mut handoffs = Vec::new();
+    for _ in 0..2 {
+        let channel = super::group_state_postgres_tests::create_channel(
+            &state,
+            &tenant,
+            &creator,
+            &[
+                &["visibility", "private"],
+                &["membership_authority", &hex(&outgoing)],
+            ],
+        )
+        .await;
+        let sealed = Sealed {
+            authority: outgoing.clone(),
+            creator: creator.clone(),
+            channel,
+        };
+        publish(
+            &state,
+            &tenant,
+            &outgoing,
+            list(
+                &tenant,
+                &sealed,
+                t - 100,
+                &[(&owner, "owner"), (&hex(&dropped), "member")],
+            ),
+        )
+        .await
+        .expect("first list");
+        let handoff = list_signed(
+            &tenant,
+            &sealed,
+            &outgoing,
+            t - 90,
+            &[(&owner, "owner")],
+            naming(&hex(&incoming)),
+        );
+        publish(&state, &tenant, &outgoing, handoff.clone())
+            .await
+            .expect("handoff");
+        channels.push(channel);
+        handoffs.push(handoff.id.to_hex());
+    }
+    let (x, y) = (channels[0], channels[1]);
+    let by_d = serde_json::json!({"kinds": [39002], "#d": [x.to_string(), y.to_string()]});
+    let by_author = serde_json::json!({"kinds": [39002], "authors": [hex(&outgoing)]});
+    for (who, name) in [
+        (&dropped, "a removed key"),
+        (&incoming, "the incoming authority"),
+    ] {
+        let mut got =
+            super::group_state_postgres_tests::req_event_ids(&state, &tenant, who, by_d.clone())
+                .await;
+        got.retain(|id| handoffs.contains(id));
+        got.sort();
+        let mut both = handoffs.clone();
+        both.sort();
+        assert_eq!(got, both, "{name}: unscoped reads both handoff lists");
+        for filter in [by_d.clone(), by_author.clone()] {
+            let scoped = req_ids_scoped(&state, &tenant, who, filter.clone(), vec![x]).await;
+            assert!(scoped.contains(&handoffs[0]), "{name}: X's list, scoped");
+            assert!(
+                !scoped.contains(&handoffs[1]),
+                "{name}: not Y's list, scoped ({filter})"
+            );
+        }
+        // COUNT: what the scoped read returns for X, and nothing for Y.
+        let x_only = serde_json::json!({"kinds": [39002], "#d": [x.to_string()]});
+        let y_only = serde_json::json!({"kinds": [39002], "#d": [y.to_string()]});
+        assert!(count_scoped(&state, &tenant, who, x_only, Some(vec![x])).await >= 1);
+        assert_eq!(
+            count_scoped(&state, &tenant, who, y_only, Some(vec![x])).await,
+            0,
+            "{name}: scoped COUNT of Y"
+        );
+    }
 }

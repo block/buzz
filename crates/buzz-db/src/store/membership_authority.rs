@@ -11,6 +11,14 @@
 //! Each accepted list is also recorded in `membership_authority_lists`, in the
 //! same transaction, for the decisions that may cite it later.
 //!
+//! A kind:39002 is addressable per signer, so a channel can hold one live list
+//! per key that has signed for it: the current authority's, and the handoff
+//! list of each key that handed the channel on (NIP-MA, "Handoff"), and, while
+//! the channel has no authority, the relay's own. Replacement stays per
+//! signer, so a key's newest list is exactly its handoff list. Order does not:
+//! a list is accepted only if it is newer than the newest live list of any
+//! signer ([`newest_member_list`]), so the channel has one order.
+//!
 //! The list's size is bounded by the relay's maximum event size, which caps
 //! how many members one list can name. The spec leaves very large channels
 //! open (`docs/nips/NIP-MA.md`, "Open questions").
@@ -18,7 +26,10 @@
 use std::collections::BTreeMap;
 
 use buzz_core::channel::{ChannelType, MemberRole};
-use buzz_core::membership_authority::{accept, ListHead, ListPin, ListRejection, NextAuthority};
+use buzz_core::membership_authority::{
+    accept, ListHead, ListPin, ListRejection, ListedAuthority, NextAuthority,
+    MEMBERSHIP_AUTHORITY_TAG,
+};
 use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
@@ -31,6 +42,11 @@ use crate::channel_members::{
     replace_member_list_on, UPSERT_MEMBERS_SQL,
 };
 use crate::error::{DbError, Result};
+use crate::store::membership_authority_change::{
+    drop_pending_requests, resign_group_state, retire_relay_member_list, set_authority,
+    RELAY_GROUP_STATE_KINDS,
+};
+use crate::store::membership_authority_lists::ListRecord;
 use crate::{Db, Scope};
 
 /// A member whose role the list changed.
@@ -77,22 +93,73 @@ impl AuthorityListChanges {
     }
 }
 
+/// What an accepted list did to the channel's authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthorityChange {
+    /// Nothing: the signer was the authority and stays it.
+    None,
+    /// An owner gave a channel that had no authority one.
+    Upgraded,
+    /// The authority handed the channel to another key, or, with `None`,
+    /// back to the relay.
+    HandedOff {
+        /// The next authority's 32-byte key, or `None` for the relay.
+        to: Option<Vec<u8>>,
+    },
+}
+
 /// An authority list that was accepted and applied.
 #[derive(Debug, Clone)]
 pub struct AppliedAuthorityList {
-    /// The stored list event, now the channel's current list.
+    /// The stored list event: the channel's current list, or, for a handoff,
+    /// the list the channel's membership is until the next authority's.
     pub stored: StoredEvent,
     /// The channel's type, for the notices that follow the change.
     pub channel_type: String,
     /// The channel's creator, who reads the channel's kind:39000 without being
     /// a member until the first list lands (NIP-MA).
     pub creator: Vec<u8>,
-    /// What the list changed.
+    /// What the list changed about membership.
     pub changes: AuthorityListChanges,
     /// How many enabled workflows the list disabled, in the same transaction:
     /// those owned by the people it removed or left unable to write in the
     /// channel. The caller drops its trigger cache when this is not zero.
     pub workflows_disabled: u64,
+    /// What the list changed about the authority.
+    pub change: AuthorityChange,
+    /// The channel's authority as of the commit: the signer, or the key the
+    /// list handed the channel to, or `None` for a channel back with the
+    /// relay.
+    pub authority: Option<Vec<u8>>,
+    /// The relay-signed events the change stored in the same transaction, to
+    /// deliver after the commit: kind:39000 and kind:39001, and, for a
+    /// handoff to `none`, the relay's kind:39002. Empty for no change.
+    pub resigned: Vec<StoredEvent>,
+}
+
+/// Why an upgrade or handoff list was refused for a reason that is not a
+/// well-formedness or ordering rule. Nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ChangeRefusal {
+    /// The signer is a member of the channel but not an owner, so it can't
+    /// upgrade it.
+    #[error("only an owner can give a channel a membership authority")]
+    NotAnOwner,
+    /// The list names `none` as the authority of a channel that has none.
+    #[error("a channel without a membership authority can't be handed to none")]
+    UpgradeToNone,
+    /// The channel is a default channel (the relay joins people into it), which
+    /// can't have a membership authority.
+    #[error("a default channel can't have a membership authority")]
+    DefaultChannel,
+    /// The channel is archived, so it can't be given an authority.
+    #[error("an archived channel can't be given a membership authority")]
+    Archived,
+    /// The key the list names is not a point on the curve, so it can never sign
+    /// a list. Accepting it would leave the channel with an authority nobody can
+    /// be.
+    #[error("membership_authority must name a valid public key")]
+    InvalidKey,
 }
 
 /// The outcome of [`Db::apply_authority_list`].
@@ -107,14 +174,30 @@ pub enum AuthorityListWrite {
     /// accepted (a retry after a lost OK). Nothing was written and nothing
     /// follows from it.
     Duplicate,
-    /// The channel is gone, has no membership authority, or its authority is
-    /// not the list's signer, so the list is not one this channel accepts.
-    /// Nothing was written.
+    /// The channel is gone, or the signer is neither its authority nor an
+    /// owner it could be upgraded by, so the list is not one this channel
+    /// accepts. Nothing was written.
     NotAuthorityChannel,
-    /// The list's `membership_authority` tag names a key other than the
-    /// signer, or `none`: a handoff, which this relay does not apply yet.
-    /// Nothing was written.
-    Handoff,
+    /// The list is an upgrade or a handoff that its channel can't take (see
+    /// [`ChangeRefusal`]). Nothing was written.
+    Declined(ChangeRefusal),
+}
+
+/// What [`Db::apply_authority_list`] needs besides the list.
+#[derive(Clone, Copy)]
+pub struct AuthorityListPolicy<'a> {
+    /// The relay's signing key. A list that changes the channel's authority
+    /// has the relay re-sign what it says about the channel in the same
+    /// transaction, and the relay's own lists are part of the channel's order.
+    pub relay_keys: &'a nostr::Keys,
+    /// Whether an owner's list that names an authority may give a channel
+    /// without one an authority. The relay's setting for authority channels:
+    /// a channel's own authority is never gated by it.
+    pub allow_upgrade: bool,
+    /// The relay's `mentionable_groups` switch: the publication policy for the
+    /// `mentionable` flag of the kind:39000 an authority change re-signs. With
+    /// it off, a group is re-signed without the flag whatever its row says.
+    pub mentionable_groups: bool,
 }
 
 /// The channel row an authority list is judged against, read under the
@@ -122,16 +205,43 @@ pub enum AuthorityListWrite {
 struct SealedChannel {
     channel_type: ChannelType,
     creator: PublicKey,
+    authority: Option<Vec<u8>>,
+    archived: bool,
+    default_channel: bool,
+}
+
+/// Whether the list carries a `membership_authority` tag, whatever it holds:
+/// the lists that may change the channel's authority. They take the relay's
+/// group-state locks up front, before the membership lock, because the change
+/// re-signs what those locks guard.
+fn names_an_authority(event: &nostr::Event) -> bool {
+    event
+        .tags
+        .iter()
+        .any(|tag| tag.kind().to_string() == MEMBERSHIP_AUTHORITY_TAG)
+}
+
+/// A key the list names as the next authority, if it is a point on the curve,
+/// as the relay's create check requires: a key that can't sign would leave the
+/// channel with an authority nobody can be.
+fn valid_authority_key(key: &str) -> Option<PublicKey> {
+    PublicKey::from_hex(key)
+        .ok()
+        .filter(|key| key.xonly().is_ok())
 }
 
 /// Accept `event` as the authority's list for `channel_id` and make the
-/// channel's membership exactly that list, in one transaction.
+/// channel's membership exactly that list, in one transaction. A list that
+/// names another authority, or `none`, also hands the channel on; an owner's
+/// list that names an authority for a channel without one upgrades it.
 ///
-/// Locks come in the channel lock order: the list's replacement lock, the
-/// membership lock, the shared TTL lock, then the channel row. The held head
-/// is read under them, so two lists racing are applied in order and the older
-/// is refused ([`ListRejection::NotNewer`]). The channel may be archived: an
-/// archived channel still takes a list, so its authority can remove someone
+/// Locks come in the channel lock order: the list's replacement lock, then,
+/// for a list that names an authority, the relay's replacement locks for the
+/// channel's kind:39000, 39001 and 39002 (which a change re-signs), the
+/// membership lock, the shared TTL lock, then the channel row. The head is read
+/// under them, so two lists racing are applied in order and the older is
+/// refused ([`ListRejection::NotNewer`]). The channel may be archived: an
+/// archived channel still takes its authority's list, so it can remove someone
 /// or name an owner who can unarchive it. A deleted channel takes nothing.
 async fn apply_authority_list(
     pool: &PgPool,
@@ -140,6 +250,7 @@ async fn apply_authority_list(
     channel_id: Uuid,
     event: &nostr::Event,
     now: u64,
+    policy: AuthorityListPolicy<'_>,
 ) -> Result<AuthorityListWrite> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -151,46 +262,91 @@ async fn apply_authority_list(
 
     let kind = buzz_core::kind::event_kind_i32(event);
     let signer = event.pubkey.to_bytes();
+    let relay = policy.relay_keys.public_key().to_bytes();
     crate::replaceable::take_replacement_lock(&mut tx, kind, &signer, Some(channel_id)).await?;
+    if names_an_authority(event) {
+        for relay_kind in RELAY_GROUP_STATE_KINDS {
+            crate::replaceable::take_replacement_lock(
+                &mut tx,
+                relay_kind,
+                &relay,
+                Some(channel_id),
+            )
+            .await?;
+        }
+    }
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
     lock_channel_ttl_shared_in_transaction(&mut tx, channel_id).await?;
 
     // The row lock orders this write against a channel delete: either the
     // delete commits first and the channel reads as gone, or it waits for
     // this commit and then retires the list this write stored.
-    let channel: Option<(Option<Vec<u8>>, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT membership_authority, channel_type::text, created_by FROM channels \
+    #[allow(clippy::type_complexity)]
+    let channel: Option<(Option<Vec<u8>>, String, Vec<u8>, bool, bool)> = sqlx::query_as(
+        "SELECT membership_authority, channel_type::text, created_by, \
+                archived_at IS NOT NULL, auto_join FROM channels \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE",
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .fetch_optional(tx.conn())
     .await?;
-    let sealed = match channel {
-        Some((Some(authority), channel_type, creator)) if authority.as_slice() == signer => {
-            SealedChannel {
-                channel_type: channel_type.parse().map_err(|_| {
-                    DbError::InvalidData(format!(
-                        "invalid channel type in database: {channel_type}"
-                    ))
-                })?,
-                creator: PublicKey::from_slice(&creator).map_err(|_| {
-                    DbError::InvalidData("channel creator is not a valid key".into())
-                })?,
-            }
-        }
-        _ => {
-            tx.rollback().await?;
-            return Ok(AuthorityListWrite::NotAuthorityChannel);
-        }
+    let Some((authority, channel_type, creator, archived, default_channel)) = channel else {
+        tx.rollback().await?;
+        return Ok(AuthorityListWrite::NotAuthorityChannel);
+    };
+    let sealed = SealedChannel {
+        channel_type: channel_type.parse().map_err(|_| {
+            DbError::InvalidData(format!("invalid channel type in database: {channel_type}"))
+        })?,
+        creator: PublicKey::from_slice(&creator)
+            .map_err(|_| DbError::InvalidData("channel creator is not a valid key".into()))?,
+        authority,
+        archived,
+        default_channel,
     };
 
-    let held = held_head(&mut tx, kind, &signer, channel_id).await?;
-    // A resend of the stored head is not a stale list but one already
-    // accepted: the same event id, so the same list.
-    if held.as_ref().is_some_and(|head| head.id == event.id) {
+    // Newer than every list the channel has accepted, whoever signed it.
+    let held = newest_member_list(tx.conn(), community_id, channel_id, &relay).await?;
+    // A resend of a kept list is not a stale list but one already accepted:
+    // the same event id, so the same list.
+    if held.as_ref().is_some_and(|head| head.id == event.id)
+        || list_is_kept(&mut tx, channel_id, event.id.as_bytes()).await?
+    {
         tx.rollback().await?;
         return Ok(AuthorityListWrite::Duplicate);
+    }
+
+    // The signer's own live list, which this one replaces: read before the
+    // replacement, which hard-deletes it.
+    let replaced = signer_live_list(&mut tx, kind, &signer, channel_id).await?;
+
+    // Whose list this is. The authority's is accepted as ever. For a channel
+    // with none, an owner's list that names an authority is an upgrade, which
+    // the relay's settings may refuse. Anything else is not a list this
+    // channel takes.
+    let is_authority = sealed.authority.as_deref() == Some(signer.as_slice());
+    let upgrade = sealed.authority.is_none() && policy.allow_upgrade && names_an_authority(event);
+    if !is_authority && !upgrade {
+        tx.rollback().await?;
+        return Ok(AuthorityListWrite::NotAuthorityChannel);
+    }
+    if upgrade {
+        // A signer with no standing in the channel learns nothing about it:
+        // it gets the answer a channel that does not exist gives. Only a member
+        // is told it is not an owner. A `writer` reads nothing of the channel.
+        let role = current_role(&mut tx, channel_id, &signer).await?;
+        match role {
+            None | Some(MemberRole::Writer) => {
+                tx.rollback().await?;
+                return Ok(AuthorityListWrite::NotAuthorityChannel);
+            }
+            Some(MemberRole::Owner) => {}
+            Some(_) => {
+                tx.rollback().await?;
+                return Ok(AuthorityListWrite::Declined(ChangeRefusal::NotAnOwner));
+            }
+        }
     }
     let channel_text = channel_id.to_string();
     let pin = ListPin {
@@ -208,18 +364,41 @@ async fn apply_authority_list(
         }
     };
 
-    // A tag naming the signer, the channel's current authority, changes
-    // nothing and the list is an ordinary one. Any other value hands the
-    // channel on, which is not applied yet: refuse the whole list, so no
-    // membership and no list is written for a channel that stays as it is.
-    let hands_off = match &list.next_authority {
-        None => false,
-        Some(NextAuthority::Key(next)) => *next != event.pubkey.to_hex(),
-        Some(NextAuthority::Relay) => true,
+    // What the list does to the channel's authority. A tag naming the signer,
+    // the channel's current authority, changes nothing; any other value hands
+    // the channel on, and for a channel that has none it is the upgrade.
+    let signer_hex = event.pubkey.to_hex();
+    let change = match (list.listed_authority(), upgrade) {
+        (ListedAuthority::Unchanged, _) => AuthorityChange::None,
+        (ListedAuthority::Key(next), false) if next == signer_hex => AuthorityChange::None,
+        (ListedAuthority::Key(next), upgrade) => match valid_authority_key(&next) {
+            Some(_) if upgrade => AuthorityChange::Upgraded,
+            Some(key) => AuthorityChange::HandedOff {
+                to: Some(key.to_bytes().to_vec()),
+            },
+            None => {
+                tx.rollback().await?;
+                return Ok(AuthorityListWrite::Declined(ChangeRefusal::InvalidKey));
+            }
+        },
+        (ListedAuthority::Relay, true) => {
+            tx.rollback().await?;
+            return Ok(AuthorityListWrite::Declined(ChangeRefusal::UpgradeToNone));
+        }
+        (ListedAuthority::Relay, false) => AuthorityChange::HandedOff { to: None },
     };
-    if hands_off {
-        tx.rollback().await?;
-        return Ok(AuthorityListWrite::Handoff);
+    if change == AuthorityChange::Upgraded {
+        let refusal = if sealed.archived {
+            Some(ChangeRefusal::Archived)
+        } else if sealed.default_channel {
+            Some(ChangeRefusal::DefaultChannel)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            tx.rollback().await?;
+            return Ok(AuthorityListWrite::Declined(refusal));
+        }
     }
 
     let changes = write_membership(
@@ -295,14 +474,87 @@ async fn apply_authority_list(
         .map_err(|_| DbError::InvalidTimestamp(i64::MAX))?;
     let list_created_at =
         DateTime::<Utc>::from_timestamp(seconds, 0).ok_or(DbError::InvalidTimestamp(seconds))?;
+    let removed: Vec<Vec<u8>> = changes
+        .removed
+        .iter()
+        .filter(|(_, role)| *role != MemberRole::Writer)
+        .map(|(pubkey, _)| pubkey.clone())
+        .collect();
+    // A writer reads nothing of the channel, the list included: the keys the
+    // list names one, and the writers it dropped, may not read it.
+    let blocked: Vec<Vec<u8>> = list
+        .members
+        .iter()
+        .filter(|(_, role)| **role == MemberRole::Writer)
+        .map(|(key, _)| {
+            hex::decode(key)
+                .map_err(|_| DbError::InvalidData("list member is not a hex key".into()))
+        })
+        .chain(
+            changes
+                .removed
+                .iter()
+                .filter(|(_, role)| *role == MemberRole::Writer)
+                .map(|(pubkey, _)| Ok(pubkey.clone())),
+        )
+        .collect::<Result<_>>()?;
+    // The key's earlier list, which this one replaced, is no longer one the
+    // relay serves, handoff list or not.
+    if let Some(replaced) = &replaced {
+        crate::store::membership_authority_lists::demote_handoff(&mut tx, channel_id, replaced)
+            .await?;
+    }
     crate::store::membership_authority_lists::record_list(
         &mut tx,
         channel_id,
         event.id.as_bytes(),
         list_created_at,
         &list.members,
+        &ListRecord {
+            removed: &removed,
+            blocked: &blocked,
+            // An upgrade naming another key leaves the owner's list live in
+            // the owner's own coordinate, where nothing but the owner's next
+            // list replaces it. It stands in for a handoff list: served,
+            // kept, and protected from deletion, because a reader pinned to
+            // the channel's creator finds the authority through it.
+            handoff: match &change {
+                AuthorityChange::HandedOff { .. } => true,
+                AuthorityChange::Upgraded => matches!(
+                    &list.next_authority,
+                    Some(NextAuthority::Key(next)) if *next != event.pubkey.to_hex()
+                ),
+                AuthorityChange::None => false,
+            },
+        },
     )
     .await?;
+
+    // The change itself, in the same transaction as the list that makes it.
+    let (authority, resigned) = match &change {
+        AuthorityChange::None => (Some(signer.to_vec()), Vec::new()),
+        AuthorityChange::Upgraded | AuthorityChange::HandedOff { to: Some(_) } => {
+            let next = match &list.next_authority {
+                Some(NextAuthority::Key(next)) => hex::decode(next)
+                    .map_err(|_| DbError::InvalidData("next authority is not a hex key".into()))?,
+                _ => return Err(DbError::InvalidData("authority change has no key".into())),
+            };
+            set_authority(&mut tx, channel_id, Some(&next)).await?;
+            if change == AuthorityChange::Upgraded {
+                retire_relay_member_list(&mut tx, channel_id, &relay).await?;
+            }
+            let resigned = resign_group_state(&mut tx, channel_id, &policy, false).await?;
+            (Some(next), resigned)
+        }
+        AuthorityChange::HandedOff { to: None } => {
+            set_authority(&mut tx, channel_id, None).await?;
+            // Pending requests were the old authority's to decide. They go as if
+            // withdrawn, in the same step.
+            drop_pending_requests(&mut tx, channel_id).await?;
+            let resigned = resign_group_state(&mut tx, channel_id, &policy, true).await?;
+            (None, resigned)
+        }
+    };
     tx.commit().await?;
 
     Ok(AuthorityListWrite::Applied(Box::new(
@@ -312,6 +564,9 @@ async fn apply_authority_list(
             creator: sealed.creator.to_bytes().to_vec(),
             changes,
             workflows_disabled,
+            change,
+            authority,
+            resigned,
         },
     )))
 }
@@ -355,39 +610,74 @@ pub(crate) async fn queue_discovery_refresh(
     Ok(())
 }
 
-/// The position of the newest list the channel has accepted, which the next
-/// list must beat. It is read from the kept lists, so it survives an operator
-/// taking the kind:39002 down (NIP-MA); a channel whose lists predate those
-/// rows falls back to its newest kind:39002, live or taken down. A superseded
-/// list is hard-deleted ([`crate::replaceable::hard_deletes_superseded`]), so
-/// that newest row is the list that was current. It is not `replacement_sql`'s
-/// head read, which stops at live rows.
-/// A taken-down list's events row stays after the next list lands, since a
-/// supersede hard-deletes only live rows; those rows are harmless, because
-/// the fallback takes only the newest.
-async fn held_head(
+/// The role `pubkey` holds in the channel's current membership, if it is an
+/// active member.
+async fn current_role(
     tx: &mut crate::CommunityTx,
-    kind: i32,
-    signer: &[u8],
     channel_id: Uuid,
+    pubkey: &[u8],
+) -> Result<Option<MemberRole>> {
+    let community_id = tx.community();
+    // scope-lint: roster: the signer's standing counts whatever its role, writers included
+    let role: Option<String> = sqlx::query_scalar(
+        "SELECT role::text FROM channel_members \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(pubkey)
+    .fetch_optional(tx.conn())
+    .await?;
+    role.map(|role| {
+        role.parse::<MemberRole>()
+            .map_err(|_| DbError::InvalidData(format!("invalid role in database: {role}")))
+    })
+    .transpose()
+}
+
+/// The position of the newest list the channel has accepted, of any signer:
+/// the one a new list must be newer than, and the one the relay's own list
+/// must be dated past. It is read from the kept lists, so it survives an
+/// operator taking a kind:39002 down (NIP-MA, "Archive and deletion"): taking
+/// it down changes no membership, and the next list must still be newer. A
+/// superseded list is hard-deleted ([`crate::replaceable::hard_deletes_superseded`]),
+/// but the kept lists hold each list's own `created_at`, so the newest is
+/// still known. `relay_pubkey` is the relay's key, whose lists are in the
+/// channel's order while it has no authority: its head is a keyed read of its
+/// own coordinate. A channel whose lists predate the kept-lists rows falls
+/// back to its authority's newest kind:39002, live or taken down.
+pub(crate) async fn newest_member_list(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    relay_pubkey: &[u8],
 ) -> Result<Option<ListHead>> {
-    let head = match crate::store::membership_authority_lists::newest_list(tx, channel_id).await? {
-        Some(kept) => Some(kept),
-        None => {
-            sqlx::query_as(
-                "SELECT created_at, id FROM events \
-                 WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND channel_id = $4 \
-                 ORDER BY created_at DESC, id ASC LIMIT 1",
-            )
-            .bind(tx.community().as_uuid())
-            .bind(kind)
-            .bind(signer)
-            .bind(channel_id)
-            .fetch_optional(tx.conn())
-            .await?
-        }
-    };
-    head.map(|(created_at, id): (DateTime<Utc>, Vec<u8>)| {
+    let head: Option<(DateTime<Utc>, Vec<u8>)> = sqlx::query_as(
+        "SELECT created_at, id FROM ( \
+           (SELECT created_at, id FROM events \
+            WHERE community_id = $1 AND kind = 39002 AND pubkey = $3 \
+              AND channel_id = $2 \
+            ORDER BY created_at DESC, id ASC LIMIT 1) \
+           UNION ALL \
+           (SELECT created_at, list_id FROM membership_authority_lists \
+            WHERE community_id = $1 AND channel_id = $2 \
+            ORDER BY created_at DESC, list_id ASC LIMIT 1) \
+           UNION ALL \
+           (SELECT e.created_at, e.id FROM channels c \
+            JOIN events e ON e.community_id = c.community_id AND e.kind = 39002 \
+                         AND e.pubkey = c.membership_authority AND e.channel_id = c.id \
+            WHERE c.community_id = $1 AND c.id = $2 \
+              AND NOT EXISTS (SELECT 1 FROM membership_authority_lists k \
+                              WHERE k.community_id = $1 AND k.channel_id = $2) \
+            ORDER BY e.created_at DESC, e.id ASC LIMIT 1) \
+         ) heads ORDER BY created_at DESC, id ASC LIMIT 1",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(relay_pubkey)
+    .fetch_optional(conn)
+    .await?;
+    head.map(|(created_at, id)| {
         Ok(ListHead {
             created_at: u64::try_from(created_at.timestamp())
                 .map_err(|_| DbError::InvalidTimestamp(created_at.timestamp()))?,
@@ -396,6 +686,47 @@ async fn held_head(
         })
     })
     .transpose()
+}
+
+/// The id of the signer's live kind:39002 for the channel, which a newer list
+/// from the same key replaces.
+async fn signer_live_list(
+    tx: &mut crate::CommunityTx,
+    kind: i32,
+    signer: &[u8],
+    channel_id: Uuid,
+) -> Result<Option<Vec<u8>>> {
+    let (head_sql, _) = crate::replaceable::replacement_sql(
+        true,
+        crate::replaceable::hard_deletes_superseded(kind),
+    );
+    // scope-lint: manual: replacement_sql head read: events WHERE community_id = $1 (replacement_scope!)
+    let head: Option<(DateTime<Utc>, Vec<u8>)> = sqlx::query_as(head_sql)
+        .bind(tx.community().as_uuid())
+        .bind(kind)
+        .bind(signer)
+        .bind(channel_id)
+        .fetch_optional(tx.conn())
+        .await?;
+    Ok(head.map(|(_, id)| id))
+}
+
+/// Whether the channel's kept lists include `list_id`: a list resent after it
+/// was accepted, whether it is the current list or a handoff list.
+async fn list_is_kept(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    list_id: &[u8],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM membership_authority_lists \
+         WHERE community_id = $1 AND channel_id = $2 AND list_id = $3)",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(channel_id)
+    .bind(list_id)
+    .fetch_one(tx.conn())
+    .await?)
 }
 
 /// Make the channel's active `channel_members` rows exactly `members`: add the
@@ -496,44 +827,71 @@ async fn write_membership(
 pub struct ListGrant {
     /// The channel whose list it covers.
     pub channel: Uuid,
-    /// The one list it covers: the event that removed the reader, for a
-    /// removed reader, who reads that list and no other, so a replacement list
-    /// is never returned to it. `None` for the channel's authority, who reads
-    /// whichever list is current.
-    pub list_id: Option<Vec<u8>>,
+    /// The one list it covers, by its event id: a reader reads the lists its
+    /// grants name and no other, so a replacement list is never returned to a
+    /// reader the earlier one removed.
+    pub list_id: Vec<u8>,
+    /// Whether the reader holds it as the channel's authority (it reads each
+    /// list the channel keeps that does not block it), rather than as a key a
+    /// list names or removed. A key admitted only as an authority reads those
+    /// alone.
+    pub as_authority: bool,
 }
 
-/// The member lists a user may read without the channel, as `(channel, list
-/// id)` rows: [`Db::member_list_grants`]. `$1` is the community, `$2` the user.
-/// A reader's member-channel read selects the same arms with its memberships
-/// (`channel_members::get_member_channels_read_at`), and the named access lookup
-/// (`channel_members::get_named_access`) limits them to the channels it is asked
-/// about.
+/// The lists a user may read without reading their channels:
+/// [`Db::member_list_grants`]. `$1` is the community, `$2` the user. Each row is
+/// a live list as its channel (as `id`) and its list id. A reader's member-channel read selects the
+/// same rows with its memberships (`channel_members::get_member_channels_read_at`), and the named
+/// access lookup (`channel_members::get_named_access`) limits them to the channels it is asked about.
 ///
-/// Each arm seeks an index: the authority by the partial index on the channels
-/// that name one, the removed reader by its own `channel_members` rows. The
-/// authority's row has no list id (it reads whichever list is current); a
-/// removed reader's carries the event that removed it. Whether that event is
-/// still the channel's current list is the channel row's
-/// `membership_authority_list_id`: no arm names `events`, since this read is
-/// part of every reader's access lookup, which must not wait on a lock on it.
+/// Both halves read the lists the channel keeps (`membership_authority_lists`,
+/// one row for every live list a key besides the relay signed) and drop a list
+/// that blocks the user (it names the user a writer, or removed it while one):
+///
+/// - the channels the user is the authority of, reached through the partial
+///   index on channels with an authority, and every list of each;
+/// - the lists that name the user or that removed it, reached through the
+///   user's own membership rows. Only a key a list named or removed has a row
+///   in its channel, so no other channel is looked at; an active member who is
+///   not a writer reads the channel's lists through the channel and is left out.
+///
+/// No arm names `events`: this read is part of every reader's access lookup,
+/// which must not wait on a lock on it. A list the channel keeps is a row of
+/// `membership_authority_lists`, which holds the list's id, so the lists a
+/// reader is granted are named by those rows alone, and the read of the lists
+/// themselves (by id, from `events`) drops one that was taken down.
 pub(crate) const MEMBER_LIST_GRANTS_SQL: &str =
-    "SELECT c.id AS id, NULL::bytea AS list_id FROM channels c \
-             LEFT JOIN channel_members m ON m.community_id = c.community_id \
-               AND m.channel_id = c.id AND m.pubkey = $2 \
-             WHERE c.community_id = $1 AND c.membership_authority = $2 \
-               AND c.deleted_at IS NULL \
-               AND NOT COALESCE( \
-                    m.role::text = 'writer' AND (m.removed_at IS NULL \
-                      OR m.removed_by_event = c.membership_authority_list_id), FALSE) \
-         UNION ALL \
-         SELECT c.id AS id, m.removed_by_event AS list_id FROM channel_members m \
-             JOIN channels c ON c.community_id = m.community_id AND c.id = m.channel_id \
+    "SELECT h.channel_id AS id, h.list_id AS list_id, FALSE AS as_authority FROM channel_members m \
+             JOIN membership_authority_lists h ON h.community_id = m.community_id \
+               AND h.channel_id = m.channel_id \
              WHERE m.community_id = $1 AND m.pubkey = $2 \
-               AND m.removed_at IS NOT NULL AND m.removed_by_event IS NOT NULL \
-               AND m.role::text <> 'writer' \
-               AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
-               AND m.removed_by_event = c.membership_authority_list_id";
+               AND (m.removed_at IS NOT NULL OR m.role::text = 'writer') \
+               AND ((h.readers_known AND NOT ($2 = ANY(h.blocked)) \
+                     AND ($2 = ANY(h.members) OR $2 = ANY(h.removed))) \
+                    OR (NOT h.readers_known AND m.removed_at IS NOT NULL \
+                        AND m.removed_by_event = h.list_id AND m.role::text <> 'writer')) \
+             UNION \
+             SELECT h.channel_id AS id, h.list_id AS list_id, TRUE AS as_authority FROM channels c \
+             JOIN membership_authority_lists h ON h.community_id = c.community_id \
+               AND h.channel_id = c.id \
+             WHERE c.community_id = $1 AND c.membership_authority = $2 AND c.deleted_at IS NULL \
+               AND ((h.readers_known AND NOT ($2 = ANY(h.blocked))) \
+                    OR (NOT h.readers_known AND NOT EXISTS ( \
+                        SELECT 1 FROM channel_members w \
+                        WHERE w.community_id = h.community_id AND w.channel_id = h.channel_id \
+                          AND w.pubkey = $2 AND w.role::text = 'writer' \
+                          AND (w.removed_at IS NULL OR w.removed_by_event = h.list_id))))";
+
+/// A relay key for tests that call [`Db::apply_authority_list`] directly.
+#[cfg(test)]
+pub(crate) fn test_policy() -> AuthorityListPolicy<'static> {
+    static KEYS: std::sync::OnceLock<nostr::Keys> = std::sync::OnceLock::new();
+    AuthorityListPolicy {
+        relay_keys: KEYS.get_or_init(nostr::Keys::generate),
+        allow_upgrade: true,
+        mentionable_groups: true,
+    }
+}
 
 impl Db {
     /// Whether `key` is the membership authority of any live channel of the
@@ -580,78 +938,63 @@ impl Db {
 }
 
 impl Db {
-    /// Which of `pubkeys` the authority list `list_id` removed from its
-    /// channel, other than a key that was a `writer` when it went. A removal
-    /// by an earlier list does not count, so after a newer list a key the
-    /// older one removed is not among them.
+    /// Which of `candidates` may read the list `list_id`, a list some key signed
+    /// for the channel (NIP-MA, "Who can read the list"), without reading the
+    /// channel: the channel's authority as it is now, a key the list names, and
+    /// a key the list removed, except a key that is a `writer` on the list or
+    /// that the list removed while it was one. A list the channel keeps no row
+    /// for (the relay's own) has no such reader.
     ///
     /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "keys_removed_by_member_list", system = "postgresql")]
-    pub async fn keys_removed_by_member_list(
+    #[datastore_span(name = "member_list_readers", system = "postgresql")]
+    pub async fn member_list_readers(
         &self,
         scope: Scope,
         list_id: &[u8],
-        pubkeys: &[Vec<u8>],
+        candidates: &[Vec<u8>],
     ) -> Result<Vec<Vec<u8>>> {
         let (community_id, channel_id) = scope.channel_key()?;
         let rows = sqlx::query_scalar(
-            "SELECT pubkey FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = ANY($3) \
-               AND removed_at IS NOT NULL AND removed_by_event = $4 AND role::text <> 'writer'",
+            "SELECT cand.key FROM membership_authority_lists h \
+             LEFT JOIN channels c ON c.community_id = h.community_id AND c.id = h.channel_id \
+               AND c.deleted_at IS NULL \
+             CROSS JOIN LATERAL unnest($4::bytea[]) AS cand(key) \
+             WHERE h.community_id = $1 AND h.channel_id = $2 AND h.list_id = $3 \
+               AND ((h.readers_known AND NOT (cand.key = ANY(h.blocked)) \
+                     AND (cand.key = c.membership_authority OR cand.key = ANY(h.members) \
+                          OR cand.key = ANY(h.removed))) \
+                    OR (NOT h.readers_known \
+                        AND NOT EXISTS (SELECT 1 FROM channel_members w \
+                                        WHERE w.community_id = h.community_id \
+                                          AND w.channel_id = h.channel_id \
+                                          AND w.pubkey = cand.key AND w.role::text = 'writer' \
+                                          AND (w.removed_at IS NULL \
+                                               OR w.removed_by_event = h.list_id)) \
+                        AND (cand.key = c.membership_authority \
+                             OR EXISTS (SELECT 1 FROM channel_members r \
+                                        WHERE r.community_id = h.community_id \
+                                          AND r.channel_id = h.channel_id \
+                                          AND r.pubkey = cand.key AND r.removed_at IS NOT NULL \
+                                          AND r.removed_by_event = h.list_id))))",
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
-        .bind(pubkeys)
         .bind(list_id)
+        .bind(candidates)
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
     }
 
-    /// Whether the channel's authority may read the list `list_id`, which it
-    /// signed: not when the list names it a `writer`, or removed it while it
-    /// was one (a writer reads nothing of the channel, the list included).
-    /// An authority the list does not name reads it, as does one named at
-    /// any other role.
+    /// The lists (kind:39002) the user may read without reading their channel
+    /// (NIP-MA, "Who can read the list"), in one query: of the channels the
+    /// user is the authority of, every list unless it blocks the user; and any
+    /// list that names the user or removed it, unless it blocks the user. A
+    /// list blocks a key it names a `writer`, and a key it removed while one.
     ///
-    /// Scope: [`Scope::Channel`].
-    #[datastore_span(name = "authority_may_read_member_list", system = "postgresql")]
-    pub async fn authority_may_read_member_list(
-        &self,
-        scope: Scope,
-        list_id: &[u8],
-        authority: &[u8],
-    ) -> Result<bool> {
-        let (community_id, channel_id) = scope.channel_key()?;
-        let writer: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
-               AND role::text = 'writer' \
-               AND (removed_at IS NULL OR removed_by_event = $4))",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(authority)
-        .bind(list_id)
-        .fetch_one(&self.pool)
-        .await?;
-        Ok(!writer)
-    }
-
-    /// The member lists (kind:39002) the user may read without reading the
-    /// channel itself (NIP-MA, "Who can read the list"), in one query:
-    ///
-    /// - a channel whose membership authority is the user, unless the
-    ///   channel's current list names the user a `writer` or removed it while
-    ///   it was one: the channel's current list, whichever it is;
-    /// - a channel whose current list removed the user, unless the user was
-    ///   then a `writer`: that list only. A removal by an earlier list does not
-    ///   count (the row records the list that made it), and a replacement
-    ///   list is not covered.
-    ///
-    /// The read of the list stays on its channel; no other kind of the
-    /// channel is readable through it. Every other reader of the list is a
-    /// member or reads an open channel, and gets it through the channel scope.
+    /// The read of a list stays on its channel; no other kind of the channel is
+    /// readable through it. Every other reader of a list is a member or reads
+    /// an open channel, and gets it through the channel scope.
     /// A reader's own member-channel read carries the same grants
     /// ([`crate::channel_members::ChannelSet::list_grants`]); this is the
     /// stand-alone form.
@@ -664,15 +1007,58 @@ impl Db {
                 "member_list_grants needs a user scope".into(),
             ));
         };
-        let rows: Vec<(Uuid, Option<Vec<u8>>)> = sqlx::query_as(MEMBER_LIST_GRANTS_SQL)
+        let rows: Vec<(Uuid, Vec<u8>, bool)> = sqlx::query_as(MEMBER_LIST_GRANTS_SQL)
             .bind(community_id.as_uuid())
             .bind(user.to_bytes().as_slice())
             .fetch_all(&self.pool)
             .await?;
         Ok(rows
             .into_iter()
-            .map(|(channel, list_id)| ListGrant { channel, list_id })
+            .map(|(channel, list_id, as_authority)| ListGrant {
+                channel,
+                list_id,
+                as_authority,
+            })
             .collect())
+    }
+
+    /// Whether the event `list_id` is a list the channel keeps for a key that
+    /// is not the relay: the current list of its authority, or a handoff list.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "is_authority_list", system = "postgresql")]
+    pub async fn is_authority_list(&self, scope: Scope, list_id: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM membership_authority_lists \
+             WHERE community_id = $1 AND channel_id = $2 AND list_id = $3)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(list_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Whether `signer` has a live kind:39002 in the channel that the channel
+    /// keeps as an authority's list (see [`Db::is_authority_list`]).
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "has_authority_list", system = "postgresql")]
+    pub async fn has_authority_list(&self, scope: Scope, signer: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events l \
+             JOIN membership_authority_lists h ON h.community_id = l.community_id \
+               AND h.channel_id = l.channel_id AND h.list_id = l.id \
+             WHERE l.community_id = $1 AND l.channel_id = $2 AND l.kind = 39002 \
+               AND l.pubkey = $3 AND l.deleted_at IS NULL)",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(signer)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Accept `event` as the membership authority's kind:39002 for the
@@ -682,7 +1068,7 @@ impl Db {
     ///
     /// The list must pass [`buzz_core::membership_authority::accept`] pinned
     /// to the channel's authority, id, community, type and creator, against
-    /// the list stored now. The event's signature is the caller's to check.
+    /// the newest list the channel holds, of any signer. The event's signature is the caller's to check.
     /// An archived channel accepts a list; a deleted one does not. No relay
     /// policy applies to the adds and removals: the authority has the final
     /// say.
@@ -694,6 +1080,7 @@ impl Db {
         scope: Scope,
         event: &nostr::Event,
         now: u64,
+        policy: AuthorityListPolicy<'_>,
     ) -> Result<AuthorityListWrite> {
         let (community_id, channel_id) = scope.channel_key()?;
         apply_authority_list(
@@ -703,6 +1090,7 @@ impl Db {
             channel_id,
             event,
             now,
+            policy,
         )
         .await
     }

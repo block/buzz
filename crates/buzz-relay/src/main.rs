@@ -869,17 +869,21 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfill definitions (docs/data-backfills.md), shared by the
     // worker and the operator API. A duplicate stable ID fails startup.
     app_state.backfills = Arc::new(
-        buzz_relay::backfill::registrations(process_setting(&env, &settings::EXAMPLE_BACKFILL))
-            .and_then(|registrations| {
-                buzz_relay::backfill::Catalog::new(
-                    registrations,
-                    process_setting(&env, &settings::AUTOMATIC_BACKFILLS),
-                )
-            })
-            .map_err(|e| {
-                error!("Backfill startup failed: {e:#}");
-                anyhow::anyhow!("Backfill startup failed: {e:#}")
-            })?,
+        buzz_relay::backfill::registrations(
+            process_setting(&env, &settings::EXAMPLE_BACKFILL),
+            &app_state.relay_keypair,
+            app_state.config.mentionable_groups,
+        )
+        .and_then(|registrations| {
+            buzz_relay::backfill::Catalog::new(
+                registrations,
+                process_setting(&env, &settings::AUTOMATIC_BACKFILLS),
+            )
+        })
+        .map_err(|e| {
+            error!("Backfill startup failed: {e:#}");
+            anyhow::anyhow!("Backfill startup failed: {e:#}")
+        })?,
     );
     let state = Arc::new(app_state);
     // Concurrency caps follow their flags from the first request: apply them

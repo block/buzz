@@ -580,15 +580,17 @@ pub async fn validate_standard_deletion_event(
             return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
         }
         // The coordinate of a channel's member list names the channel in its
-        // `d` tag. Whoever may delete the coordinate, a channel with a
-        // membership authority keeps its list.
-        if let Some(Ok(target_kind)) = parts.first().map(|kind| kind.parse::<u32>()) {
+        // `d` tag. Whoever may delete the coordinate, a list a membership
+        // authority signed stays, whichever key is the channel's authority now.
+        if parts.first().and_then(|kind| kind.parse::<u32>().ok())
+            == Some(buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+        {
             let channel = parts.get(2).and_then(|d| Uuid::parse_str(d).ok());
-            super::membership_authority::refuse_member_list_deletion(
+            super::membership_authority::refuse_member_list_coordinate_deletion(
                 state,
                 tenant.community(),
-                target_kind,
                 channel,
+                &target_pubkey_bytes,
             )
             .await?;
         }
@@ -650,8 +652,7 @@ pub async fn validate_standard_deletion_event(
         super::membership_authority::refuse_member_list_deletion(
             state,
             tenant.community(),
-            event_kind_u32(&target_event.event),
-            target_event.channel_id,
+            &target_event,
         )
         .await?;
         super::membership_authority::refuse_request_record_deletion(
@@ -860,8 +861,9 @@ pub async fn validate_admin_event(
             }
         }
         9002 => {
-            // A channel's membership authority is named at creation and never
-            // changes (NIP-MA). The tag is refused while the relay honors the
+            // A channel's membership authority is named at creation, by an
+            // owner's upgrade list or by a handoff list, never by a settings
+            // event (NIP-MA). The tag is refused while the relay honors the
             // NIP or the channel has an authority, whoever sends it.
             if (state.config.membership_authority_enabled || channel.membership_authority.is_some())
                 && event.tags.iter().any(|t| {
@@ -1180,8 +1182,7 @@ pub async fn validate_admin_event(
             super::membership_authority::refuse_member_list_deletion(
                 state,
                 tenant.community(),
-                event_kind_u32(&target_event.event),
-                Some(channel_id),
+                &target_event,
             )
             .await?;
             super::membership_authority::refuse_request_record_deletion(
@@ -2027,13 +2028,14 @@ async fn emit_group_discovery_events_inner(
         |channel, members| {
             // A group is published as mentionable only while the relay routes
             // its mentions (the builder also leaves out archived groups).
-            let channel = channel
-                .clone()
-                .publishing_mentionable(state.config.mentionable_groups);
-            Ok(buzz_db::channel::group_metadata_tags(&channel, members)
-                .into_iter()
-                .map(Tag::parse)
-                .collect::<Result<Vec<_>, _>>()?)
+            Ok(buzz_db::channel::group_metadata_tags(
+                channel,
+                members,
+                state.config.mentionable_groups,
+            )
+            .into_iter()
+            .map(Tag::parse)
+            .collect::<Result<Vec<_>, _>>()?)
         },
     )
     .await?;
@@ -2750,6 +2752,11 @@ async fn fenced_standing_eviction(
 /// kind:39001. The kind:39000 and kind:39001 refresh is retried by the outbox
 /// worker, as is the relay's kind:39002 roster after an ordinary kind:9000 or
 /// kind:9001; the notices and subscription closes are best effort.
+///
+/// A list that changed the channel's authority has `resigned` the relay's
+/// kind:39000 and kind:39001 (and, for a handoff to none, its kind:39002) in its
+/// own transaction; they are delivered last, after the people the list removed
+/// are out. Without them, the relay re-signs kind:39000 and kind:39001 here.
 pub(crate) async fn announce_authority_list(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -2757,11 +2764,12 @@ pub(crate) async fn announce_authority_list(
     authority: &[u8],
     channel_type: &str,
     changes: &buzz_db::membership_authority::AuthorityListChanges,
+    resigned: &[buzz_core::StoredEvent],
 ) {
     use buzz_db::channel::MemberRole;
     use futures_util::stream::{self, StreamExt};
 
-    if changes.is_empty() {
+    if changes.is_empty() && resigned.is_empty() {
         return;
     }
     let group = super::groups::is_group(channel_type);
@@ -2770,8 +2778,15 @@ pub(crate) async fn announce_authority_list(
     // The relay re-signs kind:39000 and kind:39001, whose admins follow the
     // list, before anyone is told: a member-added or member-removed
     // notification is the cue to read the channel, and what it reads must
-    // already be the new membership. It signs no kind:39002 for this channel.
-    if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+    // already be the new membership. It signs no kind:39002 for a channel that
+    // has an authority.
+    if !resigned.is_empty() {
+        let relay_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
+        for stored in resigned {
+            let kind = event_kind_u32(&stored.event);
+            dispatch_persistent_event(tenant, state, stored, kind, &relay_hex, None).await;
+        }
+    } else if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
     }
 

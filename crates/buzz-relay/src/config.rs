@@ -413,11 +413,13 @@ pub struct Config {
     /// Defaults to false. While it is off the relay refuses to turn a
     /// group's `mentionable` on.
     pub mentionable_groups: bool,
-    /// Whether a kind:9007 may name a membership authority (NIP-MA). Defaults
-    /// to false, in which case the `membership_authority` tag is ignored and
-    /// the channel is an ordinary one. It gates only creating new authority
-    /// channels: every rule on an existing one follows its stored authority,
-    /// so turning this off never unseals a channel.
+    /// Whether a channel may be given a membership authority (NIP-MA): by a
+    /// kind:9007 that names one, or by an owner's upgrade list. Defaults to
+    /// false, in which case the `membership_authority` tag on a create is
+    /// ignored (the channel is an ordinary one) and an upgrade list is refused
+    /// like any kind:39002 of an ordinary channel. It gates only those two:
+    /// every rule on a channel that has an authority, handoffs included,
+    /// follows its stored authority, so turning this off never unseals one.
     pub membership_authority_enabled: bool,
 
     /// How many requests (kind:9000, 9001, 9021 and 9022) one key may have
