@@ -1037,8 +1037,9 @@ impl SubscriptionRegistry {
     }
 
     /// Whether any addressed subscription is indexed for `event`'s kind and one
-    /// of its `p` tags, or reads it through its reader's groups. A cheap index probe, so a node can drop an addressed
-    /// event nobody here reads before it takes a queue slot.
+    /// of its `p` tags, or reads it through its reader's groups. A cheap index
+    /// probe, so a node can drop an addressed event nobody here reads before it
+    /// takes a queue slot.
     pub fn has_addressed_interest(&self, community_id: CommunityId, event: &StoredEvent) -> bool {
         addressed_event_keys(community_id, event)
             .iter()
@@ -1607,7 +1608,7 @@ fn addressed_event_keys(community_id: CommunityId, event: &StoredEvent) -> Vec<A
 /// The index key of the subscriptions that may read `event` through their
 /// reader's groups. `None` when it names no group.
 fn any_group_key(community_id: CommunityId, event: &StoredEvent) -> Option<AddressedIndexKey> {
-    (!event_groups(event).is_empty()).then(|| AddressedIndexKey {
+    (!event_groups(event).is_empty()).then_some(AddressedIndexKey {
         community_id,
         kind: event.event.kind,
         selector: AddressedSelector::AnyGroup,
