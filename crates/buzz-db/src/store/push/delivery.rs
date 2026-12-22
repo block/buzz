@@ -65,7 +65,8 @@ pub struct PreviewCandidate {
     pub kind: u16,
     /// Exact p tag for visibility of gated event kinds.
     pub reader_tag: bool,
-    /// Exact non-attribution tag for listed channel access.
+    /// Exact non-attribution tag for listed channel access, or a group
+    /// mention ([`Db::push_preview_candidates`]).
     pub mentioned: bool,
     /// Case-insensitive non-attribution tag for agents-only exceptions.
     pub tagged: bool,
@@ -75,10 +76,28 @@ pub struct PreviewCandidate {
     pub title: bool,
     /// The reader needs the listed-channel mention exception.
     pub needs_mention: bool,
+    /// Whether the lease is skip-aware (NIP-PL `skip_aware`). A lease that is
+    /// not returns only group mentions, and no wake of it is ever skipped.
+    pub skip_aware: bool,
 }
 
 impl Db {
     /// Find current delivery candidates in request order for one installation.
+    ///
+    /// A lease that opted into groups (`groups_generation` equals its
+    /// generation) also counts a group mention as a mention: the
+    /// event is of one of `group_kinds`, sits in a channel, was not written by
+    /// the reader, and carries a `g` tag naming a group in canonical lowercase
+    /// hyphenated form that the reader was in when the relay received the
+    /// event, by the rule delivery reads
+    /// ([`Db::member_of_any_at`](crate::Db::member_of_any_at)). The completed
+    /// outbox row alone would not show that: a broad filter can match a message
+    /// that mentions someone else's group. As the matcher does, it reads the
+    /// first `group_limit` distinct groups. Pass no `group_kinds` while the
+    /// relay's group mentions are off: no group is then read.
+    ///
+    /// A skip-aware lease sees every candidate. A lease that opted into groups
+    /// without being skip-aware sees only its group mentions.
     ///
     /// Scope: [`Scope::User`]. Cross-scope read of the user's current lease,
     /// outbox, channel membership and message metadata in one writer snapshot.
@@ -88,6 +107,8 @@ impl Db {
         scope: Scope,
         installation: &str,
         ids: &[Vec<u8>],
+        group_kinds: &[u32],
+        group_limit: usize,
     ) -> Result<Vec<PreviewCandidate>> {
         let (community, actor) = scope.user_key()?;
         if ids.len() > 64 {
@@ -104,10 +125,12 @@ impl Db {
         let sql = format!(
             r#"
             SELECT e.id, e.kind, facts.reader_tag, facts.agents_only,
-                   facts.exact OR (facts.reader_tag AND NOT facts.workflow) AS mentioned,
+                   facts.exact OR (facts.reader_tag AND NOT facts.workflow)
+                       OR groups.mentioned AS mentioned,
                    facts.folded OR (facts.any_case AND NOT facts.workflow) AS tagged,
                    (e.kind = 9 AND facts.single_title AND NOT facts.reply) AS title,
-                   (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $5) AS needs_mention
+                   (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $5) AS needs_mention,
+                   COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
               FROM push_leases l
               CROSS JOIN unnest($4::bytea[]) WITH ORDINALITY AS wanted(id, position)
               JOIN push_wake_outbox o ON o.community_id = l.community_id
@@ -134,13 +157,25 @@ impl Db {
                     FROM jsonb_array_elements(e.tags) AS tags(tag)
                     CROSS JOIN (SELECT encode($2::bytea, 'hex') AS reader) AS actor
               ) facts
+              -- CASE keeps the group read off every other lease and message.
+              -- The tags read match handlers::groups::mentioned_groups_lenient.
+              -- OFFSET 0 keeps it one read: inlined, each use below repeats it.
+              CROSS JOIN LATERAL (
+                  SELECT CASE WHEN l.groups_generation IS NOT DISTINCT FROM l.generation
+                                   AND e.kind = ANY($6::int[])
+                                   AND e.channel_id IS NOT NULL AND e.channel_id <> $5
+                                   AND e.pubkey <> l.author
+                              THEN {in_group} ELSE false END AS mentioned
+                  OFFSET 0
+              ) groups
               LEFT JOIN channels ch ON ch.community_id = e.community_id
                AND ch.id = e.channel_id AND ch.deleted_at IS NULL
               LEFT JOIN channel_members cm ON cm.community_id = ch.community_id
                AND cm.channel_id = ch.id AND cm.pubkey = o.author
                AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
              WHERE l.community_id = $1 AND l.author = $2 AND l.installation_id = $3
-               AND l.active AND l.endpoint_enabled AND l.skip_aware_generation = l.generation
+               AND l.active AND l.endpoint_enabled
+               AND (l.skip_aware_generation = l.generation OR groups.mentioned)
                AND l.expires_at > EXTRACT(EPOCH FROM now())::bigint
                AND o.expires_at > EXTRACT(EPOCH FROM now())::bigint
                AND o.state = 'delivered'
@@ -148,7 +183,18 @@ impl Db {
                     OR EXISTS (SELECT 1 FROM channels WHERE community_id = $1
                          AND id = e.channel_id AND {listed}))
              ORDER BY wanted.position LIMIT 64"#,
-            listed = crate::store::channel::LISTED_CHANNEL_SQL
+            listed = crate::store::channel::LISTED_CHANNEL_SQL,
+            in_group = member_of_any_at_sql!(
+                "$1",
+                "ARRAY(SELECT named.id::uuid FROM (\
+                     SELECT tag->>1 AS id \
+                       FROM jsonb_array_elements(e.tags) WITH ORDINALITY AS tags(tag, place) \
+                      WHERE tag->>0 = 'g' AND (tag->>1) COLLATE \"C\" ~ \
+                          '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' \
+                      GROUP BY tag->>1 ORDER BY min(place) LIMIT $7) named)",
+                "$2",
+                "e.received_at"
+            )
         );
         let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
@@ -161,6 +207,13 @@ impl Db {
             .bind(installation)
             .bind(ids)
             .bind(crate::channel_to_db(None))
+            .bind(
+                group_kinds
+                    .iter()
+                    .filter_map(|kind| i32::try_from(*kind).ok())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(i64::try_from(group_limit).unwrap_or(i64::MAX))
             .fetch_all(&mut *connection)
             .await?;
         drop(connection);
@@ -177,6 +230,7 @@ impl Db {
                     agents_only: row.try_get("agents_only")?,
                     title: row.try_get("title")?,
                     needs_mention,
+                    skip_aware: row.try_get("skip_aware")?,
                 });
             }
         }

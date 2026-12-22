@@ -2140,7 +2140,7 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
     assert_eq!(
         room.state
             .db
-            .push_preview_candidates(scope, "phone", &ids)
+            .push_preview_candidates(scope, "phone", &ids, &[], 32)
             .await
             .unwrap()
             .len(),
@@ -2172,7 +2172,7 @@ async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
     assert!(room
         .state
         .db
-        .push_preview_candidates(reader, "phone", &ids)
+        .push_preview_candidates(reader, "phone", &ids, &[], 32)
         .await
         .unwrap()
         .is_empty());
@@ -2337,7 +2337,7 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
     let rows = room
         .state
         .db
-        .push_preview_candidates(Scope::User(room.community, reader), "phone", &ids)
+        .push_preview_candidates(Scope::User(room.community, reader), "phone", &ids, &[], 32)
         .await
         .unwrap();
     assert_eq!(rows.len(), 64);
@@ -2379,6 +2379,592 @@ async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
         assert_eq!(status, StatusCode::OK, "{result}");
         assert_eq!(result, json!({"eligible_event_ids":expected}));
     }
+}
+
+/// Fixtures for the group-mention rules of `/push/eligible`: leases of the
+/// four kinds (skip-aware or not, opted into groups or not), messages that
+/// tag a group or nobody, and a lookup signed by the reader.
+struct GroupPreview {
+    room: Accessory,
+    /// A group the room's two people are in.
+    group: uuid::Uuid,
+}
+
+impl GroupPreview {
+    async fn new(groups_switch: bool) -> Self {
+        let mut room = Accessory::new().await;
+        let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+        config.push_enabled = true;
+        config.push_skip_agents_only_enabled = true;
+        config.mentionable_groups = groups_switch;
+        let mut fx = Self {
+            room,
+            group: uuid::Uuid::nil(),
+        };
+        fx.group = fx.make_group().await;
+        fx.join(fx.group, &fx.room.actor).await;
+        fx.join(fx.group, &fx.room.other).await;
+        fx
+    }
+
+    /// A group with no one but its creator, who is no one else in the test.
+    async fn make_group(&self) -> uuid::Uuid {
+        self.room
+            .state
+            .db
+            .create_channel(
+                Scope::Home(self.room.community),
+                &format!("group-{}", uuid::Uuid::new_v4().simple()),
+                buzz_db::channel::ChannelType::Group,
+                buzz_db::channel::ChannelVisibility::Open,
+                None,
+                &Keys::generate().public_key().to_bytes(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// Make `who` a member of a channel or group from an hour ago, before
+    /// every message here. Messages are dated by the relay's clock and
+    /// memberships by the database's, so the tests keep them an hour apart.
+    async fn join(&self, channel: uuid::Uuid, who: &Keys) {
+        self.join_from(channel, who, -1).await;
+    }
+
+    /// Make `who` a member from `hours` from now.
+    async fn join_from(&self, channel: uuid::Uuid, who: &Keys, hours: i32) {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role, joined_at)
+             VALUES ($1, $2, $3, 'member', clock_timestamp() + make_interval(hours => $4))",
+        )
+        .bind(self.room.community.as_uuid())
+        .bind(channel)
+        .bind(who.public_key().to_bytes().as_slice())
+        .bind(hours)
+        .execute(self.room.state.db.pool())
+        .await
+        .unwrap();
+    }
+
+    /// Remove `who` from a channel or group, dated an hour ahead: after every
+    /// message here.
+    async fn leave(&self, channel: uuid::Uuid, who: &Keys) {
+        let removed = sqlx::query(
+            "UPDATE channel_members SET removed_at = clock_timestamp() + interval '1 hour'
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(self.room.community.as_uuid())
+        .bind(channel)
+        .bind(who.public_key().to_bytes().as_slice())
+        .execute(self.room.state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(removed.rows_affected(), 1);
+    }
+
+    /// A tag that mentions the group both people are in.
+    fn group_tag(&self) -> Tag {
+        g_tag(self.group)
+    }
+
+    /// A lease of `who`: `kind` is `(skip_aware, groups)`.
+    async fn lease(&self, who: &Keys, installation: &str, kind: (bool, bool), generation: i64) {
+        use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+        let digest = |what: &str| -> [u8; 32] {
+            Sha256::digest(format!(
+                "{what}/{installation}/{}/{generation}",
+                who.public_key()
+            ))
+            .into()
+        };
+        let outcome = push::replace_active_lease(
+            self.room.state.db.pool(),
+            self.room.community,
+            &who.public_key().to_bytes(),
+            installation,
+            LeaseVersion {
+                source_event_id: &digest("source"),
+                source_created_at: generation,
+                generation,
+                expires_at: i64::MAX / 2,
+            },
+            ActiveLease {
+                endpoint_hash: &digest("endpoint"),
+                endpoint_grant: "grant",
+                max_class: "default",
+                subscriptions: &json!([{"filter":{"kinds":[9],"#h":[self.room.channel]},"class":"default"}]),
+                skip_aware: kind.0,
+                groups: kind.1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, ReplaceLeaseOutcome::Accepted, "{installation}");
+    }
+
+    /// A message of `kind` by `signer` in the channel with `extra` tags. Its id.
+    async fn post(&self, signer: &Keys, kind: u16, offset: u64, extra: Vec<Tag>) -> String {
+        let mut tags = vec![Tag::parse(["h", &self.room.channel.to_string()]).unwrap()];
+        tags.extend(extra);
+        let event = EventBuilder::new(Kind::Custom(kind), "text")
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(self.room.base + offset))
+            .sign_with_keys(signer)
+            .unwrap();
+        self.room
+            .state
+            .db
+            .insert_event(
+                Scope::Channel(self.room.community, self.room.channel),
+                &event,
+            )
+            .await
+            .unwrap();
+        event.id.to_hex()
+    }
+
+    /// Queue a wake for the installation's lease at `generation`.
+    async fn wake(&self, who: &Keys, installation: &str, generation: i64, event: &str) {
+        let wake = buzz_db::push::NewWake {
+            lease_generation: generation,
+            event_id: &hex::decode(event).unwrap(),
+            class: "default",
+            expires_at: i64::MAX / 2,
+        };
+        buzz_db::push::enqueue_wake(
+            self.room.state.db.pool(),
+            self.room.community,
+            &who.public_key().to_bytes(),
+            installation,
+            wake,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Complete every queued wake: only a completed one qualifies.
+    async fn deliver_all(&self) {
+        use buzz_db::push::{claim_due_wakes, complete_wake};
+        let (pool, community) = (self.room.state.db.pool(), self.room.community);
+        let until = chrono::Utc::now() + chrono::Duration::minutes(5);
+        for claim in claim_due_wakes(pool, community, 64, until).await.unwrap() {
+            assert!(complete_wake(pool, community, claim.id, claim.claim_id)
+                .await
+                .unwrap());
+        }
+    }
+
+    /// The ids `/buzz/v1/push/eligible` returns for `reader`'s installation.
+    async fn eligible(&self, reader: &Keys, installation: &str, ids: &[&String]) -> Vec<String> {
+        let path = "/buzz/v1/push/eligible";
+        let body =
+            serde_json::to_vec(&json!({"installation_id":installation,"event_ids":ids})).unwrap();
+        let auth = proof(reader, &self.room.host, path, "POST", Some(&body));
+        let (status, result) = request(
+            self.room.state.clone(),
+            &self.room.host,
+            path,
+            "POST",
+            Some(&auth),
+            &body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        result["eligible_event_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+fn g_tag(group: uuid::Uuid) -> Tag {
+    Tag::parse(["g", &group.to_string()]).unwrap()
+}
+
+/// A lease that opted into groups accepts a `g` mention as a mention (for a
+/// listed channel the reader is not in), for everyone but the author. A lease that is not skip-aware accepts
+/// only such candidates, and the agents-only rule never applies to it.
+/// Mutations, each RED: drop `groups.mentioned` from `mentioned`
+/// or from the lease admission; drop `e.pubkey <> l.author`, the
+/// `groups_generation` fence, the kind list or the channel check; apply the
+/// agents-only rule to leases that are not skip-aware.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_count_group_mentions_by_lease_kind() {
+    let fx = GroupPreview::new(true).await;
+    let (member, outsider, writer) = (&fx.room.actor, &fx.room.other, Keys::generate());
+    // Outsider: not in the channel, which is listed. Leases: skip-aware plus
+    // groups, groups only, skip-aware only, neither.
+    for (name, kind) in [
+        ("sa-groups", (true, true)),
+        ("plain-groups", (false, true)),
+        ("sa", (true, false)),
+        ("plain", (false, false)),
+    ] {
+        fx.lease(outsider, name, kind, 1).await;
+        fx.lease(member, name, kind, 1).await;
+    }
+    // Group-only messages by the member (outsider's view) and by someone else.
+    let by_member = fx.post(member, 9, 1, vec![fx.group_tag()]).await;
+    let by_writer = fx.post(&writer, 9, 2, vec![fx.group_tag()]).await;
+    // The outsider's own group message, and others that must not count.
+    let own = fx.post(outsider, 9, 3, vec![fx.group_tag()]).await;
+    let uppercase = fx
+        .post(
+            member,
+            9,
+            4,
+            vec![Tag::parse(["g", &fx.group.to_string().to_uppercase()]).unwrap()],
+        )
+        .await;
+    let other_kind = fx.post(member, 7, 5, vec![fx.group_tag()]).await;
+    let nobody = fx.post(member, 9, 6, vec![]).await;
+    let direct = fx
+        .post(member, 9, 7, vec![Tag::public_key(outsider.public_key())])
+        .await;
+    let all = [
+        &by_member,
+        &by_writer,
+        &own,
+        &uppercase,
+        &other_kind,
+        &nobody,
+        &direct,
+    ];
+    for name in ["sa-groups", "plain-groups", "sa", "plain"] {
+        for event in all {
+            fx.wake(outsider, name, 1, event).await;
+        }
+    }
+    fx.deliver_all().await;
+    let want = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
+    // Outsider: a group mention is a mention only for an opted-in lease, and
+    // never for the author. A direct mention keeps working for a skip-aware
+    // lease; a lease that is not skip-aware has nothing to ask about it.
+    assert_eq!(
+        fx.eligible(outsider, "sa-groups", &all).await,
+        want(&[&by_member, &by_writer, &direct]),
+        "skip-aware + groups"
+    );
+    assert_eq!(
+        fx.eligible(outsider, "plain-groups", &all).await,
+        want(&[&by_member, &by_writer]),
+        "groups only: group candidates alone"
+    );
+    assert_eq!(
+        fx.eligible(outsider, "sa", &all).await,
+        want(&[&direct]),
+        "skip-aware without groups: today's rules"
+    );
+    assert!(fx.eligible(outsider, "plain", &all).await.is_empty());
+    // Member: the channel's messages, tagged and not, agents-only and not.
+    let plain_msg = fx.post(&writer, 9, 8, vec![]).await;
+    let agents_group = fx
+        .post(
+            &writer,
+            9,
+            9,
+            vec![fx.group_tag(), Tag::parse(["audience", "agents"]).unwrap()],
+        )
+        .await;
+    let agents_plain = fx
+        .post(
+            &writer,
+            9,
+            10,
+            vec![Tag::parse(["audience", "agents"]).unwrap()],
+        )
+        .await;
+    // An agents-only thread title stays quiet for a skip-aware lease even when
+    // tagged, as for a `p`; a lease that is not skip-aware has no such rule.
+    let agents_title = fx
+        .post(
+            &writer,
+            9,
+            11,
+            vec![
+                fx.group_tag(),
+                Tag::parse(["audience", "agents"]).unwrap(),
+                Tag::parse(["thread-title", "1"]).unwrap(),
+            ],
+        )
+        .await;
+    let member_ids = [
+        &by_writer,
+        &plain_msg,
+        &agents_group,
+        &agents_plain,
+        &agents_title,
+    ];
+    for name in ["sa-groups", "plain-groups", "sa", "plain"] {
+        for event in member_ids {
+            fx.wake(member, name, 1, event).await;
+        }
+    }
+    fx.deliver_all().await;
+    let member_eligible = |name: &'static str| {
+        let fx = &fx;
+        async move { fx.eligible(&fx.room.actor, name, &member_ids).await }
+    };
+    // The agents-only rule holds back an agents-only message
+    // from a skip-aware lease, even one that mentions a group.
+    assert_eq!(
+        member_eligible("sa-groups").await,
+        want(&[&by_writer, &plain_msg]),
+        "skip-aware + groups"
+    );
+    assert_eq!(
+        member_eligible("plain-groups").await,
+        want(&[&by_writer, &agents_group, &agents_title]),
+        "groups only: group candidates, even agents-only ones"
+    );
+    assert_eq!(
+        member_eligible("sa").await,
+        want(&[&by_writer, &plain_msg]),
+        "skip-aware without groups: a member sees the tag-less messages"
+    );
+    assert!(member_eligible("plain").await.is_empty());
+    // A `g` on an event with no channel mentions nobody, as push reads it:
+    // the agents-only rule still holds this one back.
+    let orphan = EventBuilder::new(Kind::Custom(9), "text")
+        .tags([fx.group_tag(), Tag::parse(["audience", "agents"]).unwrap()])
+        .custom_created_at(nostr::Timestamp::from(fx.room.base + 12))
+        .sign_with_keys(&writer)
+        .unwrap();
+    fx.room
+        .state
+        .db
+        .insert_event(Scope::Home(fx.room.community), &orphan)
+        .await
+        .unwrap();
+    let orphan = orphan.id.to_hex();
+    fx.wake(member, "sa-groups", 1, &orphan).await;
+    fx.deliver_all().await;
+    assert!(
+        fx.eligible(member, "sa-groups", &[&orphan])
+            .await
+            .is_empty(),
+        "no channel, no group mention"
+    );
+}
+
+/// The opt-in counts only while it is the lease's current generation, and
+/// only while the relay's switch is on.
+/// Mutations: compare `groups_generation` to nothing (always opted in) →
+/// rewritten and stale RED; ignore the switch (pass the kinds always) →
+/// switch RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_drop_group_mentions_without_a_current_opt_in() {
+    let fx = GroupPreview::new(true).await;
+    let (writer, outsider) = (fx.room.actor.clone(), fx.room.other.clone());
+    let pool = fx.room.state.db.pool();
+    // Generation 1 opted in; the phone renews at 2 without the opt-in.
+    fx.lease(&outsider, "phone", (true, true), 1).await;
+    let first = fx.post(&writer, 9, 1, vec![fx.group_tag()]).await;
+    fx.wake(&outsider, "phone", 1, &first).await;
+    fx.deliver_all().await;
+    assert_eq!(
+        fx.eligible(&outsider, "phone", &[&first]).await,
+        vec![first.clone()]
+    );
+    fx.lease(&outsider, "phone", (true, false), 2).await;
+    let second = fx.post(&writer, 9, 2, vec![fx.group_tag()]).await;
+    fx.wake(&outsider, "phone", 2, &second).await;
+    fx.deliver_all().await;
+    assert!(
+        fx.eligible(&outsider, "phone", &[&second]).await.is_empty(),
+        "a lease that no longer opts in"
+    );
+    // An older relay renews the lease and bumps the generation without
+    // touching the column: the opt-in is stale, not current.
+    fx.lease(&outsider, "phone", (true, true), 3).await;
+    let third = fx.post(&writer, 9, 3, vec![fx.group_tag()]).await;
+    fx.wake(&outsider, "phone", 3, &third).await;
+    fx.deliver_all().await;
+    assert_eq!(
+        fx.eligible(&outsider, "phone", &[&third]).await,
+        vec![third.clone()]
+    );
+    sqlx::query(
+        "UPDATE push_leases SET groups_generation = 2 WHERE community_id=$1 AND installation_id='phone'",
+    )
+    .bind(fx.room.community.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        fx.eligible(&outsider, "phone", &[&third]).await.is_empty(),
+        "a stale generation is no opt-in"
+    );
+    // The same opt-in with the relay's switch off counts nothing.
+    let off = GroupPreview::new(false).await;
+    let (writer, outsider) = (off.room.actor.clone(), off.room.other.clone());
+    off.lease(&outsider, "phone", (true, true), 1).await;
+    let event = off.post(&writer, 9, 1, vec![off.group_tag()]).await;
+    off.wake(&outsider, "phone", 1, &event).await;
+    off.deliver_all().await;
+    assert!(off.eligible(&outsider, "phone", &[&event]).await.is_empty());
+}
+
+/// The SQL reads a `g` tag exactly as push does: the same spellings count.
+/// Mutation: loosen the regex (case-insensitive or no hyphens) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_read_g_tags_as_push_does() {
+    let fx = GroupPreview::new(true).await;
+    let (writer, outsider) = (fx.room.actor.clone(), fx.room.other.clone());
+    fx.lease(&outsider, "phone", (false, true), 1).await;
+    let id = fx.group;
+    let spellings = [
+        id.to_string(),
+        id.to_string().to_uppercase(),
+        id.simple().to_string(),
+        id.braced().to_string(),
+        id.urn().to_string(),
+        format!("{id} "),
+        "not-a-group".to_owned(),
+        String::new(),
+    ];
+    let mut events = Vec::new();
+    for (index, value) in spellings.iter().enumerate() {
+        let tag = Tag::parse(["g", value.as_str()]).unwrap();
+        let event = fx.post(&writer, 9, index as u64 + 1, vec![tag]).await;
+        fx.wake(&outsider, "phone", 1, &event).await;
+        events.push((value.clone(), event));
+    }
+    let bare = fx
+        .post(&writer, 9, 20, vec![Tag::parse(["g"]).unwrap()])
+        .await;
+    fx.wake(&outsider, "phone", 1, &bare).await;
+    events.push(("(no value)".into(), bare));
+    fx.deliver_all().await;
+    let ids: Vec<&String> = events.iter().map(|(_, id)| id).collect();
+    let eligible = fx.eligible(&outsider, "phone", &ids).await;
+    for (value, event) in &events {
+        let hex = hex::decode(event).unwrap();
+        let stored = fx
+            .room
+            .state
+            .db
+            .get_event_by_id(Scope::Channel(fx.room.community, fx.room.channel), &hex)
+            .await
+            .unwrap()
+            .unwrap();
+        let push_reads = !crate::handlers::groups::mentioned_groups_lenient(&stored).is_empty();
+        assert_eq!(eligible.contains(event), push_reads, "g value {value:?}");
+    }
+    assert_eq!(eligible.len(), 1, "only the canonical spelling counts");
+}
+
+/// A `g` tag counts only for a group the reader was in when the relay received
+/// the message, as delivery reads it. The completed wake does not show that:
+/// here a broad filter woke the reader for every message.
+/// Mutations, each RED: count any canonical `g` tag; drop the start, removal,
+/// role or `channel_type` condition of `member_of_any_at_sql!`; drop the
+/// `LIMIT`.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_count_only_groups_the_reader_was_in() {
+    let mut fx = GroupPreview::new(true).await;
+    let (reader, writer) = (Keys::generate(), fx.room.actor.clone());
+    let (channel, stranger) = (fx.room.channel, fx.make_group().await);
+    let (late, left, writers) = (
+        fx.make_group().await,
+        fx.make_group().await,
+        fx.make_group().await,
+    );
+    for group in [channel, fx.group, left, writers] {
+        fx.join(group, &reader).await;
+    }
+    sqlx::query(
+        "UPDATE channel_members SET role = 'writer'
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(fx.room.community.as_uuid())
+    .bind(writers)
+    .bind(reader.public_key().to_bytes().as_slice())
+    .execute(fx.room.state.db.pool())
+    .await
+    .unwrap();
+    for (name, kind) in [("sa-groups", (true, true)), ("plain-groups", (false, true))] {
+        fx.lease(&reader, name, kind, 1).await;
+    }
+    let agents = || Tag::parse(["audience", "agents"]).unwrap();
+    let many = |first: usize| {
+        let mut tags: Vec<Tag> = (0..first).map(|_| g_tag(uuid::Uuid::new_v4())).collect();
+        tags.push(fx.group_tag());
+        tags
+    };
+    let mine = fx.post(&writer, 9, 1, vec![fx.group_tag()]).await;
+    let theirs = fx.post(&writer, 9, 2, vec![g_tag(stranger)]).await;
+    let both = fx
+        .post(&writer, 9, 3, vec![g_tag(stranger), fx.group_tag()])
+        .await;
+    let early = fx.post(&writer, 9, 4, vec![g_tag(late)]).await;
+    let kept = fx.post(&writer, 9, 5, vec![g_tag(left)]).await;
+    let as_writer = fx.post(&writer, 9, 6, vec![g_tag(writers)]).await;
+    let stream = fx.post(&writer, 9, 7, vec![g_tag(channel)]).await;
+    let last_read = fx.post(&writer, 9, 8, many(31)).await;
+    let past_cap = fx.post(&writer, 9, 9, many(32)).await;
+    let mine_agents = fx
+        .post(&writer, 9, 10, vec![fx.group_tag(), agents()])
+        .await;
+    let theirs_agents = fx
+        .post(&writer, 9, 11, vec![g_tag(stranger), agents()])
+        .await;
+    fx.join_from(late, &reader, 1).await;
+    fx.leave(left, &reader).await;
+    let all = [
+        &mine,
+        &theirs,
+        &both,
+        &early,
+        &kept,
+        &as_writer,
+        &stream,
+        &last_read,
+        &past_cap,
+        &mine_agents,
+        &theirs_agents,
+    ];
+    for name in ["sa-groups", "plain-groups"] {
+        for event in all {
+            fx.wake(&reader, name, 1, event).await;
+        }
+    }
+    fx.deliver_all().await;
+    let want = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
+    let counted = want(&[&mine, &both, &kept, &last_read, &mine_agents]);
+    // A member of the channel: a skip-aware lease sees every message, less the
+    // agents-only ones.
+    assert_eq!(
+        fx.eligible(&reader, "sa-groups", &all).await,
+        want(&all[..9]),
+        "skip-aware member"
+    );
+    assert_eq!(
+        fx.eligible(&reader, "plain-groups", &all).await,
+        counted,
+        "not skip-aware: group mentions alone"
+    );
+    // No longer in the channel: only a mention lets a message through.
+    fx.leave(channel, &reader).await;
+    assert_eq!(
+        fx.eligible(&reader, "sa-groups", &all).await,
+        counted[..4],
+        "the agents-only rule still applies"
+    );
+    assert_eq!(fx.eligible(&reader, "plain-groups", &all).await, counted);
+    // With the skip off, the agents-only message is an ordinary one, and still
+    // no mention of the reader.
+    Arc::make_mut(&mut Arc::make_mut(&mut fx.room.state).config).push_skip_agents_only_enabled =
+        false;
+    assert_eq!(fx.eligible(&reader, "sa-groups", &all).await, counted);
 }
 
 #[tokio::test]

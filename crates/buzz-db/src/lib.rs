@@ -84,6 +84,37 @@ macro_rules! member_start_sql {
     };
 }
 
+/// Whether a person was a member of any of some groups at an instant, as a
+/// SQL expression: `$community`, `$groups` (a `uuid[]`), `$person` and `$at`
+/// are SQL for each. One primary-key probe per group. A named channel counts
+/// only if it is a group: a relay with the switch off stores any channel id in
+/// a `g` tag, and membership in a stream must not stand in for the one a
+/// reader lost. A deleted group no longer counts. Membership alone decides
+/// otherwise, whether or not the group is mentionable now. Push delivery and
+/// the preview lookup both read this rule here.
+macro_rules! member_of_any_at_sql {
+    ($community:literal, $groups:literal, $person:literal, $at:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM channel_members gm \
+             JOIN channels gc ON gc.community_id = gm.community_id AND gc.id = gm.channel_id \
+             WHERE gm.community_id = ",
+            $community,
+            " AND gm.channel_id = ANY(",
+            $groups,
+            ") AND gm.pubkey = ",
+            $person,
+            " AND gm.role <> 'writer' AND gc.channel_type = 'group' \
+             AND gc.deleted_at IS NULL AND ",
+            member_start_sql!("gm"),
+            " <= ",
+            $at,
+            " AND (gm.removed_at IS NULL OR gm.removed_at > ",
+            $at,
+            "))"
+        )
+    };
+}
+
 extern crate self as buzz_db;
 
 mod runtime;

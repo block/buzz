@@ -3615,7 +3615,7 @@ mod postgres_tests {
     /// `g` tag does not stand in for the membership they lost, even on an
     /// opted-in lease whose membership in S began before the message.
     /// Mutation: drop the `channel_type = 'group'` condition from
-    /// `MEMBER_OF_ANY_AT_SQL` → RED.
+    /// `member_of_any_at_sql!` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn a_stream_tagged_as_a_group_does_not_keep_a_departed_reader_woken() {

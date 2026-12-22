@@ -779,6 +779,19 @@ reflect an ambiguous gateway response, so eligibility proves neither
 acceptance nor delivery. The request shares one two-second deadline from
 host policy through final authorization. Timeout returns HTTP 503.
 
+A lease that opted into groups also counts a group mention here, as it counts
+a `p` mention: it admits a listed-channel message the reader is not a member of. The
+message must be of a kind that mentions groups, sit in a channel, be written by
+someone else and carry a `g` tag that names, in canonical lowercase hyphenated
+form, a group the reader was in when the relay received it, and the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch must be on. Delivery reads the same rule. A
+`g` tag for any other group counts for nothing, even when another subscription
+woke the phone for the message.
+
+A lease without `skip_aware` gets an empty result, unless it opted into
+groups. Then it gets only the candidates that carry such a group mention, with
+no agents-only rule applied, since the relay never skips its wakes.
+
 Present only returned candidates that the phone has not already shown. An
 empty result, a failed lookup or a missing extension after opt-in gives no
 permission to preview a message. Keep excluded candidates unmarked.
