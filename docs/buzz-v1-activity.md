@@ -208,6 +208,11 @@ which the client that did it knows and other devices learn from the
 `unread_mentions` of their next `since` read
 ([Staying current](#staying-current)).
 
+A page examines at most 2,000 of the person's mentions. With `unread=true`, or
+when many of them cannot be shown (deleted, or in a channel the person left),
+a page can come back short, or empty, with a `next`: follow it. `next` is null
+only at the end of the feed.
+
 #### Group mentions
 
 A mention is a `p` tag naming you, or a `["g", <group channel id>]` tag naming
@@ -242,10 +247,11 @@ is purged, replaced by a newer version, or erased with its author's content.
 The mentions feed of the bridge (`feed_types: ["mentions"]`) lists group
 mentions too, with the same switch: the events that tag a group you are a
 member of now and was when the relay received them, in a channel you can
-access, in the same kinds as its `p` mentions, not your own and not deleted. It reads them back no further than
-`since` or the retention window, whichever is later, and lists a message that
-tags you and your group once. With no `since`, the group branches are floored
-at the retention window and the `p` source is not.
+access, in the same kinds as its `p` mentions, not your own and not deleted. It
+reads them back no further than `since` or the retention window, whichever is
+later, and lists a message that tags you and your group once. With no `since`,
+the group branches are floored at the retention window and the `p` source is
+not.
 
 The group source is bounded as the `p` one is: it shares the 2,000-mention
 scan bound, always reads a time window (the retention window, or the account's
@@ -254,10 +260,17 @@ to four statements. A person in more than 128 groups gets mentions of their
 128 most recently joined (by the time they first joined each group; a rejoin
 keeps it).
 
-A page examines at most 2,000 of the person's mentions. With `unread=true`, or
-when many of them cannot be shown (deleted, or in a channel the person left),
-a page can come back short, or empty, with a `next`: follow it. `next` is null
-only at the end of the feed.
+`group_mention_reads` is a new, empty table with two indexes: its primary key,
+`(community_id, actor, event_id)`, by which a read looks a marker up and "mark
+unread from here" scans only the person's own markers, and
+`idx_group_mention_reads_community_event` on `(community_id, event_id)`, by
+which removing a message removes its markers. No index is built on an existing
+table, and the group source reads `events` through its existing `tags` GIN index
+(`idx_events_tags_gin`), so there is nothing to prebuild. Only a relay with
+`BUZZ_MENTIONABLE_GROUPS` on writes it. Like `event_mentions`, it is not pruned
+by age: rows go with their message, the person (account deletion) or the
+community. It holds one small row per group mention a person read one by one,
+where `event_mentions` holds a row for every person tagged in every message.
 
 ### Totals
 
@@ -324,7 +337,8 @@ mentions in an archived channel or a hidden DM, which the feed shows and
 `totals.mention` leaves out, so do not count `ids` for a badge.
 `ids` never names a mention through a group past the 128 the relay reads
 ([Group mentions](#group-mentions)); the feed and `totals.mention` leave it out
-too. If you hold one from its live event, the rule above makes it read.
+too. If you hold one from its live event, the rule above applies: read if its
+`at` is later than `after`, otherwise leave it as it is.
 
 A `since` read returns it whenever it returns `totals`, and whenever `kinds`
 leaves out conversations or threads, whose changes such a read does not look
@@ -433,17 +447,7 @@ channel subscriptions.
 got it, or `coalesced` for a write that joined a signal already waiting.
 
 <a id="read-state-signal-rollout"></a>
-#`group_mention_reads` is a new, empty table whose only index is its primary key,
-`(community_id, actor, event_id)`: a read looks a marker up by event, and "mark
-unread from here" scans only the person's own markers. No index is built on an
-existing table, and the group source reads `events` through its existing
-`tags` GIN index (`idx_events_tags_gin`), so there is nothing to prebuild. Only
-a relay with `BUZZ_MENTIONABLE_GROUPS` on writes it. Like `event_mentions`, it
-is not pruned by age: rows go with the person (account deletion) or the
-community. It holds one small row per group mention a person read one by one,
-where `event_mentions` holds a row for every person tagged in every message.
-
-### Rollout
+#### Rollout
 
 The signal is published on the community's global Redis topic, which every
 relay node reads. A node from before this release does not know kind 24260
