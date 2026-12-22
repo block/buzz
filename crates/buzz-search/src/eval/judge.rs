@@ -13,7 +13,7 @@ use super::report::{
     difference, read_report, Author, Difference, ProbeReport, FULL_SHAPES, GATED_SHAPES,
     REPORT_VERSION,
 };
-use super::score::{wilson, ByMessage, RANK_LIMIT};
+use super::score::{wilson, ByMessage};
 use super::{Engine, EvalError, EvalSearch, Evaluator, Page, BOTH_ENGINES, MAX_FAILURES_IN_A_ROW};
 
 /// Hits of each engine a judge sees: about what a client shows before
@@ -142,10 +142,22 @@ impl Judgments {
         self.judged.len() >= self.comparisons
     }
 
+    /// Whether the session judges `report`.
+    pub(super) fn is_of(&self, report: &ProbeReport) -> bool {
+        (self.community, self.report_started_at) == (report.community, report.started_at)
+    }
+
+    /// Whether `report` holds every judged probe.
+    pub(super) fn probes_are_in(&self, report: &ProbeReport) -> bool {
+        let probes: HashSet<_> = report.results.iter().map(|r| key(&r.probe)).collect();
+        let mut judged = self.judged.iter();
+        judged.all(|judgment| probes.contains(&key(&judgment.probe)))
+    }
+
     /// The next probe to show, or `None` when the session is complete or
     /// `report` has no more. Fails if the session is of another report.
     pub fn next(&self, report: &ProbeReport) -> Result<Option<Probe>, EvalError> {
-        if (self.community, self.report_started_at) != (report.community, report.started_at) {
+        if !self.is_of(report) {
             return Err(EvalError::Invalid(
                 "the judgments are of another probe report".into(),
             ));
@@ -326,21 +338,16 @@ impl Evaluator<'_> {
         let Some(query) = query else {
             return Ok(Err(SkipReason::TargetChanged));
         };
-        let search = EvalSearch::new(query, probe.shape.mode(), RANK_LIMIT, &channels);
+        let search = EvalSearch::new(query, probe.shape.mode(), JUDGED_HITS as u32, &channels);
         let mut pages = BTreeMap::new();
         for engine in BOTH_ENGINES {
-            let mut page = self.page_with_retry(engine, &search).await?;
-            page.hits.truncate(JUDGED_HITS);
-            pages.insert(engine, page);
+            pages.insert(engine, self.page_with_retry(engine, &search).await?);
         }
-        let count = |pages: &BTreeMap<Engine, Page>| -> usize {
-            pages.values().map(|page| page.hits.len()).sum()
-        };
-        let found = count(&pages);
         if self.recheck(key, pages.values_mut()).await?.is_err() {
             return Ok(Err(SkipReason::TargetChanged));
         }
-        if count(&pages) < found {
+        // A list without a hit its engine returned isn't that engine's list.
+        if pages.values().any(|page| page.hits.len() < page.raw) {
             return Ok(Err(SkipReason::HiddenHit));
         }
         let shown = |page: Page| page.hits.into_iter().map(ShownHit::from).collect();
@@ -432,9 +439,9 @@ pub struct JudgingSummary {
     pub gated_without_folding: Picks,
     /// Picks per shape.
     pub shapes: BTreeMap<Shape, Picks>,
-    /// Comparisons with grades, over every shape.
+    /// Comparisons with grades, over every shape. Identical lists have none.
     pub graded: usize,
-    /// How each engine's lists were graded.
+    /// How each engine's lists were graded, each shape weighted the same.
     pub grades: BTreeMap<Engine, Graded>,
     /// OpenSearch minus Postgres in nDCG@5, each shape weighted the same.
     pub ndcg5: Option<Difference>,
@@ -461,29 +468,31 @@ impl Judgments {
             .iter()
             .filter(|judgment| !judgment.grades.is_empty())
             .collect();
-        let mut grades = BTreeMap::new();
-        let mut differences = ByMessage::default();
-        for engine in BOTH_ENGINES {
-            let scores: Vec<Graded> = graded.iter().map(|j| graded_list(j, engine)).collect();
-            let mean =
-                |of: fn(&Graded) -> f64| scores.iter().map(of).sum::<f64>() / scores.len() as f64;
-            if !scores.is_empty() {
-                let mean = Graded {
-                    ndcg5: mean(|score| score.ndcg5),
-                    precision5: mean(|score| score.precision5),
-                    top1_relevant: mean(|score| score.top1_relevant),
-                };
-                grades.insert(engine, mean);
-            }
-        }
-        let mut shapes = BTreeSet::new();
-        for judgment in &graded {
-            let of = |engine| graded_list(judgment, engine).ndcg5;
-            let value = of(Engine::OpenSearch) - of(Engine::Postgres);
-            differences.add(judgment.probe.event_id, judgment.probe.shape, value);
-            shapes.insert(judgment.probe.shape);
-        }
+        let shapes: BTreeSet<_> = graded.iter().map(|judged| judged.probe.shape).collect();
         let shapes: Vec<_> = shapes.into_iter().collect();
+        let values = |of: &dyn Fn(&Judgment) -> f64| {
+            let mut values = ByMessage::default();
+            for judgment in &graded {
+                values.add(judgment.probe.event_id, judgment.probe.shape, of(judgment));
+            }
+            values
+        };
+        let mean = |engine, of: fn(&Graded) -> f64| {
+            values(&|judgment| of(&graded_list(judgment, engine))).mean(&shapes)
+        };
+        let grades = BOTH_ENGINES.into_iter().filter_map(|engine| {
+            let graded = Graded {
+                ndcg5: mean(engine, |graded| graded.ndcg5)?,
+                precision5: mean(engine, |graded| graded.precision5)?,
+                top1_relevant: mean(engine, |graded| graded.top1_relevant)?,
+            };
+            Some((engine, graded))
+        });
+        let grades = grades.collect();
+        let differences = values(&|judgment| {
+            let of = |engine| graded_list(judgment, engine).ndcg5;
+            of(Engine::OpenSearch) - of(Engine::Postgres)
+        });
         JudgingSummary {
             comparisons: self.comparisons,
             judged: self.judged.len(),
