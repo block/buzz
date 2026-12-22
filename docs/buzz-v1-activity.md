@@ -280,6 +280,10 @@ null on a page of the list, and on a `reset`, after which an open feed is read
 again from its first page. [What a client does](#what-a-client-does) says how to
 apply it.
 
+A relay from before this field leaves it out, which does not mean that nothing
+changed: there, read an open feed's first page again with each `since` read
+that returns `totals`.
+
 It does not report a deletion that changes only a count, or a row whose only
 change is that it aged out. `reset: true` means the marker is older than 30
 days, more than 1,000 rows changed (conversations of every type if `kinds`
