@@ -31,6 +31,16 @@ git merge-base --is-ancestor <#10584 merge commit> <source_sha>
 
 NIP-11 also has `source_sha`, but it describes only the pod that answered.
 
+## Upgrading from an older version
+
+An upgrade straight to the conversion release, from a version without #10584,
+skips the reader release. Do one of these instead:
+
+- Deploy a version that contains #10584 but not #10539 first, and finish the
+  check above before the conversion release.
+- Stop every old relay before starting any relay on the conversion release, so
+  the two never serve at the same time. A rolling update does not do this.
+
 ## If the stop is skipped
 
 While both versions serve, an older pod can answer a `since` read without the
