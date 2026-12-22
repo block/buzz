@@ -11,7 +11,7 @@
 mod search_suite;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1091,6 +1091,44 @@ async fn the_monitor_stops_when_turned_off_and_says_how_a_run_ended() {
         assert_eq!(runs(&series(&scrape), outcome), stopped);
         monitor.abort();
     }
+    world.close().await;
+}
+
+/// A round that panics is the only one lost, and stopping the monitor stops the
+/// round it is in.
+/// Mutation: run the round in the monitor's own task → RED (no round follows);
+/// detach the round → RED (it goes on after the stop).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitor_goes_on_after_a_panic() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let (community, reads) = (world.community, Arc::new(AtomicUsize::new(0)));
+    let settings = MonitorSettings {
+        enabled: Arc::new({
+            let reads = Arc::clone(&reads);
+            move |asked| {
+                let earlier = reads.fetch_add(1, Ordering::Relaxed);
+                assert!(earlier > 0, "the first read");
+                asked == community
+            }
+        }),
+        interval: Arc::new(|| Duration::from_millis(200)),
+    };
+    let monitor = Monitor::new(world.service.clone(), world.db.clone(), [9; 32], settings)
+        .with_scrape_wait(Duration::from_secs(1));
+    let monitor = tokio::spawn(monitor.lease_task()());
+    scraped(&scrape, |series| !series.is_empty()).await;
+    // Before this round reads the setting again, to start its run.
+    monitor.abort();
+    let _ = monitor.await;
+    let stopped = reads.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reads.load(Ordering::Relaxed), stopped);
     world.close().await;
 }
 

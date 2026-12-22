@@ -380,8 +380,8 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
 /// Only the lease holder runs the lease task, also while indexing is paused,
 /// and it stops with the lease: a relay that takes the lease again runs one,
 /// not two.
-/// Mutation: drop `RunningTask`'s abort → RED (two run after the lease is
-/// lost, and one after the indexer stops).
+/// Mutation: drop `RunningTask`'s abort → RED (one runs after the indexer
+/// stops).
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn the_lease_task_runs_on_the_lease_holder_only() {
@@ -418,35 +418,34 @@ async fn the_lease_task_runs_on_the_lease_holder_only() {
         tokio::spawn(indexer.run())
     };
     let count = |of: &Arc<AtomicUsize>| of.load(Ordering::SeqCst);
-    let starts = |expected: usize| {
-        let started = &started;
+    // The relays look at the lease every few seconds, each on its own clock:
+    // the new holder can start its task before the old one stops its own.
+    let settles = |expected: (usize, usize)| {
+        let (started, running) = (&started, &running);
         async move {
             tokio::time::timeout(Duration::from_secs(30), async {
-                while count(started) < expected {
+                while (count(started), count(running)) != expected {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
             .await
-            .expect("the lease holder starts the task")
+            .unwrap_or_else(|_| panic!("never {expected:?} started and running"))
         }
     };
     let relays = [relay(), relay()];
-    starts(1).await;
+    settles((1, 1)).await;
     // Longer than the random wait before a relay first tries for the lease.
     tokio::time::sleep(Duration::from_secs(6)).await;
     assert_eq!((count(&started), count(&running)), (1, 1));
 
     end_lease_session(&db).await;
-    starts(2).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!((count(&started), count(&running)), (2, 1));
+    settles((2, 1)).await;
 
     for relay in relays {
         relay.abort();
         let _ = relay.await;
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(count(&running), 0);
+    settles((2, 0)).await;
     index.delete().await.expect("delete index");
 }
 

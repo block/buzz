@@ -10,6 +10,7 @@ use std::time::Duration;
 use buzz_core::CommunityId;
 use buzz_db::storage_accounting::StorageUsageCommunity;
 use buzz_db::{Db, DbError, Scope};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -162,8 +163,19 @@ impl Monitor {
         let mut share = rand::random::<f64>();
         loop {
             wait(&*self.settings.interval, share).await;
-            if let Err(error) = self.round().await {
-                warn!(target: "buzz_search::eval", %error, "search monitor could not list communities");
+            // A task of its own, so a panic ends this round and not the
+            // monitor. Dropping the set stops it.
+            let mut round = JoinSet::new();
+            let monitor = self.clone();
+            round.spawn(async move { monitor.round().await });
+            match round.join_next().await {
+                Some(Ok(Err(error))) => {
+                    warn!(target: "buzz_search::eval", %error, "search monitor could not list communities");
+                }
+                Some(Err(error)) => {
+                    warn!(target: "buzz_search::eval", %error, "search monitor round ended early");
+                }
+                Some(Ok(Ok(()))) | None => {}
             }
             share = 0.9 + 0.2 * rand::random::<f64>();
         }

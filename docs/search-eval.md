@@ -234,8 +234,11 @@ The relay needs OpenSearch configured.
 - One relay runs it, the one that holds the search indexer lease, also while
   indexing is paused. If the lease moves, the new holder starts over with a
   random wait of up to one interval.
-- It runs about every 6 hours. `buzz.relay.search.probe-interval-secs` changes
-  that, down to 60 seconds, and applies within a minute, without a restart.
+- It waits about 6 hours after each round. `buzz.relay.search.probe-interval-secs`
+  changes that, down to 60 seconds, and applies within a minute, without a
+  restart.
+- A round first writes every metric at zero and waits a minute, so a scrape
+  sees the zeros. Scrape at least that often.
 - It takes the enabled communities in turn, one search at a time, and gives each
   up to 10 minutes. A community turned on during a round starts with the next.
 - [Post the canary](#post-the-canary) first. Without it, those checks count as
@@ -267,6 +270,9 @@ sum by (community, backend, shape) (increase(buzz_search_probe_results_total{ran
 A run that ends as `failed` may have counted its probes already: they are counted
 before the invariants start. Searches of the monitor count in none of the
 serving or shadow metrics.
+
+Alert when `buzz_search_probe_runs_total{outcome="ok"}` doesn't rise for a day:
+the other metrics then show nothing new.
 
 Each run also logs the scores of each shape, the number of probes left out, and
 the canary's verdict on target `buzz_search::eval`. The invariants metric counts

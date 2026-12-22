@@ -318,7 +318,7 @@ struct LeaseGuard {
     leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
     lost: Arc<AtomicBool>,
     probe: Arc<visibility::ProbeSlot>,
-    _task: Option<Arc<RunningTask>>,
+    task: Option<Arc<RunningTask>>,
 }
 
 /// Work that only the lease holder does, started anew each time a relay
@@ -345,7 +345,7 @@ impl LeaseGuard {
             leader: Arc::new(tokio::sync::Mutex::new(leader)),
             lost: Arc::new(AtomicBool::new(false)),
             probe: Arc::new(probe),
-            _task: task.map(|task| Arc::new(RunningTask(tokio::spawn(task()).abort_handle()))),
+            task: task.map(|task| Arc::new(RunningTask(tokio::spawn(task()).abort_handle()))),
         }
     }
 
@@ -356,9 +356,12 @@ impl LeaseGuard {
         let live = self.leader.lock().await.is_live().await;
         if !live {
             self.lost.store(true, Ordering::Relaxed);
-            // The probe stops now, not when the pass ends, and no worker
-            // still running offers it another.
+            // The probe and the task stop now, not when the pass ends, and no
+            // worker still running offers another probe.
             self.probe.close();
+            if let Some(task) = &self.task {
+                task.0.abort();
+            }
         }
         live
     }
@@ -1939,5 +1942,56 @@ mod tests {
         let unread = panicking.unread_settings();
         assert!(!unread.indexing);
         assert_eq!(panicking.pass_settings(unread), unread, "a first panic");
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    /// The lease task stops as soon as one worker finds the lease lost, while
+    /// another still holds the lease guard for a slow write.
+    /// Mutation: drop the abort in `LeaseGuard::is_live` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_lease_task_stops_while_a_worker_still_holds_the_lease() {
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .expect("BUZZ_TEST_DATABASE_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let leader = Db::from_pool(pool.clone())
+            .try_lock_session_leader(INDEXER_LOCK_KEY)
+            .await
+            .expect("lock")
+            .expect("the lease is free");
+        // Dropped with the task's future, which closes the channel.
+        let (running, stopped) = tokio::sync::oneshot::channel::<()>();
+        let running = Mutex::new(Some(running));
+        let task: LeaseTask = Arc::new(move || {
+            let running = running.lock().expect("lock").take();
+            Box::pin(async move {
+                let _running = running;
+                std::future::pending::<()>().await
+            })
+        });
+        let probe = visibility::ProbeSlot::new(Duration::from_secs(1), Duration::from_secs(1));
+        let lease = LeaseGuard::new(leader, probe, Some(&task));
+        let busy_worker = lease.clone();
+        assert!(lease.is_live().await);
+
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND pid <> pg_backend_pid() \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .execute(&pool)
+        .await
+        .expect("end the lease session");
+        assert!(!lease.is_live().await);
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the task stops while a worker holds the lease")
+            .expect_err("nothing is sent");
+        drop(busy_worker);
     }
 }
