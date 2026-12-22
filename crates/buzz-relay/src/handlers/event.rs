@@ -578,6 +578,11 @@ async fn check_channel_fanout_access(
             Ok(t.visibility.clone())
         }
         _ => {
+            #[cfg(test)]
+            if !super::groups::mentioned_groups_lenient(stored_event).is_empty() {
+                use super::group_fanout::test_seam::{stall, Read};
+                stall(community_id, Read::GroupEventVisibility).await;
+            }
             state
                 .channel_visibility_cached(community_id, channel_id, None)
                 .await
@@ -731,13 +736,9 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     }
     let community_id = channel_event.community_id;
     let route = pubsub_route(&channel_event);
-    deliver_pubsub_event(
-        state,
-        community_id,
-        &pubsub_stored_event(channel_event),
-        route,
-    )
-    .await;
+    let stored = pubsub_stored_event(channel_event);
+    super::group_fanout::enqueue(state, community_id, &stored, route);
+    deliver_pubsub_event(state, community_id, &stored, route).await;
 }
 
 /// Report whether `channel_event` is the Redis echo of an event this relay
@@ -804,14 +805,15 @@ pub(crate) fn pubsub_route(
 }
 
 /// Deliver one Redis event that is not a local echo to this relay's local
-/// subscribers, through the access gate.
+/// subscribers, through the access gate. Its group mentions are not part of
+/// this: whoever took the event off Redis queues them first
+/// ([`super::group_fanout::enqueue`]), before it waits for an ordinary worker.
 pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
     route: FanoutRoute,
 ) {
-    super::group_fanout::enqueue(state, community_id, stored, route);
     let matches = state
         .sub_registry
         .fan_out_routed(community_id, stored, route);

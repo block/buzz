@@ -354,11 +354,6 @@ struct LiveSubscription {
     /// sent to it. Dropping the registration, by whatever path removes it,
     /// cancels the close's wait for room.
     silenced: Option<Arc<RetireOnDrop>>,
-    /// The relay lost a group mention this subscription may have been owed,
-    /// and its close is scheduled (see
-    /// [`SubscriptionRegistry::claim_group_loss`]). It keeps receiving until
-    /// that close, so one close is enough however many mentions are lost.
-    group_loss_claimed: bool,
 }
 
 /// One subscription an event matched, as fan-out found it: who, which
@@ -658,7 +653,6 @@ impl SubscriptionRegistry {
             generation: self.next_generation.fetch_add(1, Ordering::SeqCst),
             filters,
             silenced: None,
-            group_loss_claimed: false,
         };
         let slots = subscription.index_slots();
         self.subs
@@ -1037,14 +1031,14 @@ impl SubscriptionRegistry {
     }
 
     /// Whether any addressed subscription is indexed for `event`'s kind and one
-    /// of its `p` tags, or reads it through its reader's groups. A cheap index
-    /// probe, so a node can drop an addressed event nobody here reads before it
-    /// takes a queue slot.
+    /// of its `p` tags. A cheap index probe, so a node can drop an addressed
+    /// event nobody here reads before it takes a queue slot. One that is read
+    /// only through groups does not count: it has a queue of its own
+    /// ([`Self::has_group_interest`]).
     pub fn has_addressed_interest(&self, community_id: CommunityId, event: &StoredEvent) -> bool {
         addressed_event_keys(community_id, event)
             .iter()
             .any(|key| self.addressed_index.contains_key(key))
-            || self.has_group_interest(community_id, event)
     }
 
     /// The addressed subscriptions on this node whose live delivery is
@@ -1239,6 +1233,12 @@ impl SubscriptionRegistry {
         Some((found, how))
     }
 
+    /// The generation the next registration gets: every subscription
+    /// registered so far has a lower one.
+    pub fn next_generation(&self) -> u64 {
+        self.next_generation.load(Ordering::SeqCst)
+    }
+
     /// Whether any subscription here reads `event`'s kind through its
     /// reader's groups, and `event` names a group. A cheap index probe, so a
     /// node queues group work only for an event someone may be owed.
@@ -1279,37 +1279,6 @@ impl SubscriptionRegistry {
             .filter(|(_, how)| how.only_by_groups)
             .map(|(found, _)| found)
             .collect()
-    }
-
-    /// Claim the close `found`'s registration is owed because the relay lost
-    /// a group mention that may have been its reader's. `true` once per
-    /// registration, so many losses schedule one close; `false` when it is
-    /// gone, replaced, claimed already or being closed.
-    pub fn claim_group_loss(&self, found: &FanoutMatch) -> bool {
-        let Some(mut conn_subs) = self.subs.get_mut(&found.key.0) else {
-            return false;
-        };
-        let Some(holder) = conn_subs.get_mut(&found.key.1) else {
-            return false;
-        };
-        let claimed = holder.generation == found.generation
-            && holder.silenced.is_none()
-            && !holder.group_loss_claimed;
-        holder.group_loss_claimed |= claimed;
-        claimed
-    }
-
-    /// Stop delivery to `found`'s registration so that it can be closed, as a
-    /// lost frame does in [`Self::send_to_addressed_holder`]. `None` when it
-    /// is gone, replaced or already silenced; otherwise the token that is
-    /// cancelled when the registration is dropped.
-    pub fn silence(&self, found: &FanoutMatch) -> Option<tokio_util::sync::CancellationToken> {
-        let mut conn_subs = self.subs.get_mut(&found.key.0)?;
-        let holder = conn_subs.get_mut(&found.key.1)?;
-        if holder.generation != found.generation || holder.silenced.is_some() {
-            return None;
-        }
-        Some(holder.silence())
     }
 
     /// Removes a subscription from every index slot it occupies, using
@@ -4482,41 +4451,21 @@ mod tests {
         }
     }
 
-    /// A lost group mention claims one close per registration, however many
-    /// are lost, and a same-ID replacement starts unclaimed.
-    /// Mutation: drop the `group_loss_claimed` check or the generation check
-    /// → RED.
-    #[test]
-    fn a_group_loss_is_claimed_once_per_registration() {
-        let registry = SubscriptionRegistry::new();
-        let conn = Uuid::new_v4();
-        register_reader_groups(&registry, conn, None);
-        let event = group_event(CHAT, &[Uuid::new_v4()], None, Some(Uuid::new_v4()));
-        let first = registry.fan_out_groups(test_community(), &event).remove(0);
-        assert!(registry.claim_group_loss(&first));
-        assert!(!registry.claim_group_loss(&first), "one close is enough");
-        register_reader_groups(&registry, conn, None);
-        assert!(!registry.claim_group_loss(&first), "a replaced holder");
-        assert!(registry.silence(&first).is_none(), "a replaced holder");
-        let second = registry.fan_out_groups(test_community(), &event).remove(0);
-        assert!(registry.claim_group_loss(&second));
-        assert!(registry.silence(&second).is_some());
-        assert!(registry.silence(&second).is_none(), "silenced once");
-    }
-
     /// The registry holds nothing per group: one subscription reading through
-    /// groups occupies one index entry per group kind, and a node drops an
-    /// event that names a group only when no such subscription is indexed.
-    /// Mutation: index per group, or drop `has_group_interest` from
+    /// groups occupies one index entry per group kind, and an event
+    /// that names a group is group work only when such a subscription is
+    /// indexed. It is never `#p` interest.
+    /// Mutation: index per group, or count group interest in
     /// `has_addressed_interest` → RED.
     #[test]
     fn interest_in_group_events_is_one_key_per_kind() {
         let registry = SubscriptionRegistry::new();
         let community = test_community();
         let event = group_event(CHAT, &[Uuid::new_v4()], None, Some(Uuid::new_v4()));
-        assert!(!registry.has_addressed_interest(community, &event));
+        assert!(!registry.has_group_interest(community, &event));
         register_reader_groups(&registry, Uuid::new_v4(), None);
-        assert!(registry.has_addressed_interest(community, &event));
+        assert!(registry.has_group_interest(community, &event));
+        assert!(!registry.has_addressed_interest(community, &event));
         assert_eq!(registry.addressed_index.len(), 2, "kinds 9 and 40002");
         let other_kind = group_event(
             Kind::Custom(45001),
@@ -4524,6 +4473,6 @@ mod tests {
             None,
             Some(Uuid::new_v4()),
         );
-        assert!(!registry.has_addressed_interest(community, &other_kind));
+        assert!(!registry.has_group_interest(community, &other_kind));
     }
 }

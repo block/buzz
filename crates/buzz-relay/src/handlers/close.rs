@@ -378,28 +378,14 @@ async fn release_scope_topic_keys_on(
 /// live frames could not be queued because the connection's send buffer is
 /// full: the client lost a mention it cannot see, and was promised every one.
 ///
-/// See [`close_silenced_mention_subscription`]. The failed send silenced it in
-/// the same critical section
-/// ([`crate::subscription::SubscriptionRegistry::send_to_addressed_holder`]).
-pub(crate) fn close_overflowed_mention_subscription(
-    state: &AppState,
-    found: &FanoutMatch,
-    retired: tokio_util::sync::CancellationToken,
-) {
-    metrics::counter!("buzz_addressed_buffer_closes_total", "stage" => "live").increment(1);
-    close_silenced_mention_subscription(state, found, retired);
-}
-
-/// Close the live mention subscription `found` was made on, after the relay
-/// lost a mention it was promised.
-///
-/// The caller has already silenced it, so nothing is queued for it after the
-/// loss. The rest runs off the fan-out path: wait up to
-/// [`ADDRESSED_REPLAY_ROOM_WAIT`] for room, outside the lifecycle lock, then
-/// under it retire the holder, if it is still the registration that lost the
-/// frame, and queue `CLOSED` with [`crate::addressed::LINK_LOST`]. The client
-/// resubscribes and replays from before the loss; the connection's other
-/// subscriptions are untouched.
+/// The caller has already silenced it, in the same critical section as the
+/// failed send ([`crate::subscription::SubscriptionRegistry::send_to_addressed_holder`]),
+/// so nothing is queued for it after the lost frame. The rest runs off the fan-out
+/// path: wait up to [`ADDRESSED_REPLAY_ROOM_WAIT`] for room, outside the
+/// lifecycle lock, then under it retire the holder, if it is still the
+/// registration that lost the frame, and queue `CLOSED` with
+/// [`crate::addressed::LINK_LOST`]. The client resubscribes and replays from
+/// before the loss; the connection's other subscriptions are untouched.
 /// Only when no room comes in time does the connection end (counted in
 /// `buzz_addressed_buffer_disconnects_total{stage="live"}`). A holder that a
 /// same-ID REQ replaced in the meantime was already retired by it, and one
@@ -410,11 +396,12 @@ pub(crate) fn close_overflowed_mention_subscription(
 /// the connection ending): `retired` is cancelled when that registration is
 /// dropped. So a client that churns the ID while its buffer stays full leaves
 /// no queued reservations behind.
-pub(crate) fn close_silenced_mention_subscription(
+pub(crate) fn close_overflowed_mention_subscription(
     state: &AppState,
     found: &FanoutMatch,
     retired: tokio_util::sync::CancellationToken,
 ) {
+    metrics::counter!("buzz_addressed_buffer_closes_total", "stage" => "live").increment(1);
     let conn_id = found.conn_id();
     let (Some(subscriptions), Some((tx, cancel))) = (
         state.conn_manager.subscriptions_for(conn_id),

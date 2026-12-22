@@ -19,16 +19,12 @@
 //!
 //! A mention can be lost here in two ways (besides a failed channel access
 //! check, which drops it for that reader with a log line, as for `#p`): the
-//! queue is full, or it is not delivered within [`MAX_DELIVERY_ATTEMPT`] of
-//! being queued (a membership read that fails is retried until then). Counting
-//! from the queueing, not from when a worker takes it up, bounds how far back a
-//! client must read after a close. Neither is silent. Each is logged and
-//! counted, and the subscriptions that may have been owed the mention are
-//! closed with [`crate::addressed::LINK_LOST`], so their clients replay it from
-//! history. The closes are spread over [`CLOSE_SPREAD`], so that the clients of
-//! a node that fell behind do not all come back at once, and a subscription is
-//! closed once however many mentions were lost meanwhile. A subscription that
-//! reads no groups is never touched.
+//! queue is full, or one delivery runs past [`MAX_DELIVERY_ATTEMPT`] (a
+//! membership read that fails is retried until then). Each loss is logged and
+//! counted, and no subscription is told, as for a `#p` mention that
+//! [`super::multinode_fanout`] drops: closing the readers of a node that fell
+//! behind would send them all to the database it is waiting on. The periodic
+//! history read NIP-LM requires of clients finds the mention.
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -38,27 +34,29 @@ use buzz_core::event::StoredEvent;
 use buzz_core::CommunityId;
 use buzz_db::Scope;
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tracing::warn;
 
 use super::multinode_fanout::MAX_DELIVERY_ATTEMPT;
 use crate::state::AppState;
 use crate::subscription::{FanoutMatch, FanoutRoute};
 
-/// Delivery workers per node. Each runs one membership read or one event's
-/// access checks at a time, so this bounds what group mentions take from the
-/// database pool.
+/// Delivery workers per node, so the events in delivery at once. Each takes one
+/// connection for its membership read, and then checks the channel access of up
+/// to 16 of the members it found at once, like any mention delivery.
 pub const WORKERS: usize = 4;
 /// Events each worker may hold before the next one counts as lost.
 pub const WORKER_QUEUE: usize = 1024;
-/// How long the closes after a loss are spread over.
-pub const CLOSE_SPREAD: Duration = Duration::from_secs(10);
 /// Pause before a failed membership read is tried again.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
-/// An event whose group mentions are still to be delivered, and when their
-/// time is up.
-type Queued = (CommunityId, StoredEvent, Instant);
+/// An event whose group mentions are still to be delivered.
+struct Queued {
+    community_id: CommunityId,
+    stored: StoredEvent,
+    /// The first subscription generation that is too late for this event (see
+    /// [`enqueue`]).
+    before: u64,
+}
 
 /// The workers' queues. The receiving ends wait here for [`spawn`].
 pub struct GroupFanout {
@@ -106,17 +104,28 @@ pub fn spawn(state: &Arc<AppState>) {
     for mut queue in receivers {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
-            while let Some((community_id, stored, deadline)) = queue.recv().await {
-                deliver(&state, community_id, &stored, deadline).await;
+            while let Some(queued) = queue.recv().await {
+                let delivery = deliver(&state, &queued);
+                if tokio::time::timeout(MAX_DELIVERY_ATTEMPT, delivery)
+                    .await
+                    .is_err()
+                {
+                    lose(&queued.stored, "stale");
+                }
             }
         });
     }
 }
 
 /// Queue the group mentions of `stored`, which reached this node by `route`,
-/// if a subscription here may be owed one. Never waits, so the caller's
-/// ordinary delivery is not delayed, and does not depend on that delivery
-/// finishing. A full queue is a loss (see the module docs).
+/// if a subscription here may be owed one. Never waits and looks at no
+/// subscription, so the caller's ordinary delivery is not delayed, and does not
+/// depend on that delivery finishing. A full queue is a loss (see the module
+/// docs).
+///
+/// Only the subscriptions registered by now are owed the event live. One that
+/// registers while it waits in the queue, such as a same-ID replacement, reads
+/// history after that, and the event was stored before it came here.
 pub(super) fn enqueue(
     state: &AppState,
     community_id: CommunityId,
@@ -128,31 +137,27 @@ pub(super) fn enqueue(
     {
         return;
     }
+    let queued = Queued {
+        community_id,
+        stored: stored.clone(),
+        before: state.sub_registry.next_generation(),
+    };
     let queue = state.group_fanout.queue_for(community_id, stored);
-    let deadline = Instant::now() + MAX_DELIVERY_ATTEMPT;
-    if queue
-        .try_send((community_id, stored.clone(), deadline))
-        .is_err()
-    {
-        let owed = candidates(state, community_id, stored);
-        let owed = owed.into_iter().map(|(found, _)| found).collect();
-        lose(state, stored, owed, "queue_full");
+    if queue.try_send(queued).is_err() {
+        lose(stored, "queue_full");
     }
 }
 
-/// The subscriptions that may be owed `stored` as a group mention, each with
+/// The subscriptions that may be owed `queued` as a group mention, each with
 /// its reader. A message does not mention its own author, on any of the
 /// author's connections.
-fn candidates(
-    state: &AppState,
-    community_id: CommunityId,
-    stored: &StoredEvent,
-) -> Vec<(FanoutMatch, Vec<u8>)> {
-    let author = stored.event.pubkey.to_bytes();
+fn candidates(state: &AppState, queued: &Queued) -> Vec<(FanoutMatch, Vec<u8>)> {
+    let author = queued.stored.event.pubkey.to_bytes();
     state
         .sub_registry
-        .fan_out_groups(community_id, stored)
+        .fan_out_groups(queued.community_id, &queued.stored)
         .into_iter()
+        .filter(|found| found.generation < queued.before)
         .filter_map(|found| {
             let reader = state.conn_manager.pubkey_for_conn(found.conn_id())?;
             (reader != author).then_some((found, reader))
@@ -160,31 +165,15 @@ fn candidates(
         .collect()
 }
 
-/// Deliver `stored` to the readers it mentions through their groups.
-async fn deliver(
-    state: &AppState,
-    community_id: CommunityId,
-    stored: &StoredEvent,
-    deadline: Instant,
-) {
-    let candidates = candidates(state, community_id, stored);
+/// Deliver `queued` to the readers it mentions through their groups.
+async fn deliver(state: &AppState, queued: &Queued) {
+    let candidates = candidates(state, queued);
     let readers: HashSet<&Vec<u8>> = candidates.iter().map(|(_, reader)| reader).collect();
     if readers.is_empty() {
         return;
     }
     let readers: Vec<Vec<u8>> = readers.into_iter().cloned().collect();
-    // Out of time already: no read is begun, since dropping one as it starts
-    // discards its pool connection, once for every event of an old backlog.
-    let members = if Instant::now() >= deadline {
-        None
-    } else {
-        let read = members_at_receipt(state, community_id, stored, &readers);
-        tokio::time::timeout_at(deadline, read).await.ok()
-    };
-    let Some(members) = members else {
-        let owed = candidates.into_iter().map(|(found, _)| found).collect();
-        return lose(state, stored, owed, "stale");
-    };
+    let members = members_at_receipt(state, queued, &readers).await;
     let mentioned: Vec<FanoutMatch> = candidates
         .into_iter()
         .filter(|(_, reader)| members.contains(reader))
@@ -193,41 +182,44 @@ async fn deliver(
     if mentioned.is_empty() {
         return;
     }
-    let sent =
-        super::event::deliver_fanout_matches(state, community_id, stored, mentioned.clone(), None);
-    match tokio::time::timeout_at(deadline, sent).await {
-        Ok(Ok((_, drop_count))) => {
-            if drop_count > 0 {
-                warn!(
-                    event_id = %stored.event.id.to_hex(),
-                    drop_count,
-                    "group mention fan-out: connection(s) could not take a frame"
-                );
-            }
-        }
-        Ok(Err(e)) => tracing::error!("Failed to serialize event for group fan-out: {e}"),
-        // Some may have been sent it already: they replay it, and deduplicate.
-        Err(_) => lose(state, stored, mentioned, "stale"),
+    let Queued {
+        community_id,
+        stored,
+        ..
+    } = queued;
+    match super::event::deliver_fanout_matches(state, *community_id, stored, mentioned, None).await
+    {
+        Ok((_, 0)) => {}
+        Ok((_, drop_count)) => warn!(
+            event_id = %stored.event.id.to_hex(),
+            drop_count,
+            "group mention fan-out: connection(s) could not take a frame"
+        ),
+        Err(e) => tracing::error!("Failed to serialize event for group fan-out: {e}"),
     }
 }
 
 /// Which of `readers` were in a group `stored` names when the relay received
 /// it, and still are. A failed read is tried again until the caller's
-/// deadline.
+/// time is up.
 async fn members_at_receipt(
     state: &AppState,
-    community_id: CommunityId,
-    stored: &StoredEvent,
+    queued: &Queued,
     readers: &[Vec<u8>],
 ) -> HashSet<Vec<u8>> {
+    let Queued {
+        community_id,
+        stored,
+        ..
+    } = queued;
     let groups = super::groups::mentioned_groups_lenient(stored);
     loop {
         #[cfg(test)]
-        test_seam::stall(community_id).await;
+        test_seam::stall(*community_id, test_seam::Read::Members).await;
         let read = state
             .db
             .group_readers_at(
-                Scope::Channels(community_id, groups.clone()),
+                Scope::Channels(*community_id, groups.clone()),
                 readers,
                 stored.received_at,
             )
@@ -242,39 +234,29 @@ async fn members_at_receipt(
     }
 }
 
-/// Record that `stored` may not reach the subscriptions `owed` it, and close
-/// them, spread over [`CLOSE_SPREAD`]. One already waiting for such a close is
-/// not closed twice; until its close it keeps receiving.
-fn lose(state: &AppState, stored: &StoredEvent, owed: Vec<FanoutMatch>, reason: &'static str) {
-    let closing: Vec<FanoutMatch> = owed
-        .into_iter()
-        .filter(|found| state.sub_registry.claim_group_loss(found))
-        .collect();
+/// Record that `stored` may not reach the readers it mentions through their
+/// groups.
+fn lose(stored: &StoredEvent, reason: &'static str) {
     metrics::counter!("buzz_group_fanout_lost_total", "reason" => reason).increment(1);
-    metrics::counter!("buzz_group_fanout_loss_closes_total").increment(closing.len() as u64);
     warn!(
         event_id = %stored.event.id.to_hex(),
         reason,
-        closing = closing.len(),
-        "group mention not delivered; closing the subscriptions that may have missed it"
+        "group mention not delivered live"
     );
-    if closing.is_empty() {
-        return;
-    }
-    let state = state.clone();
-    tokio::spawn(async move {
-        let start = Instant::now();
-        let count = closing.len() as u32;
-        for (nth, found) in closing.iter().enumerate() {
-            tokio::time::sleep_until(start + CLOSE_SPREAD * nth as u32 / count).await;
-            if let Some(retired) = state.sub_registry.silence(found) {
-                super::close::close_silenced_mention_subscription(&state, found, retired);
-            }
-        }
-    });
 }
 
-/// Holds the membership read of one test's community.
+#[cfg(test)]
+impl GroupFanout {
+    /// How many events wait in the queues.
+    pub(super) fn queued(&self) -> usize {
+        self.queues
+            .iter()
+            .map(|queue| queue.max_capacity() - queue.capacity())
+            .sum()
+    }
+}
+
+/// Holds one kind of read for the events of one test's community.
 #[cfg(test)]
 pub(crate) mod test_seam {
     use super::CommunityId;
@@ -282,22 +264,36 @@ pub(crate) mod test_seam {
     use std::sync::{Arc, LazyLock, Mutex};
     use tokio::sync::Semaphore;
 
-    static STALLS: LazyLock<Mutex<HashMap<CommunityId, Arc<Semaphore>>>> =
+    /// A read a test can hold.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub(crate) enum Read {
+        /// The group workers' membership read.
+        Members,
+        /// The access gate's channel visibility read for an event that names a
+        /// group, on whichever path runs it.
+        GroupEventVisibility,
+    }
+
+    static STALLS: LazyLock<Mutex<HashMap<(CommunityId, Read), Arc<Semaphore>>>> =
         LazyLock::new(Mutex::default);
 
-    /// Hold every membership read of `community` until the returned semaphore
-    /// is closed.
-    pub(crate) fn stall_reads(community: CommunityId) -> Arc<Semaphore> {
+    /// Hold every such read of `community` until the returned semaphore is
+    /// closed.
+    pub(crate) fn stall_reads(community: CommunityId, read: Read) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
         STALLS
             .lock()
             .expect("stalls")
-            .insert(community, Arc::clone(&gate));
+            .insert((community, read), Arc::clone(&gate));
         gate
     }
 
-    pub(super) async fn stall(community: CommunityId) {
-        let gate = STALLS.lock().expect("stalls").get(&community).cloned();
+    pub(crate) async fn stall(community: CommunityId, read: Read) {
+        let gate = STALLS
+            .lock()
+            .expect("stalls")
+            .get(&(community, read))
+            .cloned();
         if let Some(gate) = gate {
             // Never granted: this returns when the test closes the gate.
             let _ = gate.acquire().await;
@@ -323,7 +319,7 @@ mod tests {
     }
 
     /// A connection that reads kind 9 mentions through its reader's groups.
-    fn reader(state: &AppState) -> mpsc::Receiver<Message> {
+    fn reader(state: &AppState) -> (Uuid, mpsc::Receiver<Message>) {
         let conn_id = Uuid::new_v4();
         let (tx, rx) = mpsc::channel(16);
         state.conn_manager.register(
@@ -342,6 +338,12 @@ mod tests {
         state
             .conn_manager
             .set_authenticated_pubkey(conn_id, Keys::generate().public_key().to_bytes().to_vec());
+        subscribe(state, conn_id);
+        (conn_id, rx)
+    }
+
+    /// Open, or replace, the connection's subscription `g`.
+    fn subscribe(state: &AppState, conn_id: Uuid) {
         state.sub_registry.register_filters_scoped(
             community(),
             conn_id,
@@ -351,7 +353,6 @@ mod tests {
                 SubscriptionScope::default().with_reader_groups(AddressedAccess::default()),
             )],
         );
-        rx
     }
 
     fn group_mention() -> StoredEvent {
@@ -372,58 +373,30 @@ mod tests {
         counts
     }
 
-    fn closed(message: Message) -> bool {
-        matches!(message, Message::Text(text)
-            if text.contains("CLOSED") && text.contains(crate::addressed::LINK_LOST))
-    }
-
-    /// Read the CLOSED for a loss. Bounded, so a close that never comes fails
-    /// the test instead of hanging it.
-    async fn expect_closed(frames: &mut mpsc::Receiver<Message>) {
-        let frame = tokio::time::timeout(MAX_DELIVERY_ATTEMPT * 3, frames.recv())
-            .await
-            .expect("a CLOSED in time");
-        assert!(closed(frame.expect("a CLOSED")));
-    }
-
-    /// Every event the queue has no room for is counted, each subscription
-    /// that may have been owed one is closed exactly once, and the closes are
-    /// spread over [`CLOSE_SPREAD`] instead of arriving together.
-    /// Mutation: skip `claim_group_loss`, or close without the pause → RED.
-    #[tokio::test(start_paused = true)]
-    async fn an_overflow_closes_each_reader_once_and_spreads_the_closes() {
+    /// A state whose group queue is one worker with room for one event.
+    async fn state_with_room_for_one() -> AppState {
         let mut state = (*crate::state::tests::test_state().await).clone();
         state.group_fanout = Arc::new(GroupFanout::new(1, 1));
-        let mut readers: Vec<_> = (0..10).map(|_| reader(&state)).collect();
+        state
+    }
+
+    /// Every event the queue has no room for is counted, and no subscription is
+    /// told or closed.
+    /// Mutation: drop the event without `lose` → RED.
+    #[tokio::test]
+    async fn an_overflow_is_counted_and_closes_nothing() {
+        let state = state_with_room_for_one().await;
+        let (_conn, mut frames) = reader(&state);
         let recorder = metrics_util::debugging::DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
-        let start = Instant::now();
         metrics::with_local_recorder(&recorder, || {
             for _ in 0..4 {
                 enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
             }
         });
-        // One snapshot: taking it resets the counters.
-        let counts = counted(&snapshotter);
-        assert_eq!(counts["buzz_group_fanout_lost_total"], 3);
-        assert_eq!(
-            counts["buzz_group_fanout_loss_closes_total"], 10,
-            "one close for each subscription, not one for each loss"
-        );
-
-        for frames in &mut readers {
-            expect_closed(frames).await;
-        }
-        let last = start.elapsed();
-        assert!(
-            last >= CLOSE_SPREAD * 8 / 10 && last <= CLOSE_SPREAD,
-            "the last close came after {last:?}"
-        );
-        tokio::time::sleep(CLOSE_SPREAD).await;
-        for frames in &mut readers {
-            assert!(frames.try_recv().is_err(), "closed once");
-        }
-        assert!(state.sub_registry.addressed_subscriptions().is_empty());
+        assert_eq!(counted(&snapshotter)["buzz_group_fanout_lost_total"], 3);
+        assert!(frames.try_recv().is_err());
+        assert_eq!(state.sub_registry.addressed_subscriptions().len(), 1);
     }
 
     /// The channel copy of an event, which the addressed copy accompanies on
@@ -433,79 +406,90 @@ mod tests {
     #[tokio::test]
     async fn only_an_addressed_copy_someone_reads_is_queued() {
         let state = crate::state::tests::test_state().await;
+        let send = |route| enqueue(&state, community(), &group_mention(), route);
+        send(FanoutRoute::Local);
+        assert_eq!(state.group_fanout.queued(), 0, "no reader");
+        let _reader = reader(&state);
+        send(FanoutRoute::Channel);
+        assert_eq!(state.group_fanout.queued(), 0, "the channel copy");
+        send(FanoutRoute::Addressed);
+        send(FanoutRoute::Local);
+        assert_eq!(state.group_fanout.queued(), 2);
+    }
+
+    /// A subscription registered while an event waits in the queue is not a
+    /// candidate for it, whether it replaced one that was or is new: it reads
+    /// the event from history. Later events reach it.
+    /// Mutation: drop the generation check from `candidates` → RED.
+    #[tokio::test]
+    async fn a_queued_event_is_not_owed_to_a_later_registration() {
+        let state = state_with_room_for_one().await;
+        let (replaced, _frames) = reader(&state);
+        let (kept, _kept_frames) = reader(&state);
         let queued = || {
-            let queue = &state.group_fanout.queues;
-            queue
-                .iter()
-                .map(|q| q.max_capacity() - q.capacity())
-                .sum::<usize>()
+            enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
+            let mut receivers = state.group_fanout.receivers.lock().expect("receivers");
+            receivers[0].try_recv().expect("queued")
         };
-        enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
-        assert_eq!(queued(), 0, "no reader");
-        let _frames = reader(&state);
-        enqueue(&state, community(), &group_mention(), FanoutRoute::Channel);
-        assert_eq!(queued(), 0, "the channel copy");
-        enqueue(
-            &state,
-            community(),
-            &group_mention(),
-            FanoutRoute::Addressed,
-        );
-        enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
-        assert_eq!(queued(), 2);
+        let owed = |event: &Queued| -> HashSet<Uuid> {
+            candidates(&state, event)
+                .iter()
+                .map(|(found, _)| found.conn_id())
+                .collect()
+        };
+        let event = queued();
+        assert_eq!(owed(&event), HashSet::from([replaced, kept]));
+        subscribe(&state, replaced);
+        let (new, _new_frames) = reader(&state);
+        assert_eq!(owed(&event), HashSet::from([kept]));
+        assert_eq!(owed(&queued()), HashSet::from([replaced, kept, new]));
     }
 
     /// A membership read that keeps failing is retried until the delivery's
-    /// time is up, and then the mention counts as lost and its subscription is
-    /// closed, rather than dropped without a word.
-    /// Mutation: return no members on a failed read → no CLOSED → RED.
+    /// time is up. Then the mention is counted as lost, no subscription is
+    /// closed, and the worker takes the next event.
+    /// Mutation: return no members on a failed read → nothing is counted → RED.
     #[tokio::test(start_paused = true)]
-    async fn a_membership_read_that_keeps_failing_ends_in_a_close() {
-        let state = crate::state::tests::test_state().await;
+    async fn a_membership_read_that_keeps_failing_is_counted_as_a_loss() {
+        let state = state_with_room_for_one().await;
         state.db.pool().close().await;
-        let mut frames = reader(&state);
+        let (_conn, mut frames) = reader(&state);
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recording = metrics::set_default_local_recorder(&recorder);
+        let state = Arc::new(state);
         spawn(&state);
-        let start = Instant::now();
-        enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
-        expect_closed(&mut frames).await;
-        assert!(start.elapsed() >= MAX_DELIVERY_ATTEMPT);
+        let send = || enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
+        let lost = || counted(&snapshotter).remove("buzz_group_fanout_lost_total");
+        send();
+        tokio::time::sleep(MAX_DELIVERY_ATTEMPT - Duration::from_millis(10)).await;
+        send();
+        assert!(lost().is_none_or(|n| n == 0), "still being retried");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(lost(), Some(1), "the first event");
+        assert_eq!(state.group_fanout.queued(), 0, "the next one is taken");
+        tokio::time::sleep(MAX_DELIVERY_ATTEMPT).await;
+        assert_eq!(lost(), Some(1), "the second event");
+        assert!(frames.try_recv().is_err());
+        assert_eq!(state.sub_registry.addressed_subscriptions().len(), 1);
     }
 
     /// The delivery of an event the relay itself sends queues its group work
-    /// like the other two entry points: it does not wait for a membership read,
+    /// like the other entry points: it does not wait for a membership read,
     /// which here fails and is retried for the whole delivery time.
     /// Mutation: await `deliver` in `fan_out_event_to_local_subscribers`
-    /// instead of queueing → it returns only after the deadline → RED.
+    /// instead of queueing → it returns late and queues nothing → RED.
     #[tokio::test(start_paused = true)]
     async fn a_relay_sent_event_does_not_wait_for_its_group_read() {
         let state = crate::state::tests::test_state().await;
         state.db.pool().close().await;
-        let mut frames = reader(&state);
-        let start = Instant::now();
-        super::super::event::fan_out_event_to_local_subscribers(
-            &state,
-            community(),
-            &group_mention(),
-        )
-        .await;
-        assert!(start.elapsed() < Duration::from_secs(1));
-        spawn(&state);
-        expect_closed(&mut frames).await;
-    }
-
-    /// A mention's time runs while it waits in the queue, so a node with a
-    /// backlog closes its readers instead of delivering ever later.
-    /// Mutation: start the clock when a worker takes the event → RED.
-    #[tokio::test(start_paused = true)]
-    async fn time_spent_in_the_queue_counts() {
-        let state = crate::state::tests::test_state().await;
-        state.db.pool().close().await;
-        let mut frames = reader(&state);
-        enqueue(&state, community(), &group_mention(), FanoutRoute::Local);
-        tokio::time::sleep(MAX_DELIVERY_ATTEMPT).await;
-        let taken = Instant::now();
-        spawn(&state);
-        expect_closed(&mut frames).await;
-        assert!(taken.elapsed() < Duration::from_secs(5));
+        let _reader = reader(&state);
+        let event = group_mention();
+        let sent =
+            super::super::event::fan_out_event_to_local_subscribers(&state, community(), &event);
+        tokio::time::timeout(Duration::from_secs(1), sent)
+            .await
+            .expect("no wait");
+        assert_eq!(state.group_fanout.queued(), 1);
     }
 }

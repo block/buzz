@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::group_fanout::test_seam::{stall_reads, Read};
 use super::group_state_postgres_tests::{create_channel, edit_channel, test_conn_with_buffer};
 use super::system_channel_postgres_tests::{publish, req, sorted, Fixture};
 use crate::connection::ConnectionState;
@@ -2166,16 +2167,12 @@ fn cool(f: &Fixture, reader: &Keys) {
         .invalidate_all_accessible_channels_local(f.tenant.community());
 }
 
-/// A slow group membership read never holds up an ordinary mention: a group
+/// A slow read for a group mention never holds up an ordinary mention: a group
 /// mention, then a direct one in the same channel, with cold caches. The
-/// direct one arrives while the group read is still held, on the relay that
-/// took the messages and on another one; the group mention follows once the
-/// read answers.
-/// Mutation: await `group_fanout::deliver` in the fan-out instead of queueing
-/// it → the direct mention never arrives on either relay → RED.
-#[tokio::test]
-#[ignore = "requires Postgres and Redis"]
-async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
+/// direct one arrives while `slow` is still held for the group mention, on the
+/// relay that took the messages and on another one; the group mention follows
+/// once the read answers.
+async fn a_direct_mention_overtakes_a_group_mention_waiting_for(slow: Read) {
     let origin = relay_with_groups(true).await;
     let mut receiver = relay(Some(&origin.host)).await;
     let mut state = (*receiver.state).clone();
@@ -2194,7 +2191,7 @@ async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
         cool(f, &bob);
     }
 
-    let held = super::group_fanout::test_seam::stall_reads(origin.tenant.community());
+    let held = stall_reads(origin.tenant.community(), slow);
     let grouped = group_mention(&origin, &alice, channel, &[team]).await;
     let direct = mention(&origin, &alice, channel, &bob, "right after").await;
     for reader in [&mut local, &mut remote] {
@@ -2211,6 +2208,26 @@ async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
     for reader in [&mut local, &mut remote] {
         assert_eq!(reader.next_event().await, ("g".to_owned(), grouped.clone()));
     }
+}
+
+/// Mutation: await `group_fanout::deliver` in the fan-out instead of queueing
+/// it → the direct mention never arrives on either relay → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
+    a_direct_mention_overtakes_a_group_mention_waiting_for(Read::Members).await;
+}
+
+/// The ordinary workers run no read for an event read only through groups: not
+/// even the channel visibility read that comes before anyone's access is
+/// checked, which on another relay would hold the worker the next direct
+/// mention waits for.
+/// Mutation: admit an event with only group interest to the ordinary queue in
+/// `multinode_fanout::dispatch` → no direct mention on the other relay → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_slow_visibility_read_for_a_group_mention_does_not_delay_a_direct_one() {
+    a_direct_mention_overtakes_a_group_mention_waiting_for(Read::GroupEventVisibility).await;
 }
 
 /// A group mention's channel access check that waits for the community's open
@@ -2271,7 +2288,7 @@ async fn a_reader_mentioned_both_ways_gets_one_frame_at_once() {
     let mut member = Reader::connect(&f, &carol, None);
     member.req(&f, "g", vec![groups_mentions(&carol)]).await;
 
-    let held = super::group_fanout::test_seam::stall_reads(f.tenant.community());
+    let held = stall_reads(f.tenant.community(), Read::Members);
     let id = publish(
         &f,
         &alice,
@@ -2329,50 +2346,44 @@ async fn subscribers_outside_the_group_cause_no_read_of_their_own() {
     assert_eq!(outsiders.iter().filter(|o| loaded(o)).count(), 0);
 }
 
-/// A full group queue costs ordinary delivery nothing and loses nothing
-/// silently: the mention that does not fit closes the subscriptions that may
-/// have been owed it, with the reason clients already resubscribe on, and the
-/// history they then read holds it, also when the lost event is as old as the
-/// relay accepts and the client reads from the overlap NIP-LM asks for. A plain
-/// mentions subscription stays open and keeps receiving, and so does the
-/// author's own subscription, which was owed nothing.
-/// Mutation: drop the event without `lose` → no CLOSED; await room in the
-/// queue instead of `try_send` → the direct mention never arrives; keep the
-/// author among the `candidates` → the author is closed → RED.
-#[tokio::test]
-#[ignore = "requires Postgres and Redis"]
-async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recovers() {
+/// A relay whose group queue holds one event and has no worker yet, with its
+/// Redis link up.
+async fn relay_with_an_idle_group_queue() -> Fixture {
     let f = relay_with_groups(true).await;
     let mut state = (*f.state).clone();
-    // Room for one event, and no worker to take it.
     state.group_fanout = Arc::new(super::group_fanout::GroupFanout::new(1, 1));
-    let f = Fixture {
-        state: Arc::new(state),
-        ..f
-    };
-    let (alice, bob) = (Keys::generate(), Keys::generate());
-    let channel = open_channel(&f, &alice, &[]).await;
-    let team = new_group(&f, &alice, &[&alice, &bob]).await;
-    // The Redis link, without the group workers.
-    tokio::spawn(Arc::clone(&f.state.pubsub).run_subscriber());
-    f.state
+    tokio::spawn(Arc::clone(&state.pubsub).run_subscriber());
+    state
         .pubsub
         .link_state()
         .wait_for(|link| link.up)
         .await
         .expect("Redis link up");
+    Fixture {
+        state: Arc::new(state),
+        ..f
+    }
+}
+
+/// A full group queue costs ordinary delivery nothing: direct mentions still
+/// arrive, no subscription is closed, and the group mention that did not fit is
+/// in the history the client reads periodically, also when the lost event is as
+/// old as the relay accepts and the client reads from the overlap NIP-LM asks
+/// for.
+/// Mutation: await room in the queue instead of `try_send` → the direct mention
+/// never arrives → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_full_group_queue_closes_nothing_and_history_holds_the_mention() {
+    let f = relay_with_an_idle_group_queue().await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
     let mut grouped = Reader::connect(&f, &bob, None);
     let opened = grouped.req(&f, "g", vec![groups_mentions(&bob)]).await;
     assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
-    let mut plain = Reader::connect(&f, &bob, None);
-    plain.req(&f, "p", vec![mentions(&bob)]).await;
-    let mut author = Reader::connect(&f, &alice, None);
-    author.req(&f, "g", vec![groups_mentions(&alice)]).await;
 
     let queued = group_mention(&f, &alice, channel, &[team]).await;
-    let before = mention(&f, &alice, channel, &bob, "queue full").await;
-    assert_eq!(plain.next_event().await, ("p".to_owned(), before.clone()));
-    assert_eq!(grouped.next_event().await, ("g".to_owned(), before.clone()));
     // Signed almost 15 minutes ago: the oldest the relay takes, less a margin.
     let lost = nostr::EventBuilder::new(nostr::Kind::Custom(9), "late")
         .tags([
@@ -2393,39 +2404,49 @@ async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recove
     .await
     .expect("ingest");
     assert!(accepted.accepted, "{}", accepted.message);
-    assert_eq!(
-        grouped.next_frame(Duration::from_secs(10)).await,
-        Some(Frame::Closed {
-            reason: crate::addressed::LINK_LOST.to_owned()
-        })
-    );
-    // The author's subscription is open and not waiting for a later close.
-    let registry = &f.state.sub_registry;
-    let unclaimed = registry
-        .fan_out_groups(
-            f.tenant.community(),
-            &buzz_core::event::StoredEvent::new(lost.clone(), Some(channel)),
-        )
-        .iter()
-        .filter(|found| registry.claim_group_loss(found))
-        .count();
-    assert_eq!(unclaimed, 1);
     let lost = lost.id.to_hex();
-    let after = mention(&f, &alice, channel, &bob, "after the loss").await;
-    assert_eq!(plain.next_event().await, ("p".to_owned(), after.clone()));
-    // The author has been sent nothing, no CLOSED included, and still listens.
-    let to_author = mention(&f, &bob, channel, &alice, "still there").await;
-    assert_eq!(author.next_event().await, ("g".to_owned(), to_author));
+    let direct = mention(&f, &alice, channel, &bob, "after the loss").await;
+    assert_eq!(grouped.next_event().await, ("g".to_owned(), direct.clone()));
+    assert_eq!(grouped.next_frame(Duration::from_millis(500)).await, None);
 
     let mut again = groups_mentions(&bob);
     again["since"] = json!(nostr::Timestamp::now().as_secs() - 1_000);
-    let replay = grouped.req(&f, "g", vec![again]).await;
-    assert!(matches!(replay.last(), Some(Frame::Eose)), "{replay:?}");
-    assert_eq!(
-        id_set(ids(&replay)),
-        id_set(vec![queued, before, lost, after]),
-        "history holds what live lost"
-    );
+    let mut reader = Reader::connect(&f, &bob, None);
+    let read = reader.req(&f, "again", vec![again]).await;
+    assert!(matches!(read.last(), Some(Frame::Eose)), "{read:?}");
+    assert_eq!(id_set(ids(&read)), id_set(vec![queued, lost, direct]));
+}
+
+/// A subscription that replaces another under the same ID while a group mention
+/// waits in the queue reads it from history, and is not sent it again.
+/// Mutation: drop the generation check from `group_fanout::candidates` → the
+/// replacement gets it twice → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_replacement_reads_a_waiting_group_mention_once() {
+    let f = relay_with_an_idle_group_queue().await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let mut reader = Reader::connect(&f, &bob, None);
+    reader.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    let waiting = group_mention(&f, &alice, channel, &[team]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.state.group_fanout.queued() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mention is queued");
+
+    let replayed = reader.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    assert_eq!(ids(&replayed), vec![waiting]);
+    super::group_fanout::spawn(&f.state);
+    while f.state.group_fanout.queued() > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let next = group_mention(&f, &alice, channel, &[team]).await;
+    assert_eq!(reader.next_event().await, ("g".to_owned(), next));
 }
 
 /// A message does not mention its own author through a group the author is in,
