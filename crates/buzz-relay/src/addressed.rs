@@ -96,8 +96,9 @@ pub const NOT_ENABLED: &str = "unsupported: live mention subscriptions are not e
 
 /// The refusal of the marker pair while the relay has group mentions off: a
 /// REQ's CLOSED reason, and a `POST /query`'s 400. `unsupported:` tells a
-/// client that asking again on this connection cannot help; it reads its
-/// direct mentions with [`MARKER`] alone meanwhile (NIP-LM).
+/// client that asking again on this connection cannot help. Meanwhile it reads
+/// its direct mentions: a REQ with [`MARKER`] alone, a query with neither
+/// marker (NIP-LM).
 pub const GROUPS_NOT_ENABLED: &str = "unsupported: group mentions are not enabled";
 
 /// The CLOSED reason for an addressed REQ past the per-connection limit.
