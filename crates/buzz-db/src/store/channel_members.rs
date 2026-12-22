@@ -2373,14 +2373,15 @@ pub async fn mentionable_groups_among(
 /// person, `$4` the instant. One primary-key probe per group. A tagged
 /// channel counts only if it is a group: a relay with the switch off stores
 /// any channel id in a `g` tag, and membership in a stream must not stand in
-/// for the one a reader lost. Membership alone decides otherwise, whether or
-/// not the group is mentionable now.
+/// for the one a reader lost. A deleted group no longer counts. Membership
+/// alone decides otherwise, whether or not the group is mentionable now.
 // scope-lint: manual: channel_members cm WHERE cm.community_id = $1, channels c ON c.community_id = cm.community_id
 const MEMBER_OF_ANY_AT_SQL: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM channel_members cm \
      JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
      WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = $3 \
-       AND cm.role <> 'writer' AND c.channel_type = 'group' AND ",
+       AND cm.role <> 'writer' AND c.channel_type = 'group' \
+       AND c.deleted_at IS NULL AND ",
     member_start_sql!("cm"),
     " <= $4 AND (cm.removed_at IS NULL OR cm.removed_at > $4))"
 );
@@ -2391,7 +2392,8 @@ const MEMBER_OF_ANY_AT_SQL: &str = concat!(
 /// not count against them, so a person who left the group between a
 /// message's arrival and its push still counts as a member at arrival. Push
 /// delivery uses this for a recipient who is not in the channel: the groups a
-/// message tags must have included them when the relay received it.
+/// message tags must have included them when the relay received it, and must
+/// still exist (a deleted group no longer counts, as on the read paths).
 pub async fn member_of_any_at(
     pool: &PgPool,
     community_id: CommunityId,
@@ -7153,6 +7155,16 @@ mod postgres_tests {
                 .await
                 .expect("no groups"),
             "no groups, no membership"
+        );
+        sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(channel_id)
+            .execute(&pool)
+            .await
+            .expect("delete group");
+        assert!(
+            !was_member(owner_a.clone(), received_at).await,
+            "a deleted group no longer counts"
         );
     }
 

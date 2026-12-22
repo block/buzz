@@ -172,17 +172,18 @@ woken, however late the match runs.
 A wake for someone not in the channel is delivered while the channel is still
 listed and the stored event mentions them: by `p`, or, for a lease that opted
 into groups, by a `g` tag naming a group they were a member of when the relay
-received the event. The named channel must be a group: a stream tagged as a
-group, which a relay with the switch off can store, never counts. Delivery
-reads that one bounded fact (one key lookup per tagged group, at most 32) only
-for a recipient who is not in the channel, so a
-`g` tag never lets through someone who is in no group it names, which is more
-than `p` allows. That read happens only for a wake on an opted-in lease that
-matched only through a group, to someone outside a listed channel, and that
-path already reads membership, the channel listing and the event, so it is the
-same cost class as the `p` path. Someone who left a tagged group after the message arrived
-still counts as having been in it. A channel member's queued wake is delivered
-while they stay in the channel, whatever groups they are in.
+received the event. The named channel must be a group that still exists: a
+stream tagged as a group, which a relay with the switch off can store, never
+counts, and neither does a group deleted since. Delivery reads that one
+bounded fact (one key lookup per tagged group, at most 32) only for a
+recipient who is not in the channel, so a `g` tag never lets through someone
+who is in no group it names, which is more than `p` allows. That read happens
+only for a wake on an opted-in lease that matched only through a group, to
+someone outside a listed channel, and that path already reads membership, the
+channel listing and the event, so it is the same cost class as the `p` path.
+Someone who left a tagged group after the message arrived still counts as
+having been in it. A channel member's queued wake is delivered while they stay
+in the channel, whatever groups they are in.
 
 #### Known limits
 
