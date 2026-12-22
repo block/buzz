@@ -832,29 +832,26 @@ impl Drop for GroupDelivery {
     }
 }
 
-/// A group membership check that overruns its deadline must fail into the
-/// retry path while the claim is still good, so a later wake in the same batch
-/// (a message in a DM, which needs no group check) is still delivered. The 4 s
-/// claim is shorter than the 5 s stall: without the deadline the check alone
-/// spends the claim and the DM wake finds it expired.
-/// Mutations: drop the timeout around the check, or give the check a deadline
-/// longer than the claim (60 s) → RED.
+/// One claim covers a whole batch, so a DM behind group wakes can find the
+/// claim already expired when its turn comes, at the first check, without any
+/// single check being slow. It must not be failed as suppressed: the next claim
+/// takes it and it is delivered. Expired claims alone never use up a wake's
+/// attempts either: the DM is delivered even with its count past the limit.
+/// Mutation: fail the wake on suppression whatever its claim's state, by
+/// dropping the `lease_until` guard from `suppress_unsent_wake` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn a_slow_group_check_retries_and_a_dm_in_the_same_batch_still_delivers() {
+async fn a_dm_behind_group_wakes_whose_claim_expired_is_reclaimed_and_delivered() {
     let mut fixture = GroupDelivery::new().await;
+    let http = reqwest::Client::new();
     let group_wake = fixture.queue(&fixture.grouped).await;
     let dm = fixture.queue_dm().await;
-    fixture.stall_group_checks(Some(std::time::Duration::from_secs(5)));
-    let mut claimed = fixture.claim(10, TimeDelta::seconds(4)).await;
-    assert_eq!(claimed.len(), 2);
+    let mut claimed = fixture.claim(16, TimeDelta::milliseconds(400)).await;
     // The claim returns its rows in no fixed order; deliver in queue order.
     claimed.sort_by_key(|wake| wake.queued_at);
-    assert_eq!(claimed[0].id, group_wake, "the group check comes first");
-    assert_eq!(claimed[1].id, dm);
-    assert_ne!(
-        claimed[0].event_id, claimed[1].event_id,
-        "the DM wake is for its own message"
+    assert_eq!(
+        claimed.iter().map(|wake| wake.id).collect::<Vec<_>>(),
+        vec![group_wake, dm]
     );
     let channel_type: String = sqlx::query_scalar(
         "SELECT channel_type::text FROM channels WHERE community_id = $1 AND id = $2",
@@ -865,17 +862,31 @@ async fn a_slow_group_check_retries_and_a_dm_in_the_same_batch_still_delivers() 
     .await
     .expect("DM channel");
     assert_eq!(channel_type, "dm");
-    let http = reqwest::Client::new();
+
+    // The group wake ahead of it uses up the shared claim.
+    fixture.stall_group_checks(Some(std::time::Duration::from_millis(700)));
     for wake in claimed {
         deliver_one(&fixture.state, &http, wake).await;
     }
-    assert_eq!(fixture.sent(), vec![dm], "only the DM reached the gateway");
+    fixture.stall_group_checks(None);
+    assert!(fixture.sent().is_empty(), "an expired claim sends nothing");
+    assert_eq!(fixture.state_of(dm).await, "sending", "not failed");
+
+    sqlx::query("UPDATE push_wake_outbox SET attempts = $2 WHERE id = $1")
+        .bind(dm)
+        .bind(MAX_ATTEMPTS)
+        .execute(fixture.state.db.pool())
+        .await
+        .expect("earlier expired claims");
+    for wake in fixture.claim(16, TimeDelta::seconds(30)).await {
+        deliver_one(&fixture.state, &http, wake).await;
+    }
+    let mut sent = fixture.sent();
+    sent.sort();
+    let mut both = vec![group_wake, dm];
+    both.sort();
+    assert_eq!(sent, both, "each is delivered exactly once");
     assert_eq!(fixture.state_of(dm).await, "delivered");
-    assert_eq!(
-        fixture.state_of(group_wake).await,
-        "pending",
-        "the overrun check released the wake for a retry"
-    );
 }
 
 /// A claim that expires while the worker is inside the group check must leave

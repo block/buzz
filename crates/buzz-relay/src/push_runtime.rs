@@ -180,14 +180,8 @@ type GroupMembers = HashMap<(uuid::Uuid, i64), Vec<String>>;
 /// statement, which the database also stops.
 const GROUP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// How long the delivery worker's group membership check may take, checkout
-/// included. It runs while the worker holds a claim of [`CLAIM_SECS`] shared by
-/// up to 16 wakes, so a slow check must fail into the retry path rather than
-/// spend the claim: sixteen checks at the limit take 16 s of the 30.
-const GROUP_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// Test hook: a community listed here has each delivery-time group membership
-/// check stalled by the given time, inside [`GROUP_CHECK_DEADLINE`].
+/// check stalled by the given time, so a test can expire the claim during it.
 #[cfg(test)]
 static GROUP_CHECK_STALLS: std::sync::Mutex<
     Option<HashMap<buzz_core::CommunityId, std::time::Duration>>,
@@ -1009,24 +1003,16 @@ async fn was_in_tagged_group(
     if groups.is_empty() {
         return Ok(false);
     }
-    let scope = Scope::Channels(wake.community, groups);
-    let check = async {
-        #[cfg(test)]
-        stall_group_check(wake.community).await;
-        state
-            .db
-            .member_of_any_at(scope, &wake.author, stored.received_at)
-            .await
-    };
-    // One deadline over checkout and statement. A check that overruns fails
-    // into the caller's retry path with the claim intact.
-    tokio::time::timeout(GROUP_CHECK_DEADLINE, check)
+    #[cfg(test)]
+    stall_group_check(wake.community).await;
+    state
+        .db
+        .member_of_any_at(
+            Scope::Channels(wake.community, groups),
+            &wake.author,
+            stored.received_at,
+        )
         .await
-        .unwrap_or_else(|_| {
-            Err(buzz_db::DbError::deadline_exceeded(
-                "group membership check exceeded its deadline",
-            ))
-        })
 }
 
 /// Match-time counterpart of REQ's filter-level `#p` authorization gate.

@@ -188,12 +188,9 @@ Someone who left a tagged group after the message arrived still counts as
 having been in it. A channel member's queued wake is delivered while they stay
 in the channel, whatever groups they are in.
 
-That read, connection checkout included, has a 1 s deadline, because the worker
-holds one 30 s claim across up to 16 wakes. The statement runs under a matching
-`statement_timeout`, and a read cut off by the deadline closes its connection,
-so an overrun leaves nothing running on the server. A read that overruns
-releases its wake for a retry in 2 s and the next wake in the batch proceeds.
-Delivery also never fails a wake after its claim has expired: a wake that must
+The worker holds one 30 s claim across up to 16 wakes, so the claim can expire
+before a wake's turn comes even when every check is quick. Delivery never fails
+a wake after its claim has expired, at either lease check: a wake that must
 not be sent (the recipient fails the check, the lease was replaced, the
 community is fenced) is failed only while the claim is live. Otherwise it stays
 `sending` with an expired lease. If its lease is still current, another worker

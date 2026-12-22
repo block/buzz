@@ -216,13 +216,6 @@ pub enum DbError {
 }
 
 impl DbError {
-    /// The error for a read its caller gave up on after a deadline. The
-    /// database may still finish the statement; the caller must not rely on
-    /// its result.
-    pub fn deadline_exceeded(what: &'static str) -> Self {
-        sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, what)).into()
-    }
-
     /// Whether the server cancelled the statement. See [`DbError::Cancelled`].
     pub fn is_statement_cancelled(&self) -> bool {
         matches!(self, DbError::Cancelled(_))
