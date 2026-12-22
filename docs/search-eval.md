@@ -272,8 +272,8 @@ before the invariants start. Searches of the monitor count in none of the
 serving or shadow metrics.
 
 Alert when `buzz_search_probe_runs_total{outcome="ok"}` doesn't rise for a day:
-no run has finished, so the other metrics are missing results or have no new
-ones.
+no run has finished successfully, so the other metrics are missing results or
+have no new ones.
 
 Each run also logs the scores of each shape, the number of probes left out, and
 the canary's verdict on target `buzz_search::eval`. The invariants metric counts

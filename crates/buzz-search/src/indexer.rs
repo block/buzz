@@ -1979,14 +1979,13 @@ mod postgres_tests {
         let busy_worker = lease.clone();
         assert!(lease.is_live().await);
 
-        // pg_locks shows a bigint key as its high and low halves.
+        // pg_locks shows a bigint key as its high and low halves. This waits
+        // up to five seconds for the session to end.
         let ended: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM ( \
-                 SELECT pg_terminate_backend(pid) FROM pg_locks \
-                 WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
-                   AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                   AND ((classid::bigint << 32) | objid::bigint) = $1 \
-             ) ended",
+            "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 5000)) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND ((classid::bigint << 32) | objid::bigint) = $1",
         )
         .bind(key)
         .fetch_one(&pool)
