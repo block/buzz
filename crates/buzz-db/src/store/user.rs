@@ -548,8 +548,8 @@ pub async fn owned_agents_among(
 
 /// Check whether `actor_pubkey` may remove `target_pubkey` from `channel_id`
 /// because the channel is a DM, the target is an agent, and the actor is a
-/// person: anyone in a DM may remove an agent from it. Channel type and
-/// agent ownership never change once set, so the answer needs no lock.
+/// person. This is a preflight check. The write repeats it on the locked
+/// connection because a DM can become a channel.
 pub async fn may_remove_agent_from_dm(
     pool: &PgPool,
     community_id: CommunityId,
@@ -562,25 +562,55 @@ pub async fn may_remove_agent_from_dm(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    Ok(sqlx::query_scalar::<_, bool>(
-        r#"SELECT EXISTS (
-            SELECT 1 FROM channels c
-            JOIN users t ON t.community_id = c.community_id AND t.pubkey = $3
-            WHERE c.community_id = $1 AND c.id = $2 AND c.channel_type = 'dm'
-              AND t.agent_owner_pubkey IS NOT NULL
-              AND NOT EXISTS (
-                  SELECT 1 FROM users a
-                  WHERE a.community_id = $1 AND a.pubkey = $4
-                    AND a.agent_owner_pubkey IS NOT NULL
-              )
-        )"#,
+    let right = dm_removal_on(
+        &mut connection,
+        community_id,
+        channel_id,
+        target_pubkey,
+        actor_pubkey,
+    )
+    .await?;
+    Ok(matches!(right, DmRemoval::InDm(true)))
+}
+
+/// Only a live channel outside DMs can use a delegated grant.
+pub(crate) enum DmRemoval {
+    InDm(bool),
+    NotDm,
+    Missing,
+}
+
+/// Decide the DM-only right and whether delegation applies in one channel read.
+pub(crate) async fn dm_removal_on(
+    connection: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<DmRemoval> {
+    let right = sqlx::query_scalar::<_, Option<bool>>(
+        r#"SELECT CASE WHEN c.channel_type = 'dm' THEN
+            EXISTS (SELECT 1 FROM users t
+                    WHERE t.community_id = c.community_id AND t.pubkey = $3
+                      AND t.agent_owner_pubkey IS NOT NULL)
+            AND NOT EXISTS (SELECT 1 FROM users a
+                            WHERE a.community_id = c.community_id AND a.pubkey = $4
+                              AND a.agent_owner_pubkey IS NOT NULL)
+           END
+           FROM channels c
+           WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL"#,
     )
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(target_pubkey)
     .bind(actor_pubkey)
-    .fetch_one(&mut *connection)
-    .await?)
+    .fetch_optional(connection)
+    .await?;
+    Ok(match right {
+        Some(Some(allowed)) => DmRemoval::InDm(allowed),
+        Some(None) => DmRemoval::NotDm,
+        None => DmRemoval::Missing,
+    })
 }
 
 /// Check whether `actor_pubkey` is the `agent_owner_pubkey` of `target_pubkey`.
