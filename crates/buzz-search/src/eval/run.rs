@@ -1,7 +1,7 @@
 //! A probe run: draw messages, build probes, search each engine, and find
 //! where the targets rank.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use buzz_db::search::AuthorKind;
@@ -12,7 +12,7 @@ use rand::{rngs::StdRng, RngExt, SeedableRng};
 
 use super::probes::{self, Probe, Rarity, Shape};
 use super::report::{
-    Age, AgentShare, EngineRank, FailedSearch, Measured, ProbeReport, ProbeResult,
+    Age, AgentShare, Dropped, EngineRank, FailedSearch, Measured, ProbeReport, ProbeResult,
 };
 use super::score::RANK_LIMIT;
 use super::stems::STEM_PAIRS;
@@ -90,17 +90,10 @@ impl Evaluator<'_> {
         };
         let mut failures: BTreeMap<Engine, u32> = BTreeMap::new();
         for probe in probes {
-            // Read again just before each search: the message may have been
-            // edited, deleted or unlisted since it was drawn.
             let key = (probe.event_id.0, probe.created_at);
-            let Some(target) = self.listed(&[key]).await?.remove(&key.0) else {
-                measured.dropped.unreadable += 1;
+            let Some(target) = measured.dropped.or_count(self.current(key).await?) else {
                 continue;
             };
-            if target.edited {
-                measured.dropped.edited += 1;
-                continue;
-            }
             let Some(q) = probes::query(probe.shape, &probe.selector, &target.text) else {
                 measured.dropped.unfit += 1;
                 continue;
@@ -132,19 +125,17 @@ impl Evaluator<'_> {
             if pages.len() < engines.len() {
                 continue;
             }
-            let keys: Vec<_> = pages
-                .iter()
-                .flat_map(|(_, page)| page.hits.iter().copied())
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            let hits = self.listed(&keys).await?;
+            // Once more now that every engine has searched: one that searched
+            // before a change and one after it can't be compared.
+            let Some(target) = measured.dropped.or_count(self.current(key).await?) else {
+                continue;
+            };
             measured.results.push(ProbeResult {
                 author: target.author.into(),
                 age: Age::of(target.created_at, options.now),
                 ranks: pages
                     .iter()
-                    .map(|(engine, page)| (*engine, rank(page, &target, &hits)))
+                    .map(|(engine, page)| (*engine, rank(page, &target)))
                     .collect::<BTreeMap<_, _>>(),
                 probe,
             });
@@ -156,6 +147,18 @@ impl Evaluator<'_> {
             engines,
             measured,
         ))
+    }
+
+    /// The message of `key` as it is now, if it can still be searched for.
+    pub(super) async fn current(
+        &self,
+        key: ([u8; 32], i64),
+    ) -> Result<Result<EvalMessage, Changed>, EvalError> {
+        Ok(match self.listed(&[key]).await?.remove(&key.0) {
+            None => Err(Changed::Unreadable),
+            Some(message) if message.edited => Err(Changed::Edited),
+            Some(message) => Ok(message),
+        })
     }
 
     /// Draw the corpus, and the messages for the shapes that few messages
@@ -203,7 +206,9 @@ impl Evaluator<'_> {
                 sample.corpus += stratum.corpus.len();
                 sample.strata.push(stratum);
             }
-            until = since - 1;
+            // A bucket newer than `min_age` allows is empty, and its end is no
+            // limit.
+            until = until.min(since - 1);
         }
         Ok(sample)
     }
@@ -235,13 +240,14 @@ impl Evaluator<'_> {
             let offsets: Vec<i64> = (0..SAMPLE_OFFSETS_MAX)
                 .map(|_| draw.rng.random_range(draw.since..=draw.until))
                 .collect();
-            let messages = self
+            let keys = self
                 .service
                 .store
                 .sample_messages(self.community, &stratum, &offsets, self.relay)
                 .await?;
             let before = found.len();
-            found.extend(messages.into_iter().map(|m| (m.event_id, m)));
+            let messages = self.listed(&keys).await?;
+            found.extend(messages.into_iter().filter(|(_, m)| !m.edited));
             if found.len() == before {
                 break;
             }
@@ -249,6 +255,27 @@ impl Evaluator<'_> {
         // The last call can bring more than were missing. Ids are hashes, so
         // the first ones are as random as any.
         Ok(found.into_values().take(wanted).collect())
+    }
+}
+
+/// Why a message can't be searched for any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Changed {
+    /// It was deleted, or its channel is no longer a listed public one.
+    Unreadable,
+    /// It was edited.
+    Edited,
+}
+
+impl Dropped {
+    /// The message, or `None` with its loss counted.
+    fn or_count(&mut self, message: Result<EvalMessage, Changed>) -> Option<EvalMessage> {
+        match message {
+            Ok(message) => return Some(message),
+            Err(Changed::Unreadable) => self.unreadable += 1,
+            Err(Changed::Edited) => self.edited += 1,
+        }
+        None
     }
 }
 
@@ -301,19 +328,15 @@ impl Sample {
 }
 
 /// Where `target` is on `page`, and how many of the first ten hits agents
-/// wrote. A hit with the target's text counts as the target. `hits` holds
-/// the hits whose text may be read now.
-fn rank(page: &Page, target: &EvalMessage, hits: &HashMap<[u8; 32], EvalMessage>) -> EngineRank {
+/// wrote. A hit with the target's text counts as the target.
+fn rank(page: &Page, target: &EvalMessage) -> EngineRank {
     let wanted = text::normalized(&target.text);
-    let position = page.hits.iter().position(|(id, _)| {
-        *id == target.event_id
-            || hits
-                .get(id)
-                .is_some_and(|hit| text::normalized(&hit.text) == wanted)
-    });
-    let top10 = page.hits.iter().take(10).filter_map(|(id, _)| hits.get(id));
+    let position = page
+        .hits
+        .iter()
+        .position(|hit| hit.event_id == target.event_id || text::normalized(&hit.text) == wanted);
     let mut share = AgentShare::default();
-    for hit in top10 {
+    for hit in page.hits.iter().take(10) {
         share.hits += 1;
         share.agents += u32::from(hit.author == AuthorKind::Agent);
     }
@@ -325,54 +348,27 @@ fn rank(page: &Page, target: &EvalMessage, hits: &HashMap<[u8; 32], EvalMessage>
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{message, page};
     use super::*;
-    use uuid::Uuid;
-
-    fn message(id: u8, text: &str, author: AuthorKind) -> EvalMessage {
-        EvalMessage {
-            event_id: [id; 32],
-            created_at: i64::from(id),
-            pubkey: [id; 32],
-            author,
-            channel_id: Uuid::nil(),
-            text: text.into(),
-            edited: false,
-        }
-    }
-
-    fn page(ids: &[u8]) -> Page {
-        Page {
-            raw: ids.len(),
-            hits: ids.iter().map(|id| ([*id; 32], i64::from(*id))).collect(),
-        }
-    }
 
     #[test]
-    fn a_duplicate_counts_as_the_target_only_while_it_may_be_read() {
+    fn a_duplicate_counts_as_the_target() {
         let target = message(9, "Ship it now", AuthorKind::Person);
         let copy = message(2, "ship  it NOW", AuthorKind::Agent);
         let other = message(1, "ship it later", AuthorKind::Person);
-        let mut hits: HashMap<_, _> = [target.clone(), copy, other]
-            .into_iter()
-            .map(|m| (m.event_id, m))
-            .collect();
-        let found = rank(&page(&[1, 2, 9]), &target, &hits);
+        let found = rank(&page(vec![other.clone(), copy, target.clone()]), &target);
         assert_eq!(found.rank, Some(2));
         assert_eq!((found.top10.hits, found.top10.agents), (3, 1));
 
-        hits.remove(&[2; 32]);
-        let found = rank(&page(&[1, 2, 9]), &target, &hits);
-        assert_eq!((found.rank, found.top10.hits), (Some(3), 2));
-        assert_eq!(rank(&page(&[1]), &target, &hits).rank, None);
+        let found = rank(&page(vec![other.clone(), target.clone()]), &target);
+        assert_eq!((found.rank, found.top10.hits), (Some(2), 2));
+        assert_eq!(rank(&page(vec![other]), &target).rank, None);
     }
 
     #[test]
     fn agent_share_covers_the_first_ten_hits() {
+        let hits = (1..=12).map(|id| message(id, "hit", AuthorKind::Agent));
         let target = message(1, "target", AuthorKind::Person);
-        let hits: HashMap<_, _> = (1..=12)
-            .map(|id| ([id; 32], message(id, "hit", AuthorKind::Agent)))
-            .collect();
-        let ids: Vec<u8> = (1..=12).collect();
-        assert_eq!(rank(&page(&ids), &target, &hits).top10.hits, 10);
+        assert_eq!(rank(&page(hits.collect()), &target).top10.hits, 10);
     }
 }

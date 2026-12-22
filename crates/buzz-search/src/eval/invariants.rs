@@ -318,13 +318,8 @@ impl Evaluator<'_> {
                     continue;
                 }
                 let search = first_hits(message.text.clone(), channels);
-                let page = self.page_with_retry(engine, &search).await?;
-                let first = self.listed(&page.hits).await?;
-                add(
-                    Invariant::ExactTextFirst,
-                    Some(message.event_id),
-                    exact_text_first(&page, message, &first),
-                );
+                let finding = self.exact_text(engine, &search, message).await?;
+                add(Invariant::ExactTextFirst, Some(message.event_id), finding);
             }
 
             let search = first_hits(PAIR_QUERY.into(), channels);
@@ -397,27 +392,29 @@ impl Evaluator<'_> {
             .filter(|message| searchable_whole(&message.text))
             .take(options.messages);
         for message in exact {
-            let Some(target) = self.unchanged(message).await? else {
+            let Ok(target) = self.current(key(message)).await? else {
                 continue;
             };
             for &engine in engines {
                 let mut search = first_hits(target.text.clone(), channels);
                 // A newer message that quotes this one may rank above it.
                 search.until = Some(target.created_at);
-                let page = self.page_with_retry(engine, &search).await?;
-                let first = self.listed(&page.hits).await?;
                 checks.add(
                     Invariant::ExactTextFirst,
                     Source::Live,
                     engine,
                     Some(target.event_id),
-                    exact_text_first(&page, &target, &first),
+                    self.exact_text(engine, &search, &target).await?,
                 );
             }
         }
 
-        for message in messages.iter().take(options.messages) {
-            let Some(target) = self.unchanged(message).await? else {
+        let with_a_word = messages
+            .iter()
+            .filter(|message| !rarity.rarest(&text::words(&message.text)).is_empty())
+            .take(options.messages);
+        for message in with_a_word {
+            let Ok(target) = self.current(key(message)).await? else {
                 continue;
             };
             // One word matches enough messages to filter, and the rarest is
@@ -461,8 +458,7 @@ impl Evaluator<'_> {
                 let filtered = self
                     .page_with_retry(engine, &filter.apply(everything, self.relay))
                     .await?;
-                let hits = self.listed(&filtered.hits).await?;
-                add(filter_subset(&unfiltered, &filtered, &hits, &filter));
+                add(filter_subset(&unfiltered, &filtered, &filter));
             }
         }
         Ok(())
@@ -481,7 +477,12 @@ impl Evaluator<'_> {
             pages.insert(engine, self.page_with_retry(engine, &newest).await?);
         }
         let postgres = match pages.get(&Engine::Postgres) {
-            Some(page) => Some((page, self.listed(&page.hits).await?)),
+            // Read after every engine has searched, so a message deleted
+            // between two searches isn't one the later engine missed.
+            Some(page) => {
+                let keys: Vec<_> = page.hits.iter().map(key).collect();
+                Some((page, self.listed(&keys).await?))
+            }
             None => None,
         };
         for (&engine, page) in &pages {
@@ -502,13 +503,23 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    /// `message` as it is now, unless it was edited, deleted or unlisted
-    /// since it was drawn.
-    async fn unchanged(&self, message: &EvalMessage) -> Result<Option<EvalMessage>, EvalError> {
-        let key = (message.event_id, message.created_at);
-        let now = self.listed(&[key]).await?.remove(&key.0);
-        Ok(now.filter(|message| !message.edited))
+    /// Check that `search`, for the text of `target`, finds it first.
+    async fn exact_text(
+        &self,
+        engine: Engine,
+        search: &EvalSearch<'_>,
+        target: &EvalMessage,
+    ) -> Result<Finding, EvalError> {
+        let page = self.page_with_retry(engine, search).await?;
+        Ok(match self.current(key(target)).await? {
+            Ok(target) => exact_text_first(&page, &target),
+            Err(_) => Finding::unknown("the message changed during the check"),
+        })
     }
+}
+
+fn key(message: &EvalMessage) -> ([u8; 32], i64) {
+    (message.event_id, message.created_at)
 }
 
 /// Whether a live message can be searched for by its whole text.
@@ -544,16 +555,20 @@ impl Filter {
     fn for_messages(messages: &[&EvalMessage]) -> Vec<Self> {
         let mut times: Vec<_> = messages.iter().map(|message| message.created_at).collect();
         times.sort_unstable();
+        times.dedup();
         let mut filters = vec![
             Self::From(AuthorKind::Person),
             Self::From(AuthorKind::Agent),
         ];
         if let Some(message) = messages.first() {
             filters.push(Self::Author(message.pubkey));
-            filters.push(Self::Between(
-                times[times.len() / 2],
-                times[times.len() - 1],
-            ));
+            // Leaves a message out on each side when three were posted at
+            // different times, so an ignored bound shows.
+            let inside = match times.len() {
+                0..=2 => &times[..],
+                len => &times[1..len - 1],
+            };
+            filters.push(Self::Between(inside[0], inside[inside.len() - 1]));
         }
         filters
     }
@@ -591,31 +606,27 @@ impl Filter {
     }
 }
 
-fn exact_text_first(
-    page: &Page,
-    target: &EvalMessage,
-    readable: &HashMap<[u8; 32], EvalMessage>,
-) -> Finding {
-    let Some((first, _)) = page.hits.first() else {
-        return Finding::fail("not found", Vec::new());
-    };
-    if *first == target.event_id {
-        return Finding::PASS;
-    }
-    match readable.get(first) {
-        Some(hit) if text::normalized(&hit.text) == text::normalized(&target.text) => Finding::PASS,
-        Some(_) => Finding::fail("another message ranks first", vec![*first]),
-        None => Finding::unknown("the first hit can't be read any more"),
+fn exact_text_first(page: &Page, target: &EvalMessage) -> Finding {
+    match page.hits.first() {
+        None => Finding::fail("not found", Vec::new()),
+        Some(first)
+            if first.event_id == target.event_id
+                || text::normalized(&first.text) == text::normalized(&target.text) =>
+        {
+            Finding::PASS
+        }
+        Some(first) => Finding::fail("another message ranks first", vec![first.event_id]),
     }
 }
 
 fn short_first(page: &Page, short: &HashSet<[u8; 32]>, long: &HashSet<[u8; 32]>) -> Finding {
-    let position = |ids: &HashSet<_>| page.hits.iter().position(|(id, _)| ids.contains(id));
+    let position = |ids: &HashSet<_>| page.hits.iter().position(|hit| ids.contains(&hit.event_id));
     match (position(short), position(long)) {
         (Some(short), Some(long)) if short < long => Finding::PASS,
-        (Some(_), Some(long)) => {
-            Finding::fail("the long message ranks above", vec![page.hits[long].0])
-        }
+        (Some(_), Some(long)) => Finding::fail(
+            "the long message ranks above",
+            vec![page.hits[long].event_id],
+        ),
         _ => Finding::fail(
             "a canary message is not found",
             short.union(long).copied().collect(),
@@ -640,28 +651,19 @@ fn exact_filter(unfiltered: &Page, filtered: &Page, expected: &HashSet<[u8; 32]>
     }
 }
 
-/// `readable` holds the filtered hits whose text may be read now.
-fn filter_subset(
-    unfiltered: &Page,
-    filtered: &Page,
-    readable: &HashMap<[u8; 32], EvalMessage>,
-    filter: &Filter,
-) -> Finding {
+fn filter_subset(unfiltered: &Page, filtered: &Page, filter: &Filter) -> Finding {
     if !filtered.complete(FULL_PAGE) {
         return Finding::unknown(CUT_PAGE);
     }
     let all = unfiltered.ids();
     let mut wrong = Vec::new();
     let mut extra = Vec::new();
-    for (id, _) in &filtered.hits {
-        let Some(hit) = readable.get(id) else {
-            continue;
-        };
+    for hit in &filtered.hits {
         if !filter.keeps(hit) {
-            wrong.push(*id);
+            wrong.push(hit.event_id);
         // An edit between the two searches can add a match.
-        } else if !all.contains(id) && !hit.edited {
-            extra.push(*id);
+        } else if !all.contains(&hit.event_id) && !hit.edited {
+            extra.push(hit.event_id);
         }
     }
     if !wrong.is_empty() {
@@ -677,8 +679,8 @@ fn newest_first(page: &Page) -> Finding {
     let late = page
         .hits
         .windows(2)
-        .find(|pair| pair[0].1 < pair[1].1)
-        .map(|pair| pair[1].0);
+        .find(|pair| pair[0].created_at < pair[1].created_at)
+        .map(|pair| pair[1].event_id);
     match late {
         Some(id) => Finding::fail("not sorted newest first", vec![id]),
         None => Finding::PASS,
@@ -696,7 +698,7 @@ fn exact_newest(page: &Page, expected: &HashSet<[u8; 32]>) -> Finding {
 
 /// Every Postgres hit that was never edited is an OpenSearch hit. Edits
 /// differ rightly: Postgres searches a message's first text and OpenSearch
-/// its latest.
+/// its latest. `readable` holds the Postgres hits as they are now.
 fn newest_holds(
     opensearch: &Page,
     postgres: &Page,
@@ -709,7 +711,7 @@ fn newest_holds(
     let missing: Vec<_> = postgres
         .hits
         .iter()
-        .map(|(id, _)| *id)
+        .map(|hit| hit.event_id)
         .filter(|id| !found.contains(id) && readable.get(id).is_some_and(|hit| !hit.edited))
         .collect();
     if missing.is_empty() {
@@ -788,29 +790,15 @@ fn canary_verdict(checks: &[Check], engine: Engine) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::message;
     use super::*;
 
-    fn message(id: u8, author: AuthorKind) -> EvalMessage {
-        EvalMessage {
-            event_id: [id; 32],
-            created_at: i64::from(id),
-            pubkey: [id; 32],
-            author,
-            channel_id: Uuid::nil(),
-            text: format!("message {id}"),
-            edited: false,
-        }
-    }
-
-    fn readable(messages: Vec<EvalMessage>) -> HashMap<[u8; 32], EvalMessage> {
-        messages.into_iter().map(|m| (m.event_id, m)).collect()
+    fn person(id: u8) -> EvalMessage {
+        message(id, &format!("message {id}"), AuthorKind::Person)
     }
 
     fn page(ids: &[u8]) -> Page {
-        Page {
-            raw: ids.len(),
-            hits: ids.iter().map(|id| ([*id; 32], i64::from(*id))).collect(),
-        }
+        super::super::tests::page(ids.iter().map(|id| person(*id)).collect())
     }
 
     fn ids(ids: &[u8]) -> HashSet<[u8; 32]> {
@@ -819,18 +807,13 @@ mod tests {
 
     #[test]
     fn exact_text_must_be_first_and_a_copy_counts() {
-        let target = message(1, AuthorKind::Person);
-        let copy = EvalMessage {
-            text: "Message  1".into(),
-            ..message(2, AuthorKind::Person)
-        };
-        let all = readable(vec![target.clone(), copy, message(3, AuthorKind::Person)]);
-        let outcome = |hits: &[u8]| exact_text_first(&page(hits), &target, &all).outcome;
-        assert_eq!(outcome(&[1, 3]), Outcome::Pass);
-        assert_eq!(outcome(&[2, 1]), Outcome::Pass);
-        assert_eq!(outcome(&[3, 1]), Outcome::Fail);
-        assert_eq!(outcome(&[]), Outcome::Fail);
-        assert_eq!(outcome(&[9, 1]), Outcome::Inconclusive);
+        let mut copied = page(&[2, 1]);
+        copied.hits[0].text = "Message  1".into();
+        let outcome = |page: &Page| exact_text_first(page, &person(1)).outcome;
+        assert_eq!(outcome(&page(&[1, 3])), Outcome::Pass);
+        assert_eq!(outcome(&copied), Outcome::Pass);
+        assert_eq!(outcome(&page(&[3, 1])), Outcome::Fail);
+        assert_eq!(outcome(&page(&[])), Outcome::Fail);
     }
 
     #[test]
@@ -854,33 +837,39 @@ mod tests {
 
     #[test]
     fn a_live_filter_must_hold_for_every_hit_and_add_none() {
-        let mut edited = message(4, AuthorKind::Person);
-        edited.edited = true;
-        let all = readable(vec![
-            message(1, AuthorKind::Person),
-            message(2, AuthorKind::Agent),
-            message(3, AuthorKind::Person),
-            edited,
-        ]);
         let filter = Filter::From(AuthorKind::Person);
-        let outcome =
-            |filtered: &[u8]| filter_subset(&page(&[1, 2]), &page(filtered), &all, &filter).outcome;
-        assert_eq!(outcome(&[1]), Outcome::Pass);
-        assert_eq!(outcome(&[1, 2]), Outcome::Fail, "an agent's message");
-        assert_eq!(outcome(&[1, 3]), Outcome::Fail, "not found unfiltered");
-        assert_eq!(outcome(&[1, 4]), Outcome::Pass, "edited meanwhile");
-        assert_eq!(outcome(&[1, 9]), Outcome::Pass, "gone meanwhile");
+        let outcome = |filtered: &Page| filter_subset(&page(&[1, 2]), filtered, &filter).outcome;
+        assert_eq!(outcome(&page(&[1])), Outcome::Pass);
+        let mut agent = page(&[1, 2]);
+        agent.hits[1].author = AuthorKind::Agent;
+        assert_eq!(outcome(&agent), Outcome::Fail);
+        let mut found_late = page(&[1, 3]);
+        assert_eq!(outcome(&found_late), Outcome::Fail, "not found unfiltered");
+        found_late.hits[1].edited = true;
+        assert_eq!(outcome(&found_late), Outcome::Pass, "edited meanwhile");
+    }
+
+    #[test]
+    fn the_canary_date_filter_leaves_a_message_out_on_each_side() {
+        let between = |times: &[u8]| {
+            let messages: Vec<_> = times.iter().map(|time| person(*time)).collect();
+            Filter::for_messages(&messages.iter().collect::<Vec<_>>()).pop()
+        };
+        assert_eq!(between(&[4, 1, 3, 2]), Some(Filter::Between(2, 3)));
+        assert_eq!(between(&[1, 3, 2, 3]), Some(Filter::Between(2, 2)));
+        // Posted too fast for that, the filter still keeps some.
+        assert_eq!(between(&[1, 2]), Some(Filter::Between(1, 2)));
+        assert_eq!(between(&[1, 1]), Some(Filter::Between(1, 1)));
     }
 
     #[test]
     fn newest_needs_complete_pages_every_postgres_hit_and_the_order() {
-        let mut edited = message(4, AuthorKind::Person);
+        let mut edited = person(4);
         edited.edited = true;
-        let all = readable(vec![
-            message(1, AuthorKind::Person),
-            message(2, AuthorKind::Person),
-            edited,
-        ]);
+        let all = [person(1), person(2), edited]
+            .map(|message| (message.event_id, message))
+            .into_iter()
+            .collect();
         let outcome =
             |opensearch: &Page, postgres: &Page| newest_holds(opensearch, postgres, &all).outcome;
         assert_eq!(outcome(&page(&[3, 2, 1]), &page(&[2, 1])), Outcome::Pass);

@@ -21,7 +21,7 @@ use buzz_search::eval::{
     Outcome, ProbeOptions, ProbeReport, ProbeSource, Shape, Source, FOLDED_LETTERS, STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
-use buzz_search::opensearch::SearchIndex;
+use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use buzz_search::SearchService;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::{json, Value};
@@ -472,6 +472,170 @@ async fn a_canary_opensearch_lacks_fails_and_one_never_posted_is_inconclusive() 
     let unindexed = world.invariants().await;
     assert_eq!(unindexed.canary[&Engine::Postgres], Outcome::Pass);
     assert_eq!(unindexed.canary[&Engine::OpenSearch], Outcome::Fail);
+    world.close().await;
+}
+
+/// A stand-in for OpenSearch that calls `before` with the number of each
+/// search, counted from 0, and then answers it with every message of `hits`.
+async fn fake_opensearch<F, Fut>(hits: &[([u8; 32], i64)], before: F) -> SearchIndex
+where
+    F: Fn(usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let hits: Vec<Value> = hits
+        .iter()
+        .map(|(id, at)| {
+            let (id, author) = (hex::encode(id), hex::encode([0; 32]));
+            let source = json!({ "event_id": id, "created_at": at, "kind": 9, "author": author });
+            json!({ "_score": 1.0, "_source": source })
+        })
+        .collect();
+    let answer = json!({ "timed_out": false, "hits": { "hits": hits } });
+    let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let app = axum::Router::new().fallback(move || {
+        let (before, answer) = (before.clone(), answer.clone());
+        let search = searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            before(search).await;
+            axum::Json(answer)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    SearchIndex::new(&OpenSearchConfig {
+        url,
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: "fake-".into(),
+        index_settings: Default::default(),
+    })
+    .expect("client")
+}
+
+/// While OpenSearch answers the first search, that search's message is
+/// edited and another channel is unlisted.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_change_between_the_two_searches_drops_the_probe_and_hides_the_hit() {
+    let world = World::new().await;
+    let hidden = world.open_channel("hidden-later").await;
+    let in_hidden = world
+        .post(&world.person, hidden, "the quarry of marlowqu", 2 * DAY)
+        .await;
+    let mut hits = vec![(in_hidden, world.now - 2 * DAY)];
+    for (n, text) in [
+        "the deploy of brambleqa waits for tolberqa",
+        "the deploy of wexfordqa waits for sundryqa",
+        "the deploy of pellamqa waits for orvilleqa",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let age = 3 * DAY + n as i64 * 3_000;
+        let id = world.post(&world.person, world.channel, text, age).await;
+        hits.push((id, world.now - age));
+    }
+    let run = |index: SearchIndex, source: ProbeSource| {
+        let service =
+            SearchService::with_opensearch(SearchStore::from_pool(world.pool.clone()), index);
+        let world = &world;
+        async move {
+            let evaluator = Evaluator {
+                service: &service,
+                ..world.evaluator()
+            };
+            evaluator
+                .probe(&BOTH, source, &world.options())
+                .await
+                .expect("probe run")
+        }
+    };
+    let mut saved = run(
+        fake_opensearch(&hits, |_| async {}).await,
+        ProbeSource::Sample,
+    )
+    .await;
+    saved
+        .results
+        .retain(|r| r.probe.shape == Shape::Rare2 && r.probe.event_id.0 != in_hidden);
+    assert_eq!(saved.results.len(), 3);
+    assert!(saved
+        .results
+        .iter()
+        .all(|r| r.ranks[&Engine::OpenSearch].top10.hits == 4));
+
+    let first = saved.results[0].probe.event_id.0;
+    let edit = EventBuilder::new(Kind::Custom(40003), "rewritten")
+        .tags([Tag::parse(["e", &hex::encode(first)]).expect("e tag")])
+        .sign_with_keys(&world.person)
+        .expect("sign");
+    let (pool, community, channel) = (world.pool.clone(), world.community, world.channel);
+    let index = fake_opensearch(&hits, move |search| {
+        let (pool, edit) = (pool.clone(), edit.clone());
+        async move {
+            if search > 0 {
+                return;
+            }
+            sqlx::query(
+                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, \
+                 sig, channel_id) VALUES ($1, $2, $3, now(), 40003, $4, $5, $6, $7)",
+            )
+            .bind(community.as_uuid())
+            .bind(edit.id.to_bytes().to_vec())
+            .bind(edit.pubkey.to_bytes().to_vec())
+            .bind(serde_json::to_value(&edit.tags).expect("tags"))
+            .bind(&edit.content)
+            .bind(edit.sig.serialize().to_vec())
+            .bind(channel)
+            .execute(&pool)
+            .await
+            .expect("edit");
+            sqlx::query("UPDATE channels SET unlisted = true WHERE id = $1")
+                .bind(hidden)
+                .execute(&pool)
+                .await
+                .expect("unlist");
+        }
+    })
+    .await;
+    let report = run(index, ProbeSource::Saved(Box::new(saved))).await;
+    assert_eq!((report.dropped.edited, report.results.len()), (1, 2));
+    for result in &report.results {
+        assert_ne!(result.probe.event_id.0, first);
+        let opensearch = result.ranks[&Engine::OpenSearch];
+        assert_eq!(opensearch.top10.hits, 3, "the unlisted hit is left out");
+        let place = hits
+            .iter()
+            .position(|(id, _)| *id == result.probe.event_id.0);
+        assert_eq!(opensearch.rank, place.map(|place| place as u32));
+    }
+    world.index.delete().await.expect("delete test index");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn no_message_younger_than_the_minimum_age_is_drawn() {
+    let world = World::new().await;
+    world.seed().await;
+    for days in [30, 100] {
+        let options = ProbeOptions {
+            min_age: std::time::Duration::from_secs(days * DAY as u64),
+            ..world.options()
+        };
+        let report = world
+            .evaluator()
+            .probe(&[Engine::Postgres], ProbeSource::Sample, &options)
+            .await
+            .expect("probe run");
+        assert!(!report.results.is_empty());
+        for result in &report.results {
+            let age = world.now - result.probe.created_at;
+            assert!(age >= days as i64 * DAY, "{age} seconds old at {days} days");
+        }
+    }
     world.close().await;
 }
 

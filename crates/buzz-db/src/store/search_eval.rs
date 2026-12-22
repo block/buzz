@@ -2,10 +2,12 @@
 //! to build known-answer searches from, and rechecking access each time a
 //! message's text is read again.
 //!
-//! Both only see channels the channel directory lists now
-//! ([`LISTED_CHANNEL_SQL`]), so text from a private or unlisted channel
-//! never reaches an evaluation. They run on the search store's pools, whose
-//! sessions have the event-read statement timeout.
+//! Both only see channels the channel directory lists ([`LISTED_CHANNEL_SQL`]).
+//! Text comes from [`SearchStore::listed_messages`] alone, which reads the
+//! primary, so none from a channel made private or unlisted a moment ago
+//! reaches an evaluation. A sample can come from a lagging replica and is
+//! ids only. They run on the search store's pools, whose sessions have the
+//! event-read statement timeout.
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
@@ -51,7 +53,8 @@ pub struct EvalMessage {
     pub channel_id: Uuid,
     /// Its text now: the latest live edit's, or its own.
     pub text: String,
-    /// Whether it has a live edit.
+    /// Whether it has a live edit, or one deleted within the last hour,
+    /// which the search index may still hold.
     pub edited: bool,
 }
 
@@ -123,12 +126,14 @@ impl SearchStore {
         .await?)
     }
 
-    /// Up to [`SAMPLE_ROWS_PER_OFFSET`] messages at or just before each of
+    /// The keys (event id, Unix seconds) of up to
+    /// [`SAMPLE_ROWS_PER_OFFSET`] messages at or just before each of
     /// `offsets` (Unix seconds) that fit `stratum`: live, never edited,
     /// searchable, in a listed public channel, and at most 16 KiB long. The
     /// caller draws the offsets at random, which makes the sample random
     /// without ordering a community's messages at random. A message near
-    /// several offsets is returned once.
+    /// several offsets is returned once. A replica may answer, so read the
+    /// messages with [`SearchStore::listed_messages`], which checks again.
     ///
     /// `relay` is the relay's own key, which counts as an agent's (see
     /// [`AuthorKind::Agent`]).
@@ -143,7 +148,7 @@ impl SearchStore {
         stratum: &SampleStratum,
         offsets: &[i64],
         relay: [u8; 32],
-    ) -> Result<Vec<EvalMessage>> {
+    ) -> Result<Vec<([u8; 32], i64)>> {
         if offsets.len() > SAMPLE_OFFSETS_MAX {
             return Err(DbError::InvalidData(format!(
                 "a sample takes at most {SAMPLE_OFFSETS_MAX} offsets"
@@ -152,9 +157,10 @@ impl SearchStore {
         let (holds, words) = match &stratum.holds {
             SampleHolds::Any => ("$8::text[] IS NULL", None),
             // The letters `buzz_search::eval` folds; × and ÷ are not letters.
-            SampleHolds::AccentedLetter => {
-                ("$8::text[] IS NULL AND s.content ~ '[À-ÖØ-öø-ſẠ-ỹ]'", None)
-            }
+            SampleHolds::AccentedLetter => (
+                "$8::text[] IS NULL AND s.content ~ '[À-ÖØ-öø-ſƠơƯưẠ-ỹ]'",
+                None,
+            ),
             SampleHolds::Link => ("$8::text[] IS NULL AND s.content ~* 'https?://'", None),
             SampleHolds::AnyWord(words) => (
                 "tsvector_to_array(s.search_tsv) && $8::text[]",
@@ -166,10 +172,9 @@ impl SearchStore {
         // scope-lint: manual: events, channels and users are each read WHERE community_id = $1
         let sql = format!(
             "SELECT DISTINCT ON (m.created_at, m.id) m.id, \
-                    EXTRACT(EPOCH FROM m.created_at)::bigint AS created_at_s, \
-                    m.pubkey, m.agent, m.channel_id, m.content, false AS edited \
+                    EXTRACT(EPOCH FROM m.created_at)::bigint AS created_at_s \
              FROM unnest($2::timestamptz[]) AS o(at) CROSS JOIN LATERAL ( \
-                 SELECT s.id, s.created_at, s.pubkey, s.channel_id, s.content, a.agent \
+                 SELECT s.id, s.created_at \
                  FROM unnest($3::int[]) AS k(kind) \
                  CROSS JOIN LATERAL ( \
                      SELECT id, created_at, pubkey, channel_id, content, deleted_at, search_tsv \
@@ -203,7 +208,9 @@ impl SearchStore {
             .persistent(false)
             .fetch_all(self.pool())
             .await?;
-        rows.iter().map(eval_message).collect()
+        rows.iter()
+            .map(|row| Ok((bytes32(row.try_get("id")?)?, row.try_get("created_at_s")?)))
+            .collect()
     }
 
     /// The messages of `keys` (event id, Unix seconds) whose text may be read
@@ -230,12 +237,18 @@ impl SearchStore {
         let keys: std::collections::BTreeSet<_> = keys.iter().copied().collect();
         let ids: Vec<Vec<u8>> = keys.iter().map(|(id, _)| id.to_vec()).collect();
         let seconds: Vec<i64> = keys.iter().map(|(_, seconds)| *seconds).collect();
+        // The recently deleted edits are read once, along
+        // idx_events_community_deleted.
         // scope-lint: manual: events, channels and users are each read WHERE community_id = $1
         let sql = format!(
             "SELECT e.id, EXTRACT(EPOCH FROM e.created_at)::bigint AS created_at_s, \
                     e.pubkey, {agent} AS agent, e.channel_id, \
                     COALESCE(edit.content, e.content) AS content, \
-                    edit.id IS NOT NULL AS edited \
+                    edit.id IS NOT NULL OR e.id IN ( \
+                        SELECT {target} FROM events ed \
+                        WHERE ed.community_id = $1 AND ed.kind = 40003 \
+                          AND ed.deleted_at > now() - interval '1 hour' \
+                          AND {target} IS NOT NULL) AS edited \
              FROM unnest($2::bytea[], $3::timestamptz[]) AS k(id, created_at) \
              JOIN events e \
                ON e.community_id = $1 AND e.created_at = k.created_at AND e.id = k.id \

@@ -5,7 +5,7 @@
 //! search for them runs on Postgres: found through OpenSearch, a message it
 //! failed to index would look like one never posted.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use buzz_db::search::AuthorKind;
 use buzz_db::search_eval::EvalMessage;
@@ -64,19 +64,21 @@ pub fn canary_messages() -> Result<Vec<CanaryMessage>, EvalError> {
 pub(super) enum Canary {
     /// Every message is there: each fixture key with the message or, if it
     /// was posted more than once, messages.
-    Seeded(HashMap<String, Vec<EvalMessage>>),
+    Seeded(BTreeMap<String, Vec<EvalMessage>>),
     /// Not fit to check rules on, and why.
     Unusable(String),
 }
 
 impl Evaluator<'_> {
-    /// Find the canary's messages in Postgres.
+    /// Find the canary's messages in Postgres. Those after `until` are too
+    /// recent to check, and make the canary unusable: the engines rank them
+    /// too.
     pub(super) async fn canary(
         &self,
         channels: &[uuid::Uuid],
         until: i64,
     ) -> Result<Canary, EvalError> {
-        let mut found = HashMap::new();
+        let mut found = BTreeMap::new();
         for q in [FILTER_WORD, PAIR_QUERY] {
             let mut search = EvalSearch::new(
                 q.into(),
@@ -85,24 +87,31 @@ impl Evaluator<'_> {
                 channels,
             );
             search.sort = SearchSort::Newest;
-            search.until = Some(until);
             let page = self.page_with_retry(Engine::Postgres, &search).await?;
-            found.extend(self.listed(&page.hits).await?);
+            if !page.complete(search.per_page) {
+                return Ok(Canary::Unusable(format!("too many messages hold {q:?}")));
+            }
+            found.extend(page.hits.into_iter().map(|m| (m.event_id, m)));
         }
-        Ok(matched(&canary_messages()?, found.into_values().collect()))
+        Ok(matched(
+            &canary_messages()?,
+            found.into_values().collect(),
+            until,
+        ))
     }
 }
 
-/// Match `found` against the fixture. A message missing, edited, or posted
-/// by the wrong kind of author makes the canary unusable, and so does any
+/// Match `found` against the fixture. A message missing, edited, posted
+/// after `until`, or posted by the wrong kind of author makes the canary unusable, and so does any
 /// other message that holds its words.
-fn matched(fixture: &[CanaryMessage], found: Vec<EvalMessage>) -> Canary {
-    let mut seeded: HashMap<String, Vec<EvalMessage>> = HashMap::new();
+fn matched(fixture: &[CanaryMessage], found: Vec<EvalMessage>, until: i64) -> Canary {
+    let mut seeded: BTreeMap<String, Vec<EvalMessage>> = BTreeMap::new();
     let mut strangers = Vec::new();
     for message in found {
         let text = normalized(&message.text);
         let expected = fixture.iter().find(|expected| {
             !message.edited
+                && message.created_at <= until
                 && normalized(&expected.text) == text
                 && expected.author.kind() == message.author
         });
@@ -182,11 +191,11 @@ mod tests {
         let fixture = canary_messages().unwrap();
         let all = posted(&fixture);
         assert!(matches!(
-            matched(&fixture, all.clone()),
+            matched(&fixture, all.clone(), 99),
             Canary::Seeded(found) if found.len() == fixture.len()
         ));
 
-        let unusable = |found: Vec<EvalMessage>, reason: &str| match matched(&fixture, found) {
+        let unusable = |found: Vec<EvalMessage>, reason: &str| match matched(&fixture, found, 99) {
             Canary::Unusable(why) => assert!(why.contains(reason), "{why}"),
             Canary::Seeded(_) => panic!("usable without {reason}"),
         };
@@ -205,6 +214,14 @@ mod tests {
             ..all[0].clone()
         });
         unusable(quoted, "other messages");
+        // A search without a date limit finds a recent copy too.
+        let mut recent = all.clone();
+        recent.push(EvalMessage {
+            event_id: [98; 32],
+            created_at: 100,
+            ..all[0].clone()
+        });
+        unusable(recent, "other messages");
     }
 
     #[test]
@@ -216,7 +233,7 @@ mod tests {
             message
         });
         twice.extend(again.collect::<Vec<_>>());
-        match matched(&fixture, twice) {
+        match matched(&fixture, twice, 99) {
             Canary::Seeded(found) => assert!(found.values().all(|messages| messages.len() == 2)),
             Canary::Unusable(why) => panic!("{why}"),
         }

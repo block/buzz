@@ -16,8 +16,9 @@ ranking.
 ## Run it
 
 Run it where the relay runs, so it reads the same `DATABASE_URL`,
-`READ_DATABASE_URL`, `RELAY_URL`, `BUZZ_RELAY_PRIVATE_KEY` and
-`BUZZ_OPENSEARCH_*` variables. It evaluates the community of `RELAY_URL`;
+`READ_DATABASE_URL`, `RELAY_URL` and `BUZZ_OPENSEARCH_*` variables. It also
+needs the relay's public key, to count the relay's own messages as an agent's:
+pass `--relay-pubkey`, or it is taken from `BUZZ_RELAY_PRIVATE_KEY`. It evaluates the community of `RELAY_URL`;
 `--host` names another one. The report goes to standard output and errors to
 standard error.
 
@@ -41,6 +42,10 @@ delay doesn't count against it. A search that fails is tried once more. If it
 fails again, its probe is left out of the scores and listed under `failed`.
 After five failures in a row the command gives up and prints no report.
 
+Messages are drawn around random times, in equal parts by age and by author
+(person or agent). One that follows a quiet spell is likelier to be drawn than
+one from a busy hour.
+
 ## Read a probe report
 
 A probe is a query made by rule from one message. The better an engine is, the
@@ -57,7 +62,8 @@ nearer to the top that message ranks.
 | `partial1` | The rarest word, half typed | OpenSearch can't find it |
 
 Words joined to others, such as `search/index.rs` or `a.b.c`, are never used
-as query words. Postgres stores them as one word, so it would always miss.
+as query words. Postgres stores them as one word, so it would always miss. No
+probe shows how well either engine finds file paths and identifiers.
 
 For each shape and engine, the report gives:
 

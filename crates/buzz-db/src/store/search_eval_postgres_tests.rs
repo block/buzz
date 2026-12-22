@@ -160,22 +160,21 @@ impl Fixture {
             author,
             holds,
         };
-        self.store
-            .sample_messages(
-                self.community,
-                &stratum,
-                offsets,
-                self.relay.public_key().to_bytes(),
-            )
+        let relay = self.relay.public_key().to_bytes();
+        let keys = self
+            .store
+            .sample_messages(self.community, &stratum, offsets, relay)
             .await
-            .expect("sample")
-            .into_iter()
-            .map(|message| {
-                assert_eq!(message.author, author);
-                assert!(!message.edited);
-                message.text
-            })
-            .collect()
+            .expect("sample");
+        let mut found = self
+            .store
+            .listed_messages(self.community, &keys, relay)
+            .await
+            .expect("read the sample");
+        assert_eq!(found.len(), keys.len());
+        assert!(found.iter().all(|m| m.author == author && !m.edited));
+        found.sort_by_key(|message| message.created_at);
+        found.into_iter().map(|message| message.text).collect()
     }
 
     /// The text and edited flag of each readable message, by text.
@@ -244,7 +243,7 @@ async fn sample_holds_only_live_unedited_messages_in_listed_channels() {
 async fn sample_splits_authors_and_text_and_takes_few_rows_per_offset() {
     let fx = Fixture::new().await;
     let (person, agent, relay) = (fx.person.clone(), fx.agent.clone(), fx.relay.clone());
-    for (n, text) in ["plain one", "plain two", "plain three", "café menu"]
+    for (n, text) in ["plain one", "plain two", "plain three", "trưa menu"]
         .iter()
         .enumerate()
     {
@@ -259,7 +258,7 @@ async fn sample_splits_authors_and_text_and_takes_few_rows_per_offset() {
     // Two rows per offset, the newest first, however many fit.
     let mut newest = fx.sample(AuthorKind::Person, SampleHolds::Any, &at).await;
     newest.sort();
-    assert_eq!(newest, ["café menu", "plain three"]);
+    assert_eq!(newest, ["plain three", "trưa menu"]);
     // The relay's own messages are an agent's.
     assert_eq!(
         fx.sample(AuthorKind::Agent, SampleHolds::Any, &at).await,
@@ -268,7 +267,7 @@ async fn sample_splits_authors_and_text_and_takes_few_rows_per_offset() {
     assert_eq!(
         fx.sample(AuthorKind::Person, SampleHolds::AccentedLetter, &at)
             .await,
-        ["café menu"]
+        ["trưa menu"]
     );
     assert_eq!(
         fx.sample(AuthorKind::Agent, SampleHolds::Link, &at).await,
@@ -321,7 +320,7 @@ async fn access_and_text_are_rechecked_as_of_now() {
         ]
     );
 
-    fx.edit(fx.listed, edited.0, "second", T0 + 3).await;
+    let second = fx.edit(fx.listed, edited.0, "second", T0 + 3).await;
     let latest = fx.edit(fx.listed, edited.0, "third", T0 + 4).await;
     fx.unlist(other).await;
     assert_eq!(
@@ -332,6 +331,20 @@ async fn access_and_text_are_rechecked_as_of_now() {
     fx.delete(latest).await;
     fx.delete(plain.0).await;
     assert_eq!(fx.readable(&keys).await, [row("second", true)]);
+
+    // The index may still hold an edit deleted a moment ago, and holds the
+    // message's own text again later.
+    fx.delete(second).await;
+    assert_eq!(fx.readable(&keys).await, [row("first", true)]);
+    sqlx::query(
+        "UPDATE events SET deleted_at = now() - interval '61 minutes' \
+         WHERE community_id = $1 AND kind = 40003",
+    )
+    .bind(fx.community.as_uuid())
+    .execute(&fx.pool)
+    .await
+    .expect("age the deletions");
+    assert_eq!(fx.readable(&keys).await, [row("first", false)]);
 
     // Another community never reads these.
     let stranger = CommunityId::from_uuid(Uuid::new_v4());

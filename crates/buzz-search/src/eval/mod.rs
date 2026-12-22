@@ -92,13 +92,14 @@ pub struct Evaluator<'a> {
     pub relay: [u8; 32],
 }
 
-/// One page of hits as a client receives them.
+/// One page of hits as a client receives them, with those that not everyone
+/// may read now taken out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Page {
-    /// How many hits the engine returned, before hydration dropped any.
+    /// How many hits the engine returned, before any was dropped.
     raw: usize,
-    /// Event id and Unix seconds of each hydrated hit, best first.
-    hits: Vec<([u8; 32], i64)>,
+    /// The hits as they are now, best first.
+    hits: Vec<EvalMessage>,
 }
 
 impl Page {
@@ -110,12 +111,13 @@ impl Page {
     }
 
     fn ids(&self) -> HashSet<[u8; 32]> {
-        self.hits.iter().map(|(id, _)| *id).collect()
+        self.hits.iter().map(|hit| hit.event_id).collect()
     }
 }
 
-/// A search of the evaluation: page 1, over `channels`.
-#[derive(Debug, Clone)]
+/// A search of the evaluation: page 1, over `channels`. Holds a query, so it
+/// has no `Debug`.
+#[derive(Clone)]
 struct EvalSearch<'a> {
     q: String,
     mode: SearchMode,
@@ -146,7 +148,8 @@ impl<'a> EvalSearch<'a> {
 
 impl Evaluator<'_> {
     /// Search on `engine`, hydrate the hits as a relay does, and put them
-    /// back in rank order.
+    /// back in rank order. `search.channels` can be out of date by now, so
+    /// only hits that [`Evaluator::listed`] returns are hydrated at all.
     async fn page(&self, engine: Engine, search: &EvalSearch<'_>) -> Result<Page, SearchError> {
         let query = SearchQuery {
             community: self.community,
@@ -171,7 +174,13 @@ impl Evaluator<'_> {
             hits: scored.hits.into_iter().map(|hit| hit.hit).collect(),
             page: scored.page,
         };
-        let keys: Vec<_> = result.hits.iter().map(hit_key).collect();
+        let ranked: Vec<_> = result.hits.iter().map(hit_key).collect();
+        let mut messages = self.listed(&ranked).await?;
+        let keys: Vec<_> = ranked
+            .iter()
+            .filter(|(id, _)| messages.contains_key(id))
+            .copied()
+            .collect();
         let events = self
             .service
             .hydrate_hits(
@@ -183,13 +192,14 @@ impl Evaluator<'_> {
                 &result,
             )
             .await?;
-        let hydrated = events
+        let hydrated: HashSet<_> = events
             .iter()
             .map(|event| event.event.id.to_bytes())
             .collect();
+        messages.retain(|id, _| hydrated.contains(id));
         Ok(Page {
-            raw: keys.len(),
-            hits: in_rank_order(keys, &hydrated),
+            raw: ranked.len(),
+            hits: in_rank_order(&ranked, messages),
         })
     }
 
@@ -215,7 +225,7 @@ impl Evaluator<'_> {
     async fn listed(
         &self,
         keys: &[([u8; 32], i64)],
-    ) -> Result<HashMap<[u8; 32], EvalMessage>, EvalError> {
+    ) -> Result<HashMap<[u8; 32], EvalMessage>, buzz_db::DbError> {
         let mut found = HashMap::new();
         for keys in keys.chunks(LISTED_MESSAGES_MAX) {
             let messages = self
@@ -259,30 +269,54 @@ fn hit_key(hit: &SearchHit) -> ([u8; 32], i64) {
     (hit.event_id, hit.created_at)
 }
 
-/// The keys that hydrated, in the order the engine ranked them.
-fn in_rank_order(keys: Vec<([u8; 32], i64)>, hydrated: &HashSet<[u8; 32]>) -> Vec<([u8; 32], i64)> {
-    keys.into_iter()
-        .filter(|(id, _)| hydrated.contains(id))
+/// `messages` in the order the engine ranked them.
+fn in_rank_order(
+    ranked: &[([u8; 32], i64)],
+    mut messages: HashMap<[u8; 32], EvalMessage>,
+) -> Vec<EvalMessage> {
+    ranked
+        .iter()
+        .filter_map(|(id, _)| messages.remove(id))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buzz_db::search::AuthorKind;
+
+    /// A message whose id is `id` repeated, created at `id`.
+    pub(super) fn message(id: u8, text: &str, author: AuthorKind) -> EvalMessage {
+        EvalMessage {
+            event_id: [id; 32],
+            created_at: i64::from(id),
+            pubkey: [id; 32],
+            author,
+            channel_id: Uuid::nil(),
+            text: text.into(),
+            edited: false,
+        }
+    }
+
+    /// A page of `hits`, best first.
+    pub(super) fn page(hits: Vec<EvalMessage>) -> Page {
+        Page {
+            raw: hits.len(),
+            hits,
+        }
+    }
 
     #[test]
     fn hydrated_hits_keep_rank_order() {
-        let keys = vec![([3; 32], 30), ([1; 32], 10), ([2; 32], 20)];
-        let hydrated = [[1; 32], [3; 32]].into_iter().collect();
-        assert_eq!(
-            in_rank_order(keys, &hydrated),
-            [([3; 32], 30), ([1; 32], 10)]
-        );
+        let ranked = [([3; 32], 3), ([1; 32], 1), ([2; 32], 2)];
+        let of = |id| message(id, "hit", AuthorKind::Person);
+        let hydrated = [1, 3].map(|id| ([id; 32], of(id))).into_iter().collect();
+        assert_eq!(in_rank_order(&ranked, hydrated), [of(3), of(1)]);
     }
 
     #[test]
     fn a_full_page_that_hydrates_short_is_not_complete() {
-        let hits = vec![([1; 32], 1); 499];
+        let hits = vec![message(1, "hit", AuthorKind::Person); 499];
         assert!(!Page {
             raw: 500,
             hits: hits.clone()
