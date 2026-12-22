@@ -2393,13 +2393,24 @@ async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recove
     .await
     .expect("ingest");
     assert!(accepted.accepted, "{}", accepted.message);
-    let lost = lost.id.to_hex();
     assert_eq!(
         grouped.next_frame(Duration::from_secs(10)).await,
         Some(Frame::Closed {
             reason: crate::addressed::LINK_LOST.to_owned()
         })
     );
+    // The author's subscription is open and not waiting for a later close.
+    let registry = &f.state.sub_registry;
+    let unclaimed = registry
+        .fan_out_groups(
+            f.tenant.community(),
+            &buzz_core::event::StoredEvent::new(lost.clone(), Some(channel)),
+        )
+        .iter()
+        .filter(|found| registry.claim_group_loss(found))
+        .count();
+    assert_eq!(unclaimed, 1);
+    let lost = lost.id.to_hex();
     let after = mention(&f, &alice, channel, &bob, "after the loss").await;
     assert_eq!(plain.next_event().await, ("p".to_owned(), after.clone()));
     // The author has been sent nothing, no CLOSED included, and still listens.

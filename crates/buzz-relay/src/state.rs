@@ -3411,8 +3411,8 @@ impl AppState {
     }
 
     /// This state as the group mention workers use it: the same caches and
-    /// connections, but none of the queues in which one access check waits for
-    /// another's database read. So a group mention's check that hangs never
+    /// connections, but none of the queues an ordinary delivery waits in for
+    /// another check's database read. So a group mention's check that hangs never
     /// holds up the check of an ordinary recipient.
     pub(crate) fn for_group_fanout(&self) -> Self {
         Self {
