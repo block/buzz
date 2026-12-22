@@ -18,8 +18,9 @@ use buzz_core::CommunityId;
 use buzz_db::channel::ChannelUpdate;
 use buzz_db::{Db, Scope, SearchStore};
 use buzz_search::eval::{
-    canary_messages, CanaryAuthor, Engine, Evaluator, Invariant, InvariantOptions, InvariantReport,
-    Outcome, ProbeOptions, ProbeReport, ProbeSource, Shape, Source, FOLDED_LETTERS, STEM_PAIRS,
+    canary_messages, CanaryAuthor, Engine, EvalError, Evaluator, Invariant, InvariantOptions,
+    InvariantReport, Judgments, Outcome, Pick, Probe, ProbeOptions, ProbeReport, ProbeSource,
+    Shape, SideBySide, SkipReason, Source, FOLDED_LETTERS, STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
@@ -234,6 +235,23 @@ impl World {
             .probe(&BOTH, source, &self.options())
             .await
             .expect("probe run")
+    }
+
+    /// The next side-by-side of `session`, with `index` in place of the real
+    /// OpenSearch.
+    async fn compare_with(
+        &self,
+        index: SearchIndex,
+        report: &ProbeReport,
+        session: &mut Judgments,
+    ) -> Result<Option<(Probe, SideBySide)>, EvalError> {
+        let service =
+            SearchService::with_opensearch(SearchStore::from_pool(self.pool.clone()), index);
+        let evaluator = Evaluator {
+            service: &service,
+            ..self.evaluator()
+        };
+        evaluator.next_side_by_side(report, session).await
     }
 
     fn options(&self) -> ProbeOptions {
@@ -651,6 +669,136 @@ async fn a_copy_changed_between_the_two_searches_counts_for_neither_engine() {
         assert_eq!((ranks.rank, ranks.top10.hits), (Some(2), 2), "{engine:?}");
     }
     world.index.delete().await.expect("delete test index");
+}
+
+/// The judge sees text as it is after both searches, and never a message
+/// hidden by then.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_side_by_side_shows_edits_and_hides_what_was_hidden_meanwhile() {
+    let world = Arc::new(World::new().await);
+    let hidden = world.open_channel("hidden-later").await;
+    let text = "the deploy of brambleqa waits for tolberqa";
+    let mut posted = Vec::new();
+    for (channel, text, age) in [
+        (world.channel, text, 4 * DAY),
+        (
+            world.channel,
+            "tolberqa waits for the deploy of brambleqa",
+            3 * DAY,
+        ),
+        (hidden, text, 2 * DAY),
+    ] {
+        let id = world.post(&world.person, channel, text, age).await;
+        posted.push((id, world.now - age));
+    }
+    let [target, other, copy] = [posted[0].0, posted[1].0, posted[2].0];
+    let hits = [posted[0], posted[1]];
+    let index = fake_opensearch(&hits, |_| async {}).await;
+    let mut report = world.probe_with(index, ProbeSource::Sample).await;
+    report
+        .results
+        .retain(|r| r.probe.shape == Shape::Rare2 && r.probe.event_id.0 == target);
+    let session = || Judgments::new(&report, &[Shape::Rare2], 1, 1).expect("session");
+
+    let changed = world.clone();
+    let index = fake_opensearch(&hits, move |_| {
+        let world = changed.clone();
+        async move { world.edit(other).await }
+    })
+    .await;
+    let mut judged = session();
+    let (_, shown) = world
+        .compare_with(index, &report, &mut judged)
+        .await
+        .expect("side by side")
+        .expect("a comparison");
+    let of = |engine: Engine| {
+        let hits = shown.lists[&engine].iter();
+        hits.map(|hit| (hit.event_id.0, hit.text.as_str()))
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        of(Engine::Postgres),
+        BTreeMap::from([(target, text), (other, "rewritten"), (copy, text)])
+    );
+    assert_eq!(
+        of(Engine::OpenSearch),
+        BTreeMap::from([(target, text), (other, "rewritten")])
+    );
+    assert!(judged.judged.is_empty() && judged.skipped.is_empty());
+
+    // Postgres found the copy before its channel was unlisted.
+    let changed = world.clone();
+    let index = fake_opensearch(&hits, move |_| {
+        let world = changed.clone();
+        async move { world.unlist(hidden).await }
+    })
+    .await;
+    let mut judged = session();
+    let next = world.compare_with(index, &report, &mut judged).await;
+    assert!(next.expect("side by side").is_none());
+    assert_eq!(judged.skipped[0].reason, SkipReason::HiddenHit);
+
+    world.edit(target).await;
+    let mut judged = session();
+    let index = fake_opensearch(&hits, |_| async {}).await;
+    let next = world.compare_with(index, &report, &mut judged).await;
+    assert!(next.expect("side by side").is_none());
+    assert_eq!(judged.skipped[0].reason, SkipReason::TargetChanged);
+    world.index.delete().await.expect("delete test index");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn equal_lists_are_ties_and_an_outage_uses_up_no_probe() {
+    let world = World::new().await;
+    for n in 0..3 {
+        let text = format!("the deploy of bramble{n}qa waits for tolber{n}qa and wexford{n}qa");
+        world
+            .post(&world.person, world.channel, &text, (2 + n) * DAY)
+            .await;
+    }
+    world.index_all().await;
+    let report = world.probe(ProbeSource::Sample).await;
+    let shapes = [Shape::Rare2, Shape::Rare3];
+    let session = || Judgments::new(&report, &shapes, 6, 1).expect("session");
+
+    let mut judged = session();
+    let next = world
+        .compare_with(world.index.clone(), &report, &mut judged)
+        .await;
+    assert!(next.expect("side by side").is_none());
+    assert_eq!(judged.judged.len(), 6);
+    assert!(judged
+        .judged
+        .iter()
+        .all(|judgment| judgment.identical && judgment.pick == Pick::Tie));
+
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind")
+        .local_addr()
+        .expect("address");
+    let down = SearchIndex::new(&OpenSearchConfig {
+        url: format!("http://{closed}"),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: "down-".into(),
+        index_settings: Default::default(),
+    })
+    .expect("client");
+    let mut judged = session();
+    let next = world.compare_with(down, &report, &mut judged).await;
+    assert!(matches!(
+        next,
+        Err(EvalError::Search {
+            engine: Engine::OpenSearch,
+            ..
+        })
+    ));
+    assert_eq!(judged, session());
+    world.close().await;
 }
 
 #[tokio::test]

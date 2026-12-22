@@ -2,14 +2,18 @@
 //! right answer is known. See `docs/search-eval.md` for how to run it and
 //! read its reports.
 
-use std::path::PathBuf;
+mod judge;
+
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use buzz_core::CommunityId;
 use buzz_db::{Db, DbConfig, Scope, SearchStore};
 use buzz_search::eval::{
-    Engine, Evaluator, InvariantOptions, ProbeOptions, ProbeReport, ProbeSource, DEFAULT_MIN_AGE,
+    Comparison, Engine, EvalError, Evaluator, GateInput, GateReport, InvariantOptions,
+    InvariantReport, Judgments, ProbeOptions, ProbeReport, ProbeSource, Shape, Thresholds,
+    DEFAULT_MIN_AGE,
 };
 use buzz_search::SearchService;
 use clap::{Args, Subcommand};
@@ -20,7 +24,7 @@ pub enum SearchEvalCommand {
     /// them. The report holds ids, ranks and scores, and no text.
     Probe {
         #[command(flatten)]
-        target: Target,
+        draw: Draw,
         /// Most probes to run, shared evenly between the query shapes.
         #[arg(long, default_value_t = 350)]
         probes: usize,
@@ -37,40 +41,119 @@ pub enum SearchEvalCommand {
     /// report and does not change the exit code.
     Invariants {
         #[command(flatten)]
-        target: Target,
+        draw: Draw,
         /// Live messages to check each rule on.
         #[arg(long, default_value_t = 50)]
         messages: usize,
     },
+    /// Judge both engines' first hits for the queries of a probe report,
+    /// without knowing which list is whose. The judgments are saved after each
+    /// answer, and running this again goes on where it stopped. When it stops,
+    /// it prints the result so far as JSON.
+    SideBySide {
+        /// A report of `probe` on both engines.
+        report: PathBuf,
+        /// The file to keep the judgments in. It holds ids, grades and picks,
+        /// and no text.
+        #[arg(long)]
+        judgments: PathBuf,
+        /// Comparisons to judge in all. Fixed when the file is made, because
+        /// judging until the result pleases would make a win likelier than it
+        /// is.
+        #[arg(long)]
+        comparisons: Option<usize>,
+        /// Query shapes to judge, in equal parts. Without it, all but
+        /// `partial` and `partial1`. Fixed when the file is made.
+        #[arg(long, value_delimiter = ',', value_parser = shape)]
+        shapes: Vec<Shape>,
+        #[command(flatten)]
+        target: Target,
+    },
+    /// Print, as JSON, how each engine's ranks changed between two probe
+    /// reports, over the searches in both.
+    Compare {
+        /// The earlier report.
+        before: PathBuf,
+        /// The later report.
+        after: PathBuf,
+    },
+    /// Print, as JSON, whether saved reports and judgments support moving
+    /// searches to OpenSearch. The verdict doesn't change the exit code.
+    Gate(Box<GateArgs>),
 }
 
-/// What to evaluate, and how messages are drawn.
+/// What the switch is judged on. Whatever is left out makes the gates that
+/// need it inconclusive.
+#[derive(Debug, Args)]
+pub struct GateArgs {
+    /// The Postgres report the margins were fixed from.
+    #[arg(long)]
+    baseline: Option<PathBuf>,
+    /// The daily probe reports on both engines.
+    #[arg(long, num_args = 1..)]
+    probes: Vec<PathBuf>,
+    /// The invariants reports.
+    #[arg(long, num_args = 1..)]
+    invariants: Vec<PathBuf>,
+    /// The judgments of `side-by-side`.
+    #[arg(long)]
+    judgments: Option<PathBuf>,
+    /// Least improvement in mean reciprocal rank that is a clear win, from 0
+    /// to 1.
+    #[arg(long)]
+    margin_mrr: Option<f64>,
+    /// Least improvement in the share of messages ranked in the first three.
+    #[arg(long)]
+    margin_top3: Option<f64>,
+    /// Least improvement in the share of messages in the first 60 hits.
+    #[arg(long)]
+    margin_recall60: Option<f64>,
+    /// How much worse OpenSearch may look on a shape before it counts as
+    /// worse, to allow for noise.
+    #[arg(long)]
+    tolerance: Option<f64>,
+    /// Shapes OpenSearch must win on. Fix them with the margins.
+    #[arg(long, value_delimiter = ',', value_parser = shape, default_value = "rare2,rare3,url")]
+    clear_win_shapes: Vec<Shape>,
+    /// Someone has explained every live failure of a rule on OpenSearch.
+    #[arg(long)]
+    live_failures_explained: bool,
+}
+
+/// What to evaluate.
 #[derive(Debug, Args)]
 pub struct Target {
     /// Host of the community to search. Without it, the community of
     /// `RELAY_URL`.
     #[arg(long)]
     host: Option<String>,
-    /// Run on Postgres alone. OpenSearch is not contacted, and doesn't have
-    /// to be configured.
-    #[arg(long)]
-    postgres_only: bool,
     /// The relay's public key in hex. Its own messages count as an agent's.
     /// Without it, the key of `BUZZ_RELAY_PRIVATE_KEY`.
     #[arg(long)]
     relay_pubkey: Option<String>,
-    /// Decides which messages are drawn. Without it, a new one, which the
-    /// report names. To run the same probes again, use `--report`: times are
-    /// drawn up to now, so a seed alone doesn't repeat a run.
+    /// Decides what is drawn at random. Without it, a new one, which the
+    /// report names. To run the same probes again, use `probe --report`:
+    /// times are drawn up to now, so a seed alone doesn't repeat a run.
     #[arg(long)]
     seed: Option<u64>,
+}
+
+/// Which engines to evaluate, and how messages are drawn.
+#[derive(Debug, Args)]
+pub struct Draw {
+    #[command(flatten)]
+    target: Target,
+    /// Run on Postgres alone. OpenSearch is not contacted, and doesn't have
+    /// to be configured.
+    #[arg(long)]
+    postgres_only: bool,
     /// Age in seconds of the youngest message used. Messages younger than
     /// OpenSearch's indexing delay would count against it.
     #[arg(long, default_value_t = DEFAULT_MIN_AGE.as_secs())]
     min_age_secs: u64,
 }
 
-impl Target {
+impl Draw {
     fn engines(&self) -> &'static [Engine] {
         if self.postgres_only {
             &[Engine::Postgres]
@@ -78,7 +161,9 @@ impl Target {
             &[Engine::Postgres, Engine::OpenSearch]
         }
     }
+}
 
+impl Target {
     fn relay(&self) -> Result<[u8; 32]> {
         if let Some(hex) = &self.relay_pubkey {
             let key = nostr::PublicKey::from_hex(hex).context("invalid --relay-pubkey")?;
@@ -104,7 +189,7 @@ struct Setup {
 }
 
 impl Setup {
-    async fn new(target: &Target) -> Result<Self> {
+    async fn new(target: &Target, engines: &[Engine]) -> Result<Self> {
         let relay = target.relay()?;
         // Searches read the replica when the relay's do.
         let config = DbConfig {
@@ -124,11 +209,11 @@ impl Setup {
             None => crate::resolve_admin_tenant(&db).await?.community(),
         };
         let store = SearchStore::connect(&config)?;
-        let service = if target.postgres_only {
-            SearchService::new(store)
-        } else {
+        let service = if engines.contains(&Engine::OpenSearch) {
             SearchService::with_opensearch(store, crate::search_index::search_index()?)
                 .with_index_registry(db.search_index_store())
+        } else {
+            SearchService::new(store)
         };
         let now = chrono::Utc::now().timestamp();
         Ok(Self {
@@ -155,48 +240,184 @@ impl Setup {
 pub async fn run(command: SearchEvalCommand) -> Result<i32> {
     match command {
         SearchEvalCommand::Probe {
-            target,
+            draw,
             probes,
             corpus,
             report,
         } => {
             let source = match report {
-                Some(path) => ProbeSource::Saved(Box::new(read_probe_report(&path)?)),
+                Some(path) => ProbeSource::Saved(Box::new(read(&path, ProbeReport::from_json)?)),
                 None => ProbeSource::Sample,
             };
-            let setup = Setup::new(&target).await?;
+            let setup = Setup::new(&draw.target, draw.engines()).await?;
             let options = ProbeOptions {
                 probes,
                 corpus,
-                min_age: Duration::from_secs(target.min_age_secs),
+                min_age: Duration::from_secs(draw.min_age_secs),
                 ..ProbeOptions::new(setup.seed, setup.now)
             };
             let report = setup
                 .evaluator()
-                .probe(target.engines(), source, &options)
+                .probe(draw.engines(), source, &options)
                 .await?;
             print(&report)
         }
-        SearchEvalCommand::Invariants { target, messages } => {
-            let setup = Setup::new(&target).await?;
+        SearchEvalCommand::Invariants { draw, messages } => {
+            let setup = Setup::new(&draw.target, draw.engines()).await?;
             let options = InvariantOptions {
                 messages,
-                min_age: Duration::from_secs(target.min_age_secs),
+                min_age: Duration::from_secs(draw.min_age_secs),
                 ..InvariantOptions::new(setup.seed, setup.now)
             };
             let report = setup
                 .evaluator()
-                .invariants(target.engines(), &options)
+                .invariants(draw.engines(), &options)
                 .await?;
             print(&report)
         }
+        SearchEvalCommand::SideBySide {
+            report,
+            judgments,
+            comparisons,
+            shapes,
+            target,
+        } => {
+            let report = read(&report, ProbeReport::from_json)?;
+            let setup = Setup::new(&target, &[Engine::Postgres, Engine::OpenSearch]).await?;
+            let mut session = match judge::read(&judgments)? {
+                Some(session) => {
+                    fixed("--comparisons", comparisons, session.comparisons)?;
+                    fixed("--seed", target.seed, session.seed)?;
+                    let same = shapes.iter().all(|shape| session.shapes.contains(shape));
+                    if !shapes.is_empty() && !(same && shapes.len() == session.shapes.len()) {
+                        anyhow::bail!("--shapes was fixed when the judgments file was made");
+                    }
+                    session
+                }
+                None => {
+                    let comparisons = comparisons
+                        .context("pass --comparisons: how many to judge is fixed at the start")?;
+                    let shapes = match shapes.as_slice() {
+                        [] => Judgments::default_shapes(),
+                        shapes => shapes,
+                    };
+                    Judgments::new(&report, shapes, comparisons, setup.seed)?
+                }
+            };
+            judge_all(&setup, &report, &mut session, &judgments).await?;
+            print(&session.summary())
+        }
+        SearchEvalCommand::Compare { before, after } => print(&Comparison::new(
+            &read(&before, ProbeReport::from_json)?,
+            &read(&after, ProbeReport::from_json)?,
+        )?),
+        SearchEvalCommand::Gate(args) => print(&gate(&args)?),
     }
 }
 
-fn read_probe_report(path: &std::path::Path) -> Result<ProbeReport> {
+/// Refuse a new value of an option that `session` already fixed.
+fn fixed<T: PartialEq + std::fmt::Display>(name: &str, given: Option<T>, value: T) -> Result<()> {
+    match given {
+        Some(given) if given != value => {
+            anyhow::bail!("{name} was fixed at {value} when the judgments file was made")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Ask about comparisons until `session` is complete, the report runs out or
+/// the judge stops. Talks on stderr, so stdout holds the result alone.
+async fn judge_all(
+    setup: &Setup,
+    report: &ProbeReport,
+    session: &mut Judgments,
+    path: &Path,
+) -> Result<()> {
+    let evaluator = setup.evaluator();
+    loop {
+        let next = evaluator.next_side_by_side(report, session).await;
+        judge::save(path, session)?;
+        let Some((probe, shown)) = next? else {
+            if !session.complete() {
+                eprintln!(
+                    "\nThe report has no more probes. {} of {} comparisons are judged.",
+                    session.judged.len(),
+                    session.comparisons
+                );
+            }
+            return Ok(());
+        };
+        eprintln!(
+            "\n--- {} of {} ---",
+            session.judged.len() + 1,
+            session.comparisons
+        );
+        let answer = judge::ask(
+            &mut std::io::stdin().lock(),
+            &mut std::io::stderr(),
+            &shown,
+            session.first_engine(&probe),
+            setup.now,
+        )?;
+        let Some(answer) = answer else {
+            eprintln!(
+                "\nStopped. Run the same command to go on: the judgments are in {}.",
+                path.display()
+            );
+            return Ok(());
+        };
+        session
+            .judged
+            .push(shown.judged(probe, answer.pick, answer.grades));
+        judge::save(path, session)?;
+    }
+}
+
+fn gate(args: &GateArgs) -> Result<GateReport> {
+    let probes = |paths: &[PathBuf]| -> Result<Vec<_>> {
+        let read = |path: &PathBuf| read(path, ProbeReport::from_json);
+        paths.iter().map(read).collect()
+    };
+    let baseline = probes(args.baseline.as_slice())?;
+    let invariants: Result<Vec<_>> = args
+        .invariants
+        .iter()
+        .map(|path| read(path, InvariantReport::from_json))
+        .collect();
+    let judgments = match &args.judgments {
+        Some(path) => Some(read(path, Judgments::from_json)?),
+        None => None,
+    };
+    Ok(GateReport::new(&GateInput {
+        baseline: baseline.first(),
+        probes: &probes(&args.probes)?,
+        invariants: &invariants?,
+        judgments: judgments.as_ref(),
+        thresholds: Thresholds {
+            margin_mrr: args.margin_mrr,
+            margin_top3: args.margin_top3,
+            margin_recall60: args.margin_recall60,
+            tolerance: args.tolerance,
+        },
+        clear_win_shapes: &args.clear_win_shapes,
+        live_failures_explained: args.live_failures_explained,
+    })?)
+}
+
+/// Read a saved report.
+fn read<T>(path: &Path, parse: impl Fn(&str) -> Result<T, EvalError>) -> Result<T> {
     let json =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
-    ProbeReport::from_json(&json).with_context(|| format!("cannot use {}", path.display()))
+    parse(&json).with_context(|| format!("cannot use {}", path.display()))
+}
+
+/// Parse the name of a query shape.
+fn shape(name: &str) -> Result<Shape, String> {
+    let mut shapes = Shape::ALL.into_iter();
+    shapes.find(|shape| shape.label() == name).ok_or_else(|| {
+        let names = Shape::ALL.map(Shape::label).join(", ");
+        format!("not one of {names}")
+    })
 }
 
 fn print(report: &impl serde::Serialize) -> Result<i32> {
@@ -215,10 +436,10 @@ mod tests {
         command: SearchEvalCommand,
     }
 
-    fn probe(args: &[&str]) -> Target {
+    fn probe(args: &[&str]) -> Draw {
         let args = ["test", "probe"].iter().chain(args);
         match Cli::try_parse_from(args).expect("arguments").command {
-            SearchEvalCommand::Probe { target, .. } => target,
+            SearchEvalCommand::Probe { draw, .. } => draw,
             other => panic!("{other:?}"),
         }
     }
@@ -239,8 +460,44 @@ mod tests {
     fn the_relay_key_is_read_as_a_public_key() {
         let keys = nostr::Keys::generate();
         let hex = keys.public_key().to_hex();
-        let target = probe(&["--relay-pubkey", &hex]);
+        let target = probe(&["--relay-pubkey", &hex]).target;
         assert_eq!(target.relay().unwrap(), keys.public_key().to_bytes());
-        assert!(probe(&["--relay-pubkey", "nope"]).relay().is_err());
+        let nope = probe(&["--relay-pubkey", "nope"]).target;
+        assert!(nope.relay().is_err());
+    }
+
+    fn gate_args(args: &[&str]) -> Result<GateArgs, clap::Error> {
+        let args = ["test", "gate"].iter().chain(args);
+        match Cli::try_parse_from(args)?.command {
+            SearchEvalCommand::Gate(args) => Ok(*args),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn no_margin_or_tolerance_is_invented() {
+        let args = gate_args(&["--probes", "a.json", "b.json"]).unwrap();
+        assert_eq!(args.probes.len(), 2);
+        let given = [
+            args.margin_mrr,
+            args.margin_top3,
+            args.margin_recall60,
+            args.tolerance,
+        ];
+        assert_eq!(given, [None; 4]);
+        assert_eq!(
+            args.clear_win_shapes,
+            GateInput::default_clear_win_shapes().to_vec()
+        );
+        let two = gate_args(&["--clear-win-shapes", "rare2,rare3"]).unwrap();
+        assert_eq!(two.clear_win_shapes, [Shape::Rare2, Shape::Rare3]);
+        assert!(gate_args(&["--clear-win-shapes", "rare9"]).is_err());
+    }
+
+    #[test]
+    fn what_a_session_fixed_cannot_be_changed() {
+        assert!(fixed("--comparisons", None, 40).is_ok());
+        assert!(fixed("--comparisons", Some(40), 40).is_ok());
+        assert!(fixed("--comparisons", Some(60), 40).is_err());
     }
 }

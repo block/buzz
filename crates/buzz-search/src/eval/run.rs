@@ -16,11 +16,10 @@ use super::report::{
 };
 use super::score::RANK_LIMIT;
 use super::stems::STEM_PAIRS;
-use super::{text, Changed, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE};
-
-/// Failed searches in a row, retries included, after which a run gives up:
-/// the engine is down, and each search can take its whole timeout to fail.
-const MAX_FAILURES_IN_A_ROW: u32 = 5;
+use super::{
+    text, Changed, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE,
+    MAX_FAILURES_IN_A_ROW,
+};
 
 /// How a probe run draws its messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +87,7 @@ impl Evaluator<'_> {
                 report.probes()
             }
         };
-        let mut failures: BTreeMap<Engine, u32> = BTreeMap::new();
+        let mut failures: BTreeMap<Engine, usize> = BTreeMap::new();
         for probe in probes {
             let key = (probe.event_id.0, probe.created_at);
             let Some(target) = measured.dropped.or_count(self.current(key).await?) else {

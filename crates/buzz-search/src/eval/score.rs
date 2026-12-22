@@ -12,7 +12,7 @@ use super::probes::{EventId, Shape};
 pub const RANK_LIMIT: u32 = 60;
 
 /// Bootstrap resamples behind each interval.
-pub const RESAMPLES: usize = 2_000;
+pub const RESAMPLES: usize = if cfg!(test) { 200 } else { 2_000 };
 
 /// A measure of one probe, from the target's rank. `None` is a miss.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,25 +60,16 @@ impl ByMessage {
     }
 
     /// The mean over `shapes`, each weighted the same however many messages
-    /// it has, and its 95% interval. The interval resamples messages rather
-    /// than values, because one message's values in several shapes are not
-    /// independent. `None` if a shape has no value.
-    pub(super) fn mean(&self, shapes: &[Shape], seed: u64) -> Option<(f64, [f64; 2])> {
-        let messages: Vec<Vec<(usize, f64)>> = self
-            .0
-            .values()
-            .map(|values| {
-                shapes
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, shape)| {
-                        let (sum, count) = values.get(shape)?;
-                        Some((index, sum / f64::from(*count)))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|values| !values.is_empty())
-            .collect();
+    /// it has. `None` if a shape has no value.
+    pub(super) fn mean(&self, shapes: &[Shape]) -> Option<f64> {
+        equal_weight_mean(self.of(shapes).iter(), shapes.len())
+    }
+
+    /// [`ByMessage::mean`] with its 95% interval. The interval resamples
+    /// messages rather than values, because one message's values in several
+    /// shapes are not independent.
+    pub(super) fn interval(&self, shapes: &[Shape], seed: u64) -> Option<(f64, [f64; 2])> {
+        let messages = self.of(shapes);
         let mean = equal_weight_mean(messages.iter(), shapes.len())?;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut means: Vec<f64> = (0..RESAMPLES)
@@ -94,6 +85,24 @@ impl ByMessage {
             mean,
             [percentile(&means, 0.025)?, percentile(&means, 0.975)?],
         ))
+    }
+
+    /// Each message's values, by the index of their shape in `shapes`.
+    fn of(&self, shapes: &[Shape]) -> Vec<Vec<(usize, f64)>> {
+        self.0
+            .values()
+            .map(|values| {
+                shapes
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, shape)| {
+                        let (sum, count) = values.get(shape)?;
+                        Some((index, sum / f64::from(*count)))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|values| !values.is_empty())
+            .collect()
     }
 }
 
@@ -115,6 +124,21 @@ fn equal_weight_mean<'a>(
         .map(|(sum, count)| sum / f64::from(*count))
         .sum();
     Some(sum / shapes as f64)
+}
+
+/// `wins` out of `of` as a share, with its 95% Wilson interval. `None`
+/// without any.
+pub(super) fn wilson(wins: u32, of: u32) -> Option<(f64, [f64; 2])> {
+    const Z: f64 = 1.959_964;
+    if of == 0 {
+        return None;
+    }
+    let n = f64::from(of);
+    let share = f64::from(wins) / n;
+    let scale = 1.0 + Z * Z / n;
+    let center = (share + Z * Z / (2.0 * n)) / scale;
+    let half = Z * (share * (1.0 - share) / n + Z * Z / (4.0 * n * n)).sqrt() / scale;
+    Some((share, [center - half, center + half]))
 }
 
 /// The nearest-rank `quantile` of `sorted`.
@@ -164,10 +188,9 @@ mod tests {
         for n in 100..110 {
             values.add(id(n), Shape::Url, 1.0);
         }
-        let (mean, _) = values.mean(&[Shape::Rare2, Shape::Url], 1).unwrap();
-        assert_eq!(mean, 0.5);
-        assert!(values.mean(&[Shape::Rare2, Shape::Stem], 1).is_none());
-        assert!(ByMessage::default().mean(&[Shape::Rare2], 1).is_none());
+        assert_eq!(values.mean(&[Shape::Rare2, Shape::Url]), Some(0.5));
+        assert!(values.mean(&[Shape::Rare2, Shape::Stem]).is_none());
+        assert!(ByMessage::default().interval(&[Shape::Rare2], 1).is_none());
     }
 
     #[test]
@@ -177,7 +200,17 @@ mod tests {
             values.add(id(1), Shape::Rare2, 1.0);
         }
         values.add(id(2), Shape::Rare2, 0.0);
-        assert_eq!(values.mean(&[Shape::Rare2], 1).unwrap().0, 0.5);
+        assert_eq!(values.mean(&[Shape::Rare2]), Some(0.5));
+    }
+
+    #[test]
+    fn a_win_rate_has_its_wilson_interval() {
+        let low = |wins, of| wilson(wins, of).unwrap().1[0];
+        assert!((low(21, 30) - 0.521).abs() < 1e-3);
+        assert!((low(20, 30) - 0.488).abs() < 1e-3);
+        let (share, [low, high]) = wilson(1, 1).unwrap();
+        assert!(share == 1.0 && low > 0.2 && (high - 1.0).abs() < 1e-9);
+        assert!(wilson(0, 0).is_none());
     }
 
     #[test]
@@ -187,7 +220,7 @@ mod tests {
             for n in 0..messages {
                 values.add(id(n), Shape::Rare2, f64::from(n % 2));
             }
-            let (mean, [low, high]) = values.mean(&[Shape::Rare2], 3).unwrap();
+            let (mean, [low, high]) = values.interval(&[Shape::Rare2], 3).unwrap();
             assert!(low < mean && mean < high, "{low} {mean} {high}");
             high - low
         };

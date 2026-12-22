@@ -18,8 +18,9 @@ ranking.
 Run it where the relay runs, so it reads the same `DATABASE_URL`,
 `READ_DATABASE_URL`, `RELAY_URL` and `BUZZ_OPENSEARCH_*` variables. It also
 needs the relay's public key, to count the relay's own messages as an agent's:
-pass `--relay-pubkey`, or it is taken from `BUZZ_RELAY_PRIVATE_KEY`. It evaluates the community of `RELAY_URL`;
-`--host` names another one. The report goes to standard output and errors to
+pass `--relay-pubkey`, or it is taken from `BUZZ_RELAY_PRIVATE_KEY`. It
+evaluates the community of `RELAY_URL`; `--host` names another one. The report
+goes to standard output and errors to
 standard error.
 
 ```bash
@@ -95,6 +96,79 @@ To print the scores as a table:
 jq -r '.shapes[] | .shape as $s | .probes as $n | .engines | to_entries[]
   | [$s, .key, $n, .value.mrr, .value.top3, .value.recall60] | @tsv' probe.json
 ```
+
+## Compare two reports
+
+`compare` shows what changed for the searches two probe reports share, for
+example before and after an index change:
+
+```bash
+buzz-admin search-eval probe > before.json
+# Make the change.
+buzz-admin search-eval probe --report before.json > after.json
+buzz-admin search-eval compare before.json after.json
+```
+
+For each engine and shape it gives the change in `mrr` with a 95% interval, and
+lists the messages that rank higher (`better`) and lower (`worse`). Searches in
+one report only are counted and left out. It needs no database.
+
+## Judge side by side
+
+`side-by-side` shows a person the first five hits of each engine for the
+queries of a probe report, without saying which list is whose:
+
+```bash
+buzz-admin search-eval side-by-side probe.json \
+  --judgments judgments.json --comparisons 60 > side-by-side.json
+```
+
+- For each query, grade every message 2 (what the searcher wanted), 1 (related)
+  or 0 (not relevant), then pick the better list or a tie.
+- `--comparisons` is how many to judge, and is fixed when the file is made.
+  Deciding when to stop by the result would make a win likelier than it is.
+- Each answer is saved at once. Type `q` to stop, and run the same command to go
+  on.
+- The judgments file holds ids, grades and picks, and no text. Every message is
+  read again just before it is shown. If its channel was unlisted meanwhile, the
+  comparison is skipped and another takes its place.
+- Two equal lists are recorded as a tie without asking.
+
+In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
+out, with its 95% interval. Rare words often give equal lists, so ask for more
+comparisons than the 30 picks the [verdict](#reach-a-verdict) needs.
+
+## Reach a verdict
+
+`gate` reads saved reports and says whether they support moving searches to
+OpenSearch. It needs no database:
+
+```bash
+buzz-admin search-eval gate --baseline baseline.json \
+  --probes day1.json day2.json day3.json day4.json day5.json day6.json day7.json \
+  --invariants invariants.json --judgments judgments.json \
+  --margin-mrr "$MRR" --margin-top3 "$TOP3" --margin-recall60 "$RECALL60" \
+  --tolerance "$TOLERANCE"
+```
+
+Fix the margins, the tolerance and `--clear-win-shapes` from the baseline,
+before anyone sees OpenSearch's scores. They have no default margins or
+tolerance: the gates that need a missing one are `inconclusive`. All are
+between 0 and 1, so `0.05` is five points of `mrr` or five in a hundred
+messages.
+
+| Gate | Passes when |
+| --- | --- |
+| `source` | There are reports from 7 different days, all later than the baseline and without failed searches |
+| `invariants` | OpenSearch passes the canary in every report, and has no failure on live messages, or `--live-failures-explained` says each is explained |
+| `clear_win` | Over the clear-win shapes, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive` |
+| `no_shape_worse` | For each shape, no interval goes further below zero than the tolerance. Each shape needs 100 different messages |
+| `side_by_side` | Every comparison is judged, at least 30 picks weren't ties, and the win rate's interval is above one half |
+
+`partial` and `partial1` count in no gate. The verdict is `fail` if a gate
+fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says
+what kept each gate from passing. A message drawn on several days counts once
+in the intervals.
 
 ## Read an invariants report
 
