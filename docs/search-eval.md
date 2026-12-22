@@ -128,10 +128,12 @@ buzz-admin search-eval side-by-side probe.json \
 - `--comparisons` is how many to judge, and is fixed when the file is made.
   Deciding when to stop by the result would make a win likelier than it is.
 - Each answer is saved at once. Type `q` to stop, and run the same command to go
-  on.
+  on. The result is printed at the end only, so that knowing who leads doesn't
+  sway the rest.
+- It runs in a terminal only: the lists are for a person to read.
 - The judgments file holds ids, grades and picks, and no text. Every message is
-  read again just before it is shown. If its channel was unlisted meanwhile, the
-  comparison is skipped and another takes its place.
+  read again just before it is shown. If one was deleted or its channel
+  unlisted, the comparison is skipped and another takes its place.
 - Two equal lists are recorded as a tie without asking.
 
 In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
@@ -155,15 +157,16 @@ Fix the margins, the tolerance and `--clear-win-shapes` from the baseline,
 before anyone sees OpenSearch's scores. They have no default margins or
 tolerance: the gates that need a missing one are `inconclusive`. All are
 between 0 and 1, so `0.05` is five points of `mrr` or five in a hundred
-messages.
+messages. The baseline is a `--postgres-only` report. Give one probe report a
+day: if you ran one again, leave the first run out.
 
 | Gate | Passes when |
 | --- | --- |
-| `source` | There are reports from 7 different days, all later than the baseline and without failed searches |
-| `invariants` | OpenSearch passes the canary in every report, and has no failure on live messages, or `--live-failures-explained` says each is explained |
-| `clear_win` | Over the clear-win shapes, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive` |
+| `source` | There are reports from 7 different days, all later than the baseline. Neither they nor the baseline have failed searches |
+| `invariants` | No invariants report is older than the first probe report's day. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained |
+| `clear_win` | Over the clear-win shapes, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages |
 | `no_shape_worse` | For each shape, no interval goes further below zero than the tolerance. Each shape needs 100 different messages |
-| `side_by_side` | Every comparison is judged, at least 30 picks weren't ties, and the win rate's interval is above one half |
+| `side_by_side` | The judgments are of one of the probe reports, over every shape but the half-typed words. Every comparison is judged, at least 30 picks weren't ties, and the win rate's interval is above one half |
 
 `partial` and `partial1` count in no gate. The verdict is `fail` if a gate
 fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says

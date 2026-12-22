@@ -740,6 +740,14 @@ async fn a_side_by_side_shows_edits_and_hides_what_was_hidden_meanwhile() {
     assert!(next.expect("side by side").is_none());
     assert_eq!(judged.skipped[0].reason, SkipReason::HiddenHit);
 
+    // OpenSearch returns a message that nobody may read any more. Without it
+    // the lists would be the same.
+    let index = fake_opensearch(&posted, |_| async {}).await;
+    let mut judged = session();
+    let next = world.compare_with(index, &report, &mut judged).await;
+    assert!(next.expect("side by side").is_none());
+    assert_eq!(judged.skipped[0].reason, SkipReason::HiddenHit);
+
     world.edit(target).await;
     let mut judged = session();
     let index = fake_opensearch(&hits, |_| async {}).await;

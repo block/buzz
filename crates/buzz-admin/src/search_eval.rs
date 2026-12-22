@@ -4,6 +4,8 @@
 
 mod judge;
 
+use std::collections::BTreeSet;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -48,8 +50,9 @@ pub enum SearchEvalCommand {
     },
     /// Judge both engines' first hits for the queries of a probe report,
     /// without knowing which list is whose. The judgments are saved after each
-    /// answer, and running this again goes on where it stopped. When it stops,
-    /// it prints the result so far as JSON.
+    /// answer, and running this again goes on where it stopped. At the end it
+    /// prints the result as JSON. It needs a terminal: the lists are for a
+    /// person to read.
     SideBySide {
         /// A report of `probe` on both engines.
         report: PathBuf,
@@ -282,14 +285,18 @@ pub async fn run(command: SearchEvalCommand) -> Result<i32> {
             shapes,
             target,
         } => {
+            // Not into a file or a program, which would keep the text.
+            if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+                anyhow::bail!("side-by-side asks a person to judge: run it in a terminal");
+            }
             let report = read(&report, ProbeReport::from_json)?;
             let setup = Setup::new(&target, &[Engine::Postgres, Engine::OpenSearch]).await?;
             let mut session = match judge::read(&judgments)? {
                 Some(session) => {
                     fixed("--comparisons", comparisons, session.comparisons)?;
                     fixed("--seed", target.seed, session.seed)?;
-                    let same = shapes.iter().all(|shape| session.shapes.contains(shape));
-                    if !shapes.is_empty() && !(same && shapes.len() == session.shapes.len()) {
+                    let given: BTreeSet<_> = shapes.iter().collect();
+                    if !given.is_empty() && given != session.shapes.iter().collect() {
                         anyhow::bail!("--shapes was fixed when the judgments file was made");
                     }
                     session
@@ -304,8 +311,18 @@ pub async fn run(command: SearchEvalCommand) -> Result<i32> {
                     Judgments::new(&report, shapes, comparisons, setup.seed)?
                 }
             };
-            judge_all(&setup, &report, &mut session, &judgments).await?;
-            print(&session.summary())
+            if judge_all(&setup, &report, &mut session, &judgments).await? {
+                print(&session.summary())
+            } else {
+                // A judge who knows who leads may lean one way in the rest.
+                eprintln!(
+                    "\nStopped at {} of {}. Run the same command to go on: the judgments are in {}.",
+                    session.judged.len(),
+                    session.comparisons,
+                    judgments.display()
+                );
+                Ok(0)
+            }
         }
         SearchEvalCommand::Compare { before, after } => print(&Comparison::new(
             &read(&before, ProbeReport::from_json)?,
@@ -326,17 +343,22 @@ fn fixed<T: PartialEq + std::fmt::Display>(name: &str, given: Option<T>, value: 
 }
 
 /// Ask about comparisons until `session` is complete, the report runs out or
-/// the judge stops. Talks on stderr, so stdout holds the result alone.
+/// the judge stops, which returns `false`. Talks on stderr, so stdout holds
+/// the result alone.
 async fn judge_all(
     setup: &Setup,
     report: &ProbeReport,
     session: &mut Judgments,
     path: &Path,
-) -> Result<()> {
+) -> Result<bool> {
     let evaluator = setup.evaluator();
     loop {
         let next = evaluator.next_side_by_side(report, session).await;
-        judge::save(path, session)?;
+        // A new session that failed at once, such as on the wrong community,
+        // leaves no file to delete before the next try.
+        if next.is_ok() || !session.judged.is_empty() || !session.skipped.is_empty() {
+            judge::save(path, session)?;
+        }
         let Some((probe, shown)) = next? else {
             if !session.complete() {
                 eprintln!(
@@ -345,7 +367,7 @@ async fn judge_all(
                     session.comparisons
                 );
             }
-            return Ok(());
+            return Ok(true);
         };
         eprintln!(
             "\n--- {} of {} ---",
@@ -360,11 +382,7 @@ async fn judge_all(
             setup.now,
         )?;
         let Some(answer) = answer else {
-            eprintln!(
-                "\nStopped. Run the same command to go on: the judgments are in {}.",
-                path.display()
-            );
-            return Ok(());
+            return Ok(false);
         };
         session
             .judged
