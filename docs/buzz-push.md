@@ -189,12 +189,19 @@ having been in it. A channel member's queued wake is delivered while they stay
 in the channel, whatever groups they are in.
 
 That read, connection checkout included, has a 1 s deadline, because the worker
-holds one 30 s claim across up to 16 wakes. A read that overruns releases its
-wake for a retry in 2 s and the next wake in the batch proceeds. Delivery also
-never fails a wake after its claim has expired: a wake that must not be sent
-(the recipient fails the check, the lease was replaced, the community is fenced)
-is failed only while the claim is live. Otherwise it stays `sending` with an
-expired lease, another worker reclaims it, and the same checks run again.
+holds one 30 s claim across up to 16 wakes. The statement runs under a matching
+`statement_timeout`, and a read cut off by the deadline closes its connection,
+so an overrun leaves nothing running on the server. A read that overruns
+releases its wake for a retry in 2 s and the next wake in the batch proceeds.
+Delivery also never fails a wake after its claim has expired: a wake that must
+not be sent (the recipient fails the check, the lease was replaced, the
+community is fenced) is failed only while the claim is live. Otherwise it stays
+`sending` with an expired lease. If its lease is still current, another worker
+reclaims it and the same checks run again. A wake whose lease was replaced, whose
+event was deleted, or whose community is fenced is never claimed again: the claim
+and the community sweep both join on the current lease generation and endpoint
+and on a live event, and the sweep only lists active communities. It stays
+`sending` until it expires and is pruned.
 
 #### Known limits
 
@@ -204,6 +211,9 @@ expired lease, another worker reclaims it, and the same checks run again.
 - On an opted-in lease, a message that `p`-tags the reader and also tags a
   group of more than 20 people is suppressed, as any hellthread is. Literal
   leases still alert.
+- The match queue's claim filters on `community_id`, which is not in the stage
+  index. A community with few due jobs can walk other communities' due rows in
+  the same stage while it looks for its own. This is no worse than main.
 - The 22-member read filters on membership start inside the index walk, so a
   group with very many members who joined after the message scans past them.
   That is rare: matching runs within seconds of receipt and a retry within
