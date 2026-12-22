@@ -551,6 +551,9 @@ psql -c "SELECT c.id, b.cursor_created_at, b.enqueued FROM communities c LEFT JO
 
 A community with no `search_backfill` row has not started.
 
+The relay can also [measure search quality on a
+schedule](search-eval.md#watch-the-trend), with metrics of its own.
+
 ### Time to searchable
 
 `buzz_search_index_lag_seconds` stops when the bulk write succeeds, but

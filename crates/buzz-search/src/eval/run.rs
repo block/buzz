@@ -69,6 +69,22 @@ impl Evaluator<'_> {
         source: ProbeSource,
         options: &ProbeOptions,
     ) -> Result<ProbeReport, EvalError> {
+        Ok(ProbeReport::new(
+            *self.community.as_uuid(),
+            options.now,
+            options.seed,
+            engines,
+            self.measure(engines, source, options).await?,
+        ))
+    }
+
+    /// Run probes on `engines` without scoring them.
+    pub(super) async fn measure(
+        &self,
+        engines: &[Engine],
+        source: ProbeSource,
+        options: &ProbeOptions,
+    ) -> Result<Measured, EvalError> {
         self.check_engines(engines)?;
         let channels = self.channels().await?;
         let mut measured = Measured::default();
@@ -138,13 +154,7 @@ impl Evaluator<'_> {
                 probe,
             });
         }
-        Ok(ProbeReport::new(
-            *self.community.as_uuid(),
-            options.now,
-            options.seed,
-            engines,
-            measured,
-        ))
+        Ok(measured)
     }
 
     /// The message of `key` as it is now, if it can still be searched for.

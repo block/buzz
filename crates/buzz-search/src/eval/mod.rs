@@ -13,6 +13,9 @@
 //! - **It never changes what search serves.** Searches name their engine,
 //!   take no shadow slot, and record no search metrics.
 //!
+//! The relay can also run probes and invariants on a schedule, for the trend
+//! between reports: see [`Monitor`].
+//!
 //! `docs/search-eval.md` says how to run it and read the results.
 
 mod canary;
@@ -20,6 +23,7 @@ mod compare;
 mod gate;
 mod invariants;
 mod judge;
+mod monitor;
 mod probes;
 mod report;
 mod run;
@@ -48,6 +52,7 @@ pub use judge::{
     Graded, JudgingSummary, Judgment, Judgments, Pick, Picks, ShownHit, SideBySide, SkipReason,
     Skipped, WinRate, JUDGED_HITS, TOP_GRADE,
 };
+pub use monitor::{Monitor, MonitorSettings, MONITOR_INTERVAL, RECIPROCAL_RANK_HISTOGRAM};
 pub use probes::{EventId, Probe, Selector, Shape};
 pub use report::{
     Age, AgentShare, Author, Difference, Dropped, EngineRank, FailedSearch, MeanReport, Paired,

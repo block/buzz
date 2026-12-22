@@ -1356,6 +1356,27 @@ pub static SEARCH_BACKEND_CHOICE_ENABLED: Live<bool> = Live {
     doc: "Let a /query search name its engine with search_backend, to compare the two. Needs OpenSearch.",
 };
 
+pub static SEARCH_PROBE_ENABLED: Live<bool> = Live {
+    env: "BUZZ_SEARCH_PROBE_ENABLED",
+    alias: None,
+    key: "buzz.relay.search.probe-enabled",
+    default: false,
+    scope: Scope::Community,
+    check: crate::settings::registry::any,
+    group: SEARCH,
+    doc: "Measure both engines' search quality on a schedule and publish it as metrics. Needs OpenSearch.",
+};
+pub static SEARCH_PROBE_INTERVAL_SECS: Live<u64> = Live {
+    env: "BUZZ_SEARCH_PROBE_INTERVAL_SECS",
+    alias: None,
+    key: "buzz.relay.search.probe-interval-secs",
+    default: buzz_search::eval::MONITOR_INTERVAL.as_secs(),
+    scope: Scope::Process,
+    check: |seconds| seconds >= 60,
+    group: SEARCH,
+    doc: "Seconds between search quality runs, at least 60. Each wait varies by up to a tenth.",
+};
+
 pub static SEARCH_INDEXER_WORKER_LIMIT: Live<i64> = Live {
     env: "BUZZ_SEARCH_INDEXER_WORKER_LIMIT",
     alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_INDEXER_WORKERS"),
@@ -1783,6 +1804,8 @@ pub static RELAY_SETTINGS: Registry = Registry {
         &SEARCH_BACKEND_MODE,
         &SEARCH_SHADOW_SAMPLE_PERCENT,
         &SEARCH_BACKEND_CHOICE_ENABLED,
+        &SEARCH_PROBE_ENABLED,
+        &SEARCH_PROBE_INTERVAL_SECS,
         &SEARCH_INDEXER_WORKER_LIMIT,
         &SEARCH_BACKFILL_ENABLED,
         &SEARCH_INDEXER_ENABLED,
