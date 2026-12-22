@@ -835,8 +835,9 @@ impl Drop for GroupDelivery {
 /// One claim covers a whole batch, so a DM behind group wakes can find the
 /// claim already expired when its turn comes, at the first check, without any
 /// single check being slow. It must not be failed as suppressed: the next claim
-/// takes it and it is delivered. Expired claims alone never use up a wake's
-/// attempts either: the DM is delivered even with its count past the limit.
+/// takes it and it is delivered. Expired claims count as attempts but do not
+/// stop a wake from being reclaimed: the DM is delivered even with its count
+/// past the limit.
 /// Mutation: fail the wake on suppression whatever its claim's state, by
 /// dropping the `lease_until` guard from `suppress_unsent_wake` → RED.
 #[tokio::test]

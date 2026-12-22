@@ -210,7 +210,13 @@ and on a live event, and the sweep only lists active communities. It stays
   leases still alert.
 - The match queue's claim filters on `community_id`, which is not in the stage
   index. A community with few due jobs can walk other communities' due rows in
-  the same stage while it looks for its own. This is no worse than main.
+  the same stage while it looks for its own.
+- Every claim of a wake counts as a delivery attempt, including one that expired
+  before the wake's turn. Expired claims alone never fail a wake: the limit of 8
+  is read only after the gateway answers 503 or 429, times out or cannot be
+  reached. A wake at the limit is then failed on that first gateway error, and
+  one below it waits longer before its retry. Unreached wakes sort ahead of
+  newer ones in the next claim, so more than one or two expiries is unlikely.
 - The 22-member read filters on membership start inside the index walk, so a
   group with very many members who joined after the message scans past them.
   That is rare: matching runs within seconds of receipt and a retry within
