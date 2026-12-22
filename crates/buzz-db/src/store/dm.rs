@@ -1250,7 +1250,7 @@ pub(crate) async fn reset_activity_for_conversion(
 ) -> Result<()> {
     let community_id = tx.community();
     let window = crate::activity::HORIZON_SECONDS + crate::activity::COMMIT_SKEW_SECONDS;
-    // scope-lint: roster: DMs refuse the writer role, so every former DM member read it
+    // DMs refuse the writer role, so every former DM member could read it.
     let mut actors: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 \
