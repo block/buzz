@@ -739,10 +739,10 @@ async fn nip34_patch_series_inherits_repository_audience() {
     )
     .await;
 
-    // The series already has three events. Extend it through the two sides of
-    // the resolver's budget without using the relay admission rate limiter.
-    let mut ancestor = tip.id;
-    for nodes in 4..=129 {
+    // Use insert_event to extend the series without hitting the relay admission rate limiter.
+    let mut series = vec![root.id, review.id, tip.id];
+    while series.len() < 129 {
+        let ancestor = series.last().unwrap();
         let patch = signed(
             &member,
             1617,
@@ -758,26 +758,50 @@ async fn nip34_patch_series_inherits_repository_audience() {
                 .unwrap()
                 .1
         );
-        ancestor = patch.id;
-        if nodes >= 128 {
-            let expected = if nodes == 128 {
-                vec![ancestor.to_hex()]
-            } else {
-                vec![]
-            };
-            assert_eq!(
-                req_event_ids(
-                    &state,
-                    &tenant,
-                    &member,
-                    json!({"ids": [ancestor.to_hex()]})
-                )
-                .await,
-                expected,
-                "repository ancestry with {nodes} distinct events"
-            );
-        }
+        series.push(patch.id);
     }
+
+    let read = async |reader: &Keys, nodes: usize| {
+        req_event_ids(
+            &state,
+            &tenant,
+            reader,
+            json!({"ids": [series[nodes - 1].to_hex()]}),
+        )
+        .await
+    };
+    assert_eq!(read(&member, 129).await, [series[128].to_hex()]);
+    assert!(read(&outsider, 129).await.is_empty());
+
+    // Simulate historical patches by clearing only this series' insert-time stamps.
+    let clear_stamps = async |range: std::ops::Range<usize>| {
+        let ids: Vec<_> = series[range]
+            .iter()
+            .map(|id| id.to_bytes().to_vec())
+            .collect();
+        let updated = sqlx::query(
+            "UPDATE events SET repo_coordinate = NULL \
+             WHERE community_id = $1 AND id = ANY($2) AND repo_coordinate = $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(&ids)
+        .bind(&coordinate)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), ids.len() as u64);
+    };
+    clear_stamps(3..129).await;
+    // The walk stops at the stamped third patch after visiting 127 nodes.
+    assert_eq!(read(&member, 129).await, [series[128].to_hex()]);
+
+    clear_stamps(0..3).await;
+    assert_eq!(read(&member, 128).await, [series[127].to_hex()]);
+    assert!(read(&outsider, 128).await.is_empty());
+    assert!(
+        read(&member, 129).await.is_empty(),
+        "129 unstamped patches exceed the ancestry budget"
+    );
 }
 
 #[tokio::test]
