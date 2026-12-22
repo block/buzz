@@ -198,6 +198,33 @@ async fn activity(
         .expect("activity")
 }
 
+/// The marker of a first page of `keys`'s activity list read now.
+async fn marker(
+    state: &AppState,
+    tenant: &TenantContext,
+    keys: &Keys,
+) -> buzz_db::activity::Marker {
+    activity(state, tenant, keys, None)
+        .await
+        .marker
+        .expect("marker")
+}
+
+/// `marker`, taken before a conversion, makes `keys`'s next read reset, and a
+/// marker taken after that does not.
+async fn assert_resets_once(
+    state: &AppState,
+    tenant: &TenantContext,
+    keys: &Keys,
+    before: buzz_db::activity::Marker,
+) {
+    let page = activity(state, tenant, keys, Some(before)).await;
+    assert!(page.reset, "a marker from before the conversion resets");
+    let after = marker(state, tenant, keys).await;
+    let page = activity(state, tenant, keys, Some(after)).await;
+    assert!(!page.reset, "a marker from after the conversion does not");
+}
+
 /// The DMs `keys`'s stored NIP-DV snapshot (kind:30622) hides.
 async fn snapshot_hides(state: &AppState, tenant: &TenantContext, keys: &Keys) -> Vec<String> {
     let tags: Option<serde_json::Value> = sqlx::query_scalar(
@@ -246,7 +273,7 @@ async fn make_agent(state: &AppState, tenant: &TenantContext, agent: &Keys, owne
 /// the same people now get a new DM. A resend is a duplicate, not a refusal.
 /// Mutations: skip the type change, the role update, the agents' exception,
 /// the unhide or the identity release in `convert_dm_in_transaction`, or the
-/// conversion reset in the activity `since` read → RED.
+/// active members in `reset_activity_for_conversion` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_person_converts_a_group_dm_in_place() {
@@ -257,10 +284,7 @@ async fn a_person_converts_a_group_dm_in_place() {
     make_agent(&state, &tenant, &agent, &a).await;
     let dm = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
     // C's activity list, read before the conversion.
-    let marker = activity(&state, &tenant, &c, None)
-        .await
-        .marker
-        .expect("marker");
+    let marker = marker(&state, &tenant, &c).await;
 
     // B hides the DM.
     let hide = sign(&b, 41012, &[vec!["h".into(), dm.to_string()]]);
@@ -372,6 +396,7 @@ async fn a_person_converts_a_group_dm_in_place() {
     let page = activity(&state, &tenant, &c, Some(marker)).await;
     assert!(page.reset, "a conversion resets the list");
     let page = activity(&state, &tenant, &c, None).await;
+    let fresh = page.marker.expect("marker");
     let kinds: Vec<RowKind> = page
         .rows
         .iter()
@@ -379,6 +404,8 @@ async fn a_person_converts_a_group_dm_in_place() {
         .map(|row| row.kind)
         .collect();
     assert_eq!(kinds, [RowKind::Channel], "{:?}", page.rows);
+    let page = activity(&state, &tenant, &c, Some(fresh)).await;
+    assert!(!page.reset, "a conversion resets the list once");
 
     // The same people now get a new, empty DM.
     let again = open_dm(&state, &tenant, &a, &[&b, &c, &agent]).await;
@@ -548,45 +575,11 @@ async fn a_second_conversion_at_once_is_refused() {
     assert_eq!(role_of(&state, &tenant, dm, &won).await, "owner");
 }
 
-/// A converter whose clock lags signs a conversion with an old `created_at`
-/// (ingest accepts up to 15 minutes either way). A member's activity list read
-/// since just before it still resets: the read goes by when the relay
-/// received it.
-/// Mutation: filter `converted_since` on `e.created_at >= since` → RED.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn a_conversion_with_a_lagging_clock_still_reaches_activity() {
-    let state = state().await;
-    let tenant = community(&state, "dm-convert-skew").await;
-    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
-    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
-    let marker = activity(&state, &tenant, &c, None)
-        .await
-        .marker
-        .expect("marker");
-
-    let lagging = nostr::Timestamp::from(nostr::Timestamp::now().as_secs() - 600);
-    let conversion = conversion_with(
-        &a,
-        &conversion_tags(dm, "Lagging clock"),
-        &notice(&a, dm, "Lagging clock"),
-        Some(lagging),
-    );
-    let result = send(&state, &tenant, &a, conversion)
-        .await
-        .expect("convert");
-    assert!(result.accepted, "{:?}", result.message);
-
-    let page = activity(&state, &tenant, &c, Some(marker)).await;
-    assert!(page.reset, "the lagging conversion resets the list");
-}
-
 /// A member removed after a conversion their client never saw still has the
 /// DM's row cached, and `removed` reports the channel's new kind, so their
-/// next read rebuilds the list rather than leave the DM behind.
+/// next read rebuilds the list, once, rather than leave the DM behind.
 ///
-/// Mutation: look for conversions only among channels the reader is still
-/// in → RED.
+/// Mutation: reset only the converter → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_member_removed_after_a_conversion_rebuilds_the_list() {
@@ -594,10 +587,7 @@ async fn a_member_removed_after_a_conversion_rebuilds_the_list() {
     let tenant = community(&state, "dm-convert-departure").await;
     let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
     let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
-    let marker = activity(&state, &tenant, &c, None)
-        .await
-        .marker
-        .expect("marker");
+    let marker = marker(&state, &tenant, &c).await;
 
     let result = send(&state, &tenant, &a, convert(&a, dm, "Launch planning"))
         .await
@@ -611,8 +601,109 @@ async fn a_member_removed_after_a_conversion_rebuilds_the_list() {
     let result = send(&state, &tenant, &a, remove).await.expect("remove C");
     assert!(result.accepted, "{:?}", result.message);
 
-    let page = activity(&state, &tenant, &c, Some(marker)).await;
-    assert!(page.reset, "the departed member's list is rebuilt");
+    assert_resets_once(&state, &tenant, &c, marker).await;
+}
+
+/// Someone who left the DM before it was converted, and has not read since,
+/// still lists it, and would be told a channel was removed, not a DM. So a
+/// conversion resets them too, once. It leaves alone someone who left longer
+/// ago than a marker lives: any marker they hold is newer than their
+/// departure or has expired.
+///
+/// Mutations: reset only the active members in
+/// `reset_activity_for_conversion` → RED for C; drop its time window → RED
+/// for D.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_member_who_left_before_a_conversion_rebuilds_the_list() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-left").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (d, e) = (Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c, &d, &e]).await;
+    let c_marker = marker(&state, &tenant, &c).await;
+    for leaver in [&c, &d] {
+        let leave = sign(leaver, 9022, &[vec!["h".into(), dm.to_string()]]);
+        let result = send(&state, &tenant, leaver, leave).await.expect("leave");
+        assert!(result.accepted, "{:?}", result.message);
+    }
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = NOW() - INTERVAL '31 days' \
+         WHERE channel_id = $1 AND pubkey = $2",
+    )
+    .bind(dm)
+    .bind(d.public_key().to_bytes().as_slice())
+    .execute(state.db.pool())
+    .await
+    .expect("backdate D's departure");
+    let d_marker = marker(&state, &tenant, &d).await;
+
+    let result = send(&state, &tenant, &a, convert(&a, dm, "Launch planning"))
+        .await
+        .expect("convert");
+    assert!(result.accepted, "{:?}", result.message);
+
+    assert_resets_once(&state, &tenant, &c, c_marker).await;
+    let page = activity(&state, &tenant, &d, Some(d_marker)).await;
+    assert!(!page.reset, "D left before any live marker was issued");
+}
+
+/// The resets commit with the conversion, or neither does: a conversion that
+/// fails at its commit resets nobody and leaves the DM a DM, and a resend
+/// converts it and resets them then.
+///
+/// Mutation: call `reset_activity_for_conversion` on its own transaction,
+/// before or after the conversion's → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_conversion_resets_nobody() {
+    let state = state().await;
+    let tenant = community(&state, "dm-convert-reset-fails").await;
+    let (a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let dm = open_dm(&state, &tenant, &a, &[&b, &c]).await;
+    let b_marker = marker(&state, &tenant, &b).await;
+    let c_marker = marker(&state, &tenant, &c).await;
+
+    // Deferred, so it fails the transaction at its commit, after every reset.
+    let refuse = format!("refuse_dm_reset_{}", Uuid::new_v4().simple());
+    let pool = state.db.pool();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE FUNCTION {refuse}() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'refused reset'; END $$; \
+         CREATE CONSTRAINT TRIGGER {refuse} AFTER UPDATE ON personal_read_accounts \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+         WHEN (NEW.actor = '\\x{}'::bytea) EXECUTE FUNCTION {refuse}();",
+        hex(&c)
+    )))
+    .execute(pool)
+    .await
+    .expect("install reset refusal");
+    let conversion = convert(&a, dm, "Launch planning");
+    let failed = send(&state, &tenant, &a, conversion.clone()).await;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {refuse} ON personal_read_accounts; DROP FUNCTION {refuse}();"
+    )))
+    .execute(pool)
+    .await
+    .expect("remove reset refusal");
+    assert!(
+        !matches!(&failed, Ok(result) if result.accepted),
+        "converted without C's reset"
+    );
+    assert_eq!(channel_type(&state, &tenant, dm).await, "dm");
+    for (keys, marker) in [(&b, b_marker), (&c, c_marker)] {
+        let page = activity(&state, &tenant, keys, Some(marker)).await;
+        assert!(!page.reset, "a failed conversion resets nobody");
+    }
+
+    let resent = send(&state, &tenant, &a, conversion).await.expect("resend");
+    assert!(
+        resent.accepted && !resent.message.starts_with("duplicate"),
+        "resend: {}",
+        resent.message
+    );
+    assert_resets_once(&state, &tenant, &b, b_marker).await;
+    assert_resets_once(&state, &tenant, &c, c_marker).await;
 }
 
 /// A member's visibility snapshot commits with the conversion, or neither

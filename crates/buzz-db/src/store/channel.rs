@@ -2392,6 +2392,8 @@ pub(crate) async fn apply_channel_metadata_event(
         conversion.group_state =
             replace_converted_group_state(locked.tx(), channel_id, &relay_keys, mentionable_groups)
                 .await?;
+        crate::dm::reset_activity_for_conversion(locked.tx(), channel_id, &conversion.members)
+            .await?;
     }
     tx.commit().await?;
     Ok(ChannelMetadataWrite {

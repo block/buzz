@@ -252,9 +252,9 @@ days, more than 1,000 rows changed (conversations of every type if `kinds`
 names any, plus threads if it names them, counted together), or the changes
 would not fit in a 1 MiB response plus room for 1,000 rows' read anchors
 (about 0.19 MiB more), or the relay asked every marker issued before a change
-to your list to start over (a change `since` cannot describe as rows). Discard
-the list and read page one; the marker that page returns is not reset again by
-the same change.
+to your list to start over (a change `since` cannot describe as rows: today,
+a DM you are in or recently left becoming a channel). Discard the list and read
+page one; the marker that page returns is not reset again by the same change.
 
 `kinds` filters `rows` and the threads in `removed`. `removed` names the
 conversations you left whatever `kinds` asks for, so a view of threads alone

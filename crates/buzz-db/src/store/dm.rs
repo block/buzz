@@ -1213,6 +1213,52 @@ pub(crate) async fn convert_dm_in_transaction(
     })
 }
 
+/// The most former members whose activity list a conversion resets, newest
+/// departure first. The time window in [`reset_activity_for_conversion`]
+/// already leaves out only people who need no reset; this caps the account
+/// rows one conversion locks. A DM holds few people, so only heavy churn could
+/// reach it. Someone past it who has not read since they left is told a
+/// channel was removed, not a DM, so their client may list the old DM, with
+/// what it had already loaded, until they load the list again. They can read
+/// nothing new.
+const MAX_FORMER_MEMBER_RESETS: i64 = 1000;
+
+/// Make everyone who may still list the DM `channel_id` load their activity
+/// list again, on the transaction that converted it. A `since` read cannot
+/// say that a row changed kind, and `removed` would name the channel's new
+/// kind, so both a member and someone who left without reading since then
+/// would keep the DM.
+///
+/// `members` are the active members. A former member needs this only if they
+/// left within the activity horizon: a marker from before an earlier
+/// departure has expired and resets by itself, and a later marker comes after
+/// a read that already dropped the DM. The caller holds the channel's
+/// membership lock, so nobody joins or leaves meanwhile, and calls this last:
+/// it locks people's account rows, which their own reads and marks wait for.
+pub(crate) async fn reset_activity_for_conversion(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    members: &[Vec<u8>],
+) -> Result<()> {
+    let community_id = tx.community();
+    let window = crate::activity::HORIZON_SECONDS + crate::activity::COMMIT_SKEW_SECONDS;
+    // scope-lint: roster: DMs refuse the writer role, so every former DM member read it
+    let mut actors: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT pubkey FROM channel_members \
+         WHERE community_id = $1 AND channel_id = $2 \
+           AND removed_at >= NOW() - make_interval(secs => $3) \
+         ORDER BY removed_at DESC, pubkey LIMIT $4",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(window as f64)
+    .bind(MAX_FORMER_MEMBER_RESETS)
+    .fetch_all(tx.conn())
+    .await?;
+    actors.extend_from_slice(members);
+    crate::activity::force_reset(tx, &actors).await
+}
+
 /// [`DmGrowth::Existing`] for `actor`, who must be an active member of that
 /// DM: growing a DM must not reveal a DM the actor is not in.
 async fn existing_for(
