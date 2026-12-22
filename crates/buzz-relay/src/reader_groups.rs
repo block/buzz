@@ -26,10 +26,11 @@
 //! `before_id` paging works on the union as on a single read.
 //!
 //! **Live.** The group side registers one community-wide key per kind (see
-//! `subscription::AddressedSelector::AnyGroup`). Every `g`-tagged event
-//! reaches the community's mention subscriptions, and each delivery is gated
-//! on the reader's start in one of the event's groups being at or before the
-//! event's `received_at`, from the same cached membership.
+//! `subscription::AddressedSelector::AnyGroup`). The ordinary fan-out never
+//! looks it up: a `g`-tagged event goes on a queue of its own
+//! ([`crate::handlers::group_fanout`]), where one membership read finds which
+//! of the connected readers have a start in one of the event's groups at or
+//! before the event's `received_at`.
 
 use std::collections::HashMap;
 use std::time::Duration;

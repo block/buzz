@@ -129,10 +129,11 @@ The filter is the one above, with these differences:
   descriptor's `kinds`, the group side `reader_groups.kinds`.
 - The relay must have group mentions on, which it states by listing
   `buzz-mentionable-groups` and `reader_groups` in its descriptor. With them
-  off, `buzz:mentions-groups` is not a marker: it is an ordinary `#t` value, a
-  filter that carries it alone is an ordinary read, and the pair is the
-  `buzz:mentions` filter above with one more `#t` constraint, exactly as on a
-  relay without group mentions.
+  off it refuses the pair, so that the client is not left with a subscription
+  that never delivers: a REQ gets `["CLOSED", <sub id>, "unsupported: group
+  mentions are not enabled"]` and `POST /query` gets HTTP 400 with the same
+  text. See "When the pair is refused" below. `buzz:mentions-groups` alone is
+  then an ordinary `#t` value.
 - A connection whose token is limited to some channels is refused with
   `"restricted: ..."`: which groups the token's owner is in is not for a
   channel-scoped credential to learn.
@@ -146,7 +147,9 @@ The relay delivers, from channels the reader may read, the events of the `#p`
 side that `p`-tag the reader and the events of the group side that `g`-tag a
 group the reader is a member of. A group mention counts for a reader only if
 the relay received it during the reader's current membership of the group,
-which begins at their most recent join. Joining a group never brings in its
+which begins at their most recent join. (For a reader who left and rejoined
+before the relay recorded rejoins, it begins at their first join until they
+next rejoin.) Joining a group never brings in its
 earlier mentions, and leaving and rejoining moves the start to the rejoin: what
 the relay received while the reader was not a member never counts. A mention
 that `p`-tags the reader is not affected. A group counts whether or not it is
@@ -169,24 +172,45 @@ mentions sends its own `since`; the `#p` side has no such bound. A reader in
 more than 1024 groups is refused with `"restricted: ..."` rather than read in
 part.
 
-Live delivery gives an event of the group side that names a group to the
-reader only if it counts for the reader through one of the event's groups, as
-above. The
-relay may read membership with a short delay, so delivery may continue briefly
-after the reader leaves a group, and a group joined while subscribed may take
-a moment to start delivering, which a client's periodic read of history
-(below) also covers. The subscription stays open either way: nothing is closed
-when a group is left.
+Live delivery gives an event of the group side to the reader only if it
+counts for the reader through one of the event's groups, as above. The relay
+reads membership when it delivers the event, so a reader who has left the
+group by then does not get it, and one who joined before the relay received it
+does. The subscription stays open either way: nothing is closed when a group
+is left. The relay finds an event's group members apart from its ordinary
+delivery, so a group mention can arrive a little after a `p` mention sent at
+the same time; an event that mentions the reader both ways is delivered once,
+as a `p` mention.
 
-History reads membership the same way, so leaving a group takes its earlier
-group mentions out of history too (after the same short delay), and joining
-one adds none from before the join, while the
-mentions that `p`-tag the reader stay. A client that keeps what it has already
+History may read membership with a delay of up to 10 seconds. Leaving a group
+takes its earlier group mentions out of history too, after that delay, and
+joining one adds none from before the join, while the mentions that `p`-tag
+the reader stay. A mention received just after a join can be missing from a
+history page read within the delay, and from live delivery if the subscription
+was not yet live when it arrived; the next periodic read finds it. That read
+therefore starts at least 10 seconds before the previous one. A client that keeps what it has already
 received, and reads history only to catch up, does not lose them.
 
 `POST /query` honors the same marker pair, as a history read only, with the
-same validation and the same page. A client uses it for the periodic read
-below and, once a page is full, to page back.
+same validation and the same page. A `limit` above the relay's
+`max_history_limit`, or none, is clamped to it, so a client tells a full page
+from a short one by the smaller of the two. A client uses it for the periodic
+read below and, once a page is full, to page back.
+
+### When the pair is refused
+
+`unsupported:` is final for that connection, because a relay process decides
+once, at start, whether group mentions are on: repeating the same REQ there
+gets the same answer. A client that is refused, by a REQ or by `POST /query`,
+MUST keep the reader's direct mentions working: it falls back to the plain
+filter, `buzz:mentions` alone, from its last valid cursor. It has no live
+group mentions until it connects again and finds `reader_groups` advertised.
+It then returns to the pair and reads the group history of the gap.
+
+A relay from before this extension does not know the second marker and reads it
+as a tag constraint that no event satisfies, so it cannot refuse the pair. That
+is why the whole fleet runs this code before group mentions are turned on (see
+"Deployment").
 
 ## Readiness and link loss
 
@@ -216,12 +240,21 @@ connection for, so the client replays history from a `since` before the loss:
   connection instead, as it does for a history EVENT or the EOSE of the
   replay that still finds no room after waiting 2 seconds. Either way the
   client replays history when it resubscribes.
+- A group mention that the relay could not deliver, because its queue of group
+  mentions is full or because 30 seconds passed before it could find the
+  event's members and send it: `["CLOSED", <sub id>, "error: live delivery
+  interrupted; resubscribe"]` for the subscriptions with both markers that may
+  have missed it. The relay spreads these over 10 seconds, so the client's
+  `since` goes back at least 60 seconds before the CLOSED. Subscriptions
+  without the group marker are not affected.
 
 Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
 time bound) it drops events from other nodes without telling any
 subscription, and a mention it failed to publish to its other nodes is lost
-the same way (see below). A client MUST therefore keep a periodic read of
+the same way (see below). A mention is also dropped for one reader if the
+relay cannot check that reader's access to its channel. All of this holds for
+direct and group mentions alike. A client MUST therefore keep a periodic read of
 history for the same filter as a safety net, deduplicating by event ID. That
 read is a REQ or a `POST /query`, and it MUST leave the `buzz:mentions` marker
 out of its filter, with one exception: `POST /query` understands the pair
@@ -289,9 +322,9 @@ subscription.
   pair `buzz:mentions` plus `buzz:mentions-groups` as a history read. COUNT,
   and `POST /query` without that pair, treat `buzz:mentions` as an ordinary
   `#t` value.
-- Revocation is bounded by the relay's caches: a removed member can receive a
-  mention for up to 10 seconds on a node that missed the invalidation, and for
-  up to 1 second after an open channel becomes unlisted.
+- Revocation is bounded by the relay's caches: a removed channel member can
+  receive a mention for up to 10 seconds on a node that missed the
+  invalidation, and for up to 1 second after an open channel becomes unlisted.
 - A mention the relay failed to publish to its other nodes is not retried and
   nothing tells the client: a client on another node finds it on its next read
   of history.
@@ -307,3 +340,9 @@ serve the extension. Roll out in two steps:
 
 If a relay serves the extension while another still runs older code, mentions
 posted through the older relay reach clients only after a read of history.
+
+Group mentions are turned on separately, with `BUZZ_MENTIONABLE_GROUPS=true`,
+and only once every relay runs code that knows the marker pair. Change it on
+all relays in a short window. While they disagree, a client gets group mentions
+from one relay and is refused by the next, so they can come and go as it
+reconnects.
