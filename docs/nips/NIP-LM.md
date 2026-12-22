@@ -205,7 +205,11 @@ once, at start, whether group mentions are on: repeating the same REQ there
 gets the same answer. A client that is refused, by a REQ or by `POST /query`,
 MUST keep the reader's direct mentions working, from its last valid cursor: it
 sends the REQ again with `buzz:mentions` alone, and reads history with neither
-marker (`POST /query` does not know `buzz:mentions` alone). It has no live
+marker (`POST /query` does not know `buzz:mentions` alone). Both take only the
+descriptor's `kinds`, so `[9, 45001]` becomes `[9]`, and a filter left with no
+kinds is not sent. If the filter has other tag constraints, a page of that
+history can be short although older events match, so the client SHOULD leave
+them out of the request, page as usual and apply them itself. It has no live
 group mentions until it connects again and finds `reader_groups` advertised.
 It then returns to the pair and reads the group history of the gap.
 
@@ -242,18 +246,11 @@ connection for, so the client replays history from a `since` before the loss:
   connection instead, as it does for a history EVENT or the EOSE of the
   replay that still finds no room after waiting 2 seconds. Either way the
   client replays history when it resubscribes.
-- A group mention that the relay could not deliver, because its queue of group
-  mentions is full or because 30 seconds passed before it could find the
-  event's members and send it: `["CLOSED", <sub id>, "error: live delivery
-  interrupted; resubscribe"]` for the subscriptions with both markers that may
-  have missed it. The relay spreads these over 10 seconds. Subscriptions
-  without the group marker are not affected, nor are those of the message's
-  own author.
 
 Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
-time bound) it drops events from other nodes without telling any
-subscription, and a mention it failed to publish to its other nodes is lost
+time bound) it drops events from other nodes, and group mentions from any node,
+without telling any subscription, and a mention it failed to publish to its other nodes is lost
 the same way (see below). A mention is also dropped for one reader if the
 relay cannot check that reader's access to its channel. All of this holds for
 direct and group mentions alike. A client MUST therefore keep a periodic read of
@@ -279,9 +276,7 @@ subscription.
 
 `since` compares an event's own `created_at`, and a relay accepts an event
 signed up to 900 seconds before it arrives. A lost mention can therefore look
-older than the loss, and a `since` just before the loss would skip it. The
-relay may also take up to 40 seconds to close a subscription for a lost group
-mention.
+older than the loss, and a `since` just before the loss would skip it.
 
 - A read with both markers, live or `POST /query`, MUST set `since` at least
   1000 seconds before the point up to which the client has everything: the
@@ -290,7 +285,7 @@ mention.
 - For a read of direct mentions only, the same overlap is RECOMMENDED, for the
   same reason.
 
-An event from another node can have waited in the relay's delivery queue before
+An event from another node, or a group mention, can have waited in the relay's delivery queue before
 that, longer than this overlap allows for; the periodic read finds it.
 
 A client deduplicates what it reads twice by event ID.
