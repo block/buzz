@@ -11,6 +11,7 @@
 mod search_suite;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
@@ -137,6 +138,34 @@ impl World {
         event.id.to_bytes()
     }
 
+    /// Edit a message of `person` in `channel` to a text no probe matches.
+    async fn edit(&self, message: [u8; 32]) {
+        let target = Tag::parse(["e", &hex::encode(message)]).expect("e tag");
+        self.event(
+            &self.person,
+            self.channel,
+            40003,
+            "rewritten",
+            60,
+            vec![target],
+        )
+        .await;
+    }
+
+    async fn unlist(&self, channel: Uuid) {
+        self.db
+            .update_channel(
+                Scope::Channel(self.community, channel),
+                ChannelUpdate {
+                    unlisted: Some(true),
+                    ..Default::default()
+                },
+                &self.person.public_key().to_bytes(),
+            )
+            .await
+            .expect("unlist");
+    }
+
     /// Index every message stored so far.
     async fn index_all(&self) {
         sqlx::query(
@@ -188,6 +217,20 @@ impl World {
 
     async fn probe(&self, source: ProbeSource) -> ProbeReport {
         self.evaluator()
+            .probe(&BOTH, source, &self.options())
+            .await
+            .expect("probe run")
+    }
+
+    /// A probe run with `index` in place of the real OpenSearch.
+    async fn probe_with(&self, index: SearchIndex, source: ProbeSource) -> ProbeReport {
+        let service =
+            SearchService::with_opensearch(SearchStore::from_pool(self.pool.clone()), index);
+        let evaluator = Evaluator {
+            service: &service,
+            ..self.evaluator()
+        };
+        evaluator
             .probe(&BOTH, source, &self.options())
             .await
             .expect("probe run")
@@ -322,29 +365,8 @@ async fn a_saved_report_runs_again_without_changed_targets() {
     let edited = others.next().expect("a target");
     let deleted = others.find(|id| *id != edited).expect("another target");
 
-    world
-        .db
-        .update_channel(
-            Scope::Channel(world.community, hidden),
-            ChannelUpdate {
-                unlisted: Some(true),
-                ..Default::default()
-            },
-            &world.person.public_key().to_bytes(),
-        )
-        .await
-        .expect("unlist");
-    let target = Tag::parse(["e", &hex::encode(edited)]).expect("e tag");
-    world
-        .event(
-            &world.person,
-            world.channel,
-            40003,
-            "rewritten",
-            60,
-            vec![target],
-        )
-        .await;
+    world.unlist(hidden).await;
+    world.edit(edited).await;
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
         .bind(world.community.as_uuid())
         .bind(&deleted[..])
@@ -491,7 +513,7 @@ where
         })
         .collect();
     let answer = json!({ "timed_out": false, "hits": { "hits": hits } });
-    let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = axum::Router::new().fallback(move || {
         let (before, answer) = (before.clone(), answer.clone());
         let search = searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -520,7 +542,7 @@ where
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_change_between_the_two_searches_drops_the_probe_and_hides_the_hit() {
-    let world = World::new().await;
+    let world = Arc::new(World::new().await);
     let hidden = world.open_channel("hidden-later").await;
     let in_hidden = world
         .post(&world.person, hidden, "the quarry of marlowqu", 2 * DAY)
@@ -538,26 +560,12 @@ async fn a_change_between_the_two_searches_drops_the_probe_and_hides_the_hit() {
         let id = world.post(&world.person, world.channel, text, age).await;
         hits.push((id, world.now - age));
     }
-    let run = |index: SearchIndex, source: ProbeSource| {
-        let service =
-            SearchService::with_opensearch(SearchStore::from_pool(world.pool.clone()), index);
-        let world = &world;
-        async move {
-            let evaluator = Evaluator {
-                service: &service,
-                ..world.evaluator()
-            };
-            evaluator
-                .probe(&BOTH, source, &world.options())
-                .await
-                .expect("probe run")
-        }
-    };
-    let mut saved = run(
-        fake_opensearch(&hits, |_| async {}).await,
-        ProbeSource::Sample,
-    )
-    .await;
+    let mut saved = world
+        .probe_with(
+            fake_opensearch(&hits, |_| async {}).await,
+            ProbeSource::Sample,
+        )
+        .await;
     saved
         .results
         .retain(|r| r.probe.shape == Shape::Rare2 && r.probe.event_id.0 != in_hidden);
@@ -568,40 +576,20 @@ async fn a_change_between_the_two_searches_drops_the_probe_and_hides_the_hit() {
         .all(|r| r.ranks[&Engine::OpenSearch].top10.hits == 4));
 
     let first = saved.results[0].probe.event_id.0;
-    let edit = EventBuilder::new(Kind::Custom(40003), "rewritten")
-        .tags([Tag::parse(["e", &hex::encode(first)]).expect("e tag")])
-        .sign_with_keys(&world.person)
-        .expect("sign");
-    let (pool, community, channel) = (world.pool.clone(), world.community, world.channel);
+    let changed = world.clone();
     let index = fake_opensearch(&hits, move |search| {
-        let (pool, edit) = (pool.clone(), edit.clone());
+        let world = changed.clone();
         async move {
-            if search > 0 {
-                return;
+            if search == 0 {
+                world.edit(first).await;
+                world.unlist(hidden).await;
             }
-            sqlx::query(
-                "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, \
-                 sig, channel_id) VALUES ($1, $2, $3, now(), 40003, $4, $5, $6, $7)",
-            )
-            .bind(community.as_uuid())
-            .bind(edit.id.to_bytes().to_vec())
-            .bind(edit.pubkey.to_bytes().to_vec())
-            .bind(serde_json::to_value(&edit.tags).expect("tags"))
-            .bind(&edit.content)
-            .bind(edit.sig.serialize().to_vec())
-            .bind(channel)
-            .execute(&pool)
-            .await
-            .expect("edit");
-            sqlx::query("UPDATE channels SET unlisted = true WHERE id = $1")
-                .bind(hidden)
-                .execute(&pool)
-                .await
-                .expect("unlist");
         }
     })
     .await;
-    let report = run(index, ProbeSource::Saved(Box::new(saved))).await;
+    let report = world
+        .probe_with(index, ProbeSource::Saved(Box::new(saved)))
+        .await;
     assert_eq!((report.dropped.edited, report.results.len()), (1, 2));
     for result in &report.results {
         assert_ne!(result.probe.event_id.0, first);
@@ -611,6 +599,56 @@ async fn a_change_between_the_two_searches_drops_the_probe_and_hides_the_hit() {
             .iter()
             .position(|(id, _)| *id == result.probe.event_id.0);
         assert_eq!(opensearch.rank, place.map(|place| place as u32));
+    }
+    world.index.delete().await.expect("delete test index");
+}
+
+/// Postgres ranks two copies of a message above it. While OpenSearch
+/// searches, one is edited and the other's channel is unlisted, so by the
+/// time the ranks are scored neither may count for either engine.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_copy_changed_between_the_two_searches_counts_for_neither_engine() {
+    let world = Arc::new(World::new().await);
+    let hidden = world.open_channel("hidden-later").await;
+    let text = "the deploy of brambleqa waits for tolberqa";
+    let mut hits = Vec::new();
+    for (channel, age) in [
+        (hidden, 2 * DAY),
+        (world.channel, 3 * DAY),
+        (world.channel, 4 * DAY),
+    ] {
+        let id = world.post(&world.person, channel, text, age).await;
+        hits.push((id, world.now - age));
+    }
+    let (copy, target) = (hits[1].0, hits[2].0);
+    let index = fake_opensearch(&hits, |_| async {}).await;
+    let mut saved = world.probe_with(index, ProbeSource::Sample).await;
+    saved
+        .results
+        .retain(|r| r.probe.shape == Shape::Rare2 && r.probe.event_id.0 == target);
+    assert_eq!(saved.results.len(), 1);
+    for engine in BOTH {
+        let ranks = saved.results[0].ranks[&engine];
+        assert_eq!((ranks.rank, ranks.top10.hits), (Some(1), 3));
+    }
+
+    let changed = world.clone();
+    let index = fake_opensearch(&hits, move |_| {
+        let world = changed.clone();
+        async move {
+            world.edit(copy).await;
+            world.unlist(hidden).await;
+        }
+    })
+    .await;
+    let report = world
+        .probe_with(index, ProbeSource::Saved(Box::new(saved)))
+        .await;
+    assert_eq!(report.results.len(), 1);
+    for engine in BOTH {
+        let ranks = report.results[0].ranks[&engine];
+        assert_eq!((ranks.rank, ranks.top10.hits), (Some(2), 2), "{engine:?}");
     }
     world.index.delete().await.expect("delete test index");
 }

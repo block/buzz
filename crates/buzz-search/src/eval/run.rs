@@ -16,7 +16,7 @@ use super::report::{
 };
 use super::score::RANK_LIMIT;
 use super::stems::STEM_PAIRS;
-use super::{text, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE};
+use super::{text, Changed, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE};
 
 /// Failed searches in a row, retries included, after which a run gives up:
 /// the engine is down, and each search can take its whole timeout to fail.
@@ -125,9 +125,8 @@ impl Evaluator<'_> {
             if pages.len() < engines.len() {
                 continue;
             }
-            // Once more now that every engine has searched: one that searched
-            // before a change and one after it can't be compared.
-            let Some(target) = measured.dropped.or_count(self.current(key).await?) else {
+            let recheck = self.recheck(key, pages.iter_mut().map(|(_, page)| page));
+            let Some(target) = measured.dropped.or_count(recheck.await?) else {
                 continue;
             };
             measured.results.push(ProbeResult {
@@ -154,11 +153,7 @@ impl Evaluator<'_> {
         &self,
         key: ([u8; 32], i64),
     ) -> Result<Result<EvalMessage, Changed>, EvalError> {
-        Ok(match self.listed(&[key]).await?.remove(&key.0) {
-            None => Err(Changed::Unreadable),
-            Some(message) if message.edited => Err(Changed::Edited),
-            Some(message) => Ok(message),
-        })
+        self.recheck(key, []).await
     }
 
     /// Draw the corpus, and the messages for the shapes that few messages
@@ -256,15 +251,6 @@ impl Evaluator<'_> {
         // the first ones are as random as any.
         Ok(found.into_values().take(wanted).collect())
     }
-}
-
-/// Why a message can't be searched for any more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Changed {
-    /// It was deleted, or its channel is no longer a listed public one.
-    Unreadable,
-    /// It was edited.
-    Edited,
 }
 
 impl Dropped {

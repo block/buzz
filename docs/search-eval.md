@@ -38,13 +38,19 @@ buzz-admin search-eval invariants > invariants.json
 
 A probe run makes up to 350 searches per engine, one at a time. It leaves out
 messages younger than an hour (`--min-age-secs`), so OpenSearch's indexing
-delay doesn't count against it. A search that fails is tried once more. If it
-fails again, its probe is left out of the scores and listed under `failed`.
-After five failures in a row the command gives up and prints no report.
+delay doesn't count against it. A search that fails, or whose hits can't be
+read, is tried once more. If it fails again, its probe is left out of the
+scores and listed under `failed`. After five failures in a row the command
+gives up and prints no report.
 
 Messages are drawn around random times, in equal parts by age and by author
 (person or agent). One that follows a quiet spell is likelier to be drawn than
 one from a busy hour.
+
+Edited messages are left out, because OpenSearch searches the edited text and
+Postgres the original. A message whose edit was deleted has one text again, and
+is used from an hour later. If OpenSearch still holds the deleted edit by then,
+its indexing is behind and the miss counts against it.
 
 ## Read a probe report
 
@@ -124,10 +130,12 @@ per community. Until then, its checks are `inconclusive`.
    jq -r '.[] | select(.author == "person") | .text' canary.json |
      while IFS= read -r text; do
        buzz messages send --channel "$CHANNEL" --content "$text"
+       sleep 1
      done
    ```
 
-   Then the same with the agent's key and `"agent"`.
+   Then the same with the agent's key and `"agent"`. The pause matters: the
+   check of date filters needs messages posted at different times.
 3. Wait an hour, then run `buzz-admin search-eval invariants`.
 
 Don't edit, delete or quote these messages, and don't use their made-up words

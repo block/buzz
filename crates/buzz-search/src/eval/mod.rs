@@ -115,6 +115,15 @@ impl Page {
     }
 }
 
+/// Why a message can't be searched for any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Changed {
+    /// It was deleted, or its channel is no longer a listed public one.
+    Unreadable,
+    /// It was edited.
+    Edited,
+}
+
 /// A search of the evaluation: page 1, over `channels`. Holds a query, so it
 /// has no `Debug`.
 #[derive(Clone)]
@@ -236,6 +245,38 @@ impl Evaluator<'_> {
             found.extend(messages.into_iter().map(|m| (m.event_id, m)));
         }
         Ok(found)
+    }
+
+    /// The message of `key`, if it can still be searched for, and every hit of
+    /// `pages`, all as they are at one moment. Scoring calls this after the
+    /// last search: a page read before a change and one read after it can't
+    /// be compared.
+    async fn recheck<'p>(
+        &self,
+        key: ([u8; 32], i64),
+        pages: impl IntoIterator<Item = &'p mut Page>,
+    ) -> Result<Result<EvalMessage, Changed>, EvalError> {
+        let mut pages: Vec<_> = pages.into_iter().collect();
+        let hits = pages.iter().flat_map(|page| &page.hits);
+        let mut keys: Vec<_> = hits.map(|hit| (hit.event_id, hit.created_at)).collect();
+        keys.push(key);
+        keys.sort_unstable();
+        keys.dedup();
+        let now = self.listed(&keys).await?;
+        for page in &mut pages {
+            page.hits.retain_mut(|hit| match now.get(&hit.event_id) {
+                Some(message) => {
+                    hit.clone_from(message);
+                    true
+                }
+                None => false,
+            });
+        }
+        Ok(match now.get(&key.0) {
+            None => Err(Changed::Unreadable),
+            Some(message) if message.edited => Err(Changed::Edited),
+            Some(message) => Ok(message.clone()),
+        })
     }
 
     /// Every listed public channel, which is where the evaluation searches.

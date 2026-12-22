@@ -510,8 +510,8 @@ impl Evaluator<'_> {
         search: &EvalSearch<'_>,
         target: &EvalMessage,
     ) -> Result<Finding, EvalError> {
-        let page = self.page_with_retry(engine, search).await?;
-        Ok(match self.current(key(target)).await? {
+        let mut page = self.page_with_retry(engine, search).await?;
+        Ok(match self.recheck(key(target), [&mut page]).await? {
             Ok(target) => exact_text_first(&page, &target),
             Err(_) => Finding::unknown("the message changed during the check"),
         })
@@ -637,12 +637,15 @@ fn short_first(page: &Page, short: &HashSet<[u8; 32]>, long: &HashSet<[u8; 32]>)
 /// On the canary the filtered hits must be exactly the expected ones: an
 /// engine that returns nothing would pass a subset check.
 fn exact_filter(unfiltered: &Page, filtered: &Page, expected: &HashSet<[u8; 32]>) -> Finding {
+    let all = unfiltered.ids();
+    if *expected == all {
+        return Finding::unknown("the filter leaves no message out");
+    }
     let ids = filtered.ids();
     if ids != *expected {
         let wrong = ids.symmetric_difference(expected).copied().collect();
         return Finding::fail("the filter keeps the wrong messages", wrong);
     }
-    let all = unfiltered.ids();
     let extra: Vec<_> = ids.difference(&all).copied().collect();
     if extra.is_empty() {
         Finding::PASS
@@ -833,6 +836,9 @@ mod tests {
         assert_eq!(outcome(&[3, 2]), Outcome::Fail);
         let missing = exact_filter(&page(&[3]), &page(&[2]), &ids(&[2]));
         assert_eq!(missing.outcome, Outcome::Fail);
+        // A filter that keeps everything looks the same when it is ignored.
+        let keeps_all = exact_filter(&page(&[2]), &page(&[2]), &ids(&[2]));
+        assert_eq!(keeps_all.outcome, Outcome::Inconclusive);
     }
 
     #[test]

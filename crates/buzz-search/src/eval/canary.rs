@@ -89,7 +89,9 @@ impl Evaluator<'_> {
             search.sort = SearchSort::Newest;
             let page = self.page_with_retry(Engine::Postgres, &search).await?;
             if !page.complete(search.per_page) {
-                return Ok(Canary::Unusable(format!("too many messages hold {q:?}")));
+                return Ok(Canary::Unusable(
+                    "too many messages hold the canary's words".into(),
+                ));
             }
             found.extend(page.hits.into_iter().map(|m| (m.event_id, m)));
         }
@@ -102,8 +104,8 @@ impl Evaluator<'_> {
 }
 
 /// Match `found` against the fixture. A message missing, edited, posted
-/// after `until`, or posted by the wrong kind of author makes the canary unusable, and so does any
-/// other message that holds its words.
+/// after `until`, or posted by the wrong kind of author makes the canary
+/// unusable, and so does any other message that holds its words.
 fn matched(fixture: &[CanaryMessage], found: Vec<EvalMessage>, until: i64) -> Canary {
     let mut seeded: BTreeMap<String, Vec<EvalMessage>> = BTreeMap::new();
     let mut strangers = Vec::new();
