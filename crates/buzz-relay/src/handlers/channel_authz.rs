@@ -10,12 +10,8 @@
 //! ## Error strings are the wire contract
 //!
 //! Every [`ChannelAuthzError`] message is returned to clients verbatim in the
-//! NIP-29 `OK` frame. The variants deliberately preserve the two historically
-//! distinct last-owner phrasings — [`ChannelAuthzError::LastOwnerRemoval`] for
-//! the pre-storage validator and
-//! [`ChannelAuthzError::LastOwnerRemovalTransferFirst`] for the side-effect
-//! appliers. The *rule* is defined once in [`is_sole_owner`]; only the wording
-//! differs per call site.
+//! NIP-29 `OK` frame. The database also checks for a remaining owner
+//! after accounting for personal agents removed with a departing member.
 
 use buzz_db::channel::{
     decide_member_put, ChannelJoinRole, MemberPut, MemberPutDenial, MemberRecord, MemberRole,
@@ -49,9 +45,6 @@ pub enum ChannelAuthzError {
     /// Removing the channel's only owner would orphan it (validator wording).
     #[error("cannot remove the last owner")]
     LastOwnerRemoval,
-    /// Removing the channel's only owner would orphan it (applier wording).
-    #[error("cannot remove the last owner — transfer ownership first")]
-    LastOwnerRemovalTransferFirst,
     /// `owner_only` policy on an agent with no owner recorded.
     #[error("policy:owner_only — agent has no owner set")]
     PolicyOwnerOnlyNoOwner,
@@ -91,11 +84,6 @@ impl From<MemberPutDenial> for ChannelAuthzError {
 }
 
 /// Whether `pubkey` is the channel's only remaining `owner`.
-///
-/// This is the single definition of last-owner protection. Every call site
-/// that once restated it — kind:9000 demotion, kind:9001 self-removal,
-/// kind:9022 leave, and the `handle_leave_request`
-/// appliers — asks this one question and supplies its own wording.
 ///
 /// `members` must already be filtered to *active* membership; both
 /// `get_members` and `get_members_for_event_write` are, so a soft-removed
@@ -1028,8 +1016,7 @@ mod tests {
         }
     }
 
-    /// The wire contract: these strings reach NIP-29 clients verbatim, and the
-    /// two last-owner phrasings are deliberately distinct.
+    /// These strings reach NIP-29 clients verbatim.
     #[test]
     fn error_strings_are_the_wire_contract() {
         let cases = [
@@ -1060,10 +1047,6 @@ mod tests {
             (
                 ChannelAuthzError::LastOwnerRemoval,
                 "cannot remove the last owner",
-            ),
-            (
-                ChannelAuthzError::LastOwnerRemovalTransferFirst,
-                "cannot remove the last owner — transfer ownership first",
             ),
             (
                 ChannelAuthzError::PolicyOwnerOnlyNoOwner,

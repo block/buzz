@@ -2003,3 +2003,28 @@ async fn only_people_add_agents_only_and_only_when_adding() {
         "history",
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn kicking_a_person_from_a_dm_keeps_their_agent() {
+    let state = state().await;
+    let tenant = community(&state, "dm-kick-person").await;
+    let [person, other, agent] = std::array::from_fn(|_| Keys::generate());
+    make_agent(&state, &tenant, &agent, &person, "owner_only").await;
+    let dm = open(&state, &tenant, &person, &[&other, &agent])
+        .await
+        .expect("open");
+    state
+        .db
+        .deploy_kick_member(
+            Scope::Channel(tenant.community(), dm),
+            person.public_key().as_bytes(),
+            other.public_key().as_bytes(),
+        )
+        .await
+        .expect("kick");
+    assert_eq!(
+        members(&state, &tenant, dm).await,
+        set_of(&[&other, &agent])
+    );
+}

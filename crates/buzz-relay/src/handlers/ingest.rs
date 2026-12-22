@@ -4540,7 +4540,7 @@ async fn ingest_event_in_mode(
         super::solo_member_role::persist(tenant, state, &event).await?
     } else if pin_command {
         super::pins::persist(tenant, state, &event).await?
-    } else if kind_u32 == KIND_NIP29_REMOVE_USER {
+    } else if matches!(kind_u32, KIND_NIP29_REMOVE_USER | KIND_NIP29_LEAVE_REQUEST) {
         let thread_params = thread_meta.as_ref().map(|m| m.as_params());
         crate::handlers::side_effects::persist_remove_user(tenant, &event, state, thread_params)
             .await
@@ -4776,6 +4776,7 @@ async fn ingest_event_in_mode(
         || atomic_deletion
         || kind_u32 == KIND_NIP29_PUT_USER
         || kind_u32 == KIND_NIP29_REMOVE_USER
+        || kind_u32 == KIND_NIP29_LEAVE_REQUEST
         || kind_u32 == KIND_NIP29_EDIT_METADATA
         || kind_u32 == KIND_SOLO_MEMBER_ROLE;
     if !persisted_atomically && crate::handlers::side_effects::is_side_effect_kind(kind_u32) {
