@@ -178,6 +178,31 @@ type GroupMembers = HashMap<(uuid::Uuid, i64), Vec<String>>;
 /// statement, which the database also stops.
 const GROUP_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the delivery worker's group membership check may take, checkout
+/// included. It runs while the worker holds a claim of [`CLAIM_SECS`] shared by
+/// up to 16 wakes, so a slow check must fail into the retry path rather than
+/// spend the claim: sixteen checks at the limit take 16 s of the 30.
+const GROUP_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Test hook: a community listed here has each delivery-time group membership
+/// check stalled by the given time, inside [`GROUP_CHECK_DEADLINE`].
+#[cfg(test)]
+static GROUP_CHECK_STALLS: std::sync::Mutex<
+    Option<HashMap<buzz_core::CommunityId, std::time::Duration>>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn stall_group_check(community: buzz_core::CommunityId) {
+    let stall = GROUP_CHECK_STALLS.lock().ok().and_then(|stalls| {
+        stalls
+            .as_ref()
+            .and_then(|stalls| stalls.get(&community).copied())
+    });
+    if let Some(stall) = stall {
+        tokio::time::sleep(stall).await;
+    }
+}
+
 /// Test hook: a community listed here has its group member reads held until
 /// the gate is notified, then failed, so a test can observe what the matcher
 /// does while a read is outstanding, and when one fails.
@@ -971,14 +996,24 @@ async fn was_in_tagged_group(
     if groups.is_empty() {
         return Ok(false);
     }
-    state
-        .db
-        .member_of_any_at(
-            Scope::Channels(wake.community, groups),
-            &wake.author,
-            stored.received_at,
-        )
+    let scope = Scope::Channels(wake.community, groups);
+    let check = async {
+        #[cfg(test)]
+        stall_group_check(wake.community).await;
+        state
+            .db
+            .member_of_any_at(scope, &wake.author, stored.received_at)
+            .await
+    };
+    // One deadline over checkout and statement. A check that overruns fails
+    // into the caller's retry path with the claim intact.
+    tokio::time::timeout(GROUP_CHECK_DEADLINE, check)
         .await
+        .unwrap_or_else(|_| {
+            Err(buzz_db::DbError::deadline_exceeded(
+                "group membership check exceeded its deadline",
+            ))
+        })
 }
 
 /// Match-time counterpart of REQ's filter-level `#p` authorization gate.
@@ -1076,6 +1111,25 @@ async fn delivery_worker_loop(state: &AppState) {
     }
 }
 
+/// Fail a wake that must not be sent. A claim that has expired is not ours to
+/// fail: the wake is left `sending` for another worker to reclaim and decide
+/// again, so a slow check can never turn a deliverable wake into a failed one.
+async fn suppress_unsent(state: &AppState, wake: &buzz_db::push::ClaimedWake) {
+    let outcome = match state
+        .db
+        .suppress_unsent_push_wake(Scope::Community(wake.community), wake.id, wake.claim_id)
+        .await
+    {
+        Ok(true) => "suppressed",
+        Ok(false) => "claim_expired",
+        Err(e) => {
+            warn!(wake=%wake.id, "push suppression failed: {e}");
+            "worker_error"
+        }
+    };
+    record_delivery(outcome);
+}
+
 async fn deliver_one(
     state: &AppState,
     http: &reqwest::Client,
@@ -1092,15 +1146,7 @@ async fn deliver_one(
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(claimed.community),
-                    claimed.id,
-                    claimed.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
+            suppress_unsent(state, &claimed).await;
             return;
         }
         Err(e) => {
@@ -1120,15 +1166,7 @@ async fn deliver_one(
     match wake_authorized(state, &outcome).await {
         Ok(true) => {}
         Ok(false) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
+            suppress_unsent(state, &outcome).await;
             return;
         }
         Err(e) => {
@@ -1159,15 +1197,7 @@ async fn deliver_one(
     {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => {
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
+            suppress_unsent(state, &outcome).await;
             return;
         }
         Err(e) => {
@@ -1186,15 +1216,7 @@ async fn deliver_one(
         Ok(guard) => guard,
         Err(error) => {
             warn!(wake=%outcome.id, %error, "push delivery suppressed by community deletion fence");
-            let _ = state
-                .db
-                .fail_push_wake(
-                    Scope::Community(outcome.community),
-                    outcome.id,
-                    outcome.claim_id,
-                )
-                .await;
-            record_delivery("suppressed");
+            suppress_unsent(state, &outcome).await;
             return;
         }
     };

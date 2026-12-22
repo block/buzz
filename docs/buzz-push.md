@@ -188,6 +188,14 @@ Someone who left a tagged group after the message arrived still counts as
 having been in it. A channel member's queued wake is delivered while they stay
 in the channel, whatever groups they are in.
 
+That read, connection checkout included, has a 1 s deadline, because the worker
+holds one 30 s claim across up to 16 wakes. A read that overruns releases its
+wake for a retry in 2 s and the next wake in the batch proceeds. Delivery also
+never fails a wake after its claim has expired: a wake that must not be sent
+(the recipient fails the check, the lease was replaced, the community is fenced)
+is failed only while the claim is live. Otherwise it stays `sending` with an
+expired lease, another worker reclaims it, and the same checks run again.
+
 #### Known limits
 
 - Someone removed from the group in the seconds before delivery can still get

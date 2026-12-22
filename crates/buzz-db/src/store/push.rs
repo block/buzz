@@ -1531,6 +1531,40 @@ pub async fn fail_wake(
     Ok(result.rows_affected() == 1)
 }
 
+/// Permanently fail a claim that has not sent anything because the wake must
+/// not be sent (the recipient is not authorised, the lease was replaced, the
+/// community is fenced). Unlike [`fail_wake`] it only acts while the claim's
+/// lease is still live: a worker that outlived its claim, for example waiting
+/// on a slow membership read, leaves the row `sending` with an expired lease,
+/// so another worker reclaims it and decides again. Returns whether it failed
+/// the wake.
+pub async fn suppress_unsent_wake(
+    pool: &PgPool,
+    community: CommunityId,
+    id: Uuid,
+    claim_id: Uuid,
+) -> Result<bool> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let result = sqlx::query(
+        "UPDATE push_wake_outbox \
+         SET state = 'failed', claim_id = NULL, lease_until = NULL \
+         WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending' \
+           AND lease_until >= now()",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .bind(claim_id)
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Disable exactly the current endpoint generation after a permanent response.
 ///
 /// Strict generation monotonicity is the underlying safety invariant. The
@@ -1840,6 +1874,24 @@ impl Db {
     pub async fn fail_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
         let community = scope.whole_community_key()?;
         crate::push::fail_wake(&self.pool, community, id, claim_id).await
+    }
+
+    /// Fail a claim whose wake must not be sent, unless the claim's lease has
+    /// expired (then the row stays for another worker to reclaim). See
+    /// [`suppress_unsent_wake`].
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
+    #[datastore_span(name = "suppress_unsent_push_wake", system = "postgresql")]
+    pub async fn suppress_unsent_push_wake(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        claim_id: Uuid,
+    ) -> Result<bool> {
+        let community = scope.whole_community_key()?;
+        crate::push::suppress_unsent_wake(&self.pool, community, id, claim_id).await
     }
 
     /// Disable an endpoint only if the specified lease generation is current.
