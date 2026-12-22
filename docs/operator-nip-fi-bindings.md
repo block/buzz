@@ -229,8 +229,10 @@ rollout; a malformed or out-of-range value refuses startup.
   stays until its deadline. Stored-Required communities already behave this
   way.
 - Denies are stored in PostgreSQL (`nip_fi_disconnects`) and restored on
-  restart. Healthy pods learn of new ones through best-effort Redis pub/sub,
-  and reread PostgreSQL about once a minute to pick up any they missed. See
+  restart. Healthy pods learn of new ones through best-effort Redis pub/sub
+  and can miss one until their next restore, unless
+  `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` is set so that they reread
+  PostgreSQL on a timer. See
   [Revocation during a deploy](#revocation-during-a-deploy).
 
 Raise the percentage in steps, holding each one for normal traffic.
@@ -347,15 +349,23 @@ What this covers, and what it does not:
   sessions once pub/sub reconnects.
 - **A publication that never arrives:** pub/sub is best effort, and a pod
   whose subscription stays connected cannot tell that it missed a disconnect.
-  Each restored pod therefore rereads the active entries from PostgreSQL on a
-  timer, 48 to 60 seconds after the previous read, and applies any it does
-  not hold: it closes the target's open sessions and refuses the target at
-  admission from then on. Until that reread, for up to about a minute, the
-  pod still admits the target. `buzz_nip_fi_deny_reread_applied_total` counts
-  the entries a reread applied; a rising value means publications are being
-  lost, so check Redis and
-  `buzz_nip_fi_disconnect_propagation_failures_total`. Each reread is one
-  query per configured issuer on every pod.
+  What happens next depends on `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS`:
+  - **Not set (the default):** not covered. The pod neither closes the
+    target's open sessions nor refuses the target at its own admission check
+    until its next restore.
+  - **Set to a number of seconds, `5` to `86400`:** each restored pod rereads
+    the active entries from PostgreSQL on a timer and applies any it does not
+    hold: it closes the target's open sessions and refuses the target at
+    admission from then on. The delay between two rereads is the configured
+    value, shortened at random by up to 20% so pods do not read together.
+    Until its next reread, for up to the configured value, the pod still
+    admits the target. Each reread is one query per configured issuer on
+    every pod, so a shorter interval costs more database reads. A value
+    outside the range refuses startup. The setting is read at startup and
+    logged once when the pod starts consuming disconnects.
+    `buzz_nip_fi_deny_reread_applied_total` counts the entries a reread
+    applied; a rising value means publications are being lost, so check Redis
+    and `buzz_nip_fi_disconnect_propagation_failures_total`.
 - **A reread that fails:** `buzz_nip_fi_deny_reread_failures_total{reason}`
   increases. With `reason="store"` PostgreSQL could not be read: the pod keeps
   the entries it has, keeps admitting, and tries again at the next reread, so

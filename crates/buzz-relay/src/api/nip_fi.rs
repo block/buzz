@@ -420,10 +420,12 @@ async fn merge_stored_denies(
 /// arrived meanwhile → reopen.  Never returns while the broadcast is open.
 ///
 /// Redis pub/sub delivers a disconnect at most once, and a pod whose
-/// subscription stays live cannot tell that one never arrived.  So once
-/// restored, the pod rereads the stores on a timer ([`deny_reread_delay`])
-/// and applies whatever it does not hold, closing those sessions.  A reread
-/// keeps admission open: the map stays valid while the stores are read.
+/// subscription stays live cannot tell that one never arrived.  So when
+/// `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` is set, a restored pod rereads the
+/// stores on a timer ([`deny_reread_delay`]) and applies whatever it does not
+/// hold, closing those sessions.  A reread keeps admission open: the map
+/// stays valid while the stores are read.  Not set, the pod never rereads and
+/// a missed disconnect waits for its next restore.
 pub async fn run_nip_fi_disconnect_consumer(
     state: Arc<crate::state::AppState>,
     mut rx: tokio::sync::broadcast::Receiver<buzz_pubsub::NipFiDisconnect>,
@@ -437,6 +439,16 @@ pub async fn run_nip_fi_disconnect_consumer(
         return crate::nip_fi_virtual_trust::consume_revocations(&state, rx, subscription).await;
     };
     let retry = std::time::Duration::from_secs(1);
+    let reread_interval = state.config.nip_fi.deny_reread_interval();
+    match reread_interval {
+        Some(interval) => tracing::info!(
+            interval_secs = interval.as_secs(),
+            "nip-fi: stored denies are reread on a timer"
+        ),
+        None => tracing::info!(
+            "nip-fi: stored denies are not reread; BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS is not set"
+        ),
+    }
     // Virtual revocations published while this pod was unsubscribed or
     // lagging are gone: ask the poller to reread them on every lag and on
     // every reconnect, before the JWT restore, which may take a while. The
@@ -518,16 +530,19 @@ pub async fn run_nip_fi_disconnect_consumer(
             continue;
         }
         // Pinned outside the loop so steady traffic cannot postpone a reread.
-        let reread = tokio::time::sleep(deny_reread_delay(rand::random()));
+        // Without a configured interval the arm is disabled and never polled.
+        let reread_delay = || reread_interval.map(|i| deny_reread_delay(i, rand::random()));
+        let reread = tokio::time::sleep(reread_delay().unwrap_or_default());
         tokio::pin!(reread);
         loop {
             tokio::select! {
-                () = &mut reread => {
+                () = &mut reread, if reread_interval.is_some() => {
                     if !reread_nip_fi_denies(&state, &sources).await {
                         continue 'generation;
                     }
-                    let next = tokio::time::Instant::now() + deny_reread_delay(rand::random());
-                    reread.as_mut().reset(next);
+                    if let Some(delay) = reread_delay() {
+                        reread.as_mut().reset(tokio::time::Instant::now() + delay);
+                    }
                 }
                 msg = rx.recv() => match msg {
                     Ok(msg) => {
@@ -558,19 +573,17 @@ pub async fn run_nip_fi_disconnect_consumer(
     }
 }
 
-/// Maximum sleep between two rereads of the stored denies on a restored pod.
-/// Read time is additional.  This bounds how long a pod that missed a
-/// disconnect's publication keeps admitting its target.
-const DENY_REREAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// Maximum downward jitter of every reread delay, so pods that restored
-/// together spread their reads without exceeding [`DENY_REREAD_INTERVAL`].
+/// together spread their reads without exceeding the configured interval.
 const DENY_REREAD_JITTER_FRACTION: f64 = 0.2;
 
-/// Delay before the next reread of the stored denies: 60 s, jittered down by
-/// up to 20%.
-fn deny_reread_delay(jitter_unit: f64) -> std::time::Duration {
-    DENY_REREAD_INTERVAL.mul_f64(1.0 - jitter_unit.clamp(0.0, 1.0) * DENY_REREAD_JITTER_FRACTION)
+/// Delay before the next reread of the stored denies: `interval`
+/// (`BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS`), jittered down by up to 20%.
+/// `interval` is the longest sleep between two rereads, read time excluded,
+/// so it bounds how long a pod that missed a disconnect's publication keeps
+/// admitting its target.
+fn deny_reread_delay(interval: std::time::Duration, jitter_unit: f64) -> std::time::Duration {
+    interval.mul_f64(1.0 - jitter_unit.clamp(0.0, 1.0) * DENY_REREAD_JITTER_FRACTION)
 }
 
 /// One timed reread of the stored denies on a restored pod.  Returns whether
@@ -2406,6 +2419,7 @@ pub(crate) mod route_integration_tests {
             communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
             max_retained_disconnect_records_per_issuer:
                 buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+            deny_reread_interval_secs: None,
         };
 
         let pool = sqlx::PgPool::connect_lazy(&config.database_url).unwrap();
@@ -4659,8 +4673,13 @@ pub(crate) mod route_integration_tests {
         consumer.abort();
     }
 
+    /// The reread interval the reread tests configure.  Not the 60 s a
+    /// deployment would likely pick, so a hard-coded delay fails them.
+    const REREAD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
     /// Runs the consumer for a pod over `source` until it has restored, with
-    /// a live subscription and time paused from then on.
+    /// a live subscription and time paused from then on.  The pod rereads
+    /// every [`REREAD_INTERVAL`].
     async fn restored_consumer(
         capacity: usize,
         source: &Arc<FailingReplayGuard>,
@@ -4670,7 +4689,27 @@ pub(crate) mod route_integration_tests {
         tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>,
         tokio::task::JoinHandle<()>,
     ) {
-        let pod = store_pod(capacity, Arc::clone(source) as _).await;
+        restored_consumer_rereading(capacity, source, Some(REREAD_INTERVAL)).await
+    }
+
+    /// [`restored_consumer`] with the pod's reread interval as configured:
+    /// `None` is `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` not set.
+    async fn restored_consumer_rereading(
+        capacity: usize,
+        source: &Arc<FailingReplayGuard>,
+        reread_interval: Option<std::time::Duration>,
+    ) -> (
+        Arc<AppState>,
+        tokio::sync::broadcast::Sender<buzz_pubsub::NipFiDisconnect>,
+        tokio::sync::watch::Sender<buzz_pubsub::NipFiSubscription>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut config = crate::config::Config::for_test();
+        config.nip_fi.registry.insert(test_issuer_policy());
+        config.nip_fi.deny_reread_interval_secs = reread_interval.map(|i| i.as_secs());
+        let mut state = build_test_app_state(capacity, config).await;
+        state.nip_fi_command_replay = Arc::clone(source) as _;
+        let pod = Arc::new(state);
         pod.nip_fi_deny_map.as_deref().unwrap().begin_restore();
         let (tx, rx) = tokio::sync::broadcast::channel(16);
         let (sub_tx, sub_rx) =
@@ -4689,19 +4728,21 @@ pub(crate) mod route_integration_tests {
 
     /// Just past the longest delay between two rereads.
     const PAST_REREAD: std::time::Duration =
-        DENY_REREAD_INTERVAL.saturating_add(std::time::Duration::from_millis(100));
+        REREAD_INTERVAL.saturating_add(std::time::Duration::from_millis(100));
 
-    /// Every reread delay lies between 48 s and 60 s.
+    /// Every reread delay lies between 80% of the configured interval and
+    /// the interval itself.
     #[test]
     fn deny_reread_delay_jitters_down_only() {
-        let floor = DENY_REREAD_INTERVAL.mul_f64(1.0 - DENY_REREAD_JITTER_FRACTION);
-        for jitter in [-1.0, 0.0] {
-            assert_eq!(deny_reread_delay(jitter), DENY_REREAD_INTERVAL);
+        let secs = std::time::Duration::from_secs;
+        for (interval, floor) in [(secs(60), secs(48)), (REREAD_INTERVAL, secs(240))] {
+            for jitter in [-1.0, 0.0] {
+                assert_eq!(deny_reread_delay(interval, jitter), interval);
+            }
+            for jitter in [1.0, 2.0] {
+                assert_eq!(deny_reread_delay(interval, jitter), floor);
+            }
         }
-        for jitter in [1.0, 2.0] {
-            assert_eq!(deny_reread_delay(jitter), floor);
-        }
-        assert_eq!(floor, std::time::Duration::from_secs(48));
     }
 
     /// Another pod accepts a disconnect and its publication never reaches
@@ -4709,7 +4750,8 @@ pub(crate) mod route_integration_tests {
     /// applies the stored deny and closes the target's sessions, admission
     /// stays open, and steady traffic for another key does not postpone it.
     /// Mutations: without the reread the target stays admitted; a timer
-    /// restarted by each message never fires; a reread that opened a new
+    /// restarted by each message never fires; a delay that ignores the
+    /// configured interval rereads too early; a reread that opened a new
     /// generation would load a third time.
     #[tokio::test]
     async fn reread_applies_a_deny_whose_publication_was_lost() {
@@ -4730,17 +4772,18 @@ pub(crate) mod route_integration_tests {
         // Traffic for a key this pod's store does not hold.
         let traffic = store_deny(&buzz_auth::InMemoryCommandReplayGuard::default(), &other).await;
         let second = std::time::Duration::from_secs(1);
-        for _ in 0..47 {
+        // The shortest delay is 80% of the 300 s interval.
+        for _ in 0..239 {
             tx.send(traffic.clone()).unwrap();
             tokio::time::sleep(second).await;
         }
         sessions[0].assert_open("no reread before its shortest delay");
         assert!(!is_denied(&pod, &revoked));
-        for _ in 47..60 {
+        for _ in 239..300 {
             tx.send(traffic.clone()).unwrap();
             tokio::time::sleep(second).await;
         }
-        tokio::time::sleep(PAST_REREAD - DENY_REREAD_INTERVAL).await;
+        tokio::time::sleep(PAST_REREAD - REREAD_INTERVAL).await;
 
         sessions[0].assert_closed("the reread found the stored deny");
         assert!(is_denied(&pod, &revoked));
@@ -4749,6 +4792,39 @@ pub(crate) mod route_integration_tests {
         assert!(is_denied(&pod, &other), "traffic was applied meanwhile");
         assert!(deny_map.is_restored(), "a reread keeps admission open");
         assert_eq!(loads(), 2, "one reread, no new generation");
+        consumer.abort();
+    }
+
+    /// Without `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` the pod never rereads:
+    /// a stored deny whose publication was lost stays unapplied and the
+    /// store is not read again, however long the pod runs.  A restore still
+    /// applies it.
+    /// Mutations: a default interval in place of "off" rereads and closes
+    /// the session.
+    #[tokio::test]
+    async fn no_reread_without_a_configured_interval() {
+        let source = Arc::new(FailingReplayGuard::default());
+        let revoked = nostr::Keys::generate().public_key();
+        let (pod, _tx, sub_tx, consumer) = restored_consumer_rereading(10, &source, None).await;
+        let deny_map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let session = IssuerSessions::register(&pod, TEST_ISS, &revoked);
+        let loads = || source.loads.load(std::sync::atomic::Ordering::SeqCst);
+        store_deny(&source.inner, &revoked).await;
+
+        // Longer than the largest interval the setting accepts.
+        tokio::time::sleep(std::time::Duration::from_secs(2 * 86_400)).await;
+        assert_eq!(loads(), 1, "only the boot restore read the store");
+        session.assert_open("nothing reread the stored deny");
+        assert!(!is_denied(&pod, &revoked));
+        assert!(deny_map.is_restored());
+
+        // The restore after a reconnect is unchanged.
+        go_live(&sub_tx);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        restored(&pod).await;
+        assert_eq!(loads(), 2, "the reconnect's restore");
+        session.assert_closed("a restore still applies the stored deny");
+        assert!(is_denied(&pod, &revoked));
         consumer.abort();
     }
 
@@ -6077,6 +6153,7 @@ pub(crate) mod route_integration_tests {
                 communities: crate::nip_fi_core::test_support::any_host(TEST_AUD),
                 max_retained_disconnect_records_per_issuer:
                     buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+                deny_reread_interval_secs: None,
             };
             let pool = db.pool().clone();
             let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).unwrap();
