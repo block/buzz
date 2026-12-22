@@ -1260,14 +1260,9 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
 /// actor could commit after their role was read and this removal would proceed on
 /// a stale elevated role.
 ///
-/// The `actor_may_remove_member` lookup deliberately runs *before* the
-/// transaction opens: it borrows a second connection from `pool`, and issuing
-/// it while holding the lock could deadlock against ourselves on a small pool.
-/// That is safe for agent ownership: `agent_owner_pubkey` is immutable once
-/// set — [`crate::user::set_agent_owner`] only updates it when it `IS NULL`
-/// (first-mint-wins). The DM-only right depends on the channel's type, which a
-/// DM conversion changes under this lock, so [`remove_member_on`] confirms the
-/// channel is still a DM after taking it.
+/// Only agent ownership is checked before opening the transaction. It is
+/// immutable once set. Check the DM-only right on the locked connection,
+/// since a conversion may change the channel type while this removal waits.
 pub async fn remove_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1275,16 +1270,8 @@ pub async fn remove_member(
     pubkey: &[u8],
     actor_pubkey: &[u8],
 ) -> Result<()> {
-    let is_self_remove = pubkey == actor_pubkey;
-
-    // Immutable, and must not be queried while holding the lock (second pool
-    // connection). Resolved up front so every *mutable* authorization read can
-    // sit behind the serialization point below.
-    let removal_right = if is_self_remove {
-        RemovalRight::default()
-    } else {
-        actor_may_remove_member(pool, community_id, channel_id, pubkey, actor_pubkey).await?
-    };
+    let owns_agent = pubkey != actor_pubkey
+        && crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?;
 
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -1298,68 +1285,9 @@ pub async fn remove_member(
     // as `add_member`).
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
 
-    remove_member_on(&mut tx, channel_id, pubkey, actor_pubkey, removal_right).await?;
+    remove_member_on(&mut tx, channel_id, pubkey, actor_pubkey, owns_agent, None).await?;
     tx.commit().await?;
     Ok(())
-}
-
-/// Why a member who is neither owner nor admin may still remove someone,
-/// read before the membership lock.
-#[derive(Clone, Copy, Default)]
-struct RemovalRight {
-    /// They own the agent, or hold a delegated grant over it. Neither depends
-    /// on the channel's type.
-    granted: bool,
-    /// The channel was a DM and they are a person removing an agent. A DM
-    /// conversion ends this right, so it holds only if the channel is still a
-    /// DM under the lock.
-    dm_agent_removal: bool,
-}
-
-/// Whether a member who is neither owner nor admin may still remove `pubkey`:
-/// they own the agent, or the channel is a DM and they are a person removing
-/// an agent. Read before the lock: a target's agent ownership never changes,
-/// and an actor who is a person can only later become an agent, which is the
-/// same as this removal landing first. The channel's type can change (a DM
-/// conversion), so [`remove_member_on`] checks it again under the lock.
-async fn actor_may_remove_member(
-    pool: &PgPool,
-    community_id: CommunityId,
-    channel_id: Uuid,
-    pubkey: &[u8],
-    actor_pubkey: &[u8],
-) -> Result<RemovalRight> {
-    Ok(RemovalRight {
-        granted: crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?,
-        dm_agent_removal: crate::user::may_remove_agent_from_dm(
-            pool,
-            community_id,
-            channel_id,
-            pubkey,
-            actor_pubkey,
-        )
-        .await?,
-    })
-}
-
-async fn delegated_channel_removal(
-    tx: &mut CommunityTx,
-    agent: &[u8],
-    actor: &[u8],
-    nip_fi_policy: CommunityPolicy,
-) -> Result<bool> {
-    let (community, channel_id) = Scope::from(tx.scope()).channel_key()?;
-    if get_channel_tx(tx.conn(), community, channel_id)
-        .await?
-        .channel_type
-        == "dm"
-    {
-        return Ok(false);
-    }
-    let grants =
-        crate::agent_grant::lock_agent_admin_grants(tx, actor, &[agent.to_vec()], nip_fi_policy)
-            .await?;
-    Ok(grants.contains(agent))
 }
 
 /// Apply a removal on an admitted transaction holding the membership lock.
@@ -1368,7 +1296,8 @@ async fn remove_member_on(
     channel_id: Uuid,
     pubkey: &[u8],
     actor_pubkey: &[u8],
-    right: RemovalRight,
+    owns_agent: bool,
+    delegation: Option<CommunityPolicy>,
 ) -> Result<()> {
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
@@ -1392,18 +1321,36 @@ async fn remove_member_on(
                 "only owners may remove another owner".to_string(),
             ));
         }
-        // The DM-only right holds only if no conversion committed first:
-        // the type is read under the lock a conversion takes.
-        let actor_may_remove_target = right.granted
-            || (right.dm_agent_removal
-                && get_channel_tx(tx.conn(), community_id, channel_id)
-                    .await?
-                    .channel_type
-                    == "dm");
-        if !actor_role.is_elevated() && !actor_may_remove_target {
-            return Err(DbError::AccessDenied(
-                "only owners/admins, the agent's owner, or a person removing an agent from a DM may remove other members".to_string(),
-            ));
+        // A conversion takes the same membership lock. Decide the DM right
+        // here, before looking for delegated grants (which never apply in DMs).
+        if !actor_role.is_elevated() && !owns_agent {
+            use crate::user::DmRemoval;
+            let right = crate::user::dm_removal_on(
+                tx.conn(),
+                community_id,
+                channel_id,
+                pubkey,
+                actor_pubkey,
+            )
+            .await?;
+            let allowed = match (right, delegation) {
+                (DmRemoval::InDm(allowed), _) => allowed,
+                (DmRemoval::NotDm, Some(policy)) => crate::agent_grant::lock_agent_admin_grants(
+                    tx,
+                    actor_pubkey,
+                    &[pubkey.to_vec()],
+                    policy,
+                )
+                .await?
+                .contains(pubkey),
+                (DmRemoval::Missing, Some(_)) => return Err(DbError::ChannelNotFound(channel_id)),
+                (_, None) => false,
+            };
+            if !allowed {
+                return Err(DbError::AccessDenied(
+                    "only owners/admins, the agent's owner, or a person removing an agent from a DM may remove other members".to_string(),
+                ));
+            }
         }
     }
 
@@ -3225,12 +3172,8 @@ impl Db {
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let (community_id, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
-        // Immutable authorization lookups, before taking a pooled transaction.
-        let mut right = if pubkey == actor.as_slice() {
-            RemovalRight::default()
-        } else {
-            actor_may_remove_member(&self.pool, community_id, channel_id, pubkey, &actor).await?
-        };
+        let owns_agent = pubkey != actor.as_slice()
+            && crate::user::is_agent_owner(&self.pool, community_id, pubkey, &actor).await?;
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
             crate::WriteScope::Channel(community_id, channel_id),
@@ -3251,16 +3194,15 @@ impl Db {
             return Ok((stored, false));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
-        right.granted = right.granted
-            || (pubkey != actor.as_slice()
-                && delegated_channel_removal(
-                    &mut tx,
-                    pubkey,
-                    &actor,
-                    self.nip_fi_community_policy,
-                )
-                .await?);
-        remove_member_on(&mut tx, channel_id, pubkey, &actor, right).await?;
+        remove_member_on(
+            &mut tx,
+            channel_id,
+            pubkey,
+            &actor,
+            owns_agent,
+            Some(self.nip_fi_community_policy),
+        )
+        .await?;
         tx.commit().await?;
         Ok((stored, true))
     }
@@ -3666,67 +3608,96 @@ mod postgres_tests {
             .expect("connect to test DB")
     }
 
-    /// The DM-only right ("any person may remove any agent") is read before
-    /// the membership lock. A DM conversion that commits in between makes the
-    /// channel a stream, where an ordinary member may not remove someone
-    /// else's agent, so the removal is refused under the lock.
-    ///
-    /// Mutation: trust the pre-lock DM right in `remove_member_on` → RED.
+    /// Moving the DM permission check before the lock would let the waiting
+    /// removal commit on the converted channel. Exercise both write paths.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn dm_agent_removal_is_rechecked_after_a_conversion() {
+    async fn dm_agent_removal_is_decided_after_the_membership_lock() {
         let pool = setup_pool().await;
-        let community_id = make_test_community(&pool).await;
-        let community = CommunityId::from_uuid(community_id);
-        let (person, agent, agent_owner) = (random_pubkey(), random_pubkey(), random_pubkey());
-        for pubkey in [&person, &agent, &agent_owner] {
-            ensure_user(&pool, community, pubkey).await.expect("user");
-        }
-        set_agent_owner(&pool, community, &agent, &agent_owner)
-            .await
-            .expect("agent owner");
-        let attempt = |converted: bool| {
-            let pool = pool.clone();
-            let (person, agent) = (person.clone(), agent.clone());
-            async move {
-                let channel = Uuid::new_v4();
-                sqlx::query("INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) VALUES ($1, $2, $2::text, 'dm', 'private', $3)")
-                    .bind(community_id).bind(channel).bind(&person)
-                    .execute(&pool).await.expect("dm");
-                for pubkey in [&person, &agent] {
-                    sqlx::query("INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)")
-                        .bind(community_id).bind(channel).bind(pubkey)
-                        .execute(&pool).await.expect("member");
-                }
-                let right = actor_may_remove_member(&pool, community, channel, &agent, &person)
-                    .await
-                    .expect("right");
-                assert!(right.dm_agent_removal && !right.granted);
-                if converted {
-                    // A conversion commits before the removal takes the lock.
-                    sqlx::query("UPDATE channels SET channel_type = 'stream' WHERE community_id = $1 AND id = $2")
-                        .bind(community_id).bind(channel)
-                        .execute(&pool).await.expect("convert");
-                }
-                let mut tx = crate::begin_community_write_transaction(
-                    &pool,
-                    community,
-                    crate::observability::WriterOperation::EventWrite,
-                )
-                .await
-                .expect("tx");
-                acquire_channel_membership_lock(tx.conn(), community, channel)
-                    .await
-                    .expect("lock");
-                let removed = remove_member_on(&mut tx, channel, &agent, &person, right).await;
-                tx.rollback().await.expect("rollback");
-                removed
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        for (with_event, convert) in [(true, true), (false, true), (true, false), (false, false)] {
+            let keys = Keys::generate();
+            let person = keys.public_key().to_bytes();
+            let agent = random_pubkey();
+            let owner = random_pubkey();
+            let members: [&[u8]; 3] = [&person, &agent, &owner];
+            for member in members {
+                ensure_user(&pool, community, member).await.expect("user");
             }
-        };
-        attempt(false)
-            .await
-            .expect("a person removes an agent from a DM");
-        assert!(matches!(attempt(true).await, Err(DbError::AccessDenied(_))));
+            set_agent_owner(&pool, community, &agent, &owner)
+                .await
+                .expect("agent owner");
+            let (dm, _) = crate::dm::create_dm_if_missing(&pool, community, &members, &owner)
+                .await
+                .expect("three-member DM");
+            let channel = dm.id;
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(9001), "")
+                .tags([
+                    nostr::Tag::parse(["h", &channel.to_string()]).expect("channel"),
+                    nostr::Tag::parse(["p", &hex::encode(&agent)]).expect("agent"),
+                ])
+                .sign_with_keys(&keys)
+                .expect("sign removal");
+            let id = event.id;
+            let mut holder = pool.begin().await.expect("begin");
+            acquire_channel_membership_lock(&mut holder, community, channel)
+                .await
+                .expect("hold membership lock");
+            let writer = crate::test_support::named_pool("dm-removal-race").await;
+            let target = agent.clone();
+            let removal = tokio::spawn(async move {
+                if with_event {
+                    Db::from_pool(writer)
+                        .remove_member_with_event(
+                            Scope::Channel(community, channel),
+                            &target,
+                            &event,
+                            None,
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    remove_member(&writer, community, channel, &target, &person).await
+                }
+            });
+            crate::test_support::wait_for_lock_wait(&pool, "dm-removal-race").await;
+            if convert {
+                // The other writer makes the DM a private stream while the
+                // remover is waiting. The remover remains an ordinary member.
+                sqlx::query(
+                    "UPDATE channels SET channel_type = 'stream', participant_hash = NULL \
+                     WHERE community_id = $1 AND id = $2",
+                )
+                .bind(community.as_uuid())
+                .bind(channel)
+                .execute(&mut *holder)
+                .await
+                .expect("change type");
+            }
+            holder.commit().await.expect("release membership lock");
+            let result = removal.await.expect("removal task");
+            if convert {
+                assert!(
+                    matches!(result, Err(DbError::AccessDenied(_))),
+                    "{result:?}"
+                );
+            } else {
+                result.expect("a DM member can remove another person's agent");
+            }
+            assert_eq!(
+                is_member(&pool, community, channel, &agent)
+                    .await
+                    .expect("membership"),
+                convert
+            );
+            assert_eq!(
+                crate::event::get_event_by_id(&pool, community, id.as_bytes())
+                    .await
+                    .expect("event")
+                    .is_some(),
+                with_event && !convert
+            );
+        }
     }
 
     #[tokio::test]
