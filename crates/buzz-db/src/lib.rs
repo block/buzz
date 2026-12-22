@@ -88,6 +88,9 @@ extern crate self as buzz_db;
 
 mod runtime;
 mod store;
+pub use runtime::request_deadline::{
+    current_request_deadline, has_request_deadline, with_request_deadline,
+};
 
 /// Concurrency caps whose limit can change at runtime.
 pub mod concurrency_gate;

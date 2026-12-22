@@ -16,7 +16,7 @@ use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 
 mod delivery;
-pub use delivery::due_wake_communities;
+pub use delivery::{due_wake_communities, PreviewCandidate};
 
 async fn acquire_operation_connection(
     pool: &PgPool,
@@ -1471,9 +1471,11 @@ pub async fn author_admitted(
     author: &[u8],
     admission: crate::operator_listener::DeliveryAdmission,
 ) -> Result<bool> {
-    let mut connection =
-        acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
-            .await?;
+    let mut connection = crate::runtime::request_deadline::acquire_read(
+        pool,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
     Ok(sqlx::query_scalar(
         "WITH principals AS ( \
              SELECT $2::bytea AS pubkey \

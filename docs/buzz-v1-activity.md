@@ -753,6 +753,33 @@ agents-only thread title stays quiet even when it mentions the reader.
 Subscriptions, including the phone's DM mute choices, still determine
 which messages can match. Already queued wakes keep their delivery rules.
 
+#### Push preview eligibility
+
+A relay serving this API with a push descriptor and `buzz-push-lease-v2`
+lists `buzz-v1-push-eligible` in NIP-11 `supported_extensions`. Check for both
+extensions before opting in. After an opaque wake, fetch messages normally
+and send candidate IDs to the same relay. Sign `POST /buzz/v1/push/eligible`
+as [above](#discovery-and-identity), with no query string. For example:
+
+```json
+{"installation_id":"phone","event_ids":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}
+```
+
+Use the lease's `d` tag as `installation_id`. The body may contain up to
+8192 bytes and must supply 1 to 64 distinct lowercase hex event IDs. A 200
+response contains an ordered subset, for example `{"eligible_event_ids":[]}`.
+The relay checks the signer, community, current opted-in lease generation,
+unexpired wake, message visibility and current suppression rules. Only completed
+wakes qualify. A batch claim can include unsent messages. A phone that
+checks before completion may get no preview. A completed retry can also
+reflect an ambiguous gateway response, so eligibility proves neither
+acceptance nor delivery. The request shares one two-second deadline from
+host policy through final authorization. Timeout returns HTTP 503.
+
+Present only returned candidates that the phone has not already shown. An
+empty result, a failed lookup or a missing extension after opt-in gives no
+permission to preview a message. Keep excluded candidates unmarked.
+
 #### Older phones and deploy order
 
 Before deploying the relay, apply the nullable lease migration. Leave
@@ -767,8 +794,9 @@ opt-in no longer applies. Keep `BUZZ_PUSH_LEASE_V2_ADVERTISED` off until every
 node behind the origin accepts v2 leases. The `buzz-push-lease-v2`
 extension signals lease support alone. Before opting in, clients that
 need signed preview lookups must also check for `buzz-v1-push-eligible`.
-On rollback stop advertising first and serve existing leases until they
-expire.
+When deploying the preview API, keep advertisement off until every node
+can also serve signed `POST /buzz/v1/push/eligible` requests. On rollback,
+stop advertising first and keep serving lookups until existing leases expire.
 
 ## Moving over from NIP-RS
 

@@ -92,9 +92,18 @@ pub(super) async fn authorize(
     method: &'static str,
     body: Option<&[u8]>,
 ) -> Result<Principal, Error> {
-    let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
-        .await
-        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
+    let tenant = match crate::nip_fi_shadow::bind_tenant_result(state, headers).await {
+        Ok(Some(tenant)) => tenant,
+        Err(error)
+            if buzz_db::has_request_deadline()
+                && (error.is_statement_cancelled()
+                    || error.is_lock_timeout()
+                    || error.is_connection_unavailable()) =>
+        {
+            return Err(Error::unavailable())
+        }
+        _ => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+    };
     let path = uri
         .path_and_query()
         .map(|p| p.as_str())
@@ -176,6 +185,10 @@ async fn admission_checks(
     .map_err(|refusal| {
         let result = refusal.auth_result();
         let error = match refusal {
+            relay_members::MembershipRefusal::Api(
+                crate::access::AuthReason::MembershipUnavailable,
+                _,
+            ) if buzz_db::has_request_deadline() => Error::unavailable(),
             relay_members::MembershipRefusal::Api(_, refusal) => bridge_error(refusal),
             // Preserve the shared NIP-FI wire contract, as admission does.
             refusal => Error::Admission(Box::new(refusal.into_response())),

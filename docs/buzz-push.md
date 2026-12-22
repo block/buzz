@@ -262,3 +262,21 @@ and on a live event, and the sweep only lists active communities. It stays
   can be woken on literal `p` for the earlier message on a retry. The same class
   exists on main, where a retry rematches the whole job. Closing it would need a
   new queue column.
+
+## Preview selection
+
+A v2 phone opting into suppression uses the authenticated
+[push preview lookup](buzz-v1-activity.md#push-preview-eligibility) to narrow
+the messages it fetched after a wake. The phone may preview any returned
+message it has not already shown. If the lookup fails or returns no IDs,
+the phone must leave the message preview empty.
+
+The relay excludes pending, claimed and failed wakes. A phone that checks
+before completion may get no preview. A retry can end without confirmation
+from the gateway. A returned ID therefore proves neither acceptance nor
+delivery. The wake carries no message ID, so the phone cannot tell which
+message triggered it. Neither the gateway nor the push provider receives
+candidate IDs.
+
+For a nonmember of a listed channel, a group mention can trigger a wake,
+but the preview lookup still requires a direct mention.

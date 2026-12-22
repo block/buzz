@@ -149,7 +149,7 @@ impl Db {
         normalized_host: &str,
     ) -> Result<ReadAt<Option<CommunityRecord>>> {
         scope.fleet_key()?;
-        let mut connection = crate::observability::acquire_writer(
+        let mut connection = crate::runtime::request_deadline::acquire_read(
             &self.pool,
             crate::observability::WriterOperation::TenantResolution,
         )
