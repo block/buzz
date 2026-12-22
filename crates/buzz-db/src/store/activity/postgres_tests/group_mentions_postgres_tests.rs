@@ -75,18 +75,35 @@ impl Fixture {
         event
     }
 
-    /// A read with the group source on, as a relay with the switch on.
+    /// A read with the group source on, as a relay with the switch on. The
+    /// unread mentions a `since` read names are those the feed shows unread.
     async fn read_g(&self, query: &Query) -> Page {
-        self.db
-            .activity_with_groups(
-                self.community,
-                &self.me.public_key(),
-                DEFAULT_RETENTION_SECONDS,
-                query,
-                true,
-            )
-            .await
-            .expect("read activity with groups")
+        let read = async |query: &Query| {
+            self.db
+                .activity_with_groups(
+                    self.community,
+                    &self.me.public_key(),
+                    DEFAULT_RETENTION_SECONDS,
+                    query,
+                    true,
+                )
+                .await
+                .expect("read activity with groups")
+        };
+        let page = read(query).await;
+        if let Some(unread) = &page.unread_mentions {
+            let feed = Query {
+                select: Select::Mentions {
+                    before: None,
+                    limit: DEFAULT_LIMIT,
+                    unread: true,
+                },
+                ..all()
+            };
+            let feed: Vec<String> = read(&feed).await.rows.into_iter().map(|r| r.id).collect();
+            assert_eq!(unread.ids, feed, "as the feed shows them");
+        }
+        page
     }
 
     async fn total_g(&self) -> u32 {
@@ -305,6 +322,7 @@ async fn reading_one_group_mention_marks_it_read() {
             ..all()
         })
         .await;
+    assert!(changed.unread_mentions.expect("list").ids.is_empty());
     assert_eq!(changed.totals.expect("totals").mention, 0);
     // Read again: applied, nothing changed, one marker.
     let again = f.intent_g(f.read_one(&shout), true).await;
@@ -603,10 +621,59 @@ async fn since_reports_a_new_group_mention() {
     f.age().await;
     assert!(f.read_g(&since(marker)).await.totals.is_none());
     // A message to the group arrives in a channel I am in.
-    f.post_g("hello group", 20, &[group]).await;
+    let shout = f.post_g("hello group", 20, &[group]).await;
     f.quiet().await;
-    let totals = f.read_g(&since(marker)).await.totals.expect("totals");
-    assert_eq!(totals.mention, 1);
+    let page = f.read_g(&since(marker)).await;
+    assert_eq!(page.totals.expect("totals").mention, 1);
+    let unread = page.unread_mentions.expect("list");
+    assert_eq!(unread.ids, [shout.id.to_hex()]);
+    assert_eq!(unread.channels, [f.channel].into());
+}
+
+/// Group mentions fill the scan as `p` ones do, so a `since` read says its
+/// list reaches only to the last one scanned: a client would otherwise take
+/// an older unread mention it did not name for read.
+/// Mutation: ask `mentions_scanned` for no groups in `unread_mentions` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn since_reaches_only_as_far_back_as_the_group_scan() {
+    let f = fixture().await;
+    f.list().await;
+    let group = f.group(&[&f.me, &f.other]).await;
+    let model = f.post_g("model", 20, &[group]).await;
+    f.quiet().await;
+    let marker = f.read_g(&all()).await.marker.expect("marker");
+    // A full scan of newer group mentions, each already read.
+    let oldest: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "WITH added AS ( \
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                received_at, channel_id) \
+            SELECT e.community_id, sha256(n::text::bytea), e.pubkey, now(), e.kind, e.tags, \
+                e.content, e.sig, now() + n * interval '1 millisecond', e.channel_id \
+            FROM events e, generate_series(1, $4) AS n WHERE e.community_id = $1 AND e.id = $2 \
+            RETURNING id, created_at, received_at, channel_id), \
+         marked AS ( \
+            INSERT INTO group_mention_reads (community_id, actor, event_id, event_created_at, \
+                channel_id, received_at, read_at) \
+            SELECT $1, $3, id, created_at, channel_id, received_at, now() FROM added) \
+         SELECT min(received_at) FROM added",
+    )
+    .bind(f.community.as_uuid())
+    .bind(model.id.as_bytes().as_slice())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(MENTION_SCAN)
+    .fetch_one(&f.pool)
+    .await
+    .expect("add read mentions");
+    let page = f
+        .read_g(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let unread = page.unread_mentions.expect("list");
+    assert!(unread.ids.is_empty(), "the unread one is past the scan");
+    assert_eq!(unread.after, oldest.timestamp());
 }
 
 impl Fixture {
