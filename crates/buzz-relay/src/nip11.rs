@@ -586,6 +586,9 @@ pub(crate) async fn nip11_document(
             info.supported_extensions
                 .get_or_insert_default()
                 .push("buzz-v1-carry-state".to_owned());
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-v1-follow-sync".to_owned());
             if state.config.buzz_v1_read_state_signal_enabled {
                 info.supported_extensions
                     .get_or_insert_default()
@@ -647,6 +650,13 @@ pub(crate) async fn nip11_document(
         info.supported_extensions
             .get_or_insert_default()
             .push("buzz-push-v1".to_string());
+        // A lease subscription may opt into group mentions (`groups`) only
+        // where the relay advertises it: push on and group mentions on.
+        if state.config.mentionable_groups {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-push-groups".to_string());
+        }
         info.push = Some(push);
     }
     Ok(info)
@@ -860,6 +870,46 @@ mod tests {
             assert_eq!(
                 extensions.contains(&serde_json::json!("buzz-groups")),
                 groups_enabled
+            );
+        }
+    }
+
+    // A lease may opt into group mentions only where the relay advertises
+    // `buzz-push-groups`: push on and group mentions on.
+    #[tokio::test]
+    async fn buzz_push_groups_is_advertised_only_with_push_and_group_mentions() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for (push_enabled, mentionable_groups) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.push_enabled = push_enabled;
+            config.mentionable_groups = mentionable_groups;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let advertised = document["supported_extensions"]
+                .as_array()
+                .is_some_and(|e| e.contains(&serde_json::json!("buzz-push-groups")));
+            assert_eq!(
+                advertised,
+                push_enabled && mentionable_groups,
+                "push {push_enabled}, groups {mentionable_groups}"
             );
         }
     }

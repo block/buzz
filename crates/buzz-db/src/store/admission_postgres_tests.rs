@@ -1112,6 +1112,7 @@ async fn match_claim_admits_active_tenant_and_skips_quiescing_tenant() {
     // terminal cleanup case, so it returns None after claiming and pruning.
     assert!(super::push::claim_due_match_batch(
         &db.pool,
+        super::push::MatchStage::Ordinary,
         8,
         chrono::Utc::now() + chrono::Duration::minutes(1)
     )
@@ -1250,6 +1251,7 @@ async fn match_claim_rechecks_admission_and_continues_after_candidate_read() {
     crate::test_support::fence_while_sweep_waits(CommunityId::from_uuid(ids[0]), async move {
         super::push::claim_due_match_batch(
             &pool,
+            super::push::MatchStage::Ordinary,
             8,
             chrono::Utc::now() + chrono::Duration::minutes(1),
         )

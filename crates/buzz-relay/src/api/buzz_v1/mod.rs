@@ -33,6 +33,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/me/activity", get(handlers::activity))
         .route("/me/mentions", get(handlers::mentions))
+        .route("/me/follows", get(handlers::follows))
         .route("/me/read-state", post(handlers::write))
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
