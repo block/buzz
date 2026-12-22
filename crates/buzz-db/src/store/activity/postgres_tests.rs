@@ -1092,6 +1092,48 @@ async fn activity_a_retried_follow_never_undoes_a_later_mute() {
     assert_eq!(f.follows(0).await.0[0].2, second + 1);
     assert!(!f.changed(follow(second + 1)).await);
     assert!(f.changed(follow(second + 2)).await);
+
+    // Simulate a database clock trailing the relay by 2 s: a stored unfollow
+    // sits past the DB's `now() + 120 s` limit. An undated follow must still
+    // take a strictly later visible second (`skewed + 1`), so retrying the old
+    // unfollow once its timestamp is valid changes nothing. Restoring a
+    // `now() + 120 s` cap on distinct choices fails here.
+    let skewed =
+        Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS + 2;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET state = 'muted', state_set_at = to_timestamp($3) \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(skewed as f64)
+    .execute(&f.pool)
+    .await
+    .expect("skewed unfollow past DB lead limit");
+    let undated_follow = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Followed,
+        at: None,
+    };
+    assert!(f.changed(undated_follow).await);
+    let after_skewed_follow = f.follows(0).await.0;
+    assert_eq!(after_skewed_follow[0].1, Follow::Followed);
+    assert_eq!(after_skewed_follow[0].2, skewed + 1);
+    let retry_skewed = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Unfollowed,
+        at: Some(skewed as u32),
+    };
+    let skewed_at = DateTime::from_timestamp(skewed, 0).expect("skewed timestamp");
+    while skewed_at
+        > chrono::Utc::now()
+            + chrono::Duration::seconds(crate::personal_read::MAX_FOLLOW_LEAD_SECONDS)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(f.intent(retry_skewed.clone()).await, IntentOutcome::Applied);
+    assert!(!f.changed(retry_skewed).await);
+    assert_eq!(f.follows(0).await.0[0].1, Follow::Followed);
 }
 
 /// The choices read back, a thread with no reply included, in the order they
