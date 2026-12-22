@@ -1263,6 +1263,16 @@ impl Accessory {
 
     /// As [`Self::new`], with the read-state signal turned `signal`.
     async fn with_signal(signal: bool) -> Self {
+        Self::with_options(signal, false).await
+    }
+
+    /// As [`Self::new`], with the relay's `mentionable_groups` switch turned
+    /// `groups`.
+    async fn with_groups(groups: bool) -> Self {
+        Self::with_options(false, groups).await
+    }
+
+    async fn with_options(signal: bool, groups: bool) -> Self {
         let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .unwrap();
@@ -1270,6 +1280,7 @@ impl Accessory {
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = true;
         config.buzz_v1_read_state_signal_enabled = signal;
+        config.mentionable_groups = groups;
         buzz_db::activity::set_writer_enabled(true);
         let state = Arc::new(state);
         let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
@@ -1976,4 +1987,104 @@ async fn accessory_carry_state_guards_explicit_mutes_and_signals_only_changes() 
     assert_eq!(res["rows"], json!([]));
     assert_eq!(seq().await, before);
     assert_eq!(f.signals(&mut phone).await.len(), 0);
+}
+
+/// A message that tags a group the person is in is a mention of them end to
+/// end, through the relay's own switch: rows, the unread total and reading
+/// one message. With the switch off the same data reads as before groups, and
+/// reading it writes nothing.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_group_mentions_follow_the_switch() {
+    use buzz_db::channel::{ChannelType, ChannelVisibility, MemberRole};
+    for on in [false, true] {
+        let f = Accessory::with_groups(on).await;
+        start_before_everything(&f.state, f.community, &f.actor).await;
+        f.join(&f.other).await;
+        let db = &f.state.db;
+        let group = db
+            .create_channel(
+                Scope::Home(f.community),
+                "mentionable-group",
+                ChannelType::Group,
+                ChannelVisibility::Private,
+                None,
+                &f.other.public_key().to_bytes(),
+                None,
+            )
+            .await
+            .unwrap()
+            .id;
+        db.add_member(
+            Scope::Channel(f.community, group),
+            &f.actor.public_key().to_bytes(),
+            MemberRole::Member,
+            Some(&f.other.public_key().to_bytes()),
+        )
+        .await
+        .unwrap();
+        let event = EventBuilder::new(Kind::Custom(9), "hello group")
+            .tags([
+                Tag::parse(["h", &f.channel.to_string()]).unwrap(),
+                Tag::parse(["g", &group.to_string()]).unwrap(),
+            ])
+            .custom_created_at(nostr::Timestamp::from(f.base + 10))
+            .sign_with_keys(&f.other)
+            .unwrap();
+        db.insert_event(Scope::Channel(f.community, f.channel), &event)
+            .await
+            .unwrap();
+        let id = event.id.to_hex();
+        let ids = |page: &Value| -> Vec<String> {
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let want: Vec<String> = if on { vec![id.clone()] } else { vec![] };
+        assert_eq!(
+            ids(&f.get("/buzz/v1/me/mentions").await),
+            want,
+            "switch {on}"
+        );
+        let totals = f.get("/buzz/v1/me/activity?kinds=channel").await;
+        assert_eq!(totals["totals"]["mention"], u32::from(on), "{totals}");
+
+        // Reading it on its own: a marker only with the switch on.
+        let result = f
+            .write(json!([{"type":"mark_read","target":{"channel_id":f.channel},"message_id":id}]))
+            .await;
+        assert_eq!(
+            result["outcomes"],
+            json!([{"status":"applied"}]),
+            "{result}"
+        );
+        let markers: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM group_mention_reads WHERE community_id = $1")
+                .bind(f.community.as_uuid())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(markers, i64::from(on), "switch {on}");
+        assert!(f.unread_mentions().await.is_empty());
+        let totals = f.get("/buzz/v1/me/activity?kinds=channel").await;
+        assert_eq!(totals["totals"]["mention"], 0, "{totals}");
+    }
+}
+
+/// The group source of the mention reads takes `g` tags from the eligible
+/// kinds only, and ingest lets exactly the kinds that mention groups carry
+/// them: every eligible kind must be one of those, or a counted `g` tag would
+/// be one ingest never validated.
+/// Mutation: drop a kind from `mentions_groups` → RED.
+#[test]
+fn every_eligible_activity_kind_may_mention_groups() {
+    for kind in buzz_db::personal_read::ELIGIBLE_KINDS {
+        assert!(
+            crate::handlers::groups::mentions_groups(kind as u32),
+            "kind {kind}"
+        );
+    }
 }

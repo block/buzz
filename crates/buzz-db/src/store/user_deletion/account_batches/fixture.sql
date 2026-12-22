@@ -38,6 +38,9 @@ SELECT community,decode(pubkey,'hex') FROM account_fixture_keys;
 INSERT INTO personal_read_frontiers(community_id,actor,channel_id,root_id,through_timestamp)
 SELECT community,decode(pubkey,'hex'),md5(n::text)::uuid,decode(lpad(r::text,64,'0'),'hex'),now()
 FROM account_fixture_keys CROSS JOIN generate_series(1,3) n CROSS JOIN generate_series(1,3) r;
+INSERT INTO group_mention_reads(community_id,actor,event_id,event_created_at,channel_id,received_at,read_at)
+SELECT community,decode(pubkey,'hex'),decode(lpad(n::text,64,'0'),'hex'),now(),md5(n::text)::uuid,now(),now()
+FROM account_fixture_keys CROSS JOIN generate_series(1,3) n;
 INSERT INTO archived_identities(community_id,pubkey,actor,consent_path,replaced_by,request_event_id)
 SELECT community,pubkey,pubkey,'self',actor,'fixture' FROM account_fixture_keys;
 INSERT INTO parameterized_event_watermarks(community_id,pubkey,kind,d_tag,created_at,event_id)

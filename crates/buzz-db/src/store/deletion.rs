@@ -120,6 +120,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "community_bans",
     "community_nip_fi_issuers",
     "event_mentions",
+    "group_mention_reads",
     "user_mentions",
     "events",
     "git_grants",
@@ -220,6 +221,7 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
     "agent_grant_admissions",
+    "group_mention_reads",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
@@ -11115,6 +11117,134 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("channel_import_jobs"), Some(&1));
         assert_eq!(deleted.get("channel_import_event_map"), Some(&1));
+    }
+
+    /// A reader's group-mention read marker is written through community
+    /// admission, so a fenced community refuses it, and the purge removes it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn group_mention_reads_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::personal_read::{ReadIntent, ReadTarget};
+        use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_group_mention_reads").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let (author, reader) = (nostr::Keys::generate(), nostr::Keys::generate());
+        for keys in [&author, &reader] {
+            crate::user::ensure_user(db.pool(), community, &keys.public_key().to_bytes())
+                .await
+                .expect("user");
+        }
+        let author_key = author.public_key().to_bytes();
+        let channel = db
+            .create_channel(
+                Scope::Home(community),
+                "mentions",
+                ChannelType::Stream,
+                ChannelVisibility::Open,
+                None,
+                &author_key,
+                None,
+            )
+            .await
+            .expect("channel")
+            .id;
+        let group = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            group,
+            "people",
+            ChannelType::Group,
+            ChannelVisibility::Private,
+            None,
+            &author_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("create group");
+        db.add_member(
+            Scope::Channel(community, group),
+            &reader.public_key().to_bytes(),
+            MemberRole::Member,
+            Some(&author_key),
+        )
+        .await
+        .expect("join group");
+        let mut messages = Vec::new();
+        for text in ["first", "second"] {
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .tags([
+                    nostr::Tag::parse(["h", &channel.to_string()]).expect("h"),
+                    nostr::Tag::parse(["g", &group.to_string()]).expect("g"),
+                ])
+                .sign_with_keys(&author)
+                .expect("sign");
+            db.insert_event(Scope::Channel(community, channel), &event)
+                .await
+                .expect("store message");
+            messages.push(event);
+        }
+        let read = |event: &nostr::Event| ReadIntent::MarkRead {
+            target: ReadTarget {
+                channel_id: channel,
+                root_id: None,
+            },
+            message_id: event.id.to_hex(),
+        };
+        let scope = Scope::User(community, reader.public_key());
+        db.apply_personal_read_intent_with_groups(scope.clone(), &read(&messages[0]), true)
+            .await
+            .expect("read the first");
+        let markers = || async {
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM group_mention_reads")
+                .fetch_one(db.pool())
+                .await
+                .expect("count markers")
+        };
+        assert_eq!(markers().await, 1);
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.apply_personal_read_intent_with_groups(scope, &read(&messages[1]), true)
+            .await
+            .expect_err("a fenced community admits no read marker");
+        assert_eq!(markers().await, 1);
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("group_mention_reads"), Some(&1));
+        assert_eq!(markers().await, 0);
     }
 
     async fn grant_deletion_subjects(

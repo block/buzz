@@ -90,7 +90,7 @@ those views draw; filter and re-sort the rows on the client.
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
 | `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
-| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
+| `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, or tags with `g` a group you are in now ([group mentions](#group-mentions)), arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
 types, membership lists and archived state come from Nostr channel metadata,
@@ -126,7 +126,7 @@ not this API.
     however long ago that was. Or you flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
-    scope read reads its mentions.
+    scope read reads its mentions, whether they tag you or a group you are in.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
@@ -213,6 +213,65 @@ when many of them cannot be shown (deleted, or in a channel the person left),
 a page can come back short, or empty, with a `next`: follow it. `next` is null
 only at the end of the feed.
 
+#### Group mentions
+
+A mention is a `p` tag naming you, or a `["g", <group channel id>]` tag naming
+a group you are in. The relay counts a `g` tag for a reader who is an
+active member of that group (not a `writer`) when the read runs, and only if it
+received the message during their current membership, which begins at their
+most recent join. Nothing is written per member when the message is sent.
+Joining a group never brings in its earlier mentions: someone who joins sees
+only the mentions received since, within `retention_seconds` and in a channel
+they are in. Leaving and rejoining moves the start to the rejoin, and someone
+who leaves stops seeing the group's mentions. Whether the group may be
+mentioned now does not matter: turning `mentionable` off stops new group
+mentions only, and the ones already received stay.
+
+Group mentions follow the rules of `p` ones: an eligible kind, a channel you
+are in, not yours, not deleted, within retention, and
+[earning attention](#what-earns-attention). A message that tags you and your
+group is one mention. Only a message of the kinds that mention people can
+mention a group: any other kind keeps `g` for its own use.
+
+They count only while the relay's `BUZZ_MENTIONABLE_GROUPS` switch is on. With
+it off, every read here is what it was before groups.
+
+A group mention is read on its own with `mark_read`, as a `p` one is. It has
+no `event_mentions` row to stamp, so the relay keeps your read marker for it in
+`group_mention_reads`, written only when you read that one message; "mark unread
+from here" takes the markers back like a `p` mention's `read_at`. Reading the
+channel or thread through a later message clears it with no marker, as for `p`.
+A marker goes with its message, as a `p` mention's row does: when the message
+is purged, replaced by a newer version, or erased with its author's content.
+
+The mentions feed of the bridge (`feed_types: ["mentions"]`) lists group
+mentions too, with the same switch: the events that tag a group you are a
+member of now and was when the relay received them, in a channel you can
+access, in the same kinds as its `p` mentions, not your own and not deleted. It
+reads them back no further than `since` or the retention window, whichever is
+later, and lists a message that tags you and your group once. With no `since`,
+the group branches are floored at the retention window and the `p` source is
+not.
+
+The group source is bounded as the `p` one is: it shares the 2,000-mention
+scan bound, always reads a time window (the retention window, or the account's
+start for the unread total), and names at most 32 groups per statement, in up
+to four statements. A person in more than 128 groups gets mentions of their
+128 most recently joined (by the time they first joined each group; a rejoin
+keeps it).
+
+`group_mention_reads` is a new, empty table with two indexes: its primary key,
+`(community_id, actor, event_id)`, by which a read looks a marker up and "mark
+unread from here" scans only the person's own markers, and
+`idx_group_mention_reads_community_event` on `(community_id, event_id)`, by
+which removing a message removes its markers. No index is built on an existing
+table, and the group source reads `events` through its existing `tags` GIN index
+(`idx_events_tags_gin`), so there is nothing to prebuild. Only a relay with
+`BUZZ_MENTIONABLE_GROUPS` on writes it. Like `event_mentions`, it is not pruned
+by age: rows go with their message, the person (account deletion) or the
+community. It holds one small row per group mention a person read one by one,
+where `event_mentions` holds a row for every person tagged in every message.
+
 ### Totals
 
 `totals` is the number of unread rows of each kind over the whole set,
@@ -254,7 +313,11 @@ change (rows changed in the 30 seconds before the marker are sent again).
 
 It returns no mention rows. A mention that arrived since the marker brings
 fresh `totals` and `unread_mentions`, and nothing else: the feed is read on its
-own.
+own. With `BUZZ_MENTIONABLE_GROUPS` on, so does a change to the groups you are
+in that count for you: joining or leaving a group, being removed from one,
+or the deletion of a group you are in. No row or `removed` entry names the
+group, since the list does not show groups; only `totals` and
+`unread_mentions` change.
 
 <a id="unread-mentions"></a>
 `unread_mentions` names your mentions that are unread now, so an open
@@ -272,6 +335,10 @@ otherwise unknown: leave it as it is. `after` is your account's start or
 at 500 ids or at the 2,000 newest mentions the relay examines. `ids` includes
 mentions in an archived channel or a hidden DM, which the feed shows and
 `totals.mention` leaves out, so do not count `ids` for a badge.
+`ids` never names a mention through a group past the 128 the relay reads
+([Group mentions](#group-mentions)); the feed and `totals.mention` leave it out
+too. If you hold one from its live event, the rule above applies: read if its
+`at` is later than `after`, otherwise leave it as it is.
 
 A `since` read returns it whenever it returns `totals`, and whenever `kinds`
 leaves out conversations or threads, whose changes such a read does not look
@@ -742,6 +809,7 @@ relay and agree on every device.
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state and when it was last explicitly set (`state_set_at`), manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
+| `group_mention_reads` | person and group-tagged message they read on their own | the message's arrival, channel and thread root, and when they read it (`read_at`). A mention of a group is never stored per member: this row exists only once the person reads that message by itself |
 
 The event log is the truth. The two shared tables are caches of it that prove
 their own freshness: each row records the newest stored event it accounts for

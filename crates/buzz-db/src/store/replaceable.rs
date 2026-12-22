@@ -1416,6 +1416,23 @@ mod postgres_tests {
             let old = version(0, "old");
             replace(old.clone()).await;
             assert_eq!(mention_rows(&old).await, indexed, "{case}: head is indexed");
+            // A reader's group-mention read marker names its event the way a
+            // mention row does, so it must leave with the head. (No kind here
+            // is one a group mention can carry; the marker is seeded directly
+            // to pin the cleanup, which does not look at the kind.)
+            sqlx::query(
+                "INSERT INTO group_mention_reads \
+                 (community_id, actor, event_id, event_created_at, channel_id, received_at, read_at) \
+                 SELECT community_id, $3, id, created_at, \
+                 COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid), created_at, NOW() \
+                 FROM events WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community_uuid)
+            .bind(old.id.as_bytes().as_slice())
+            .bind(vec![9_u8; 32])
+            .execute(&pool)
+            .await
+            .expect("seed group mention read marker");
 
             let new = version(1, "new");
             replace(new.clone()).await;
@@ -1424,6 +1441,15 @@ mod postgres_tests {
                 0,
                 "{case}: retired head keeps no mention rows"
             );
+            let markers: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM group_mention_reads WHERE community_id = $1 AND event_id = $2",
+            )
+            .bind(community_uuid)
+            .bind(old.id.as_bytes().as_slice())
+            .fetch_one(&pool)
+            .await
+            .expect("count markers");
+            assert_eq!(markers, 0, "{case}: retired head keeps no read markers");
             assert_eq!(
                 mention_rows(&new).await,
                 indexed,

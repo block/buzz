@@ -21,6 +21,8 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+mod group_mentions_postgres_tests;
+
 struct Fixture {
     db: Db,
     pool: PgPool,
@@ -299,7 +301,8 @@ impl Fixture {
              WHERE community_id = $1",
             "UPDATE thread_heads SET updated_at = updated_at - interval '1 hour' \
              WHERE community_id = $1",
-            "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
+            "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour', \
+                member_since = member_since - interval '1 hour' \
              WHERE community_id = $1",
         ] {
             sqlx::query(sql)

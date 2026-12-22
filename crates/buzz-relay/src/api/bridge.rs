@@ -944,6 +944,22 @@ fn extract_thread_cursor(raw: &Value) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Where the feed's group-mention source starts reading, or `None` with the
+/// `mentionable_groups` switch off. It reads no further back than the
+/// Activity mention reads do (the retention window), so a feed with no
+/// `since` cannot scan a group's whole history.
+fn group_mention_floor(
+    config: &crate::config::Config,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if !config.mentionable_groups {
+        return None;
+    }
+    let window =
+        chrono::Utc::now() - chrono::Duration::seconds(i64::from(config.buzz_v1_retention_seconds));
+    Some(since.map_or(window, |since| since.max(window)))
+}
+
 fn extract_feed_types(raw: &Value) -> Option<Vec<String>> {
     let arr = raw.get("feed_types")?.as_array()?;
     let types: Vec<String> = arr
@@ -2279,12 +2295,13 @@ async fn query_member_events(
             let type_events = match canonical {
                 "mentions" => state
                     .db
-                    .query_feed_mentions_routed(
+                    .query_feed_mentions_routed_with_groups(
                         Scope::User(tenant.community(), pubkey),
                         "bridge_feed",
                         &accessible_channels,
                         since,
                         remaining,
+                        group_mention_floor(&state.config, since),
                     )
                     .await
                     .map_err(|e| db_read_error("feed mentions error", &e))?,
@@ -5349,6 +5366,43 @@ pub(crate) mod postgres_tests {
     fn extract_depth_limit_float() {
         let raw = serde_json::json!({ "depth_limit": 3.5 });
         assert!(extract_depth_limit(&raw).is_none());
+    }
+
+    /// The feed's group-mention source follows the relay's switch, and a feed
+    /// with no `since`, or one far back, reads no further than the retention
+    /// window.
+    /// Mutation: ignore the switch, or drop the `max` with the window → RED.
+    #[test]
+    fn group_mention_floor_follows_the_switch_and_the_retention_window() {
+        let mut config = crate::config::Config::for_test();
+        config.buzz_v1_retention_seconds = 3_600;
+        config.mentionable_groups = false;
+        let recent = chrono::Utc::now() - chrono::Duration::minutes(10);
+        assert_eq!(group_mention_floor(&config, None), None);
+        assert_eq!(group_mention_floor(&config, Some(recent)), None);
+
+        config.mentionable_groups = true;
+        let window = chrono::Utc::now() - chrono::Duration::hours(1);
+        let near = |at: Option<chrono::DateTime<chrono::Utc>>| {
+            let at = at.expect("the group source is on");
+            (at - window).num_seconds().abs() < 5
+        };
+        assert!(
+            near(group_mention_floor(&config, None)),
+            "no since: the window"
+        );
+        assert!(
+            near(group_mention_floor(
+                &config,
+                Some(chrono::Utc::now() - chrono::Duration::days(9))
+            )),
+            "an older since is held to the window"
+        );
+        assert_eq!(
+            group_mention_floor(&config, Some(recent)),
+            Some(recent),
+            "a later since wins"
+        );
     }
 
     #[test]
@@ -12534,7 +12588,7 @@ pub(crate) mod postgres_tests {
             // A schema whose `users` table can be taken away after the link,
             // so only the owner-to-agent lookup fails at revoke time. It
             // carries `communities` so writes pass community write admission,
-            // and `events` and `event_mentions` for the member list each
+            // and `events`, `event_mentions` and `group_mention_reads` for the member list each
             // membership change writes and the superseded list it deletes.
             let db_url = crate::test_support::database_url();
             let schema = format!("late_owner_{}", uuid::Uuid::new_v4().simple());
@@ -12549,6 +12603,8 @@ pub(crate) mod postgres_tests {
                  CREATE TABLE {schema}.communities (LIKE public.communities INCLUDING ALL); \
                  CREATE TABLE {schema}.events (LIKE public.events INCLUDING ALL); \
                  CREATE TABLE {schema}.event_mentions (LIKE public.event_mentions INCLUDING ALL); \
+                 CREATE TABLE {schema}.group_mention_reads \
+                     (LIKE public.group_mention_reads INCLUDING ALL); \
                  CREATE TABLE {schema}.scheduled_sends (LIKE public.scheduled_sends INCLUDING ALL);"
             )))
             .execute(state.db.pool())

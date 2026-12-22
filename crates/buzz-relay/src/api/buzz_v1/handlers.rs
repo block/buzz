@@ -284,11 +284,12 @@ async fn read(
 ) -> Result<Page, Error> {
     let page = state
         .db
-        .activity(
+        .activity_with_groups(
             principal.tenant.community(),
             &principal.actor,
             state.config.buzz_v1_retention_seconds,
             query,
+            state.config.mentionable_groups,
         )
         .await
         .map_err(|error| match error {
@@ -468,9 +469,10 @@ pub(super) async fn write_intent(
     }
     match state
         .db
-        .apply_personal_read_intent(
+        .apply_personal_read_intent_with_groups(
             Scope::User(principal.tenant.community(), principal.actor),
             intent,
+            state.config.mentionable_groups,
         )
         .await
     {

@@ -86,7 +86,7 @@ async fn account_command_modes_cap_and_resume_use_real_database_engine() {
         assert_eq!(rows[0]["target"], TARGET);
         let summary = rows.last().unwrap();
         assert_eq!(summary["record"], "account_handler_summary");
-        assert_eq!(summary["items"], 35);
+        assert_eq!(summary["items"], 38);
         assert_eq!(summary["read_only"], true);
         assert_eq!(summary["supported_scope_exhausted"], true);
         assert_eq!(tokens(&pool).await, before);
@@ -114,7 +114,7 @@ async fn account_command_modes_cap_and_resume_use_real_database_engine() {
         before.as_array().unwrap().len() - 1
     );
     let complete = cli(&url, community, TARGET, &["--delete"], 0).await;
-    assert_eq!(complete.last().unwrap()["items"], 34);
+    assert_eq!(complete.last().unwrap()["items"], 37);
     assert_eq!(complete.last().unwrap()["supported_scope_exhausted"], true);
     assert!(complete
         .last()
