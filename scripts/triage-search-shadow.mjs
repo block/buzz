@@ -10,7 +10,10 @@
 //
 // Everything after `--` is the command to run in place of `buzz-admin`, for
 // example one that runs it inside a pod. Exits 0 when every lookup answered,
-// 1 when one failed (its ids are "unresolved" in the report), 2 on bad usage.
+// 1 when one failed (its ids are "unresolved" in the report) or when none of
+// the lines given is a shadow line, 2 on bad usage. A failure is named by kind
+// only: what the command printed can name an operator, so run it yourself to
+// see that.
 //
 // Run it every few minutes: an edit, an owner link or a rebuild repairs a
 // document, and then lag can no longer be told from a gap. Leave out lines
@@ -22,7 +25,7 @@ import { pathToFileURL } from "node:url";
 
 /** Most ids `buzz-admin search-index lookup` takes. */
 export const BATCH = 100;
-/** Unmatched ids looked up per bucket on lines where they gate nothing. */
+/** Unmatched messages looked up per bucket on lines where they gate nothing. */
 export const SAMPLE = 20;
 /** How long a new message may take to become searchable. */
 export const FRESHNESS_SECS = 120;
@@ -42,6 +45,15 @@ const LISTS = {
 const EVENT_ID = /^[0-9a-f]{64}$/;
 const COMMUNITY = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const INDEX_NAME = /^[a-z0-9][a-z0-9._-]*$/;
+
+/** The stored fields each filter a line can name reads. */
+const FILTER_FIELDS = {
+  authors: ["author"],
+  from: ["author", "author_is_agent"],
+  date_range: ["created_at"],
+};
+const ROW_STATUSES = new Set(["live", "deleted", "absent"]);
+const INDEX_STATUSES = new Set(["present", "missing", "error"]);
 
 const seconds = (from, to) => (Date.parse(to) - Date.parse(from)) / 1000;
 
@@ -97,6 +109,7 @@ export function missedIds(lines) {
           outcome: line.outcome,
           searched_at: line.searched_at ?? null,
           ...where,
+          channels: line.channel_scope_count ?? 0,
           lookup: true,
         };
         if (entry.list === "past_page") entry.lookup = false;
@@ -116,8 +129,9 @@ export function missedIds(lines) {
   // Event ids are hashes, so the lowest ones are a fair sample, and the same
   // one on every run.
   for (const bucket of sampled.values()) {
-    bucket.sort((a, b) => (a.event_id < b.event_id ? -1 : 1));
-    for (const entry of bucket.slice(SAMPLE)) entry.lookup = false;
+    const ids = [...new Set(bucket.map((entry) => entry.event_id))].sort();
+    const chosen = new Set(ids.slice(0, SAMPLE));
+    for (const entry of bucket) entry.lookup = chosen.has(entry.event_id);
   }
   return missed;
 }
@@ -157,6 +171,13 @@ export function batches(missed) {
   });
 }
 
+/** The stored fields that could have kept `entry` out of its search: every
+ * shadowed search names its kinds, and the line says what else it filters by. */
+function filterFields(entry) {
+  const named = (entry.filters ?? "").split(",").flatMap((name) => FILTER_FIELDS[name] ?? []);
+  return new Set(["kind", ...(entry.channels > 0 ? ["channel"] : []), ...named]);
+}
+
 const unresolved = (reason) => ({ cause: "unresolved", reason });
 
 /**
@@ -164,7 +185,8 @@ const unresolved = (reason) => ({ cause: "unresolved", reason });
  * and `lookup` the whole answer; both are undefined when the lookup failed.
  *
  * Only `confirmed_lag`, `edited`, `text_difference` and `deleted` explain a
- * miss. `text_difference` is inferred by ruling the others out.
+ * miss. `edited` and `text_difference` are inferred: Postgres searches a
+ * message's first text and the index its latest, and neither text is read.
  */
 export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
   if (entry.list === "past_page") {
@@ -173,55 +195,50 @@ export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
   if (!wellFormed(entry)) return unresolved("the line lacks a field to look it up by");
   if (!entry.lookup) return { cause: "not_sampled", reason: "over the sample size" };
 
-  const row = found?.postgres;
-  const index = found?.index;
-  const stale = index?.stale_fields ?? [];
+  const stale = found?.index.stale_fields ?? [];
   // The search-time check already settled this one. The lookup only adds
   // which fields are still out of date.
   if (entry.list === "filter_mismatch") {
-    const pending = found?.outbox.pending ? "; an update is queued" : "";
+    const queued = found?.outbox.parked
+      ? "; an update is parked"
+      : found?.outbox.pending
+        ? "; an update is queued"
+        : "";
     return {
       cause: "stale_filter_field",
       reason: stale.length
-        ? `still out of date: ${stale.join(", ")}${pending}`
-        : "no field is out of date now, or the lookup could not tell",
+        ? `still out of date: ${stale.join(", ")}${queued}`
+        : `no field is out of date now, or the lookup could not tell${queued}`,
     };
   }
   if (!found) return unresolved("the lookup failed");
+  if (found.outbox.parked) return { cause: "parked", reason: "an index update is parked" };
 
-  const age = row.received_at ? seconds(row.received_at, entry.searched_at) : null;
+  const { postgres: row, index } = found;
+  /** Seconds from `at` to the search: negative is after it, null is never. */
+  const before = (at) => (at ? seconds(at, entry.searched_at) : null);
+  const age = before(row.received_at);
   const old = age !== null && age > freshness;
-  const deletedAfter = row.deleted_at ? seconds(entry.searched_at, row.deleted_at) : null;
-  const edited = row.latest_edit
-    ? seconds(row.latest_edit.received_at, entry.searched_at) >= 0
-      ? "before"
-      : "since"
-    : "never";
+  const deletedAfter = row.deleted_at ? -before(row.deleted_at) : null;
+  // Storing an edit writes the document again, and so does deleting one.
+  const edited = before(row.last_edit_activity);
+  const editedSince = edited !== null && edited < 0;
+  const justEdited = edited !== null && edited >= 0 && edited <= freshness;
   const gone = row.status !== "live";
   const absent = index.status === "missing";
-  const written = lookup.index_state !== "retiring" && lookup.index_state !== "retired";
 
   if (entry.list === "unindexed") {
     // A fact of the search, which nothing that happened since can undo: the
     // index lacked a message that was no longer new.
     const deletedDuringCheck = deletedAfter !== null && deletedAfter <= CHECK_SECS;
-    if (found.outbox.parked) return { cause: "parked", reason: "an index update is parked" };
     if (old && !deletedDuringCheck) {
       return {
         cause: "missing",
         reason: absent ? "still not in the index" : "too old at the search to be lag",
       };
     }
-    if (gone) {
-      return deletedAfter !== null && deletedAfter < 0
-        ? unresolved("deleted before the search")
-        : { cause: "deleted", reason: "deleted since the search" };
-    }
   }
-  if (entry.list === "unchecked" && found.outbox.parked) {
-    return { cause: "parked", reason: "an index update is parked" };
-  }
-  if (entry.list === "unmatched" && gone) {
+  if (gone && (entry.list === "unindexed" || entry.list === "unmatched")) {
     return deletedAfter !== null && deletedAfter < 0
       ? unresolved("deleted before the search")
       : { cause: "deleted", reason: "deleted since the search" };
@@ -237,30 +254,66 @@ export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
     if (seconds(row.received_at, lookup.checked_at) <= freshness) {
       return unresolved("looked up while the message was still new; run again later");
     }
-    if (!written && !old) return unresolved("the index stopped taking writes");
+    if (lookup.index_state === "retiring" && !old) {
+      return unresolved("the index stopped taking writes");
+    }
     return { cause: "missing", reason: "still not in the index" };
   }
 
   if (entry.list === "unindexed" || entry.list === "late") {
+    if (editedSince) return unresolved("edited since, which may have repaired it");
+    if (old && justEdited) {
+      return unresolved("an old message edited just before: lag, or a gap the edit repaired");
+    }
     if (old) return unresolved("too old at the search to be lag");
-    if (edited === "since") return unresolved("edited since, which may have repaired it");
     return { cause: "confirmed_lag", reason: "new at the search, and in the index now" };
   }
   if (entry.list === "unchecked") {
-    return stale.length
-      ? { cause: "stale_filter_field", reason: `out of date: ${stale.join(", ")}` }
-      : unresolved("no check ran, and the index holds it now");
+    const could = filterFields(entry);
+    const filtering = stale.filter((field) => could.has(field));
+    if (filtering.length) {
+      return { cause: "stale_filter_field", reason: `out of date: ${filtering.join(", ")}` };
+    }
+    return unresolved("no check ran, and the index holds it now");
   }
 
   // Unmatched: indexed, passing the filters, and another text.
-  if (found.outbox.parked) return { cause: "parked", reason: "an index update is parked" };
-  if (edited === "since") return unresolved("edited since the search");
+  if (editedSince) return unresolved("edited since the search");
+  if (justEdited) return unresolved("edited just before, so the index may have held either text");
   if (found.outbox.pending || stale.length) {
     return unresolved("the document is out of date now");
   }
-  return edited === "before"
-    ? { cause: "edited", reason: "the index holds the edited text" }
+  return row.latest_edit
+    ? { cause: "edited", reason: "inferred: edited long enough before to be indexed" }
     : { cause: "text_difference", reason: "inferred: everything but the text is ruled out" };
+}
+
+/** A failed lookup, in words that hold nothing the command printed. */
+class LookupFailure extends Error {}
+
+/** Refuse an answer that is not to `batch`: a command that drops `--index`
+ * reads the active index, which proves nothing about the one searched. */
+function checkAnswer(batch, lookup) {
+  if (lookup?.community !== batch.community || lookup.index !== batch.index) {
+    throw new LookupFailure("the lookup answered for another community or index");
+  }
+  const messages = Array.isArray(lookup.messages) ? lookup.messages : [];
+  const answered = new Set(messages.map((message) => message?.event_id));
+  const whole =
+    messages.length === batch.ids.length &&
+    batch.ids.every((id) => answered.has(id)) &&
+    messages.every(
+      ({ postgres, outbox, index }) =>
+        ROW_STATUSES.has(postgres?.status) &&
+        INDEX_STATUSES.has(index?.status) &&
+        typeof outbox?.pending === "boolean" &&
+        typeof outbox.parked === "boolean" &&
+        // Without it an edit since the search would go unseen.
+        "last_edit_activity" in postgres,
+    );
+  if (!whole || Number.isNaN(Date.parse(lookup.checked_at))) {
+    throw new LookupFailure("the lookup's answer is incomplete");
+  }
 }
 
 /** Look up and judge every missed id of `lines` with `look`. */
@@ -271,11 +324,13 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
   for (const batch of batches(missed)) {
     try {
       const lookup = look(batch);
+      checkAnswer(batch, lookup);
       for (const found of lookup.messages) {
         answers.set(key({ ...batch, event_id: found.event_id }), { found, lookup });
       }
     } catch (error) {
-      failures.push({ community: batch.community, index: batch.index, error: error.message });
+      const kind = error instanceof LookupFailure ? error.message : "the lookup failed";
+      failures.push({ community: batch.community, index: batch.index, error: kind });
     }
   }
   const shapes = {};
@@ -290,7 +345,7 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
       shape.checks[line.pg_only_check] = (shape.checks[line.pg_only_check] ?? 0) + 1;
     }
   }
-  const messages = missed.map(({ lookup: _, ...entry }, i) => {
+  const messages = missed.map(({ lookup: _, channels: __, ...entry }, i) => {
     const answer = answers.get(key(entry));
     const judged = {
       ...entry,
@@ -310,11 +365,16 @@ export function runLookup([program, ...args], { community, index, ids }) {
     [...args, "search-index", "lookup", `--index=${index}`, community, ...ids],
     { encoding: "utf8", timeout: LOOKUP_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 },
   );
-  if (run.error) throw run.error;
+  if (run.error?.code === "ETIMEDOUT") throw new LookupFailure("the lookup timed out");
+  if (run.error) throw new LookupFailure("the lookup could not be run");
   if (run.status !== 0) {
-    throw new Error(`lookup exited ${run.status}: ${run.stderr.trim().slice(0, 500)}`);
+    throw new LookupFailure(`the lookup exited with ${run.status ?? run.signal}`);
   }
-  return JSON.parse(run.stdout);
+  try {
+    return JSON.parse(run.stdout);
+  } catch {
+    throw new LookupFailure("the lookup printed no JSON");
+  }
 }
 
 function options(argv) {
@@ -324,7 +384,7 @@ function options(argv) {
   let freshness = FRESHNESS_SECS;
   if (own.length === 2 && own[0] === "--freshness-secs") freshness = Number(own[1]);
   else if (own.length) return null;
-  return freshness > 0 && command.length ? { freshness, command } : null;
+  return Number.isFinite(freshness) && freshness > 0 && command.length ? { freshness, command } : null;
 }
 
 async function main() {
@@ -344,6 +404,10 @@ async function main() {
   );
   console.log(JSON.stringify({ lines: lines.length, ignored_lines: ignored, ...report }, null, 2));
   for (const { index, error } of report.failures) console.error(`${index}: ${error}`);
+  if (!lines.length && ignored) {
+    console.error("none of the lines is a shadow line, so this says nothing about misses");
+    return 1;
+  }
   return report.failures.length ? 1 : 0;
 }
 

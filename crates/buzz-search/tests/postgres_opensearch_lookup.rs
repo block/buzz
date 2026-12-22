@@ -122,7 +122,8 @@ fn states(found: &Lookup) -> Vec<(RowStatus, bool, bool, IndexedMessage)> {
 
 /// Every state a missed message can be in, in every mapping version.
 /// Mutations: read a stored field the wrong way, or compare none → RED;
-/// report the first edit rather than the latest → RED; count another
+/// report the first edit rather than the latest → RED; leave deleted edits
+/// out of the edit activity → RED; count another
 /// generation's queue row → RED; report a parked row as pending → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
@@ -159,17 +160,22 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
         let removed = message(&keys, "secretword removed");
         let stale = message(&linked, "secretword linked");
         let stuck = message(&keys, "secretword stuck");
-        for event in [&current, &edited, &removed, &stale, &stuck] {
+        let restored = message(&keys, "secretword restored");
+        for event in [&current, &edited, &removed, &stale, &stuck, &restored] {
             store(&db, community, channel, event).await;
         }
-        let target = edited.id.to_hex();
-        let edit = |text: &str, at: i64| {
+        let edit = |event: &Event, text: &str, at: i64| {
+            let target = event.id.to_hex();
             channel_message(&keys, channel, 40003, text, &[&["e", &target]], at)
         };
-        let latest = edit("secretword https://example.org/after", -10);
-        for edit in [&latest, &edit("secretword midway", -20)] {
+        let latest = edit(&edited, "secretword https://example.org/after", -10);
+        let undone = edit(&restored, "secretword undone", -10);
+        for edit in [&latest, &edit(&edited, "secretword midway", -20), &undone] {
             store(&db, community, channel, edit).await;
         }
+        let before_undo = chrono::Utc::now();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        delete(&db, community, &keys, channel, &undone).await;
         delete(&db, community, &keys, channel, &removed).await;
         drain(&db, &base, &index).await;
 
@@ -211,7 +217,7 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
 
         let asked = [
             &current, &edited, &removed, &stale, &stuck, &waiting, &parked, &never, &elsewhere,
-            &unknown,
+            &unknown, &restored,
         ];
         let found = lookup(&db, &base, community, &ids(&asked), None)
             .await
@@ -247,6 +253,7 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
                 (Live, false, false, Missing),
                 (Live, false, false, Missing),
                 (Absent, false, false, Missing),
+                (Live, false, false, present(&[])),
             ],
             "mapping {version}"
         );
@@ -260,7 +267,15 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
             opensearch_support::signed_at(&latest),
             "the latest edit, not the last one stored"
         );
+        let activity = |n: usize| found.messages[n].postgres.last_edit_activity;
+        assert!(activity(1).is_some_and(|at| at < before_undo), "live edits");
         assert_eq!(found.messages[0].postgres.latest_edit, None);
+        assert_eq!(activity(0), None, "never edited");
+        assert_eq!(found.messages[10].postgres.latest_edit, None);
+        assert!(
+            activity(10).is_some_and(|at| at > before_undo),
+            "a deleted edit is activity when it was deleted"
+        );
         assert!(found.messages[2].postgres.deleted_at.is_some());
 
         let printed = serde_json::to_string(&found).expect("JSON");

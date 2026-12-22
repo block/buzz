@@ -39,6 +39,7 @@ const message = ({ postgres, outbox, index, ...rest } = {}) => ({
     received_at: at(-10),
     deleted_at: null,
     latest_edit: null,
+    last_edit_activity: null,
     ...postgres,
   },
   outbox: { pending: false, parked: false, ...outbox },
@@ -50,19 +51,24 @@ const MISSING = { status: "missing" };
 const OLD = { received_at: at(-3600) };
 const editedAt = (secs) => ({
   latest_edit: { created_at: at(secs), received_at: at(secs) },
+  last_edit_activity: at(secs),
+});
+/** What a lookup of `messages` in {@link INDEX} answers, 10 minutes later. */
+const answered = (messages, fields = {}) => ({
+  community: COMMUNITY,
+  index: INDEX,
+  index_state: "active",
+  checked_at: at(600),
+  messages,
+  ...fields,
 });
 
 /** The cause given to id 1 in `list`, when a lookup 10 minutes after the
  * search answers `found`. */
 function causeOf(list, found = message(), { answer = {}, fields = {} } = {}) {
-  const lookup = {
-    index: INDEX,
-    index_state: "active",
-    checked_at: at(600),
-    messages: [found],
-    ...answer,
-  };
+  const lookup = answered([found], answer);
   const report = triage([line({ [list]: id(1), ...fields })], () => lookup);
+  assert.deepEqual(report.failures, []);
   assert.equal(report.messages.length, 1);
   return report.messages[0].cause;
 }
@@ -79,6 +85,9 @@ test("a new message found on retry in the same index is confirmed lag", () => {
     // indexed the message.
     assert.equal(causeOf(list, message({ postgres: editedAt(-5) })), "confirmed_lag", list);
     assert.equal(causeOf(list, message({ postgres: editedAt(5) })), "unresolved", list);
+    // The edit that repaired it may be deleted by now.
+    const undone = { last_edit_activity: at(60) };
+    assert.equal(causeOf(list, message({ postgres: undone })), "unresolved", list);
   }
 });
 
@@ -151,11 +160,12 @@ test("a parked row is named, before the gap it causes", () => {
     "parked",
   );
   assert.equal(causeOf("pg_unmatched_ids", message({ outbox })), "parked");
+  assert.equal(causeOf("pg_late_ids", message({ outbox })), "parked");
 });
 
 test("a filter mismatch stays one after its field is repaired", () => {
   const still = message({ index: { status: "present", stale_fields: ["author_owner"] } });
-  const lookup = { index_state: "active", checked_at: at(600), messages: [still] };
+  const lookup = answered([still]);
   const [judged] = triage([line({ pg_filter_mismatch_ids: id(1) })], () => lookup).messages;
   assert.equal(judged.cause, "stale_filter_field");
   assert.match(judged.reason, /author_owner/);
@@ -165,10 +175,14 @@ test("a filter mismatch stays one after its field is repaired", () => {
 test("an unmatched message is edited, or inferred to differ by text", () => {
   const cases = [
     [message(), "text_difference"],
-    [message({ postgres: editedAt(-60) }), "edited"],
+    [message({ postgres: editedAt(-121) }), "edited"],
+    // The index may have held the text from before or after this one.
+    [message({ postgres: editedAt(-120) }), "unresolved"],
+    [message({ postgres: { last_edit_activity: at(-60) } }), "unresolved"],
     [message({ postgres: editedAt(60) }), "unresolved"],
+    [message({ postgres: { ...editedAt(-600), last_edit_activity: at(60) } }), "unresolved"],
     // The index may still hold the text from before the edit.
-    [message({ postgres: editedAt(-60), outbox: { pending: true } }), "unresolved"],
+    [message({ postgres: editedAt(-600), outbox: { pending: true } }), "unresolved"],
     [message({ index: { status: "present", stale_fields: ["has"] } }), "unresolved"],
     [message({ index: MISSING }), "unresolved"],
     [message({ postgres: { status: "deleted", deleted_at: at(60) } }), "deleted"],
@@ -184,7 +198,7 @@ test("without a check only what the lookup itself shows is a cause", () => {
   const cases = [
     [message({ index: MISSING }), "missing"],
     [message({ outbox: { parked: true } }), "parked"],
-    [message({ index: { status: "present", stale_fields: ["channel"] } }), "stale_filter_field"],
+    [message({ index: { status: "present", stale_fields: ["kind"] } }), "stale_filter_field"],
     [message(), "unresolved"],
     [message({ postgres: editedAt(-60) }), "unresolved"],
     [message({ postgres: { status: "deleted", deleted_at: at(60) } }), "unresolved"],
@@ -194,6 +208,56 @@ test("without a check only what the lookup itself shows is a cause", () => {
       const fields = { pg_only_check: check };
       assert.equal(causeOf("pg_only_ids", found, { fields }), expected, JSON.stringify(found));
     }
+  }
+});
+
+test("without a check only a field the search filters by explains a miss", () => {
+  const causeWith = (field, fields) =>
+    causeOf("pg_only_ids", message({ index: { status: "present", stale_fields: [field] } }), {
+      fields: { pg_only_check: "failed", ...fields },
+    });
+  const scoped = { channel_scope_count: 3 };
+  const cases = [
+    ["kind", {}, true],
+    ["channel", scoped, true],
+    ["channel", {}, false],
+    ["author", { filters: "authors" }, true],
+    ["author", { filters: "none" }, false],
+    ["author_is_agent", { filters: "authors,from" }, true],
+    ["author_is_agent", { filters: "authors" }, false],
+    ["created_at", { filters: "date_range" }, true],
+    ["created_at", { filters: "from" }, false],
+    ["mentions", { ...scoped, filters: "authors,from,date_range" }, false],
+  ];
+  for (const [field, fields, explains] of cases) {
+    const expected = explains ? "stale_filter_field" : "unresolved";
+    assert.equal(causeWith(field, fields), expected, `${field} ${JSON.stringify(fields)}`);
+  }
+});
+
+test("an answer to another question is refused", () => {
+  const good = answered([message()]);
+  const bad = [
+    answered([message()], { index: "messages-v6-g2-bb" }),
+    answered([message()], { community: "00000000-0000-4000-8000-000000000002" }),
+    answered([message()], { checked_at: undefined }),
+    answered([]),
+    answered([message({ event_id: id(2) })]),
+    answered([message(), message()]),
+    answered([message({ index: { status: "new_status" } })]),
+    answered([message({ postgres: { status: "new_status" } })]),
+    answered([message({ outbox: { parked: undefined } })]),
+    answered([null]),
+    null,
+  ];
+  const noActivity = answered([message()]);
+  delete noActivity.messages[0].postgres.last_edit_activity;
+  const judge = (lookup) => triage([line({ pg_unindexed_ids: id(1) })], () => lookup);
+  assert.equal(judge(good).messages[0].cause, "confirmed_lag");
+  for (const lookup of [...bad, noActivity]) {
+    const report = judge(lookup);
+    assert.equal(report.messages[0].cause, "unresolved", JSON.stringify(lookup));
+    assert.equal(report.failures.length, 1, JSON.stringify(lookup));
   }
 });
 
@@ -222,7 +286,7 @@ test("each message is looked up once per community and index, and judged per lin
   );
   const report = triage(
     [line({ pg_unindexed_ids: id(1) }), line({ pg_unindexed_ids: id(1), searched_at: later })],
-    () => ({ index_state: "active", checked_at: at(4000), messages: [message()] }),
+    () => answered([message()], { checked_at: at(4000) }),
   );
   assert.deepEqual(
     report.messages.map((judged) => judged.cause),
@@ -239,17 +303,15 @@ test("one id in two communities or indexes gets each one's own answer", () => {
       line({ pg_unindexed_ids: id(1), community: other }),
       line({ pg_unindexed_ids: id(1), index_name: g2 }),
     ],
-    ({ community, index }) => ({
-      index_state: "active",
-      checked_at: at(600),
-      messages: [
+    ({ community, index }) => {
+      const found =
         community === other
           ? message({ index: MISSING })
           : index === g2
             ? message({ outbox: { parked: true } })
-            : message(),
-      ],
-    }),
+            : message();
+      return answered([found], { community, index });
+    },
   );
   assert.deepEqual(
     report.messages.map((judged) => judged.cause),
@@ -275,12 +337,14 @@ test("only unmatched ids that gate nothing are sampled", () => {
   assert.equal(looked(many({ outcome: "pg_only" })), SAMPLE + 5);
   assert.equal(looked(many({}, "pg_unindexed_ids")), SAMPLE + 5);
   assert.equal(looked(many({ pg_only_check: "skipped" }, "pg_only_ids")), SAMPLE + 5);
+  // One message missed by many searches takes one place in the sample.
+  const again = Array.from({ length: SAMPLE }, () => line({ pg_unmatched_ids: id(0) }));
+  const [{ ids }] = batches(missedIds([...again, ...many({})]));
+  assert.equal(ids.length, SAMPLE);
 
-  const answer = { index_state: "active", checked_at: at(600) };
-  const report = triage(many({}), ({ ids }) => ({
-    ...answer,
-    messages: ids.map((event_id) => message({ event_id })),
-  }));
+  const report = triage(many({}), ({ ids }) =>
+    answered(ids.map((event_id) => message({ event_id }))),
+  );
   assert.deepEqual(report.shapes["fulltext/relevance"], {
     comparisons: SAMPLE + 5,
     checks: { ok: SAMPLE + 5 },
@@ -290,10 +354,10 @@ test("only unmatched ids that gate nothing are sampled", () => {
 
 test("a failed lookup leaves its ids unresolved and is reported", () => {
   const report = triage([line({ pg_unindexed_ids: id(1) })], () => {
-    throw new Error("refused");
+    throw new Error("someone@example.org is not allowed");
   });
   assert.equal(report.messages[0].cause, "unresolved");
-  assert.equal(report.failures[0].error, "refused");
+  assert.equal(report.failures[0].error, "the lookup failed");
 });
 
 test("a line without an index, or with odd values, reaches no command", () => {
@@ -311,6 +375,14 @@ test("a line without an index, or with odd values, reaches no command", () => {
   }
 });
 
+test("a freshness target that is no number of seconds is refused", () => {
+  const script = fileURLToPath(new URL("./triage-search-shadow.mjs", import.meta.url));
+  const run = (secs) =>
+    spawnSync(process.execPath, [script, "--freshness-secs", secs], { input: "" }).status;
+  assert.equal(run("60"), 0);
+  for (const secs of ["Infinity", "0", "-1", "soon"]) assert.equal(run(secs), 2, secs);
+});
+
 test("other log lines are counted, not read", () => {
   const text = `${JSON.stringify(line())}\nnot json\n{"message":"other"}\nnull\n\n`;
   const { lines, ignored } = parseLines(text);
@@ -322,16 +394,21 @@ test("the command runs the lookup and reports its failure", () => {
   const dir = mkdtempSync(join(tmpdir(), "triage-search-shadow-"));
   try {
     const admin = join(dir, "admin.mjs");
-    const lookup = { index_state: "active", checked_at: at(600), messages: [message()] };
+    const lookup = answered([message()]);
     writeFileSync(
       admin,
       `const args = process.argv.slice(2);
        const wanted = ["in-pod", "search-index", "lookup", "--index=${INDEX}", "${COMMUNITY}", "${id(1)}"];
-       if (JSON.stringify(args) !== JSON.stringify(wanted)) { console.error("refused: " + args); process.exit(1); }
+       if (args[0] === "garbled") { console.log("someone@example.org said secretword"); process.exit(0); }
+       if (JSON.stringify(args) !== JSON.stringify(wanted)) {
+         console.log("secretword");
+         console.error("someone@example.org is not allowed");
+         process.exit(3);
+       }
        console.log(${JSON.stringify(JSON.stringify(lookup))});`,
     );
     chmodSync(admin, 0o755);
-    const run = (first) =>
+    const run = (first, input = JSON.stringify(line({ pg_unindexed_ids: id(1) }))) =>
       spawnSync(
         process.execPath,
         [
@@ -341,15 +418,29 @@ test("the command runs the lookup and reports its failure", () => {
           admin,
           first,
         ],
-        { input: JSON.stringify(line({ pg_unindexed_ids: id(1) })), encoding: "utf8" },
+        { input, encoding: "utf8" },
       );
     const good = run("in-pod");
     assert.equal(good.status, 0, good.stderr);
     assert.equal(JSON.parse(good.stdout).messages[0].cause, "confirmed_lag");
-    const bad = run("elsewhere");
-    assert.equal(bad.status, 1);
-    assert.match(bad.stderr, /refused/);
-    assert.equal(JSON.parse(bad.stdout).messages[0].cause, "unresolved");
+    // What the command printed may name an operator or quote a message.
+    for (const [first, kind] of [
+      ["elsewhere", /the lookup exited with 3/],
+      ["garbled", /the lookup printed no JSON/],
+    ]) {
+      const bad = run(first);
+      assert.equal(bad.status, 1);
+      assert.equal(JSON.parse(bad.stdout).messages[0].cause, "unresolved");
+      for (const output of [bad.stdout, bad.stderr]) {
+        assert.match(output, kind);
+        assert.doesNotMatch(output, /someone|secretword/);
+      }
+    }
+    // Lines wrapped by a log exporter must not read as "nothing missed".
+    const wrapped = run("in-pod", JSON.stringify({ log: line({ pg_unindexed_ids: id(1) }) }));
+    assert.equal(wrapped.status, 1);
+    assert.match(wrapped.stderr, /none of the lines is a shadow line/);
+    assert.equal(run("in-pod", "").status, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

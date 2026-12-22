@@ -63,8 +63,8 @@ pub struct MessageLookup {
     pub event_id: String,
     /// Its row.
     pub postgres: PostgresMessage,
-    /// Its queued index updates that reach this index's generation, or, once
-    /// it is replaced, the one that took its place.
+    /// Its queued index updates for this index's generation: the ones tagged
+    /// with it, and the untagged ones, which go to every index written now.
     pub outbox: QueuedUpdates,
     /// Its document.
     pub index: IndexedMessage,
@@ -81,6 +81,8 @@ pub struct PostgresMessage {
     pub deleted_at: Option<DateTime<Utc>>,
     /// Its latest live edit.
     pub latest_edit: Option<EditTimes>,
+    /// When the relay last stored or deleted an edit of it.
+    pub last_edit_activity: Option<DateTime<Utc>>,
 }
 
 /// Whether the community holds a message.
@@ -174,7 +176,7 @@ pub async fn lookup(
         index
             .stored_documents(community, &documents, Instant::now() + INDEX_TIMEOUT)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.kind())
     };
     let messages = records
         .iter()
@@ -236,7 +238,7 @@ fn indexed_message(found: Option<&Comparison>) -> IndexedMessage {
             stale_fields: stale_fields.clone(),
         },
         Some(Err(error)) => IndexedMessage::Error {
-            error: error.to_string(),
+            error: error.kind(),
         },
     }
 }
@@ -260,6 +262,7 @@ fn message(record: &MessageRecord, index: IndexedMessage) -> MessageLookup {
                     created_at: edit.created_at,
                     received_at: edit.received_at,
                 }),
+            last_edit_activity: event.and_then(|event| event.last_edit_activity),
         },
         outbox: QueuedUpdates {
             pending: record.pending,

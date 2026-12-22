@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 
 use super::search_outbox::{
     bytes32, latest_edit_sql, read_documents_with_xmin, SearchDocument, SearchOutboxStore,
+    KIND_MESSAGE_EDIT,
 };
 use crate::Result;
 
@@ -37,6 +38,9 @@ pub struct EventRecord {
     pub deleted_at: Option<DateTime<Utc>>,
     /// Its latest live edit, the one whose text the index should hold.
     pub latest_edit: Option<EditRecord>,
+    /// When the relay last stored or deleted an edit of it. Each writes its
+    /// document again, and a deleted edit is no longer the latest live one.
+    pub last_edit_activity: Option<DateTime<Utc>>,
 }
 
 /// The times of an edit.
@@ -69,19 +73,30 @@ impl SearchOutboxStore {
         .await?;
         let ids: Vec<&[u8]> = events.iter().map(|id| id.as_slice()).collect();
 
-        // scope-lint: manual: events WHERE e.community_id = $1; only latest_edit_sql() is formatted
+        // `idx_events_media_edit_target` holds live edits only, so deleted
+        // ones are found by their `e` tag, through `idx_events_tags_gin`.
+        // scope-lint: manual: events WHERE e.community_id = $1, edits join on it; only SQL constants are formatted
         let sql = format!(
             "SELECT e.id, e.created_at, e.received_at, e.deleted_at, \
-                    edit.created_at, edit.received_at \
+                    edit.created_at, edit.received_at, activity.last_at \
              FROM events e \
              LEFT JOIN LATERAL ({latest_edit}) edit ON true \
+             LEFT JOIN LATERAL ( \
+                 SELECT max(GREATEST(ed.received_at, ed.deleted_at)) AS last_at \
+                 FROM events ed \
+                 WHERE ed.community_id = e.community_id AND ed.channel_id = e.channel_id \
+                   AND ed.kind = {KIND_MESSAGE_EDIT} AND {target} = e.id \
+                   AND ed.tags @> jsonb_build_array(jsonb_build_array('e', encode(e.id, 'hex'))) \
+             ) activity ON true \
              WHERE e.community_id = $1 AND e.id = ANY($2)",
             latest_edit = latest_edit_sql("created_at, received_at"),
+            target = super::media::edit_target("ed"),
         );
         type EventRow = (
             Vec<u8>,
             DateTime<Utc>,
             DateTime<Utc>,
+            Option<DateTime<Utc>>,
             Option<DateTime<Utc>>,
             Option<DateTime<Utc>>,
             Option<DateTime<Utc>>,
@@ -93,7 +108,16 @@ impl SearchOutboxStore {
             .await?;
         let mut found = HashMap::with_capacity(rows.len());
         let mut stored = BTreeMap::new();
-        for (id, created_at, received_at, deleted_at, edit_created_at, edit_received_at) in rows {
+        for row in rows {
+            let (
+                id,
+                created_at,
+                received_at,
+                deleted_at,
+                edit_created_at,
+                edit_received_at,
+                last_edit_activity,
+            ) = row;
             let id = bytes32(id)?;
             stored.insert(id, created_at);
             found.insert(
@@ -107,6 +131,7 @@ impl SearchOutboxStore {
                             received_at,
                         },
                     ),
+                    last_edit_activity,
                 },
             );
         }
