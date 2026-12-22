@@ -471,6 +471,28 @@ mod tests {
         assert!(start.elapsed() >= MAX_DELIVERY_ATTEMPT);
     }
 
+    /// The delivery of an event the relay itself sends queues its group work
+    /// like the other two entry points: it does not wait for a membership read,
+    /// which here fails and is retried for the whole delivery time.
+    /// Mutation: await `deliver` in `fan_out_event_to_local_subscribers`
+    /// instead of queueing → it returns only after the deadline → RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_sent_event_does_not_wait_for_its_group_read() {
+        let state = crate::state::tests::test_state().await;
+        state.db.pool().close().await;
+        let mut frames = reader(&state);
+        let start = Instant::now();
+        super::super::event::fan_out_event_to_local_subscribers(
+            &state,
+            community(),
+            &group_mention(),
+        )
+        .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        spawn(&state);
+        expect_closed(&mut frames).await;
+    }
+
     /// A mention's time runs while it waits in the queue, so a node with a
     /// backlog closes its readers instead of delivering ever later.
     /// Mutation: start the clock when a worker takes the event → RED.
