@@ -274,8 +274,9 @@ pub(crate) mod test_seam {
         GroupEventVisibility,
     }
 
-    static STALLS: LazyLock<Mutex<HashMap<(CommunityId, Read), Arc<Semaphore>>>> =
-        LazyLock::new(Mutex::default);
+    type Stalls = HashMap<(CommunityId, Read), Arc<Semaphore>>;
+
+    static STALLS: LazyLock<Mutex<Stalls>> = LazyLock::new(Mutex::default);
 
     /// Hold every such read of `community` until the returned semaphore is
     /// closed.

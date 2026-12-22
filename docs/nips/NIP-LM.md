@@ -251,10 +251,10 @@ Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
 time bound) it drops events from other nodes, and group mentions from any
 node, without telling any subscription, and a mention it failed to publish to
-its other nodes is lost the same way (see below). A mention is also dropped for one reader if the
-relay cannot check that reader's access to its channel. All of this holds for
-direct and group mentions alike. A client MUST therefore keep a periodic read of
-history for the same filter as a safety net, deduplicating by event ID. That
+its other nodes is lost the same way (see below). A mention is also dropped for
+one reader if the relay cannot check that reader's access to its channel. All
+of this holds for direct and group mentions alike. A client MUST therefore keep
+a periodic read of history for the same filter as a safety net, deduplicating by event ID. That
 read is a REQ or a `POST /query`, and it MUST leave the `buzz:mentions` marker
 out of its filter, with one exception: `POST /query` understands the pair
 `buzz:mentions` plus `buzz:mentions-groups` (see "Mentions through your
