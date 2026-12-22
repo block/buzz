@@ -249,9 +249,9 @@ connection for, so the client replays history from a `since` before the loss:
 
 Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
-time bound) it drops events from other nodes, and group mentions from any node,
-without telling any subscription, and a mention it failed to publish to its other nodes is lost
-the same way (see below). A mention is also dropped for one reader if the
+time bound) it drops events from other nodes, and group mentions from any
+node, without telling any subscription, and a mention it failed to publish to
+its other nodes is lost the same way (see below). A mention is also dropped for one reader if the
 relay cannot check that reader's access to its channel. All of this holds for
 direct and group mentions alike. A client MUST therefore keep a periodic read of
 history for the same filter as a safety net, deduplicating by event ID. That
@@ -279,14 +279,21 @@ signed up to 900 seconds before it arrives. A lost mention can therefore look
 older than the loss, and a `since` just before the loss would skip it.
 
 - A read with both markers, live or `POST /query`, MUST set `since` at least
-  1000 seconds before the point up to which the client has everything: the
-  moment its subscription was closed or its connection ended, or, for a
-  periodic read, the start of the previous complete one.
+  1000 seconds before the point it catches up from: for the replay of a new
+  subscription, the moment the previous one was closed or its connection
+  ended; for a periodic read, the start of the previous complete periodic
+  read.
 - For a read of direct mentions only, the same overlap is RECOMMENDED, for the
   same reason.
 
-An event from another node, or a group mention, can have waited in the relay's delivery queue before
-that, longer than this overlap allows for; the periodic read finds it.
+A replay that goes back from the disconnect recovers what was sent while the
+client was away. It can miss an event the relay lost without a signal before
+that, or one still waiting in a delivery queue when the connection ended. The
+periodic read finds those, so its starting point is a cursor of its own: the
+start of the last periodic read that the client paged to the end. The client
+keeps that cursor when it disconnects or replaces a subscription, and a
+subscription's replay, or a REQ that asks for no history (`limit` 0), MUST NOT
+advance it.
 
 A client deduplicates what it reads twice by event ID.
 

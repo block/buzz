@@ -2442,9 +2442,13 @@ async fn a_replacement_reads_a_waiting_group_mention_once() {
     let replayed = reader.req(&f, "g", vec![groups_mentions(&bob)]).await;
     assert_eq!(ids(&replayed), vec![waiting]);
     super::group_fanout::spawn(&f.state);
-    while f.state.group_fanout.queued() > 0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.state.group_fanout.queued() > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a worker takes the mention");
     let next = group_mention(&f, &alice, channel, &[team]).await;
     assert_eq!(reader.next_event().await, ("g".to_owned(), next));
 }
