@@ -380,7 +380,10 @@ What this covers, and what it does not:
   a missed disconnect stays missed for as long as the reads fail. With
   `reason="unreadable"` or `reason="capacity"` the reread found an entry the
   pod could not decode or hold: the pod closes admission and restores, as
-  described in the next items.
+  described in the next items. It closes admission when it finds that entry,
+  before it reads the next issuer or store, so a slow read cannot leave the
+  target admitted meanwhile; the counter increases and the restore begins
+  when the reread's remaining reads end.
 - **Redis or PostgreSQL down at startup:** if Redis is completely unreachable
   at boot, the relay exits before it binds, and the process supervisor restarts
   it. If the restore query from PostgreSQL fails, the pod runs and refuses
