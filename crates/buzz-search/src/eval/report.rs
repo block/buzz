@@ -13,12 +13,13 @@ use super::{Engine, EvalError};
 /// Version of the report format. A reader refuses another version.
 pub const REPORT_VERSION: u32 = 1;
 
-/// The shapes the switch decision rests on. Links are among them because
-/// people search for them, though Postgres stores a link's path as one word
-/// and finds a segment of it only where the message also holds it elsewhere.
-pub(super) const GATED_SHAPES: [Shape; 3] = [Shape::Rare2, Shape::Rare3, Shape::Url];
+/// The shapes OpenSearch has to win on. Links are not among them: Postgres
+/// stores a link's path as one word and finds a segment of it only where the
+/// message also holds it elsewhere, so a win on them says little of ranking.
+pub(super) const CLEAR_WIN_SHAPES: [Shape; 2] = [Shape::Rare2, Shape::Rare3];
 
-/// The gated shapes, plus the two that need accents or word endings folded.
+/// Every shape but the half-typed words: links, and the two that need accents
+/// or word endings folded, too.
 const FULL_SHAPES: [Shape; 5] = [
     Shape::Rare2,
     Shape::Rare3,
@@ -235,13 +236,13 @@ pub struct ProbeReport {
     pub dropped: Dropped,
     /// Probes left out because a search failed.
     pub failed: Vec<FailedSearch>,
-    /// The mean the switch decision rests on: `rare2`, `rare3` and `url`.
+    /// The mean the switch decision rests on: `rare2` and `rare3`.
     pub gated_mean: MeanReport,
-    /// The same without `url`, which Postgres can seldom answer: a win in the
-    /// gated mean may be that alone.
-    pub gated_mean_without_url: MeanReport,
-    /// The gated shapes with `accent` and `stem`, which Postgres can't
-    /// answer by design.
+    /// The same with `url`, which Postgres can seldom answer: a win here may
+    /// be that alone.
+    pub gated_mean_with_url: MeanReport,
+    /// The same with `url`, `accent` and `stem`. Postgres can't answer the
+    /// last two by design.
     pub full_mean: MeanReport,
     /// Scores of each shape.
     pub shapes: Vec<ShapeReport>,
@@ -286,8 +287,8 @@ impl ProbeReport {
             corpus: measured.corpus,
             dropped: measured.dropped,
             failed: measured.failed,
-            gated_mean: mean(&GATED_SHAPES),
-            gated_mean_without_url: mean(&[Shape::Rare2, Shape::Rare3]),
+            gated_mean: mean(&CLEAR_WIN_SHAPES),
+            gated_mean_with_url: mean(&[Shape::Rare2, Shape::Rare3, Shape::Url]),
             full_mean: mean(&FULL_SHAPES),
             shapes: Shape::ALL
                 .into_iter()
@@ -543,7 +544,7 @@ mod tests {
         let mut results = vec![
             result(1, Shape::Rare2, Some(1), Some(1)),
             result(2, Shape::Rare3, Some(1), Some(1)),
-            result(3, Shape::Url, Some(1), Some(1)),
+            result(3, Shape::Url, None, Some(1)),
             result(4, Shape::Accent, None, Some(1)),
             result(5, Shape::Stem, None, Some(1)),
             result(6, Shape::Partial, Some(1), None),
@@ -551,17 +552,18 @@ mod tests {
         ];
         let all = report(results.clone());
         assert_eq!(all.gated_mean.paired.unwrap().mrr.mean, 0.0);
-        assert_eq!(all.gated_mean_without_url.paired.unwrap().mrr.mean, 0.0);
+        let with_url = all.gated_mean_with_url.paired.unwrap().mrr.mean;
+        assert!((with_url - 1.0 / 3.0).abs() < 1e-9);
         let full = all.full_mean.paired.unwrap();
-        assert_eq!((full.mrr.mean, full.worse), (0.4, 0));
+        assert_eq!((full.mrr.mean, full.worse), (0.6, 0));
 
-        // A gated shape without probes leaves the mean empty rather than
-        // resting it on the others.
+        // A shape without probes leaves its means empty rather than resting
+        // them on the others.
         results.remove(2);
         let missing = report(results);
-        assert!(missing.gated_mean.paired.is_none());
-        assert!(missing.gated_mean.engines.is_empty());
-        assert!(missing.gated_mean_without_url.paired.is_some());
+        assert!(missing.gated_mean_with_url.paired.is_none());
+        assert!(missing.gated_mean_with_url.engines.is_empty());
+        assert!(missing.gated_mean.paired.is_some());
     }
 
     #[test]

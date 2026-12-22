@@ -82,12 +82,12 @@ For each shape and engine, the report gives:
 When both engines ran, `paired` gives OpenSearch minus Postgres with a 95%
 interval. Three means follow, each giving its shapes the same weight:
 
-- `gated_mean`: `rare2`, `rare3` and `url`
-- `gated_mean_without_url`: `rare2` and `rare3`. This is the one that compares
-  ranking alone, since Postgres stores a link's path as one word and so misses
-  nearly every `url` probe
-- `full_mean`: the gated shapes with `accent` and `stem`, which Postgres can't
-  answer whatever its ranking
+- `gated_mean`: `rare2` and `rare3`. This is the one to decide on, since it
+  compares ranking alone
+- `gated_mean_with_url`: the same with `url`. Postgres stores a link's path as
+  one word and so misses nearly every `url` probe
+- `full_mean`: the same with `url`, `accent` and `stem`. Postgres can't answer
+  the last two whatever its ranking
 
 To print the scores as a table:
 
