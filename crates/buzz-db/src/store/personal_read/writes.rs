@@ -347,6 +347,10 @@ enum Change<'a> {
 /// equal arrival keeps the existing anchor. Whether the row's read state
 /// changed: the counter is stamped either way, so `since` repeats the row.
 ///
+/// A state set with no time of its own is the newest choice, so it is stamped
+/// at least a second past the one it replaces, which a fast clock may have
+/// dated ahead: a retry of that one never undoes it.
+///
 /// A follow fills a missing engagement time with the epoch and keeps a real
 /// one. A relay older than follows computes a thread's unread from
 /// `engaged_at` alone, and a NULL there makes that unread NULL, which fails its
@@ -380,7 +384,8 @@ async fn write(
             through_timestamp=GREATEST(f.through_timestamp, EXCLUDED.through_timestamp),
             marked_unread=COALESCE($7, f.marked_unread),
             state=COALESCE($8, f.state),
-            state_set_at=CASE WHEN $8 IS NOT NULL THEN now() ELSE f.state_set_at END,
+            state_set_at=CASE WHEN $8 IS NULL THEN f.state_set_at
+                ELSE GREATEST(now(), f.state_set_at + interval '1 second') END,
             engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
             seq=EXCLUDED.seq"
     ))
@@ -433,6 +438,8 @@ async fn carry_state(
 /// A follow made at `at`: applies only over a choice made before it, so the
 /// order writes arrive in does not matter. `state_set_at` keeps the newest
 /// choice's time. Of two made at once an unfollow wins, as NIP-RS merges them.
+/// A stored time is compared as `/me/follows` reports it, rounded up to a
+/// second, so the relay and its clients agree on which choice is newer.
 /// `engaged_at` is filled as in [`write`].
 async fn follow_at(
     tx: &mut CommunityTx,
@@ -453,8 +460,10 @@ async fn follow_at(
              engaged_at=COALESCE(f.engaged_at, EXCLUDED.engaged_at),
              seq=EXCLUDED.seq
          WHERE f.state_set_at IS NULL
-            OR f.state_set_at < EXCLUDED.state_set_at
-            OR (f.state_set_at = EXCLUDED.state_set_at
+            OR date_trunc('second', f.state_set_at + interval '999999 microseconds')
+                < EXCLUDED.state_set_at
+            OR (date_trunc('second', f.state_set_at + interval '999999 microseconds')
+                    = EXCLUDED.state_set_at
                 AND EXCLUDED.state = 'muted' AND f.state <> 'muted')"
     ))
     .bind(account.community.as_uuid())

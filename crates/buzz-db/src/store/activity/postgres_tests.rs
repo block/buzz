@@ -1017,6 +1017,52 @@ async fn activity_a_dated_follow_never_undoes_a_newer_choice() {
     assert_eq!(f.intent(ahead).await, IntentOutcome::Invalid);
 }
 
+/// A retried follow never undoes the undated mute that came after it: not when
+/// a fast clock dated the follow ahead, nor when the mute, stored within a
+/// second, reads back as made at the next one.
+///
+/// Mutations: stamp an undated state `now()` in `write` → RED (the first);
+/// compare the stored time unrounded in `follow_at` → RED (the second).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_retried_follow_never_undoes_a_later_mute() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let follow = |at: i64| ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Followed,
+        at: Some(at as u32),
+    };
+    let mute = ReadIntent::SetState {
+        target: f.target(Some(&root)),
+        state: ReadState::Muted,
+    };
+    let ahead = Timestamp::now().as_secs() as i64 + 60;
+    assert!(f.changed(follow(ahead)).await);
+    assert!(f.changed(mute).await);
+    assert!(!f.changed(follow(ahead)).await);
+    let stands = f.follows(0).await.0;
+    assert_eq!(stands[0].1, Follow::Unfollowed);
+    assert!(stands[0].2 > ahead);
+
+    // As a relay before this rule stored it.
+    let second = (f.base + 100) as i64;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET state_set_at = to_timestamp($3) + interval '0.4 s' \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(second as f64)
+    .execute(&f.pool)
+    .await
+    .expect("stored within a second");
+    assert_eq!(f.follows(0).await.0[0].2, second + 1);
+    assert!(!f.changed(follow(second + 1)).await);
+    assert!(f.changed(follow(second + 2)).await);
+}
+
 /// The choices read back, a thread with no reply included, in the order they
 /// changed and from where the last read ended. A channel I left hides its
 /// own.

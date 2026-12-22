@@ -493,8 +493,16 @@ again.
   the first import from NIP-RS are all that one step, and any order is safe.
   - Give a choice made now an `at` later than the one it replaces, even if
     that is ahead of the device's clock.
-  - Read `/me/follows` from the start once, then from its `next` when you
-    read `since`. Keep `next` only once its page is applied.
+  - Leave a DM's follows and unfollows on NIP-RS, and send neither. The relay
+    refuses an unfollow there, so a followed DM thread could never be
+    unfollowed and would keep counting, even in a muted DM.
+  - Send a choice made on this device as soon as it is saved. Compare one that
+    arrives over NIP-RS from another device after the next read of
+    `/me/follows`: the relay usually has it already.
+  - Read `/me/follows` from the start once, then from its `next`: on
+    reconnect, when a choice arrives from another device, and on focus at most
+    once a minute. Read from the start again after joining a channel. A
+    `since` read alone needs none. Keep `next` only once its page is applied.
   - Retry `unknown`. Do not retry `blocked`. An `invalid` can come from a relay
     that is not upgraded yet: keep the choice and send it in a later session,
     and never send it again without `at`.
@@ -614,7 +622,8 @@ over another choice and nothing else does. This is the NIP-RS merge rule, so
 follows and unfollows end the same in whatever order they arrive. An older choice is
 `applied` and changes nothing. `at` more than 120 seconds ahead of the relay's
 clock is `invalid`, so a wrong clock cannot hold a thread for good. Without
-`at` the choice always applies, as if made now.
+`at` the choice always applies, as if made now, or a second after the choice it
+replaces when that one is dated later.
 
 **`GET /buzz/v1/me/follows`** returns the threads the person followed,
 unfollowed or reset, in the order they last changed, in channels they are a
@@ -977,10 +986,11 @@ inserts keep working against the migrated schema.
 Relays write these rows only while `BUZZ_V1_ENABLED=true`. History stored
 before that is filled once, by an operator, after every relay runs with it on:
 both when the release arrives with the API on, and when the API is turned on
-later, for the messages stored while it was off. Best before clients read the
-list, though not required: a client that already holds a marker gets the
-threads the backfill adds from its next `since` read, and the mentions when it
-next reads the feed.
+later, for the messages stored while it was off. Run the backfill (step 1)
+before any client uses the API, or skip it. Run later, it can undo a person's
+move of their read position, and it stamps all of a person's threads in one
+window with the same position, so a page of `/me/follows` that ends among them
+skips the rest.
 
 0. **Large deployments, before the migrations.** `event_mentions` is large.
    Apply 0118, build the index with `CREATE INDEX CONCURRENTLY` (the
