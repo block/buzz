@@ -2586,9 +2586,10 @@ fn g_tag(group: uuid::Uuid) -> Tag {
 }
 
 /// A lease that opted into groups accepts a `g` mention as a mention (for a
-/// listed channel the reader is not in), for everyone but the author. A lease that is not skip-aware accepts
+/// listed channel the reader is not in) and as a tag (through the agents-only
+/// rule), for everyone but the author. A lease that is not skip-aware accepts
 /// only such candidates, and the agents-only rule never applies to it.
-/// Mutations, each RED: drop `groups.mentioned` from `mentioned`
+/// Mutations, each RED: drop `groups.mentioned` from `mentioned`, from `tagged`,
 /// or from the lease admission; drop `e.pubkey <> l.author`, the
 /// `groups_generation` fence, the kind list or the channel check; apply the
 /// agents-only rule to leases that are not skip-aware.
@@ -2711,10 +2712,10 @@ async fn eligible_pushes_count_group_mentions_by_lease_kind() {
         async move { fx.eligible(&fx.room.actor, name, &member_ids).await }
     };
     // The agents-only rule holds back an agents-only message
-    // from a skip-aware lease, even one that mentions a group.
+    // from a skip-aware lease; a group mention is a tag and gets through it.
     assert_eq!(
         member_eligible("sa-groups").await,
-        want(&[&by_writer, &plain_msg]),
+        want(&[&by_writer, &plain_msg, &agents_group]),
         "skip-aware + groups"
     );
     assert_eq!(
@@ -2941,10 +2942,10 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
     let want = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
     let counted = want(&[&mine, &both, &kept, &last_read, &mine_agents]);
     // A member of the channel: a skip-aware lease sees every message, less the
-    // agents-only ones.
+    // agents-only one that mentions someone else's group.
     assert_eq!(
         fx.eligible(&reader, "sa-groups", &all).await,
-        want(&all[..9]),
+        want(&all[..10]),
         "skip-aware member"
     );
     assert_eq!(
@@ -2954,12 +2955,9 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
     );
     // No longer in the channel: only a mention lets a message through.
     fx.leave(channel, &reader).await;
-    assert_eq!(
-        fx.eligible(&reader, "sa-groups", &all).await,
-        counted[..4],
-        "the agents-only rule still applies"
-    );
-    assert_eq!(fx.eligible(&reader, "plain-groups", &all).await, counted);
+    for name in ["sa-groups", "plain-groups"] {
+        assert_eq!(fx.eligible(&reader, name, &all).await, counted, "{name}");
+    }
     // With the skip off, the agents-only message is an ordinary one, and still
     // no mention of the reader.
     Arc::make_mut(&mut Arc::make_mut(&mut fx.room.state).config).push_skip_agents_only_enabled =

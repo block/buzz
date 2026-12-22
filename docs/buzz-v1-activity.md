@@ -750,8 +750,10 @@ clock skew, and messages with the identical stamp are read together.
 Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
 `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
 relay skips messages tagged `["audience","agents"]` unless they mention
-the lease author directly with a `p` tag. Group membership and workflow
-owner attribution do not count as direct mentions. An
+the lease author with a `p` tag or, on a lease that opted into groups
+([`buzz-push-groups`](buzz-push.md#group-mentions-buzz-push-groups)), with a
+`g` tag naming a group the author counts as a member of. Workflow owner
+attribution does not count as a mention. An
 agents-only thread title stays quiet even when it mentions the reader.
 Subscriptions, including the phone's DM mute choices, still determine
 which messages can match. Already queued wakes keep their delivery rules.
@@ -780,7 +782,8 @@ acceptance nor delivery. The request shares one two-second deadline from
 host policy through final authorization. Timeout returns HTTP 503.
 
 A lease that opted into groups also counts a group mention here, as it counts
-a `p` mention: it admits a listed-channel message the reader is not a member of. The
+a `p` mention: it admits a listed-channel message the reader is not a member of
+and exempts the message from the agents-only rule, except a thread title. The
 message must be of a kind that mentions groups, sit in a channel, be written by
 someone else and carry a `g` tag that names, in canonical lowercase hyphenated
 form, a group the reader was in when the relay received it, and the relay's

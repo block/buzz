@@ -104,8 +104,10 @@ For a lease with `groups`, a message (kind:9, 40002) or forum post or comment
 (kind:45001, 45003), the kinds push admits, that tags a mentionable group with
 `g` counts every member of the group whose current membership began before
 the relay received the message, except its author, as `p`-tagged (NOSTR.md,
-Mentionable groups). Those members match `#p` and ignore filters, count toward `p_tags_max` beside the event's own `p` tags (each member
-the group adds once), and are woken in a listed channel they are not in
+Mentionable groups). Those members match `#p` and ignore filters, are exempt
+from the [agents-only rule](buzz-v1-activity.md#push) as a tagged reader is,
+count toward `p_tags_max` beside the event's own `p` tags (each member the
+group adds once), and are woken in a listed channel they are not in
 exactly as a `p`-tagged non-member is. Everything else still reads the event as
 sent: a lease still needs to be eligible and to pass the event's own read
 gates, and leases cannot select by `#g`.

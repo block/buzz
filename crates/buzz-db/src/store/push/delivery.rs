@@ -68,7 +68,8 @@ pub struct PreviewCandidate {
     /// Exact non-attribution tag for listed channel access, or a group
     /// mention ([`Db::push_preview_candidates`]).
     pub mentioned: bool,
-    /// Case-insensitive non-attribution tag for agents-only exceptions.
+    /// Case-insensitive non-attribution tag for agents-only exceptions, or a
+    /// group mention ([`Db::push_preview_candidates`]).
     pub tagged: bool,
     /// Whether this message is addressed only to agents.
     pub agents_only: bool,
@@ -85,7 +86,7 @@ impl Db {
     /// Find current delivery candidates in request order for one installation.
     ///
     /// A lease that opted into groups (`groups_generation` equals its
-    /// generation) also counts a group mention as a mention: the
+    /// generation) also counts a group mention as a mention and as a tag: the
     /// event is of one of `group_kinds`, sits in a channel, was not written by
     /// the reader, and carries a `g` tag naming a group in canonical lowercase
     /// hyphenated form that the reader was in when the relay received the
@@ -127,7 +128,8 @@ impl Db {
             SELECT e.id, e.kind, facts.reader_tag, facts.agents_only,
                    facts.exact OR (facts.reader_tag AND NOT facts.workflow)
                        OR groups.mentioned AS mentioned,
-                   facts.folded OR (facts.any_case AND NOT facts.workflow) AS tagged,
+                   facts.folded OR (facts.any_case AND NOT facts.workflow)
+                       OR groups.mentioned AS tagged,
                    (e.kind = 9 AND facts.single_title AND NOT facts.reply) AS title,
                    (cm.pubkey IS NULL AND e.channel_id IS NOT NULL AND e.channel_id <> $5) AS needs_mention,
                    COALESCE(l.skip_aware_generation = l.generation, false) AS skip_aware
