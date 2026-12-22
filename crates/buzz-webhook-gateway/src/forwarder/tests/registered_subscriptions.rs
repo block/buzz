@@ -60,6 +60,7 @@ pub(super) async fn exercise(store: Arc<dyn Store>) {
         received_at: t0(),
     };
     let fanout = Fanout {
+        channel_names: None,
         store: store.clone(),
         subscriptions: subscriptions.clone(),
         concurrency: 1,

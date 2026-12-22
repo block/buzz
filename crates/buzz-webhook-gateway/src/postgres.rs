@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 static GATEWAY_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
-const GATEWAY_TABLES: [&str; 9] = [
+const GATEWAY_TABLES: [&str; 10] = [
     "webhook_gateway_integrations",
     "webhook_gateway_integration_secrets",
     "webhook_gateway_applied_operations",
@@ -31,6 +31,7 @@ const GATEWAY_TABLES: [&str; 9] = [
     "webhook_gateway_message_groups",
     "webhook_gateway_user_proofs",
     "webhook_gateway_agent_bindings",
+    "webhook_gateway_channel_name_bindings",
 ];
 
 pub struct PostgresStore {

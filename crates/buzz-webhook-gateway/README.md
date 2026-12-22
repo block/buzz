@@ -419,6 +419,37 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
 
+## Experimental channel-name fallback
+
+Run the gateway migrations before starting the new binary. To enable the
+prototype for one signed `internal` integration, set both
+`BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
+`BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY` (trusted relay public key).
+Check the key against the community relay’s NIP-11 `self` at setup and
+on key rotation. Leave both unset to disable the feature. Existing bindings
+remain in PostgreSQL when disabled.
+
+Use `caller_selects_channel` with `channel_expr` set to `payload.channel_id`.
+A present `channel_id` always takes precedence. An invalid one fails delivery.
+Only if absent does the gateway use a string `channel_name`, such as
+`"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
+match must be a unique, visible, listed, active public stream or forum.
+Missing or ambiguous names fail during processing after intake. Check the
+delivery timeline. The intake acknowledgement alone does not prove delivery.
+
+The first lookup scans signed metadata and confirms the matching event by
+UUID before saving the binding. Later sends use that UUID for the same
+community, integration, agent and normalized name, even after a rename
+or reuse of the old name. The normal membership and posting checks still
+apply. To target the replacement explicitly, supply its UUID. There is no
+automatic remapping or administrative reset in this prototype.
+
+Each lookup has a 30-second deadline. A scan is limited to 50 pages of
+200 events and fails closed if the last page is full. Multi-page misses
+are scanned once more. A first binding depends on the relay’s latest
+published metadata. No check makes the read and a concurrent rename atomic.
+Use a UUID for sensitive destinations or when a precise binding is required.
+
 ## Channel-owned subscriptions
 
 In `channel_subscriptions` mode, the gateway syncs the current NIP-AR
