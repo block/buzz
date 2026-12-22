@@ -614,12 +614,15 @@ async fn channel_member_wakes_follow_the_connection_gate() {
 
 /// Everything the claim-budget tests share: a mentionable group `team` and an
 /// open channel `stream`; `member` is in the stream, `grouped` and `outsider`
-/// have opted-in leases, and only `grouped` is in the group. A mock gateway
-/// reports each request id it accepts.
+/// have opted-in leases, and only `grouped` is in the group. `event_id` is a
+/// message in the stream that tags the group; `dm_event_id` is a separate
+/// message in a DM between the owner and `member`. A mock gateway reports each
+/// request id it accepts.
 struct GroupDelivery {
     state: Arc<crate::state::AppState>,
     community: buzz_core::CommunityId,
     event_id: Vec<u8>,
+    dm_event_id: Vec<u8>,
     grouped: Vec<u8>,
     outsider: Vec<u8>,
     member: Vec<u8>,
@@ -734,10 +737,31 @@ impl GroupDelivery {
             .await
             .expect("ingest");
         assert!(ingested.accepted, "{}", ingested.message);
+        // A real DM between the owner and `member`, with its own message: a
+        // wake there is authorized by DM membership and needs no group check.
+        let dm = create_channel(
+            &state,
+            &tenant,
+            &owner,
+            &[
+                &["channel_type", "dm"],
+                &["p", &member.public_key().to_hex()],
+            ],
+        )
+        .await;
+        let dm_message = EventBuilder::new(Kind::Custom(9), "hello in private")
+            .tag(Tag::parse(["h", &dm.to_string()]).unwrap())
+            .sign_with_keys(&owner)
+            .unwrap();
+        let ingested = ingest_event(&state, &tenant, dm_message.clone(), http_auth(&owner))
+            .await
+            .expect("ingest DM message");
+        assert!(ingested.accepted, "{}", ingested.message);
         Self {
             state,
             community,
             event_id: event.id.as_bytes().to_vec(),
+            dm_event_id: dm_message.id.as_bytes().to_vec(),
             grouped: grouped.public_key().to_bytes().to_vec(),
             outsider: outsider.public_key().to_bytes().to_vec(),
             member: member.public_key().to_bytes().to_vec(),
@@ -746,7 +770,17 @@ impl GroupDelivery {
         }
     }
 
+    /// Queue a wake for `author` on the group-tagging stream message.
     async fn queue(&self, author: &[u8]) -> uuid::Uuid {
+        self.queue_for(author, &self.event_id).await
+    }
+
+    /// Queue a wake for `member` on the message in their DM.
+    async fn queue_dm(&self) -> uuid::Uuid {
+        self.queue_for(&self.member, &self.dm_event_id).await
+    }
+
+    async fn queue_for(&self, author: &[u8], event_id: &[u8]) -> uuid::Uuid {
         sqlx::query_scalar(
             "INSERT INTO push_wake_outbox (community_id, author, installation_id, \
                  lease_generation, endpoint_hash, event_id, class, expires_at) \
@@ -754,7 +788,7 @@ impl GroupDelivery {
         )
         .bind(self.community.as_uuid())
         .bind(author)
-        .bind(&self.event_id)
+        .bind(event_id)
         .bind(i64::MAX / 2)
         .fetch_one(self.state.db.pool())
         .await
@@ -800,23 +834,37 @@ impl Drop for GroupDelivery {
 
 /// A group membership check that overruns its deadline must fail into the
 /// retry path while the claim is still good, so a later wake in the same batch
-/// (a DM that needs no group check) is still delivered. The 4 s claim is
-/// shorter than the 5 s stall: without the deadline the check alone spends the
-/// claim and the DM finds it expired.
+/// (a message in a DM, which needs no group check) is still delivered. The 4 s
+/// claim is shorter than the 5 s stall: without the deadline the check alone
+/// spends the claim and the DM wake finds it expired.
 /// Mutations: drop the timeout around the check, or give the check a deadline
-/// longer than the claim → RED.
+/// longer than the claim (60 s) → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_slow_group_check_retries_and_a_dm_in_the_same_batch_still_delivers() {
     let mut fixture = GroupDelivery::new().await;
     let group_wake = fixture.queue(&fixture.grouped).await;
-    let dm = fixture.queue(&fixture.member).await;
+    let dm = fixture.queue_dm().await;
     fixture.stall_group_checks(Some(std::time::Duration::from_secs(5)));
     let mut claimed = fixture.claim(10, TimeDelta::seconds(4)).await;
     assert_eq!(claimed.len(), 2);
     // The claim returns its rows in no fixed order; deliver in queue order.
     claimed.sort_by_key(|wake| wake.queued_at);
     assert_eq!(claimed[0].id, group_wake, "the group check comes first");
+    assert_eq!(claimed[1].id, dm);
+    assert_ne!(
+        claimed[0].event_id, claimed[1].event_id,
+        "the DM wake is for its own message"
+    );
+    let channel_type: String = sqlx::query_scalar(
+        "SELECT channel_type::text FROM channels WHERE community_id = $1 AND id = $2",
+    )
+    .bind(fixture.community.as_uuid())
+    .bind(claimed[1].channel_id.expect("the DM message has a channel"))
+    .fetch_one(fixture.state.db.pool())
+    .await
+    .expect("DM channel");
+    assert_eq!(channel_type, "dm");
     let http = reqwest::Client::new();
     for wake in claimed {
         deliver_one(&fixture.state, &http, wake).await;
