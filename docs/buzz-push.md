@@ -88,7 +88,7 @@ A lease without `groups` keeps today's matching exactly: literal `p` tags for
 clients, which show a mention only when it names them in `p`, see no change.
 
 For a lease with `groups`, a message (kind:9, 40002) or forum post or comment
-(kind:45001, 45003), the kinds push admits, that tags a mentionable group with
+(kind:45001, 45003), the kinds push admits, that tags a group with
 `g` counts every member of the group whose current membership began before
 the relay received the message, except its author, as `p`-tagged (NOSTR.md,
 Mentionable groups). Those members match `#p` and ignore filters, count toward `p_tags_max` beside the event's own `p` tags (each member
@@ -138,8 +138,17 @@ literal-`p` fallback below covers only roster-read failures after the context
 has loaded. A failed context load prevents matching, and a failed enqueue can
 still prevent delivery, as on main.
 
-The read takes at most 22 members of each mentioned group, with the group's
-eligibility (mentionable, unarchived, undeleted) in the same statement. Only
+The read takes at most 22 members of each mentioned group, and checks in the
+same statement that it is a group and not deleted, as delivery does. It does
+not read whether the group is mentionable now. Ingest checks that when it
+accepts a message, so a match that runs late or is retried still wakes the
+members of a group that has since stopped taking mentions or been archived.
+Ingest checks it only while the switch is on. A message accepted with the
+switch off, whose job is still queued when the switch turns on, can therefore
+wake the opted-in members of a group that was never mentionable, and that
+group's members count toward `p_tags_max`, so a large one can suppress the wake
+of an opted-in person the same message names in `p`. A `g` tag that
+names a channel other than a group never wakes anyone. Only
 members who were in the group when the relay received the message count, and
 that applies before the 22 are taken, so people who joined later never use up
 a place. Leaving and rejoining moves a member's start to the rejoin, and a

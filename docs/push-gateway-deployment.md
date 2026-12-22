@@ -285,7 +285,7 @@ installation, event, or request identifier as a label.
 | `buzz_push_wake_queue_seconds` | histogram | — | First-attempt outbox enqueue-to-worker latency. |
 | `buzz_push_gateway_requests_total` | counter | — | Relay requests that reached the gateway transport seam. |
 | `buzz_push_gateway_request_seconds` | histogram | — | Relay-observed gateway request latency. |
-| `buzz_push_deliveries_total` | counter | `outcome` (static closed set) | Accepted, retried, suppressed, exhausted, invalid, or failed relay delivery outcomes. |
+| `buzz_push_deliveries_total` | counter | `outcome` (static closed set) | Accepted, retried, suppressed, exhausted, invalid, or failed relay delivery outcomes. `claim_expired`: a wake that must not be sent was left alone because the worker no longer held a live claim on it (the lease ran out, or another worker has the claim); the wake can be claimed again while its lease is current, its event is live and its community is active. `worker_error` includes a denial the relay could not record, for example because the community is being deleted. `replay_terminal` is a 404 on any claim after the first. It usually means an earlier attempt already used the request, but every claim counts as an attempt, so a wake whose first claim expired unsent reports its first real 404 this way too. |
 
 ## Relay integration status
 

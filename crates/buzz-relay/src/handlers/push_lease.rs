@@ -85,7 +85,7 @@ impl Subscription {
 
 /// The largest `p_tags_max` a `groups` subscription may set. A group
 /// subscription must set one, so matching never needs more than
-/// [`buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP`] members of a
+/// [`buzz_db::channel_members::MENTIONED_GROUP_READ_CAP`] members of a
 /// group: that many proves the limit is exceeded.
 pub(crate) const GROUP_P_TAGS_MAX: u64 = 20;
 

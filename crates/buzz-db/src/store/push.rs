@@ -1569,6 +1569,11 @@ pub async fn fail_wake(
 /// on a slow membership read, leaves the row `sending` with an expired lease,
 /// so another worker reclaims it and decides again. Returns whether it failed
 /// the wake.
+///
+/// `now()` is when this transaction started, not when the row is written. If
+/// admission stalls after that, a decision made in time can commit once the
+/// lease has expired. That is safe: the claim must still hold the row, so no
+/// other worker has reclaimed it, and the denial itself is not in doubt.
 pub async fn suppress_unsent_wake(
     pool: &PgPool,
     community: CommunityId,
