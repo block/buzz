@@ -655,7 +655,9 @@ pub async fn enqueue_wakes(
     community: CommunityId,
     requests: &[WakeRequest],
 ) -> Result<Vec<EnqueueWakeOutcome>> {
-    enqueue_wakes_settling(pool, community, requests, None).await
+    Ok(enqueue_wakes_settling(pool, community, requests, None)
+        .await?
+        .outcomes)
 }
 
 /// The claim a matcher stage holds on the jobs its wakes belong to, and the
@@ -671,6 +673,17 @@ pub struct SettledJobs<'a> {
     pub finished: &'a [Vec<u8>],
 }
 
+/// What [`enqueue_wakes_settling`] committed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SettledWakes {
+    /// One outcome per request, index-aligned with the requests.
+    pub outcomes: Vec<EnqueueWakeOutcome>,
+    /// Whether the transaction released at least one job to the group stage.
+    /// A claim lost on every job named in `to_group` releases none, so this is
+    /// false even though the transaction committed.
+    pub handed_off: bool,
+}
+
 /// [`enqueue_wakes`], and in the same transaction the fate of the jobs that
 /// produced them. Wakes and the queue state commit together, so the ordinary
 /// pass of a job is recorded as done exactly when its wakes are queued, even
@@ -682,15 +695,21 @@ pub struct SettledJobs<'a> {
 /// lease, whose job another worker has reclaimed or settled, inserts no wake
 /// for it (`ClaimLost`) and settles nothing; its other jobs proceed. The
 /// lock is held to commit, so a reclaim waits for this transaction.
+///
+/// `handed_off` reports the rows the release actually updated, so a caller
+/// that wakes the group stage does so only for a handoff that committed.
 pub async fn enqueue_wakes_settling(
     pool: &PgPool,
     community: CommunityId,
     requests: &[WakeRequest],
     settled: Option<&SettledJobs<'_>>,
-) -> Result<Vec<EnqueueWakeOutcome>> {
+) -> Result<SettledWakes> {
     if requests.is_empty() && settled.is_none_or(|s| s.to_group.is_empty() && s.finished.is_empty())
     {
-        return Ok(Vec::new());
+        return Ok(SettledWakes {
+            outcomes: Vec::new(),
+            handed_off: false,
+        });
     }
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -871,9 +890,10 @@ pub async fn enqueue_wakes_settling(
             }
         }
     }
+    let mut handed_off = false;
     if let Some(settled) = settled {
         if !settled.to_group.is_empty() {
-            sqlx::query(
+            handed_off = sqlx::query(
                 "UPDATE push_match_queue \
                  SET state='pending', claim_id=NULL, lease_until=NULL, \
                      next_attempt_at=clock_timestamp(), ordinary_done=true \
@@ -884,7 +904,9 @@ pub async fn enqueue_wakes_settling(
             .bind(settled.claim_id)
             .bind(settled.to_group)
             .execute(tx.conn())
-            .await?;
+            .await?
+            .rows_affected()
+                > 0;
         }
         if !settled.finished.is_empty() {
             sqlx::query(
@@ -906,7 +928,7 @@ pub async fn enqueue_wakes_settling(
     // sequential single-request calls would have returned.
     let mut reported: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
         std::collections::HashSet::new();
-    requests
+    let outcomes = requests
         .iter()
         .zip(&resolved)
         .map(|(request, endpoint_hash)| {
@@ -928,7 +950,11 @@ pub async fn enqueue_wakes_settling(
                 EnqueueWakeOutcome::Duplicate(id)
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SettledWakes {
+        outcomes,
+        handed_off,
+    })
 }
 
 /// One batch of matcher jobs claimed from a single community.
@@ -1773,7 +1799,7 @@ impl Db {
         scope: Scope,
         requests: &[crate::push::WakeRequest],
         settled: &crate::push::SettledJobs<'_>,
-    ) -> Result<Vec<crate::push::EnqueueWakeOutcome>> {
+    ) -> Result<crate::push::SettledWakes> {
         let community = scope.whole_community_key()?;
         crate::push::enqueue_wakes_settling(&self.pool, community, requests, Some(settled)).await
     }
@@ -3458,8 +3484,9 @@ mod postgres_tests {
     /// different rows, a handed-off job whose claim expires is reclaimed by the
     /// group stage only, and a stale fence settles nothing.
     /// Mutations: claim both stages' rows in one claim, drop the fence from the
-    /// settling update, settle outside the transaction of the wakes, or insert
-    /// wakes without verifying the claim → RED.
+    /// settling update, settle outside the transaction of the wakes, insert
+    /// wakes without verifying the claim, or report a handoff whenever
+    /// `to_group` is non-empty → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn the_ordinary_pass_hands_a_job_to_the_group_stage_in_one_transaction() {
@@ -3542,8 +3569,12 @@ mod postgres_tests {
         .await
         .expect("stale settle");
         assert_eq!(
-            stale,
+            stale.outcomes,
             vec![EnqueueWakeOutcome::ClaimLost, EnqueueWakeOutcome::ClaimLost]
+        );
+        assert!(
+            !stale.handed_off,
+            "a committed transaction that released no job is not a handoff"
         );
         assert_eq!(outbox_rows().await, 0, "a stale claim queues no wake");
         assert_eq!(state(ids[0].clone()).await, Some(("matching".into(), None)));
@@ -3564,6 +3595,8 @@ mod postgres_tests {
         )
         .await
         .expect("settle");
+        assert!(outcomes.handed_off, "the held job was released");
+        let outcomes = outcomes.outcomes;
         assert!(matches!(outcomes[0], EnqueueWakeOutcome::Enqueued(_)));
         assert_eq!(outcomes[1], EnqueueWakeOutcome::ClaimLost);
         assert_eq!(outbox_rows().await, 1);

@@ -529,8 +529,11 @@ async fn process_match_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
         to_group: &to_group,
         finished: &finished_ids,
     };
-    let committed = enqueue_wakes(state, community, &wakes, &settled).await;
-    let handed_off = committed && !to_group.is_empty();
+    let enqueued = enqueue_wakes(state, community, &wakes, &settled).await;
+    let committed = enqueued.is_some();
+    // The rows the release actually updated: a claim lost on every job commits
+    // an empty handoff, which must not wake the group loop.
+    let handed_off = enqueued == Some(true);
     if committed {
         for (job, matched) in passed {
             let result = if to_group.contains(&job_id(job)) {
@@ -629,7 +632,9 @@ async fn process_group_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
             to_group: &[],
             finished: &[],
         };
-        let enqueued = enqueue_wakes(state, community, &wakes, &fence).await;
+        let enqueued = enqueue_wakes(state, community, &wakes, &fence)
+            .await
+            .is_some();
         for (job, owed) in owing {
             if (deferred || (owed && !enqueued)) && !last_attempt(job) {
                 if deferred {
@@ -650,24 +655,25 @@ async fn process_group_batch(state: &AppState, batch: buzz_db::push::ClaimedMatc
 
 /// Enqueue `wakes` in one transaction and, in the same one, verify the claim
 /// on the jobs they belong to and settle the ones in `settled`. InactiveLease,
-/// ClaimLost and Duplicate outcomes are per-request non-errors; `false` means
-/// the transaction failed.
+/// ClaimLost and Duplicate outcomes are per-request non-errors. `None` means
+/// the transaction failed; `Some(handed_off)` means it committed, and whether
+/// it released at least one job to the group stage.
 async fn enqueue_wakes(
     state: &AppState,
     community: buzz_core::CommunityId,
     wakes: &[buzz_db::push::WakeRequest],
     settled: &buzz_db::push::SettledJobs<'_>,
-) -> bool {
+) -> Option<bool> {
     if wakes.is_empty() && settled.to_group.is_empty() && settled.finished.is_empty() {
-        return true;
+        return Some(false);
     }
     let result = state
         .db
         .enqueue_push_wakes_settling(Scope::Community(community), wakes, settled)
         .await;
     match result {
-        Ok(outcomes) => {
-            for outcome in outcomes {
+        Ok(settled) => {
+            for outcome in settled.outcomes {
                 let result = match outcome {
                     buzz_db::push::EnqueueWakeOutcome::Enqueued(_) => "enqueued",
                     buzz_db::push::EnqueueWakeOutcome::Duplicate(_) => "duplicate",
@@ -676,12 +682,12 @@ async fn enqueue_wakes(
                 };
                 metrics::counter!("buzz_push_wakes_total", "result" => result).increment(1);
             }
-            true
+            Some(settled.handed_off)
         }
         Err(e) => {
             metrics::counter!("buzz_push_wake_enqueue_errors_total").increment(1);
             warn!(%community, "push wake batch enqueue failed: {e}");
-            false
+            None
         }
     }
 }
