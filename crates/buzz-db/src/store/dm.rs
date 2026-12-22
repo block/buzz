@@ -917,7 +917,9 @@ pub async fn fork_dm(
     if !created {
         // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
-            "UPDATE channel_members SET hidden_at = NULL \
+            "UPDATE channel_members SET hidden_at = NULL, \
+                 unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at \
+                     ELSE clock_timestamp() END \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
         )
         .bind(community_id.as_uuid())
@@ -1192,7 +1194,7 @@ pub(crate) async fn convert_dm_in_transaction(
     .await?;
     // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
-        "UPDATE channel_members SET hidden_at = NULL \
+        "UPDATE channel_members SET hidden_at = NULL, unhidden_at = clock_timestamp() \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL \
            AND hidden_at IS NOT NULL \
          RETURNING pubkey",
@@ -1357,7 +1359,8 @@ pub async fn unhide_dm(
     sqlx::query(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL,
+            unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at ELSE clock_timestamp() END
         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL
         "#,
     )
@@ -1410,6 +1413,10 @@ pub async fn lock_dm_for_unhide(
 /// cleared, sorted so callers lock them in one order. A new message from
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
+///
+/// A resurfaced DM counts in its member's `/buzz/v1` totals again, but a
+/// reply moves no row a `since` read looks at, so clearing a hide stamps that
+/// member's own `unhidden_at`.
 pub async fn unhide_dm_for_recipients(
     tx: &mut CommunityTx,
     channel_id: Uuid,
@@ -1420,7 +1427,7 @@ pub async fn unhide_dm_for_recipients(
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL, unhidden_at = clock_timestamp()
         WHERE community_id = $1 AND channel_id = $2 AND pubkey IN (
             SELECT pubkey FROM channel_members
             WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3

@@ -1,9 +1,9 @@
 //! Whether a message earns a person's attention.
 //!
-//! A message that earns attention can make a conversation unread, count as a
-//! mention, pull the people it tags or answers into its thread and bring back
-//! a hidden DM. One that does not is still stored, delivered and shown; it
-//! only notifies no one. A thread's unread and push do not use the rule yet.
+//! A message that earns attention can make a conversation or thread unread,
+//! count as a mention, pull the people it tags or answers into its thread and
+//! bring back a hidden DM. One that does not is still stored, delivered and
+//! shown; it only notifies no one. Push does not use the rule yet.
 //!
 //! Today the only input is the signed `["audience","agents"]` tag: a message
 //! meant only for agents, such as coordination between them. It stays quiet
