@@ -10,8 +10,8 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
     activity::{
-        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, UnreadMentions,
-        DEFAULT_LIMIT, MAX_LIMIT,
+        self, Cursor, FollowChanges, Marker, Page, Removed, Row, RowKind, Select, Totals,
+        UnreadMentions, DEFAULT_LIMIT, MAX_LIMIT,
     },
     personal_read::{parse_event_id, FollowPage, ReadIntent, ReadTarget, MAX_INTENTS},
 };
@@ -161,6 +161,8 @@ struct Listing<'a> {
     marker: Option<String>,
     reset: bool,
     unread_mentions: Option<&'a UnreadMentions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow_changes: Option<FollowChanges>,
 }
 
 /// A page of the mention feed: only rows and where they continue.
@@ -223,6 +225,7 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 marker: page.marker.map(Marker::encode),
                 reset: page.reset,
                 unread_mentions: page.unread_mentions.as_ref(),
+                follow_changes: page.follow_changes,
             }),
         }
         .map_err(|_| Error::unavailable())?;

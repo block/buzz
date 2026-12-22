@@ -318,7 +318,7 @@ fn mentioned_since_sql() -> String {
 fn changed_sql() -> String {
     format!(
         r#"(SELECT cm.channel_id, ''::bytea AS root_id,
-        cm.sync_modified_at >= $4 AS joined
+        cm.sync_modified_at >= $4 AS joined, false AS follow_changed
     FROM channel_members cm
     JOIN channels c ON c.community_id = $1 AND c.id = cm.channel_id AND c.deleted_at IS NULL
         AND {legacy}
@@ -331,7 +331,8 @@ fn changed_sql() -> String {
             OR h.updated_at >= $4 OR f.seq > $3 OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
-    (SELECT f.channel_id, f.root_id, false AS joined
+    (SELECT f.channel_id, f.root_id, false AS joined,
+        f.seq > $3 AND (f.state <> 'default' OR f.state_set_at IS NOT NULL) AS follow_changed
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -342,7 +343,7 @@ fn changed_sql() -> String {
         AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
     LIMIT $5)
     UNION ALL
-    (SELECT f.channel_id, ''::bytea AS root_id, false AS joined
+    (SELECT f.channel_id, ''::bytea AS root_id, false AS joined, false AS follow_changed
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -366,7 +367,9 @@ fn changed_sql() -> String {
 /// The person's thread rows in channels they joined since the marker. A
 /// client dropped them when the person left, and a first join can find
 /// threads the person was tagged into before.
-const JOINED_THREADS: &str = r#"SELECT f.root_id FROM personal_read_frontiers f
+const JOINED_THREADS: &str = r#"SELECT f.root_id,
+        (f.state <> 'default' OR f.state_set_at IS NOT NULL) AS follow_changed
+    FROM personal_read_frontiers f
     WHERE f.community_id = $1 AND f.actor = $2 AND f.channel_id = ANY($3)
         AND f.root_id <> ''::bytea
     LIMIT $4"#;
@@ -574,6 +577,8 @@ struct Changed {
     roots: Vec<Vec<u8>>,
     /// Channels the person joined, whose threads are all new to the client.
     joined: Vec<Uuid>,
+    /// Any thread follow choice changed since the marker, or a channel was joined.
+    follows_changed: bool,
 }
 
 impl Changed {
@@ -612,6 +617,9 @@ async fn changed(
         if row.try_get("joined")? && threads {
             changed.joined.push(channel);
         }
+        if row.try_get("follow_changed")? {
+            changed.follows_changed = true;
+        }
         if !root.is_empty() {
             changed.roots.push(root);
         } else if conversations && !changed.channels.contains(&channel) {
@@ -644,6 +652,9 @@ async fn add_joined_threads(
         .fetch_all(&mut *conn)
         .await?;
     for row in rows {
+        if row.try_get("follow_changed")? {
+            changed.follows_changed = true;
+        }
         let root: Vec<u8> = row.try_get("root_id")?;
         if !changed.roots.contains(&root) {
             changed.roots.push(root);
@@ -848,8 +859,17 @@ impl Db {
         rows.sort_by(|a, b| {
             (b.sort_at, a.kind.rank(), &a.id).cmp(&(a.sort_at, b.kind.rank(), &b.id))
         });
+        let follow_changes = match (since, &changed, wants(1)) {
+            (Some(since), Some(changed), true) => Some(FollowChanges {
+                after: since.seq,
+                next: snapshot.seq,
+                changed: changed.follows_changed,
+            }),
+            _ => None,
+        };
         let mut page = Page {
             marker: first.then_some(marker),
+            follow_changes,
             ..Page::default()
         };
         if let (true, Some(limit)) = (listing, limit) {

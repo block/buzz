@@ -1033,17 +1033,39 @@ async fn accessory_dated_follows_read_back() {
     let next = page["next"].as_i64().expect("next");
     let path = format!("/buzz/v1/me/follows?after={next}&limit=1");
     assert_eq!(f.get(&path).await["follows"], json!([]));
+    sqlx::query(
+        "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
+         WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(f.state.db.pool())
+    .await
+    .expect("age membership");
+    let activity = f.get("/buzz/v1/me/activity").await;
+    assert!(activity.get("follow_changes").is_none(), "{activity}");
+    let m0 = activity["marker"].as_str().expect("marker");
     let result = f.write(json!([follow("followed", newer + 1)])).await;
     assert_eq!(result["follows"], stands("followed", newer + 1), "{result}");
+    let s1 = f.get(&format!("/buzz/v1/me/activity?since={m0}")).await;
+    assert_eq!(s1["follow_changes"]["changed"], json!(true), "{s1}");
+    assert_eq!(s1["follow_changes"]["after"], json!(next), "{s1}");
     assert_eq!(f.get(&path).await["follows"], stands("followed", newer + 1));
     assert_eq!(
         f.get("/buzz/v1/me/follows?after=999999").await["reset"],
         true
     );
 
-    // Other writes carry no follows, and a bad query is refused.
-    let mark = json!({"type":"mark_through","target":target,"message_id":root});
+    // Other writes carry no follows, leave `follow_changes.changed` false, and
+    // a bad query is refused.
+    let m1 = s1["marker"].as_str().expect("m1");
+    let mark = json!({"type":"mark_through","target":{"channel_id": f.channel},"message_id":root});
     assert!(f.write(json!([mark])).await.get("follows").is_none());
+    let s2 = f.get(&format!("/buzz/v1/me/activity?since={m1}")).await;
+    assert_eq!(s2["follow_changes"]["changed"], json!(false), "{s2}");
+    assert!(
+        s2["follow_changes"]["next"].as_i64() > s2["follow_changes"]["after"].as_i64(),
+        "{s2}"
+    );
     for query in ["after=-1", "limit=0", "limit=501", "roots=a"] {
         let path = format!("/buzz/v1/me/follows?{query}");
         let auth = proof(&f.actor, &f.host, &path, "GET", None);

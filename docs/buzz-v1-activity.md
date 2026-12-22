@@ -501,8 +501,15 @@ again.
     `/me/follows`: the relay usually has it already.
   - Read `/me/follows` from the start once, then from its `next`: on
     reconnect, when a choice arrives from another device, and on focus at most
-    once a minute. Read from the start again after joining a channel. A
-    `since` read alone needs none. Keep `next` only once its page is applied.
+    once a minute. Read from the start again after joining a channel. Keep a
+    completed `next` only once a read finishes with `more: false` and its page
+    is applied. When a complete `since` read covering `thread` (`reset: false`,
+    on reconnect, focus, or a read-state signal) returns `follow_changes` with
+    `changed: false`, and the client holds a completed `next >= follow_changes.after`
+    with no initial read, rejoin, reset, or unfinished page pending, skip
+    `GET /me/follows` and advance `next` to `max(next, follow_changes.next)`.
+    If `next < follow_changes.after`, read `/me/follows?after=<next>` even when
+    the later window had `changed: false`.
   - Retry `unknown`. Do not retry `blocked`. An `invalid` can come from a relay
     that is not upgraded yet: keep the choice and send it in a later session,
     and never send it again without `at`.
@@ -649,6 +656,26 @@ it before `after`; read from the start to get them.
 
 A `POST` that applied a `set_follow` also returns `follows`, in this shape: what
 each of those threads is now, which is the newer choice when that one stood.
+
+A complete `GET /buzz/v1/me/activity?since=<marker>` read (`reset: false`)
+whose `kinds` includes `thread` also carries `follow_changes`:
+
+```json
+"follow_changes":{"after":410,"next":412,"changed":false}
+```
+
+It covers the sequence range `(after, next]` in the same counter as
+`/me/follows`'s `after` and `next` (`after` is the marker's sequence, `next` is
+this read's sequence). `changed` is `true` when any follow choice changed in
+`(after, next]`—including resets to `auto`, mutes, and threads with no
+replies—or when the person joined a channel that has follow choices since the
+marker, and `false` otherwise (for example after channel reads or marks on
+threads with no follow choice). It is omitted on first pages, `before` pages,
+`reset: true`, and `since` reads that omit `thread`. Only skip
+`GET /me/follows` when `changed` is `false` and your completed `next` (from a
+`more: false` read) is at least `after`, with no initial sync, rejoin, reset,
+or unfinished page pending; then advance `next` to
+`max(next, follow_changes.next)`.
 
 A follow also gives the row an engagement time of the Unix epoch when it has
 none, and keeps a real one. A relay older than follows reads a thread's unread

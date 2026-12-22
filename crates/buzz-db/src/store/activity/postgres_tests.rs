@@ -1121,6 +1121,125 @@ async fn activity_follows_read_back_without_a_reply() {
     assert_eq!(f.follows(0).await.0, []);
 }
 
+/// A complete `since` read covering threads reports `follow_changes` for the
+/// sequence range `(after, next]`, flagging resets, threads with no replies,
+/// and channel joins while staying `false` for channel reads and marks on
+/// unchosen threads; pages, resets, and channel-only `since` reads omit it.
+///
+/// Mutations: omit `state_set_at IS NOT NULL` in `changed_sql` → RED (reset
+/// reported false); drop `changed.joined` propagation → RED (rejoin reported
+/// false); report `follow_changes` when `kinds` omits `thread` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_reports_follow_changes_range() {
+    let f = fixture().await;
+    f.quiet().await;
+    let first = f.list().await;
+    assert_eq!(first.follow_changes, None);
+    let m0 = first.marker.expect("marker");
+    let since_all = |marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+
+    // Channel-only `since` and `reset` omit `follow_changes`.
+    let ch_only = f
+        .read(&Query {
+            kinds: vec![RowKind::Channel],
+            select: Select::Since(m0),
+        })
+        .await;
+    assert_eq!(ch_only.follow_changes, None);
+    let reset = f
+        .read(&since_all(Marker {
+            seq: i64::MAX,
+            micros: m0.micros,
+        }))
+        .await;
+    assert!(reset.reset);
+    assert_eq!(reset.follow_changes, None);
+
+    // Channel read and mark on an unchosen thread move seq without changing follows.
+    let root = f.post(&f.other, "no reply yet", 10).await;
+    let unchosen = f.post(&f.other, "unchosen thread", 15).await;
+    f.mark_through(None, &root).await;
+    f.mark_through(Some(&unchosen), &unchosen).await;
+    let p1 = f.read(&since_all(m0)).await;
+    let m1 = p1.marker.expect("m1");
+    assert_eq!(
+        p1.follow_changes,
+        Some(FollowChanges {
+            after: m0.seq,
+            next: m1.seq,
+            changed: false,
+        })
+    );
+    assert!(m1.seq > m0.seq);
+
+    // Follow on a thread with no replies flips `changed` even with no thread row.
+    assert!(f.follow_at(&root, Follow::Followed, 20).await);
+    let p2 = f.read(&since_all(m1)).await;
+    let m2 = p2.marker.expect("m2");
+    assert!(!p2.rows.iter().any(|r| r.id == root.id.to_hex()));
+    assert_eq!(
+        p2.follow_changes,
+        Some(FollowChanges {
+            after: m1.seq,
+            next: m2.seq,
+            changed: true,
+        })
+    );
+
+    // Reset to `auto` flips `changed` too.
+    assert!(f.follow_at(&root, Follow::Auto, 30).await);
+    let p3 = f.read(&since_all(m2)).await;
+    let m3 = p3.marker.expect("m3");
+    assert_eq!(
+        p3.follow_changes,
+        Some(FollowChanges {
+            after: m2.seq,
+            next: m3.seq,
+            changed: true,
+        })
+    );
+
+    // A later quiet window reports `after == m3.seq`, so a follows cursor stuck
+    // at `m1.seq` sees `m1.seq < after` and does not skip `/me/follows`.
+    let another = f.post(&f.other, "later", 40).await;
+    f.mark_through(None, &another).await;
+    let p4 = f.read(&since_all(m3)).await;
+    let m4 = p4.marker.expect("m4");
+    assert_eq!(
+        p4.follow_changes,
+        Some(FollowChanges {
+            after: m3.seq,
+            next: m4.seq,
+            changed: false,
+        })
+    );
+    assert!(m1.seq < m3.seq && m4.seq > m3.seq);
+
+    // Rejoining a channel flags `changed` even with no new follow write.
+    f.leave().await;
+    f.db.add_member(
+        crate::Scope::Channel(f.community, f.channel),
+        &f.me.public_key().to_bytes(),
+        buzz_core::channel::MemberRole::Member,
+        None,
+    )
+    .await
+    .expect("rejoin");
+    let p5 = f.read(&since_all(m4)).await;
+    assert_eq!(
+        p5.follow_changes,
+        Some(FollowChanges {
+            after: m4.seq,
+            next: p5.marker.expect("m5").seq,
+            changed: true,
+        })
+    );
+}
+
 /// A follow no list would show is refused, not reported applied, and a
 /// target that is itself a reply is refused for good, not retried forever.
 ///
