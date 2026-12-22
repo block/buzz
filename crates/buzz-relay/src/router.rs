@@ -158,6 +158,16 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/internal/git/policy",
 ];
 
+/// True when `path` is a NIP-FI-exempt *subtree root*: an entry of
+/// `NIP_FI_EXEMPT_PREFIXES` that ends in `/` and is longer than `/`.
+/// `/` is in the list but means exact-root only (`nip_fi_guard_exempts`), so it
+/// is excluded here.
+fn is_exempt_subtree_root(path: &str) -> bool {
+    NIP_FI_EXEMPT_PREFIXES
+        .iter()
+        .any(|prefix| *prefix != "/" && prefix.ends_with('/') && path == *prefix)
+}
+
 fn nip_fi_unavailable(slot: &crate::access::AccessSlot) -> axum::response::Response {
     slot.method(AuthMethod::NipFi);
     slot.finish(AuthResult::Denied(
@@ -685,7 +695,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 /// Collapse runs of `/` into one and drop one trailing `/` from a path longer
 /// than `/`, so `//upload`, `/upload/`, `//media/upload`, `/media//upload` and
 /// `/media/upload/` all reach the same route as their canonical form. Returns
-/// `None` when the path is already canonical. The query string is not part of
+/// `None` when the path is already canonical. The trailing `/` is kept when the
+/// collapsed path is a NIP-FI-exempt subtree root, because dropping it would
+/// rewrite the path out of its own exemption. The query string is not part of
 /// `path` and is preserved by the caller.
 fn normalize_request_path(path: &str) -> Option<String> {
     let mut out = String::with_capacity(path.len());
@@ -701,15 +713,8 @@ fn normalize_request_path(path: &str) -> Option<String> {
         }
         out.push(ch);
     }
-    if out.len() > 1 && out.ends_with('/') {
+    if out.len() > 1 && out.ends_with('/') && !is_exempt_subtree_root(&out) {
         out.pop();
-    }
-    // `/open/` is the public link-front: it must stay a 404, not rewrite to
-    // `/open` which enters the NIP-FI-gated open-link handler. The near-miss
-    // normalization is meant for concrete handler routes (upload, media), not
-    // for route prefixes that intentionally have no bare segment.
-    if out == "/open" {
-        return None;
     }
     (out != path).then_some(out)
 }
@@ -1501,8 +1506,14 @@ mod tests {
     fn normalize_request_path_collapses_slashes_and_one_trailing_slash() {
         assert_eq!(normalize_request_path("/upload"), None);
         assert_eq!(normalize_request_path("/"), None);
-        assert_eq!(normalize_request_path("//upload").as_deref(), Some("/upload"));
-        assert_eq!(normalize_request_path("/upload/").as_deref(), Some("/upload"));
+        assert_eq!(
+            normalize_request_path("//upload").as_deref(),
+            Some("/upload")
+        );
+        assert_eq!(
+            normalize_request_path("/upload/").as_deref(),
+            Some("/upload")
+        );
         assert_eq!(
             normalize_request_path("//media//upload/").as_deref(),
             Some("/media/upload")
@@ -1510,7 +1521,193 @@ mod tests {
         assert_eq!(normalize_request_path("//").as_deref(), Some("/"));
     }
 
-    /// BUZZ-053: a path that differs from a route only by duplicated or
+    #[test]
+    fn buzz053_unit_normalize_request_path_table() {
+        let cases: &[(&str, Option<&str>)] = &[
+            ("/upload", None),
+            ("/", None),
+            ("//upload", Some("/upload")),
+            ("/upload/", Some("/upload")),
+            ("//media//upload/", Some("/media/upload")),
+            ("//", Some("/")),
+            ("/invite/", None),
+            ("/rewards/", Some("/rewards")),
+            ("/assets/", None),
+            ("/hooks/", None),
+            ("/operator/", None),
+            ("/api/admin/", None),
+            ("/_mesh/", None),
+            ("/huddle/", None),
+            ("/open/", None),
+            ("/open//", Some("/open/")),
+            ("//open/", Some("/open/")),
+            ("/invite/foo/", Some("/invite/foo")),
+            ("/open/message/", Some("/open/message")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                normalize_request_path(input).as_deref(),
+                *expected,
+                "normalize_request_path({input:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buzz053_layer_preserves_query_and_uri_shape() {
+        async fn echo(uri: axum::http::Uri) -> String {
+            uri.to_string()
+        }
+
+        let app = Router::new()
+            .fallback(echo)
+            .layer(middleware::from_fn(normalize_request_path_layer));
+
+        for (input, expected) in [
+            ("/upload?a=1&b=2", "/upload?a=1&b=2"),
+            ("//upload?a=1&b=2", "/upload?a=1&b=2"),
+            (
+                "http://relay.test//upload/?k=v",
+                "http://relay.test/upload?k=v",
+            ),
+            (
+                "http://relay.test//media//upload/?k=v&z=1",
+                "http://relay.test/media/upload?k=v&z=1",
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get(input)
+                        .body(Body::empty())
+                        .expect("layer request"),
+                )
+                .await
+                .expect("layer response");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("layer body");
+            assert_eq!(
+                std::str::from_utf8(&body).expect("utf8"),
+                expected,
+                "input {input}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn buzz053_non_canonical_media_forms_reach_the_upload_route() {
+        let mut state = (*crate::state::tests::test_state().await).clone();
+        let mut config = (*state.config).clone();
+        config.multi_community_relay = true;
+        config.nip_fi.mode = buzz_auth::NipFiMode::Off;
+        state.config = Arc::new(config);
+        state.tenant_host_cache.insert(
+            "relay.test".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(1)),
+                std::time::Instant::now(),
+            ),
+        );
+        let router = build_router(Arc::new(state));
+
+        for path in [
+            "/upload",
+            "//upload",
+            "/upload/",
+            "//media/upload",
+            "/media//upload",
+            "/media/upload/",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::put(format!("http://relay.test{path}"))
+                        .header("host", "relay.test")
+                        .body(Body::empty())
+                        .expect("upload request"),
+                )
+                .await
+                .expect("upload response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{path} must reach the upload handler, not the 404 fallback"
+            );
+            let content_type = response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let has_challenge = response
+                .headers()
+                .contains_key(axum::http::header::WWW_AUTHENTICATE);
+            assert!(
+                has_challenge || content_type.starts_with("application/json"),
+                "{path} answered 401 without reaching the upload handler's Blossom admission \
+                 (content-type {content_type:?}, no WWW-Authenticate): the router guard answered"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn buzz053_exempt_subtree_roots_answer_like_their_canonical_form() {
+        let web_dir = tempfile::tempdir().expect("web dir");
+        write_bundle(web_dir.path());
+
+        let (enforce, _verifier) = guard_state_with(Ok(None)).await;
+        let mut state = (*enforce).clone();
+        let mut config = (*state.config).clone();
+        config.web_dir = Some(web_dir.path().to_path_buf());
+        state.config = Arc::new(config);
+        let router = build_router(Arc::new(state));
+
+        async fn status(router: Router, path: &str) -> StatusCode {
+            router
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "relay.example")
+                        .header(axum::http::header::ACCEPT, "text/html")
+                        .body(Body::empty())
+                        .expect("probe request"),
+                )
+                .await
+                .expect("probe response")
+                .status()
+        }
+
+        for root in [
+            "/invite/",
+            "/assets/",
+            "/hooks/",
+            "/huddle/",
+            "/_mesh/",
+            "/operator/",
+            "/api/admin/",
+            "/open/",
+        ] {
+            let canonical = status(router.clone(), root).await;
+            assert!(
+                [
+                    StatusCode::OK,
+                    StatusCode::NOT_FOUND,
+                    StatusCode::METHOD_NOT_ALLOWED
+                ]
+                .contains(&canonical),
+                "{root} is an exempt subtree root and must be served publicly, got {canonical}"
+            );
+            for twin in [format!("/{root}"), format!("{root}/")] {
+                assert_eq!(
+                    status(router.clone(), &twin).await,
+                    canonical,
+                    "{twin} is the same subtree root as {root} but answered a different status"
+                );
+            }
+        }
+    }
+
+    /// A path that differs from a route only by duplicated or
     /// trailing slashes reaches the same handler. The upload route answers 401
     /// without auth (the route exists); every non-canonical form used to fall
     /// through to a bare 404, and a caller that retried the 404 turned it into
