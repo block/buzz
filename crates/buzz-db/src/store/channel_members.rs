@@ -3040,12 +3040,18 @@ impl Db {
 
     /// Reconstruct the same removal on a moderator kick retry. The membership
     /// fence still checks for a subsequent re-add before evicting subscriptions.
+    #[datastore_span(name = "agents_removed_with_member", system = "postgresql")]
     pub async fn agents_removed_with_member(
         &self,
         scope: Scope,
         target: &[u8],
     ) -> Result<Vec<Vec<u8>>> {
         let (community_id, channel_id) = scope.channel_key()?;
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
         Ok(sqlx::query_scalar(
             "SELECT agent.pubkey FROM channel_members person
              JOIN channel_members agent ON agent.community_id = person.community_id
@@ -3057,7 +3063,7 @@ impl Db {
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(target)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?)
     }
 
