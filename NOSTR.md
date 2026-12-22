@@ -565,7 +565,10 @@ NIP-11 `supported_extensions`; a client offers group mentions only there.
 An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
 they are off by default. Turn them on only after a Stable desktop with group
 mentions has shipped: an older Stable desktop's Retry can resend a group
-mention under a stale label. While they are off the relay refuses to turn
+mention under a stale label. Wait too for a mobile release that reads the
+history of group mentions on a timer: the relay does not signal a group mention
+it lost under load, and only that read finds it (NIP-LM, "How far back to
+read"). While they are off the relay refuses to turn
 `mentionable` on (`invalid: mentionable groups are turned off on this
 relay`) and publishes no group as mentionable; handles, and turning
 `mentionable` off, still work. The flag is evaluated when kind:39000 is

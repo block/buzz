@@ -290,10 +290,15 @@ A replay that goes back from the disconnect recovers what was sent while the
 client was away. It can miss an event the relay lost without a signal before
 that, or one still waiting in a delivery queue when the connection ended. The
 periodic read finds those, so its starting point is a cursor of its own: the
-start of the last periodic read that the client paged to the end. The client
-keeps that cursor when it disconnects or replaces a subscription, and a
-subscription's replay, or a REQ that asks for no history (`limit` 0), MUST NOT
-advance it.
+start of the last periodic read that the client paged to the end. Until there
+is one, the cursor is the moment the client began its first sync of the
+filter, not the first tick of its timer. A client that reads group mentions
+advances the cursor only with a complete read of the pair; a read of direct
+mentions alone, as when the pair is refused, leaves it where it was. Such a
+client MAY keep a second cursor for its direct reads, so they do not grow while
+the pair is refused. The client keeps the cursor when it disconnects or
+replaces a subscription, and a subscription's replay, or a REQ that asks for no
+history (`limit` 0), MUST NOT advance it.
 
 A client deduplicates what it reads twice by event ID.
 
