@@ -1829,6 +1829,9 @@ pub struct AppState {
     open_channels_loads: Arc<crate::load_fence::LoadFence<CommunityId>>,
     /// Lets concurrent misses on [`Self::open_channels_cache`] share one read.
     pub(crate) open_channels_reads: Arc<crate::shared_reads::SharedReads<CommunityId>>,
+    /// The gate the group mention workers use in place of
+    /// [`Self::open_channels_reads`] (see [`Self::for_group_fanout`]).
+    pub(crate) group_open_channels_reads: Arc<crate::shared_reads::SharedReads<CommunityId>>,
     /// Per-community channel visibility string, used to gate the private-channel fan-out
     /// access check so open channels stay zero-cost. Invalidated on a flip.
     pub channel_visibility_cache: Arc<moka::sync::Cache<(CommunityId, Uuid), String>>,
@@ -2255,6 +2258,10 @@ impl AppState {
             ),
             open_channels_loads: Arc::new(crate::load_fence::LoadFence::new(10_000)),
             open_channels_reads: Arc::new(crate::shared_reads::SharedReads::new(
+                10_000,
+                shared_read_wait,
+            )),
+            group_open_channels_reads: Arc::new(crate::shared_reads::SharedReads::new(
                 10_000,
                 shared_read_wait,
             )),
@@ -3401,6 +3408,18 @@ impl AppState {
             )
             .await?;
         Ok(open.ids.contains(&channel_id))
+    }
+
+    /// This state as the group mention workers use it: the same caches and
+    /// connections, but none of the queues in which one access check waits for
+    /// another's database read. So a group mention's check that hangs never
+    /// holds up the check of an ordinary recipient.
+    pub(crate) fn for_group_fanout(&self) -> Self {
+        Self {
+            open_channels_reads: Arc::clone(&self.group_open_channels_reads),
+            nip_fi_virtual_grant_batcher: Arc::default(),
+            ..self.clone()
+        }
     }
 
     /// The database read behind the member half of a reader's channel access.

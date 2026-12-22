@@ -187,9 +187,10 @@ takes its earlier group mentions out of history too, after that delay, and
 joining one adds none from before the join, while the mentions that `p`-tag
 the reader stay. A mention received just after a join can be missing from a
 history page read within the delay, and from live delivery if the subscription
-was not yet live when it arrived; the next periodic read finds it. That read
-therefore starts at least 10 seconds before the previous one. A client that keeps what it has already
-received, and reads history only to catch up, does not lose them.
+was not yet live when it arrived; the next periodic read finds it, if it
+overlaps the previous one (see "How far back to read"). A client that keeps
+what it has already received, and reads history only to catch up, does not
+lose the mentions of a group it leaves.
 
 `POST /query` honors the same marker pair, as a history read only, with the
 same validation and the same page. A `limit` above the relay's
@@ -244,9 +245,9 @@ connection for, so the client replays history from a `since` before the loss:
   mentions is full or because 30 seconds passed before it could find the
   event's members and send it: `["CLOSED", <sub id>, "error: live delivery
   interrupted; resubscribe"]` for the subscriptions with both markers that may
-  have missed it. The relay spreads these over 10 seconds, so the client's
-  `since` goes back at least 60 seconds before the CLOSED. Subscriptions
-  without the group marker are not affected.
+  have missed it. The relay spreads these over 10 seconds. Subscriptions
+  without the group marker are not affected, nor are those of the message's
+  own author.
 
 Other losses are not signalled. When the relay's own delivery falls behind (it
 lags the message bus, a delivery queue is full, or a delivery runs past its
@@ -272,6 +273,26 @@ its periodic history read until the new subscription is live. Live mentions
 can stay unavailable for as long as the relay's read replicas lag (see the
 costs below), so a client MUST NOT stretch that read while it has no live
 subscription.
+
+### How far back to read
+
+`since` compares an event's own `created_at`, and a relay accepts an event
+signed up to 900 seconds before it arrives. A lost mention can therefore look
+older than the loss, and a `since` just before the loss would skip it. The
+relay may also take up to 40 seconds to close a subscription for a lost group
+mention.
+
+- A read with both markers, live or `POST /query`, MUST set `since` at least
+  1000 seconds before the point up to which the client has everything: the
+  moment its subscription was closed or its connection ended, or, for a
+  periodic read, the start of the previous complete one.
+- For a read of direct mentions only, the same overlap is RECOMMENDED, for the
+  same reason.
+
+An event from another node can have waited in the relay's delivery queue before
+that, longer than this overlap allows for; the periodic read finds it.
+
+A client deduplicates what it reads twice by event ID.
 
 ## Limits and costs
 

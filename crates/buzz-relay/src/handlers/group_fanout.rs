@@ -9,23 +9,26 @@
 //! not exist, and [`enqueue`] puts the event on a bounded queue here.
 //!
 //! The queue holds one item per event, without its recipients. [`WORKERS`]
-//! workers drain it, and all events of one channel go to one worker, so an edit
-//! is never delivered ahead of its message. For each event a worker asks the
-//! database one question, which of the connected readers were in a group the
-//! event names when the relay received it, and then runs the ordinary access
-//! gate and send for those members only. A connected reader who is in none of
-//! the groups costs no read of their own.
+//! workers drain it, and all events of one channel go to one worker, so the
+//! group mentions of a channel are delivered in order. For each event a worker
+//! asks the database one question, which of the connected readers were in a
+//! group the event names when the relay received it, and then runs the ordinary
+//! access gate and send for those members only, on gates of its own
+//! ([`AppState::for_group_fanout`]). A connected reader who is in none of the
+//! groups costs no read of their own.
 //!
-//! A mention can be lost here in two ways: the queue is full, or it is not
-//! delivered within [`MAX_DELIVERY_ATTEMPT`] of being queued (a membership read
-//! that fails is retried until then). Counting from the queueing, not from when
-//! a worker takes it up, bounds how far back a client must read after a close. Neither is silent. Each is logged and counted, and the
-//! subscriptions that may have been owed the mention are closed with
-//! [`crate::addressed::LINK_LOST`], so their clients replay it from history.
-//! The closes are spread over [`CLOSE_SPREAD`], so that the clients of a node
-//! that fell behind do not all come back at once, and a subscription is closed
-//! once however many mentions were lost meanwhile. A subscription that reads
-//! no groups is never touched.
+//! A mention can be lost here in two ways (besides a failed channel access
+//! check, which drops it for that reader with a log line, as for `#p`): the
+//! queue is full, or it is not delivered within [`MAX_DELIVERY_ATTEMPT`] of
+//! being queued (a membership read that fails is retried until then). Counting
+//! from the queueing, not from when a worker takes it up, bounds how far back a
+//! client must read after a close. Neither is silent. Each is logged and
+//! counted, and the subscriptions that may have been owed the mention are
+//! closed with [`crate::addressed::LINK_LOST`], so their clients replay it from
+//! history. The closes are spread over [`CLOSE_SPREAD`], so that the clients of
+//! a node that fell behind do not all come back at once, and a subscription is
+//! closed once however many mentions were lost meanwhile. A subscription that
+//! reads no groups is never touched.
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -99,8 +102,9 @@ pub fn spawn(state: &Arc<AppState>) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
+    let state = Arc::new(state.for_group_fanout());
     for mut queue in receivers {
-        let state = Arc::clone(state);
+        let state = Arc::clone(&state);
         tokio::spawn(async move {
             while let Some((community_id, stored, deadline)) = queue.recv().await {
                 deliver(&state, community_id, &stored, deadline).await;
@@ -130,9 +134,30 @@ pub(super) fn enqueue(
         .try_send((community_id, stored.clone(), deadline))
         .is_err()
     {
-        let owed = state.sub_registry.fan_out_groups(community_id, stored);
+        let owed = candidates(state, community_id, stored);
+        let owed = owed.into_iter().map(|(found, _)| found).collect();
         lose(state, stored, owed, "queue_full");
     }
+}
+
+/// The subscriptions that may be owed `stored` as a group mention, each with
+/// its reader. A message does not mention its own author, on any of the
+/// author's connections.
+fn candidates(
+    state: &AppState,
+    community_id: CommunityId,
+    stored: &StoredEvent,
+) -> Vec<(FanoutMatch, Vec<u8>)> {
+    let author = stored.event.pubkey.to_bytes();
+    state
+        .sub_registry
+        .fan_out_groups(community_id, stored)
+        .into_iter()
+        .filter_map(|found| {
+            let reader = state.conn_manager.pubkey_for_conn(found.conn_id())?;
+            (reader != author).then_some((found, reader))
+        })
+        .collect()
 }
 
 /// Deliver `stored` to the readers it mentions through their groups.
@@ -142,28 +167,21 @@ async fn deliver(
     stored: &StoredEvent,
     deadline: Instant,
 ) {
-    // A message does not mention its own author.
-    let author = stored.event.pubkey.to_bytes();
-    let candidates: Vec<(FanoutMatch, Vec<u8>)> = state
-        .sub_registry
-        .fan_out_groups(community_id, stored)
-        .into_iter()
-        .filter_map(|found| {
-            let reader = state.conn_manager.pubkey_for_conn(found.conn_id())?;
-            (reader != author).then_some((found, reader))
-        })
-        .collect();
+    let candidates = candidates(state, community_id, stored);
     let readers: HashSet<&Vec<u8>> = candidates.iter().map(|(_, reader)| reader).collect();
     if readers.is_empty() {
         return;
     }
     let readers: Vec<Vec<u8>> = readers.into_iter().cloned().collect();
-    let members = tokio::time::timeout_at(
-        deadline,
-        members_at_receipt(state, community_id, stored, &readers),
-    )
-    .await;
-    let Ok(members) = members else {
+    // Out of time already: no read is begun, since dropping one as it starts
+    // discards its pool connection, once for every event of an old backlog.
+    let members = if Instant::now() >= deadline {
+        None
+    } else {
+        let read = members_at_receipt(state, community_id, stored, &readers);
+        tokio::time::timeout_at(deadline, read).await.ok()
+    };
+    let Some(members) = members else {
         let owed = candidates.into_iter().map(|(found, _)| found).collect();
         return lose(state, stored, owed, "stale");
     };

@@ -2213,6 +2213,47 @@ async fn a_slow_group_check_does_not_delay_a_direct_mention_on_either_relay() {
     }
 }
 
+/// A group mention's channel access check that waits for the community's open
+/// channels never holds up a direct recipient who needs the same read. Neither
+/// reader has joined the channel, so both depend on it, and it is cold.
+/// Mutation: spawn the workers on the ordinary state instead of
+/// `for_group_fanout` → the held gate no longer stops the worker, or, held on
+/// the shared gate, stops the direct mention too → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_group_access_check_holds_no_gate_a_direct_mention_waits_on() {
+    let f = relay_with_groups(true).await;
+    start_redis_delivery(&f).await;
+    let (alice, bob, dave) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let channel = open_channel(&f, &alice, &[]).await;
+    let team = new_group(&f, &alice, &[&bob]).await;
+    let mut grouped = Reader::connect(&f, &bob, None);
+    grouped.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    let mut direct = Reader::connect(&f, &dave, None);
+    direct.req(&f, "p", vec![mentions(&dave)]).await;
+    cool(&f, &bob);
+    cool(&f, &dave);
+
+    let held = f
+        .state
+        .group_open_channels_reads
+        .turn(f.tenant.community())
+        .await
+        .expect("the group workers' gate");
+    let through_group = group_mention(&f, &alice, channel, &[team]).await;
+    assert!(
+        grouped
+            .events_within(Duration::from_millis(300))
+            .await
+            .is_empty(),
+        "control: the worker waits at the gate"
+    );
+    let to_dave = mention(&f, &alice, channel, &dave, "meanwhile").await;
+    assert_eq!(direct.next_event().await, ("p".to_owned(), to_dave));
+    drop(held);
+    assert_eq!(grouped.next_event().await, ("g".to_owned(), through_group));
+}
+
 /// An event that names a reader both by `p` and through a group is sent once,
 /// on the ordinary path: it does not wait for the group read, and the group
 /// queue does not send it again.
@@ -2291,10 +2332,13 @@ async fn subscribers_outside_the_group_cause_no_read_of_their_own() {
 /// A full group queue costs ordinary delivery nothing and loses nothing
 /// silently: the mention that does not fit closes the subscriptions that may
 /// have been owed it, with the reason clients already resubscribe on, and the
-/// history they then read holds it. A plain mentions subscription stays open
-/// and keeps receiving.
+/// history they then read holds it, also when the lost event is as old as the
+/// relay accepts and the client reads from the overlap NIP-LM asks for. A plain
+/// mentions subscription stays open and keeps receiving, and so does the
+/// author's own subscription, which was owed nothing.
 /// Mutation: drop the event without `lose` → no CLOSED; await room in the
-/// queue instead of `try_send` → the direct mention never arrives → RED.
+/// queue instead of `try_send` → the direct mention never arrives; keep the
+/// author among the `candidates` → the author is closed → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recovers() {
@@ -2308,7 +2352,7 @@ async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recove
     };
     let (alice, bob) = (Keys::generate(), Keys::generate());
     let channel = open_channel(&f, &alice, &[]).await;
-    let team = new_group(&f, &alice, &[&bob]).await;
+    let team = new_group(&f, &alice, &[&alice, &bob]).await;
     // The Redis link, without the group workers.
     tokio::spawn(Arc::clone(&f.state.pubsub).run_subscriber());
     f.state
@@ -2322,12 +2366,34 @@ async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recove
     assert!(matches!(opened.last(), Some(Frame::Eose)), "{opened:?}");
     let mut plain = Reader::connect(&f, &bob, None);
     plain.req(&f, "p", vec![mentions(&bob)]).await;
+    let mut author = Reader::connect(&f, &alice, None);
+    author.req(&f, "g", vec![groups_mentions(&alice)]).await;
 
     let queued = group_mention(&f, &alice, channel, &[team]).await;
     let before = mention(&f, &alice, channel, &bob, "queue full").await;
     assert_eq!(plain.next_event().await, ("p".to_owned(), before.clone()));
     assert_eq!(grouped.next_event().await, ("g".to_owned(), before.clone()));
-    let lost = group_mention(&f, &alice, channel, &[team]).await;
+    // Signed almost 15 minutes ago: the oldest the relay takes, less a margin.
+    let lost = nostr::EventBuilder::new(nostr::Kind::Custom(9), "late")
+        .tags([
+            nostr::Tag::parse(["h", &channel.to_string()]).expect("h"),
+            nostr::Tag::parse(["g", &team.to_string()]).expect("g"),
+        ])
+        .custom_created_at(nostr::Timestamp::from(
+            nostr::Timestamp::now().as_secs() - super::ingest::MAX_TIMESTAMP_DRIFT_SECS as u64 + 30,
+        ))
+        .sign_with_keys(&alice)
+        .expect("sign");
+    let accepted = super::ingest::ingest_event(
+        &f.state,
+        &f.tenant,
+        lost.clone(),
+        super::group_state_postgres_tests::http_auth(&alice),
+    )
+    .await
+    .expect("ingest");
+    assert!(accepted.accepted, "{}", accepted.message);
+    let lost = lost.id.to_hex();
     assert_eq!(
         grouped.next_frame(Duration::from_secs(10)).await,
         Some(Frame::Closed {
@@ -2336,7 +2402,13 @@ async fn a_full_group_queue_closes_only_the_readers_of_groups_and_history_recove
     );
     let after = mention(&f, &alice, channel, &bob, "after the loss").await;
     assert_eq!(plain.next_event().await, ("p".to_owned(), after.clone()));
-    let replay = grouped.req(&f, "g", vec![groups_mentions(&bob)]).await;
+    // The author has been sent nothing, no CLOSED included, and still listens.
+    let to_author = mention(&f, &bob, channel, &alice, "still there").await;
+    assert_eq!(author.next_event().await, ("g".to_owned(), to_author));
+
+    let mut again = groups_mentions(&bob);
+    again["since"] = json!(nostr::Timestamp::now().as_secs() - 1_000);
+    let replay = grouped.req(&f, "g", vec![again]).await;
     assert!(matches!(replay.last(), Some(Frame::Eose)), "{replay:?}");
     assert_eq!(
         id_set(ids(&replay)),
