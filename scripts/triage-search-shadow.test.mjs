@@ -260,9 +260,17 @@ test("an answer to another question is refused", () => {
       { last_edit_activity: undefined },
       { last_edit_activity: "soon" },
       { latest_edit: editedAt(-5).latest_edit },
+      { deleted_at: at(100) },
+      { ...editedAt(-300), latest_edit: undefined },
+      { ...editedAt(-300), latest_edit: {} },
+      { ...editedAt(-300), latest_edit: { created_at: at(-300) } },
+      { ...editedAt(-300), latest_edit: { received_at: at(-300) } },
     ].map((postgres) => answered([message({ postgres })])),
     ...[undefined, null, "author", [null], ["someone@example.org"]].map((stale_fields) =>
       answered([message({ index: { status: "present", stale_fields } })]),
+    ),
+    ...["missing", "error"].map((status) =>
+      answered([message({ index: { status, stale_fields: ["someone@example.org"] } })]),
     ),
   ];
   const judge = (lookup) => triage([line({ pg_unindexed_ids: id(1) })], () => lookup);
@@ -271,7 +279,10 @@ test("an answer to another question is refused", () => {
     const report = judge(lookup);
     assert.equal(report.messages[0].cause, "unresolved", JSON.stringify(lookup));
     assert.equal(report.failures.length, 1, JSON.stringify(lookup));
-    assert.doesNotMatch(JSON.stringify(report), /someone/);
+    // This list prints the field names, so nothing else may reach it.
+    const named = triage([line({ pg_filter_mismatch_ids: id(1) })], () => lookup);
+    assert.equal(named.failures.length, 1);
+    assert.doesNotMatch(JSON.stringify([report, named]), /someone/);
   }
   // A row that is not live has nothing for its document to differ from.
   const gone = { status: "deleted", deleted_at: at(100) };

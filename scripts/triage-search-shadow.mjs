@@ -55,7 +55,7 @@ const FILTER_FIELDS = {
 const ROW_STATUSES = new Set(["live", "deleted", "absent"]);
 const INDEX_STATUSES = new Set(["present", "missing", "error"]);
 const INDEX_STATES = new Set(["building", "active", "retiring", "retired", "unrecorded"]);
-const FIELD_NAME = /^[a-z_]{1,40}$/;
+const FIELD_NAME = /^[a-z][a-z0-9_]{0,39}$/;
 
 const isTime = (value) => typeof value === "string" && !Number.isNaN(Date.parse(value));
 const seconds = (from, to) => (Date.parse(to) - Date.parse(from)) / 1000;
@@ -297,20 +297,23 @@ class LookupFailure extends Error {}
 /** Whether `row` has every time a cause is judged by. */
 function wholeRow(row) {
   if (row?.status === "absent") return true;
-  const edited = row?.last_edit_activity;
+  const { last_edit_activity: edited, latest_edit: edit } = row ?? {};
   return (
     ROW_STATUSES.has(row?.status) &&
     isTime(row.received_at) &&
-    (isTime(row.deleted_at) || (row.status === "live" && row.deleted_at === null)) &&
+    (row.status === "live" ? row.deleted_at === null : isTime(row.deleted_at)) &&
+    (edit === null || (isTime(edit?.created_at) && isTime(edit.received_at))) &&
     // Without it an edit since the search would go unseen.
-    (isTime(edited) || (edited === null && row.latest_edit === null))
+    (isTime(edited) || (edited === null && edit === null))
   );
 }
 
 /** Whether `index` says how the document of a `status` row stands. */
 function wholeDocument(index, status) {
-  if (index?.status !== "present") return INDEX_STATUSES.has(index?.status);
-  const stale = index.stale_fields;
+  const stale = index?.stale_fields;
+  if (index?.status !== "present") {
+    return INDEX_STATUSES.has(index?.status) && stale === undefined;
+  }
   return Array.isArray(stale)
     ? stale.every((field) => typeof field === "string" && FIELD_NAME.test(field))
     : stale === null && status !== "live";

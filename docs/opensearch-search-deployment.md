@@ -744,7 +744,8 @@ Without `--index` it looks in the active index. For each message it prints:
 
 - **`postgres`**: `live`, `deleted` or `absent`, with when the relay received
   and deleted it, the times of its latest live edit, and when an edit of it was
-  last stored or deleted (`last_edit_activity`).
+  last stored or deleted (`last_edit_activity`). That last time leaves out a
+  deleted edit whose `e` tag mixes upper and lower case.
 - **`outbox`**: whether an index update is `pending` or `parked`.
 - **`index`**: `present`, with the names of the fields that are out of date
   (`stale_fields`); `missing`, when a complete search did not see it; or
