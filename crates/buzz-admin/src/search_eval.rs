@@ -66,8 +66,8 @@ pub enum SearchEvalCommand {
         #[arg(long)]
         comparisons: Option<usize>,
         /// Query shapes to judge, in equal parts. Without it, all but
-        /// `partial` and `partial1`, which the verdict needs. Fixed when the
-        /// file is made.
+        /// `partial` and `partial1`. The verdict counts the picks of `rare2`,
+        /// `rare3` and `url` only. Fixed when the file is made.
         #[arg(long, value_delimiter = ',', value_parser = shape)]
         shapes: Vec<Shape>,
         #[command(flatten)]
@@ -116,8 +116,9 @@ pub struct GateArgs {
     /// worse, to allow for noise.
     #[arg(long)]
     tolerance: Option<f64>,
-    /// Shapes OpenSearch must win on. Fix them with the margins.
-    #[arg(long, value_delimiter = ',', value_parser = shape, default_value = "rare2,rare3,url")]
+    /// Shapes OpenSearch must win on: any of `rare2`, `rare3` and `url`. Fix
+    /// them with the margins.
+    #[arg(long, value_delimiter = ',', value_parser = shape, default_value = "rare2,rare3")]
     clear_win_shapes: Vec<Shape>,
     /// Someone has explained every live failure of a rule on OpenSearch.
     #[arg(long)]
@@ -508,8 +509,8 @@ mod tests {
             args.clear_win_shapes,
             GateInput::default_clear_win_shapes().to_vec()
         );
-        let two = gate_args(&["--clear-win-shapes", "rare2,rare3"]).unwrap();
-        assert_eq!(two.clear_win_shapes, [Shape::Rare2, Shape::Rare3]);
+        let given = gate_args(&["--clear-win-shapes", "rare2,url"]).unwrap();
+        assert_eq!(given.clear_win_shapes, [Shape::Rare2, Shape::Url]);
         assert!(gate_args(&["--clear-win-shapes", "rare9"]).is_err());
     }
 

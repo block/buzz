@@ -18,8 +18,9 @@ pub const REPORT_VERSION: u32 = 1;
 /// message also holds it elsewhere, so a win on them says little of ranking.
 pub(super) const CLEAR_WIN_SHAPES: [Shape; 2] = [Shape::Rare2, Shape::Rare3];
 
-/// The same with links, which people do search for.
-pub(super) const GATED_SHAPES: [Shape; 3] = [Shape::Rare2, Shape::Rare3, Shape::Url];
+/// The shapes whose picks count in the side-by-side. Links are among them
+/// because people search for them.
+pub(super) const SIDE_BY_SIDE_SHAPES: [Shape; 3] = [Shape::Rare2, Shape::Rare3, Shape::Url];
 
 /// Every shape but the half-typed words: links, and the two that need accents
 /// or word endings folded, too.
@@ -291,7 +292,7 @@ impl ProbeReport {
             dropped: measured.dropped,
             failed: measured.failed,
             gated_mean: mean(&CLEAR_WIN_SHAPES),
-            gated_mean_with_url: mean(&GATED_SHAPES),
+            gated_mean_with_url: mean(&SIDE_BY_SIDE_SHAPES),
             full_mean: mean(&FULL_SHAPES),
             shapes: Shape::ALL
                 .into_iter()

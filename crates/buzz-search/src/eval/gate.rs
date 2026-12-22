@@ -11,8 +11,8 @@ use super::invariants::{InvariantReport, Outcome, Source};
 use super::judge::{Judgments, Picks};
 use super::probes::Shape;
 use super::report::{
-    paired, scores, Difference, Paired, ProbeReport, ProbeResult, Scores, FULL_SHAPES,
-    GATED_SHAPES, REPORT_VERSION,
+    paired, scores, Difference, Paired, ProbeReport, ProbeResult, Scores, CLEAR_WIN_SHAPES,
+    FULL_SHAPES, REPORT_VERSION, SIDE_BY_SIDE_SHAPES,
 };
 use super::{Engine, EvalError, BOTH_ENGINES};
 
@@ -73,9 +73,9 @@ pub struct GateInput<'a> {
 }
 
 impl GateInput<'_> {
-    /// The usual shapes OpenSearch must win on.
+    /// The usual shapes OpenSearch must win on: `rare2` and `rare3`.
     pub fn default_clear_win_shapes() -> &'static [Shape] {
-        &GATED_SHAPES
+        &CLEAR_WIN_SHAPES
     }
 }
 
@@ -141,9 +141,10 @@ pub struct GateReport {
     pub shapes: Vec<MergedScores>,
     /// Scores over every shape but the half-typed words. In no gate.
     pub full_mean: MergedScores,
-    /// Scores without `url`. In no gate.
-    pub gated_mean_without_url: MergedScores,
-    /// The picks the side-by-side gate counts.
+    /// Scores over `rare2`, `rare3` and `url`. In no gate.
+    pub gated_mean_with_url: MergedScores,
+    /// The picks the side-by-side gate counts: those of `rare2`, `rare3` and
+    /// `url`.
     pub picks: Option<Picks>,
 }
 
@@ -235,7 +236,7 @@ impl GateReport {
         });
         // A judge who knows who leads may lean one way in the rest.
         let judged = input.judgments.filter(|judged| judged.complete());
-        let picks = judged.map(|judged| judged.picks(&FULL_SHAPES));
+        let picks = judged.map(|judged| judged.picks(&SIDE_BY_SIDE_SHAPES));
         let gates = vec![
             source(input).of(Gate::Source),
             invariants(input).of(Gate::Invariants),
@@ -259,7 +260,7 @@ impl GateReport {
             clear_win,
             shapes,
             full_mean: merged(&FULL_SHAPES),
-            gated_mean_without_url: merged(&[Shape::Rare2, Shape::Rare3]),
+            gated_mean_with_url: merged(&SIDE_BY_SIDE_SHAPES),
             picks,
         })
     }
@@ -312,7 +313,7 @@ fn check(input: &GateInput<'_>) -> Result<Uuid, EvalError> {
         || !input
             .clear_win_shapes
             .iter()
-            .all(|shape| GATED_SHAPES.contains(shape))
+            .all(|shape| SIDE_BY_SIDE_SHAPES.contains(shape))
     {
         return invalid("a clear win counts rare2, rare3 and url only, each once");
     }
@@ -544,7 +545,7 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
     // Those judged, not those asked for: a shape's searches can all be missing
     // from the report or skipped.
     let judged: BTreeSet<_> = judgments.judged.iter().map(|j| j.probe.shape).collect();
-    let missing: Vec<_> = FULL_SHAPES
+    let missing: Vec<_> = SIDE_BY_SIDE_SHAPES
         .iter()
         .filter(|shape| !judged.contains(shape))
         .map(|shape| shape.label())
@@ -591,6 +592,7 @@ mod tests {
         invariants: Vec<InvariantReport>,
         judgments: Judgments,
         thresholds: Thresholds,
+        clear_win_shapes: &'static [Shape],
     }
 
     /// A report with 100 messages of each shape, message `n` of which has
@@ -617,6 +619,7 @@ mod tests {
         report
     }
 
+    /// A session over the shapes that count, with these picks.
     fn picks(opensearch: usize, postgres: usize, ties: usize) -> Judgments {
         let report = probe_report(1, |_, _| (Some(1), Some(1)));
         let picked = [
@@ -625,8 +628,7 @@ mod tests {
             (Pick::Tie, ties),
         ];
         let picked = picked.map(|(pick, count)| vec![pick; count]).concat();
-        let mut session =
-            Judgments::new(&report, Judgments::default_shapes(), picked.len(), 1).unwrap();
+        let mut session = Judgments::new(&report, &SIDE_BY_SIDE_SHAPES, picked.len(), 1).unwrap();
         for pick in picked {
             let probe = session.next(&report).unwrap().unwrap();
             session.judged.push(Judgment {
@@ -638,6 +640,20 @@ mod tests {
             });
         }
         session
+    }
+
+    /// Judge `count` more searches of `shape`, all with the same pick.
+    fn judge_more(session: &mut Judgments, shape: Shape, pick: Pick, count: u8) {
+        for n in 0..count {
+            session.judged.push(Judgment {
+                probe: result(n, shape, None, None).probe,
+                pick,
+                identical: false,
+                hits: BTreeMap::new(),
+                grades: BTreeMap::new(),
+            });
+        }
+        session.comparisons = session.judged.len();
     }
 
     impl Trial {
@@ -663,6 +679,7 @@ mod tests {
                     margin_recall60: Some(0.05),
                     tolerance: Some(0.02),
                 },
+                clear_win_shapes: GateInput::default_clear_win_shapes(),
             }
         }
 
@@ -673,7 +690,7 @@ mod tests {
                 invariants: &self.invariants,
                 judgments: Some(&self.judgments),
                 thresholds: self.thresholds,
-                clear_win_shapes: GateInput::default_clear_win_shapes(),
+                clear_win_shapes: self.clear_win_shapes,
                 live_failures_explained: false,
             })
             .unwrap()
@@ -729,14 +746,49 @@ mod tests {
     }
 
     #[test]
-    fn a_win_from_accents_and_stems_alone_is_no_clear_win() {
+    fn a_win_from_links_accents_and_stems_alone_is_no_clear_win() {
         let trial = Trial::new(|shape, _| match shape {
-            Shape::Accent | Shape::Stem => (None, Some(1)),
+            Shape::Url | Shape::Accent | Shape::Stem => (None, Some(1)),
             _ => (Some(10), Some(10)),
         });
         let report = trial.report();
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        assert_eq!(report.clear_win.shapes, [Shape::Rare2, Shape::Rare3]);
+        // They are reported beside it.
+        assert!(report.gated_mean_with_url.paired.unwrap().mrr.low > 0.0);
         assert!(report.full_mean.paired.unwrap().mrr.low > 0.0);
+    }
+
+    #[test]
+    fn worse_links_still_fail_no_shape_worse() {
+        let trial = Trial::new(|shape, n| match shape {
+            Shape::Url => (Some(1), Some(10)),
+            _ => clear_win(shape, n),
+        });
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Pass);
+        assert_eq!(trial.verdict(Gate::NoShapeWorse), Outcome::Fail);
+    }
+
+    #[test]
+    fn links_change_the_side_by_side_and_accents_and_stems_do_not() {
+        // The verdict on some picks for OpenSearch and for Postgres, after one
+        // of them takes 60 more of one shape.
+        let after = |shape, counted: (usize, usize), pick| {
+            let mut trial = Trial::new(clear_win);
+            trial.judgments = picks(counted.0, counted.1, 0);
+            judge_more(&mut trial.judgments, shape, pick, 60);
+            trial.verdict(Gate::SideBySide)
+        };
+        for shape in [Shape::Accent, Shape::Stem] {
+            assert_eq!(after(shape, (21, 9), Pick::Postgres), Outcome::Pass);
+            assert_eq!(after(shape, (9, 21), Pick::OpenSearch), Outcome::Fail);
+            // Nor do they make up for too few picks.
+            let few = after(shape, (20, 0), Pick::OpenSearch);
+            assert_eq!(few, Outcome::Inconclusive);
+        }
+        let links = Shape::Url;
+        assert_eq!(after(links, (21, 9), Pick::Postgres), Outcome::Fail);
+        assert_eq!(after(links, (9, 21), Pick::OpenSearch), Outcome::Pass);
     }
 
     #[test]
@@ -911,16 +963,19 @@ mod tests {
 
     #[test]
     fn scores_on_a_limit_are_on_its_right_side() {
-        // 95 of 100 on each shape, whose mean is just below 0.95 in floating
-        // point.
+        // 95 of 100 on each of three shapes, whose mean is just below 0.95 in
+        // floating point.
         let found = |n: u8, of: u8, rank| (n < of).then_some(rank);
-        let trial = Trial::new(|_, n| (found(n, 95, 10), found(n, 95, 1)));
+        let mut trial = Trial::new(|_, n| (found(n, 95, 10), found(n, 95, 1)));
+        trial.clear_win_shapes = &SIDE_BY_SIDE_SHAPES;
         assert_eq!(trial.report().verdict, Outcome::Pass);
         // One shape gains 15 points, so the three gain 5 on average.
         let mut trial = Trial::new(|shape, n| match shape {
             Shape::Url => (found(n, 40, 1), found(n, 55, 1)),
             _ => (found(n, 40, 1), found(n, 40, 1)),
         });
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        trial.clear_win_shapes = &SIDE_BY_SIDE_SHAPES;
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Pass);
         trial.thresholds.margin_top3 = Some(0.051);
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
@@ -957,7 +1012,7 @@ mod tests {
             })
             .is_err()
         };
-        let refused = |spoil| refused_with(&GATED_SHAPES, spoil);
+        let refused = |spoil| refused_with(&CLEAR_WIN_SHAPES, spoil);
         assert!(!refused(|_| ()));
         assert!(refused(|trial| trial.judgments.community = Uuid::max()));
         assert!(refused(

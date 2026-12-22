@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::probes::{self, EventId, Probe, Shape};
 use super::report::{
-    difference, read_report, Author, Difference, ProbeReport, FULL_SHAPES, GATED_SHAPES,
-    REPORT_VERSION,
+    difference, read_report, Author, Difference, ProbeReport, FULL_SHAPES, REPORT_VERSION,
+    SIDE_BY_SIDE_SHAPES,
 };
 use super::score::{wilson, ByMessage};
 use super::{Engine, EvalError, EvalSearch, Evaluator, Page, BOTH_ENGINES, MAX_FAILURES_IN_A_ROW};
@@ -134,7 +134,8 @@ impl Judgments {
         Ok(session)
     }
 
-    /// The shapes the switch decision counts: all but the half-typed words.
+    /// The shapes to judge unless told otherwise: all but the half-typed
+    /// words. The switch decision leaves out the picks of `accent` and `stem`.
     pub fn default_shapes() -> &'static [Shape] {
         &FULL_SHAPES
     }
@@ -439,12 +440,11 @@ pub struct JudgingSummary {
     pub judged: usize,
     /// Those not shown, by reason.
     pub skipped: BTreeMap<SkipReason, usize>,
-    /// Picks over every shape but the half-typed words, which the switch
-    /// decision counts.
+    /// The picks the switch decision counts: over `rare2`, `rare3` and `url`.
     pub gated: Picks,
-    /// Picks over the shapes Postgres has the words for: without `accent`
-    /// and `stem` too.
-    pub gated_without_folding: Picks,
+    /// The same with `accent` and `stem`, which Postgres can't answer by
+    /// design.
+    pub gated_with_folding: Picks,
     /// Picks per shape.
     pub shapes: BTreeMap<Shape, Picks>,
     /// Comparisons with grades, over every shape. Identical lists have none.
@@ -505,8 +505,8 @@ impl Judgments {
             comparisons: self.comparisons,
             judged: self.judged.len(),
             skipped,
-            gated: self.picks(&FULL_SHAPES),
-            gated_without_folding: self.picks(&GATED_SHAPES),
+            gated: self.picks(&SIDE_BY_SIDE_SHAPES),
+            gated_with_folding: self.picks(&FULL_SHAPES),
             shapes: self
                 .shapes
                 .iter()
@@ -640,19 +640,22 @@ mod tests {
     }
 
     #[test]
-    fn half_typed_words_and_ties_stay_out_of_the_win_rate() {
+    fn shapes_postgres_cannot_answer_and_ties_stay_out_of_the_win_rate() {
         let (_, mut session) = session(&Shape::ALL, 10);
         session.judged = vec![
             judgment(1, Shape::Rare2, Pick::OpenSearch),
             judgment(2, Shape::Rare2, Pick::Postgres),
             judgment(3, Shape::Url, Pick::Tie),
             judgment(4, Shape::Stem, Pick::OpenSearch),
-            judgment(5, Shape::Partial1, Pick::Postgres),
+            judgment(5, Shape::Accent, Pick::OpenSearch),
+            judgment(6, Shape::Partial1, Pick::Postgres),
         ];
         let summary = session.summary();
-        assert_eq!(summary.gated.decisive(), 3);
-        assert_eq!((summary.gated.opensearch, summary.gated.ties), (2, 1));
-        assert_eq!(summary.gated_without_folding.win_rate.unwrap().rate, 0.5);
+        assert_eq!(summary.gated.decisive(), 2);
+        assert_eq!((summary.gated.opensearch, summary.gated.ties), (1, 1));
+        assert_eq!(summary.gated.win_rate.unwrap().rate, 0.5);
+        let with_folding = summary.gated_with_folding;
+        assert_eq!((with_folding.opensearch, with_folding.postgres), (3, 1));
         assert_eq!(summary.shapes[&Shape::Partial1].postgres, 1);
         assert_eq!(summary.graded, 0);
     }
