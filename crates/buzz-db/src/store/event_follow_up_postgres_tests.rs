@@ -207,6 +207,7 @@ async fn activate_lease(
                 max_class: "default",
                 subscriptions: &subscriptions,
                 skip_aware: false,
+                groups: false,
             },
         )
         .await

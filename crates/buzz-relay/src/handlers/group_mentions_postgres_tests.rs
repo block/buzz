@@ -308,3 +308,50 @@ async fn g_tags_must_name_a_mentionable_group_of_the_community() {
             .expect("a geohash on a global kind");
     }
 }
+
+/// A DM takes `g` like any channel, as it takes `p`: a message there may
+/// mention a mentionable group, and anything else is refused with the same
+/// reason. Push and reads still read the DM's members only, so a group
+/// mention there reaches only the members of that DM (NOSTR.md).
+/// Mutation: skip `check_group_mentions` for DMs → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_dm_takes_group_mentions_like_any_channel() {
+    let on = with_switch(&state().await, true);
+    let tenant = community(&on, "group-mentions-dm").await;
+    let owner = Keys::generate();
+    let dm = create_channel(&on, &tenant, &owner, &[]).await;
+    sqlx::query("UPDATE channels SET channel_type='dm' WHERE community_id=$1 AND id=$2")
+        .bind(tenant.community().as_uuid())
+        .bind(dm)
+        .execute(on.db.pool())
+        .await
+        .unwrap();
+    let team = make_group(&on, &tenant, &owner, &[]).await;
+    edit_channel(&on, &tenant, &owner, team, &[&["mentionable", "true"]])
+        .await
+        .expect("mentionable");
+    let quiet = make_group(&on, &tenant, &owner, &[]).await;
+    let h = dm.to_string();
+
+    publish(
+        &on,
+        &tenant,
+        &owner,
+        9,
+        &[&["h", &h], &["g", &team.to_string()]],
+    )
+    .await
+    .expect("a mentionable group in a DM");
+    refused(
+        publish(
+            &on,
+            &tenant,
+            &owner,
+            9,
+            &[&["h", &h], &["g", &quiet.to_string()]],
+        )
+        .await,
+        "a group that does not take mentions, in a DM",
+    );
+}
