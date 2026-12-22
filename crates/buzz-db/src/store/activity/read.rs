@@ -528,8 +528,8 @@ impl Binds<'_> {
 }
 
 impl Binds<'_> {
-    /// The unread mention total: [`Binds::bind`], then the groups' values,
-    /// planned with those values. A cached generic plan cannot see them, and
+    /// The unread mention total or list: [`Binds::bind`], then the groups'
+    /// values, planned with those values. A cached generic plan cannot see them, and
     /// without them the planner chooses a plan that reads far more events.
     fn bind_mentions<'q>(
         &'q self,

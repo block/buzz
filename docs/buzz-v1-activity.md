@@ -322,6 +322,9 @@ otherwise unknown: leave it as it is. `after` is your account's start or
 at 500 ids or at the 2,000 newest mentions the relay examines. `ids` includes
 mentions in an archived channel or a hidden DM, which the feed shows and
 `totals.mention` leaves out, so do not count `ids` for a badge.
+`ids` never names a mention through a group past the 128 the relay reads
+([Group mentions](#group-mentions)); the feed and `totals.mention` leave it out
+too. If you hold one from its live event, the rule above makes it read.
 
 A `since` read returns it whenever it returns `totals`, and whenever `kinds`
 leaves out conversations or threads, whose changes such a read does not look
