@@ -285,6 +285,20 @@ pub struct Query {
     pub select: Select,
 }
 
+/// Whether any thread follow choice changed during a complete `since` read
+/// that included threads: `(after, next]` in the same counter as
+/// `GET /me/follows`'s `after` and `next`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FollowChanges {
+    /// The `since` marker's sequence (exclusive).
+    pub after: i64,
+    /// This read's sequence (inclusive).
+    pub next: i64,
+    /// True when any follow choice changed in `(after, next]` (resets and
+    /// threads with no replies included) or the person joined a channel.
+    pub changed: bool,
+}
+
 /// The result of one read.
 #[derive(Debug, Clone, Default)]
 pub struct Page {
@@ -303,6 +317,9 @@ pub struct Page {
     pub reset: bool,
     /// With a `since` read that may have found a mention read or unread.
     pub unread_mentions: Option<UnreadMentions>,
+    /// Follow-change summary for a complete `since` read that included
+    /// threads; `None` on pages, resets, or `since` reads without `thread`.
+    pub follow_changes: Option<FollowChanges>,
 }
 
 /// The person's newest unread mentions, those the totals leave out included.

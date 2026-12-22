@@ -23,7 +23,8 @@ app now lives in [block/buzz-app](https://github.com/block/buzz-app). Done:
   issue, and pull request row menus and as a copy button in the project,
   issue, and pull request detail headers.
 
-Still unimplemented: `link` on get commands and the follow-ups in slice 4.
+Still unimplemented: `link` on get commands, [`relay=`](#community-relay) and
+the follow-ups in slice 4.
 
 ## Problem
 
@@ -66,9 +67,8 @@ free.
 
 - Web (browser) pages for PRs/issues — the web client has no such views yet,
   so links are app-only, same as `buzz://message` today.
-- Cross-community links. Like `buzz://message`, links are interpreted against
-  the community the message was received in. A `relay=` query parameter is
-  reserved for a future cross-community version but not emitted or consumed.
+- Cross-community links. v1 links are interpreted against the community the
+  message was received in. [`relay=`](#community-relay) adds the community.
 - Generic OpenGraph unfurling for arbitrary URLs — that is the separate
   `proto/rich-link-previews` prototype and stays orthogonal.
 - Mobile rendering. Mobile should degrade gracefully (plain link) in v1;
@@ -109,6 +109,26 @@ Validation rules match the existing codebase: `owner` and `id` are
 `/^[a-f0-9]{64}$/`; `d` follows addressable d-tag rules already enforced in
 `projectModels.ts` / `buzz-sdk`.
 
+### Community (`relay=`)
+
+Status: **specified, not yet implemented**.
+
+Any navigation link can name the community it belongs to:
+
+```
+buzz://message?channel=<uuid>&id=<event>&relay=wss%3A%2F%2Frelay.example
+```
+
+The value is the community's `wss://` origin, percent-encoded, as in
+`buzz://join?relay=…`. HTTPS `/open/` links don't need it: their host names the
+community.
+
+- The link opens only in that community, and only if the viewer has joined it.
+  It never makes a client connect to or join a community.
+- Without `relay=`, the link opens in the community the message was received in
+  or, from outside the app, the selected one.
+- A repeated or malformed `relay` makes the link invalid.
+
 ### HTTPS URLs
 
 Agents naturally paste HTTPS clone URLs
@@ -147,8 +167,7 @@ a UUID `channel` and 64-character hex `id` and `thread`. Other links,
 `https://relay.example/open/message?channel=<uuid>&id=<event>` opens
 `buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
 link, it opens in the community selected in the app. The page doesn't pass on
-which relay served it, because the apps don't read `relay=` yet and the mobile
-app rejects unknown query keys.
+which relay served it until clients read [`relay=`](#community-relay).
 
 ## Rendering in chat (desktop)
 
@@ -294,7 +313,7 @@ No persona changes needed — the base prompt applies to all managed agents.
    golden-format test. Still open: `link` on the get commands.
 4. **Follow-ups (separate)** — status chips on PR/issue cards, mobile
    pill/card rendering, web PR/issue routes + HTTPS link recognition,
-   cross-community `relay=` parameter.
+   cross-community [`relay=`](#community-relay) parameter.
 
 ## Security considerations
 

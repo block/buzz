@@ -1088,11 +1088,11 @@ mod postgres_tests {
             .sql
             .as_str()
             .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
-        // 20261221185320 records the counter below which a marker resets.
+        // 20261222170021 records the counter below which a marker resets.
         let account_reset_column = "reset_seq bigint not null default 0, ";
         assert!(MIGRATOR
             .iter()
-            .find(|m| m.version == 20261221185320)
+            .find(|m| m.version == 20261222170021)
             .expect("activity reset migration")
             .sql
             .as_str()
@@ -1607,6 +1607,8 @@ mod postgres_tests {
             "artifact_heads",
             "artifact_revisions",
             "channel_members",
+            "push_leases",
+            "push_match_queue",
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",
