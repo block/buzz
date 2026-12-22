@@ -189,6 +189,11 @@ const SEARCH_VISIBILITY_BUCKETS_S: [f64; 16] = [
 /// Ratio buckets for the shadow search's top-hit overlap.
 const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
 
+/// Reciprocal rank buckets for the search monitor: a missed message, one past
+/// the first ten, and ranks 10, 5, 3, 2 and 1. The mean comes from the sum
+/// and the count, so these only show the spread.
+const SEARCH_RECIPROCAL_RANK_BUCKETS: [f64; 7] = [0.0, 0.099, 0.1, 0.2, 0.34, 0.5, 1.0];
+
 /// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
 /// one, rendered integration text, and the relay's default frame limit.
 /// The histogram counts accepted submissions, the same set as
@@ -235,6 +240,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_shadow_overlap_ratio".to_owned()),
             &SEARCH_OVERLAP_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(buzz_search::eval::RECIPROCAL_RANK_HISTOGRAM.to_owned()),
+            &SEARCH_RECIPROCAL_RANK_BUCKETS,
         )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_seconds".to_owned()),
