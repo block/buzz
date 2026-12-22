@@ -425,6 +425,16 @@ impl Credentials {
         }
     }
 
+    /// Whether these are known to be an agent's: they carry an auth tag, or
+    /// the Buzz desktop says so. A bare agent key looks like a person's.
+    pub fn is_agent(&self) -> bool {
+        #[cfg(unix)]
+        if self.desktop.as_ref().is_some_and(|p| p.is_agent()) {
+            return true;
+        }
+        self.auth_tag.is_some()
+    }
+
     /// Whether the Buzz desktop is the link that holds the key.
     pub fn is_desktop(&self) -> bool {
         #[cfg(unix)]

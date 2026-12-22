@@ -72,7 +72,7 @@ pub(super) async fn compare(
 ) -> Result<(), CliError> {
     // The lists hold whatever the person can read, direct messages included,
     // and are for them to judge, not for a program or a model.
-    if client.auth_tag_owner_hex().is_some() {
+    if client.credentials().is_agent() {
         return Err(CliError::Usage(
             "messages compare asks a person to choose: these are an agent's credentials".into(),
         ));
@@ -615,15 +615,41 @@ mod tests {
         let (owner, agent) = (Keys::generate(), Keys::generate());
         let json = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
         let tag = Tag::parse(serde_json::from_str::<Vec<String>>(&json).unwrap()).unwrap();
-        let credentials =
-            crate::credentials::Credentials::from_keys(agent).with_auth_tag(tag, json);
-        let client = BuzzClient::new(client.relay_url().into(), credentials).unwrap();
+        let mut agents = vec![
+            crate::credentials::Credentials::from_keys(agent.clone()).with_auth_tag(tag, json)
+        ];
+        // One the desktop signs for, with no auth tag of its own.
+        #[cfg(unix)]
+        {
+            use crate::desktop_provider::{tests, Provider};
+            let answers = tests::desktop_answers(agent, vec![client.relay_url().into()]);
+            let (endpoint, _) = tests::provider(move |version, request| {
+                let mut answer = answers(version, request);
+                if let Some(result) = answer["result"].as_str() {
+                    answer["result"] = result
+                        .replace(r#""role":"owner""#, r#""role":"agent""#)
+                        .into();
+                }
+                answer
+            })
+            .await;
+            let provider = Provider::open(endpoint, "token".into(), true, client.relay_url())
+                .await
+                .unwrap()
+                .unwrap_or_else(|_| panic!("the provider serves this relay"));
+            let credentials = crate::credentials::Credentials::from_desktop(provider);
+            agents.push(credentials.await.unwrap());
+            assert!(agents[1].auth_tag().is_none());
+        }
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("results.jsonl");
-        let error = compare(&client, "jam", Some(file.clone()))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("an agent's"), "{error}");
+        for credentials in agents {
+            let client = BuzzClient::new(client.relay_url().into(), credentials).unwrap();
+            let error = compare(&client, "jam", Some(file.clone()))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("an agent's"), "{error}");
+        }
         assert!(relay.asked.lock().unwrap().is_empty() && !file.exists());
     }
 

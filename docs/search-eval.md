@@ -170,7 +170,8 @@ buzz messages compare "quarterly planning notes"
   account: message ids, the number of words, the length of the last word and the
   pick. No text is saved.
 - The lists are for a person to judge, so it needs a terminal and refuses an
-  agent's credentials. It can't tell who types the answer.
+  agent's credentials when they have an auth tag or come from the desktop app.
+  It can't recognize a bare agent key, or tell who types the answer.
 - Nothing is compared unless each engine confirms that it answered, so a relay
   that is part-way through an upgrade gives an error. So does a message that was
   deleted while the lists were being fetched. Run it again.

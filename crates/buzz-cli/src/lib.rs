@@ -3608,7 +3608,7 @@ mod tests {
             ("huddles", 2),
             ("issues", 6),
             ("media", 1),
-            ("messages", 9),
+            ("messages", 10),
             ("pack", 2),
             ("patches", 4),
             ("pr", 5),
