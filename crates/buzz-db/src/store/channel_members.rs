@@ -1457,7 +1457,6 @@ async fn remove_member_and_agents(
 
     // Ownership is distinct from delegated access. Only the recorded owner's
     // departure removes an agent, and only in a private non-DM channel.
-    // scope-lint: roster: remove all active personal agents, including writers
     let agents = sqlx::query_scalar(
         "UPDATE channel_members cm
          SET removed_at = $5, sync_modified_at = clock_timestamp(), removed_by = $1
