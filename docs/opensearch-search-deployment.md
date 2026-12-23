@@ -731,6 +731,72 @@ cause. The check takes a slot like a shadow search but is not counted in
 `min_pg_only_age_secs` is the age of the newest missed message when the search
 started, whatever its list; a few seconds suggests refresh lag.
 
+### Triaging missed messages
+
+`buzz-admin search-index lookup` prints what Postgres and one index hold now
+for up to 100 messages. It changes nothing and prints no message text:
+
+```bash
+buzz-admin search-index lookup --index <index_name> <community-id> <event-id>...
+```
+
+Without `--index` it looks in the active index. For each message it prints:
+
+- **`postgres`**: `live`, `deleted` or `absent`, with when the relay received
+  and deleted it, the times of its latest live edit, and when an edit of it was
+  last stored or deleted (`last_edit_activity`). That last time leaves out a
+  deleted edit whose `e` tag mixes upper and lower case.
+- **`outbox`**: whether an index update is `pending` or `parked`.
+- **`index`**: `present`, with the names of the fields that are out of date
+  (`stale_fields`); `missing`, when a complete search did not see it; or
+  `error`, when the index could not answer. An error never means missing.
+
+`index_state` says whether the index still takes writes. One that is
+`retiring` does not, so a message it lacks may be in its replacement; one that
+is `retired` is gone, and only Postgres answers. The lookup reads the primary
+database, so do not run it in a tight loop.
+
+`scripts/triage-search-shadow.mjs` runs the lookup for every missed id in a
+set of shadow lines and gives each a cause. It reads the relay's JSON log
+lines on stdin and ignores others. Put the command that reaches `buzz-admin`
+in your deployment after `--`:
+
+```bash
+node scripts/triage-search-shadow.mjs -- buzz-admin < shadow-lines.jsonl > report.json
+```
+
+Run it about every 15 minutes while you evaluate OpenSearch. Give each run the
+lines since the last run's end, up to a few minutes ago: at 12:15 the lines
+from 11:57 to 12:12, at 12:30 the ones from 12:12 to 12:27. The delay must
+exceed the freshness target (2 minutes, or `--freshness-secs`), and each run
+must start where the last one ended, or lines are skipped. Run later, an edit,
+an owner link or a rebuild may have repaired the document, and what was lag can
+no longer be confirmed. The report counts causes by query shape and by the list
+the shadow line put the id in, and has an entry for each id:
+
+| Cause | Meaning |
+| --- | --- |
+| `confirmed_lag` | New at the search, and now in the same index with no edit stored or deleted since. |
+| `missing` | Not indexed at the search, and either still absent or too old then to be lag. One repaired since still counts. |
+| `parked` | An index update failed and is parked. |
+| `stale_filter_field` | The index held an out-of-date field that the search filters by. The reason names the ones still out of date. |
+| `edited` | Edited longer than the freshness target before the search, so OpenSearch searched the newer text and Postgres the first one. Inferred: neither text is read. |
+| `text_difference` | Everything but the text is ruled out, so the backends match its words differently. Inferred: the query is not logged. |
+| `deleted` | Deleted since the search. |
+| `past_page` | Matched, and may rank below OpenSearch's page. Not looked up. |
+| `not_sampled` | Over the 20 unmatched messages looked up per kind of search where they gate nothing. |
+| `unresolved` | None of the above could be shown. The reason says why. Never count it as explained. |
+
+An imported message counts as old from the start, because its receive time is
+its original date. One searched before its import is indexed is therefore
+`missing`, not lag.
+
+The script exits 1, with its ids `unresolved`, when a lookup fails, answers for
+another community or index, or answers in part. It also exits 1 when the index
+could not answer, unless that index is `retired`, and when it was given no
+shadow line. It names a failure only by kind, because what the command printed may
+name an operator: run the lookup yourself to see the rest.
+
 ## Changing the mapping
 
 The index name carries its mapping version (see

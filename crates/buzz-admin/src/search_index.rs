@@ -1,15 +1,18 @@
 //! `buzz-admin search-index`: list, start, abort, promote, replace and retire
-//! the deployment's OpenSearch message index generations. See
+//! the deployment's OpenSearch message index generations, and look messages up
+//! in one. See
 //! `docs/opensearch-search-deployment.md` for when to run each.
 
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use buzz_core::CommunityId;
 use buzz_db::search_index::{IndexGeneration, IndexState};
 use buzz_search::generations::{
     self, GenerationError, PromoteOptions, RetireOptions, Retired, DEFAULT_PROMOTE_MAX_LAG,
     RETIRE_DRAIN_WINDOW,
 };
+use buzz_search::lookup::lookup;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use clap::Subcommand;
 use serde_json::json;
@@ -84,6 +87,33 @@ pub enum SearchIndexCommand {
         #[arg(long)]
         skip_drain_window: bool,
     },
+    /// Print what Postgres and an index hold for messages that a shadow
+    /// search missed: when each was stored, edited and deleted, whether an
+    /// index update is queued or parked, and whether a search of the index
+    /// can see it, with the names of its out-of-date fields. Never prints
+    /// message text. Changes nothing.
+    Lookup {
+        /// The community's id, `community` on the shadow line.
+        community: uuid::Uuid,
+        /// Event ids in hex, at most 100.
+        #[arg(required = true, value_parser = event_id)]
+        event_ids: Vec<EventIdArg>,
+        /// The physical index to look in, `index_name` on the shadow line.
+        /// Defaults to the active one.
+        #[arg(long)]
+        index: Option<String>,
+    },
+}
+
+/// An event id argument. A type of its own, because clap would read a plain
+/// array as a list of values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventIdArg([u8; 32]);
+
+fn event_id(value: &str) -> Result<EventIdArg, String> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(value, &mut id).map_err(|_| "expected 64 hex characters".to_string())?;
+    Ok(EventIdArg(id))
 }
 
 pub async fn run(command: SearchIndexCommand) -> Result<i32> {
@@ -211,6 +241,19 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                     }),
             )
         }
+        SearchIndexCommand::Lookup {
+            community,
+            event_ids,
+            index: name,
+        } => {
+            let index = search_index()?;
+            let ids: Vec<[u8; 32]> = event_ids.iter().map(|id| id.0).collect();
+            let community = CommunityId::from_uuid(community);
+            match lookup(&db, &index, community, &ids, name.as_deref()).await {
+                Ok(found) => outcome(Ok(serde_json::to_value(found)?)),
+                Err(error) => outcome(Err(error)),
+            }
+        }
     }
 }
 
@@ -286,6 +329,46 @@ mod tests {
             state,
             created_age: Some(Duration::from_secs(60)),
             promoted_age: None,
+        }
+    }
+
+    #[derive(Debug, clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        command: SearchIndexCommand,
+    }
+
+    /// The command line `scripts/triage-search-shadow.mjs` runs.
+    #[test]
+    fn lookup_reads_a_community_ids_and_an_index_name() {
+        use clap::Parser as _;
+        let community = "00000000-0000-4000-8000-000000000001";
+        let (first, second) = ("0a".repeat(32), "0B".repeat(32));
+        let parsed = Cli::try_parse_from([
+            "search-index",
+            "lookup",
+            "--index=messages-v6-g1",
+            community,
+            &first,
+            &second,
+        ])
+        .expect("parse");
+        let SearchIndexCommand::Lookup {
+            community: parsed_community,
+            event_ids,
+            index,
+        } = parsed.command
+        else {
+            panic!("not a lookup: {parsed:?}");
+        };
+        assert_eq!(parsed_community.to_string(), community);
+        assert_eq!(event_ids, [EventIdArg([0x0a; 32]), EventIdArg([0x0b; 32])]);
+        assert_eq!(index.as_deref(), Some("messages-v6-g1"));
+
+        for ids in [&[][..], &["0a"], &["not hex"]] {
+            let mut args = vec!["search-index", "lookup", community];
+            args.extend(ids);
+            assert!(Cli::try_parse_from(args).is_err(), "{ids:?}");
         }
     }
 
