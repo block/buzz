@@ -1290,6 +1290,35 @@ pub async fn remove_member(
     Ok(())
 }
 
+/// A signed removal sends a notice, so deletion must win even against
+/// an admin or agent owner. Read both roles with the live channel under
+/// the membership lock. Missing memberships must not hide a live channel.
+async fn signed_removal_roles(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    actor: &[u8],
+    target: &[u8],
+) -> Result<(Option<String>, Option<String>)> {
+    // scope-lint: roster: both roles must include writers for removal authorization
+    sqlx::query_as(
+        r#"SELECT a.role::text, t.role::text
+           FROM channels c
+           LEFT JOIN channel_members a ON a.community_id = c.community_id
+             AND a.channel_id = c.id AND a.pubkey = $3 AND a.removed_at IS NULL
+           LEFT JOIN channel_members t ON t.community_id = c.community_id
+             AND t.channel_id = c.id AND t.pubkey = $4 AND t.removed_at IS NULL
+           WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL"#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(actor)
+    .bind(target)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(DbError::ChannelNotFound(channel_id))
+}
+
 /// Apply a removal on an admitted transaction holding the membership lock.
 async fn remove_member_on(
     tx: &mut CommunityTx,
@@ -1301,10 +1330,19 @@ async fn remove_member_on(
 ) -> Result<()> {
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
-    let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
+    let (actor_role, target_role) = if !is_self_remove && delegation.is_some() {
+        signed_removal_roles(tx.conn(), community_id, channel_id, actor_pubkey, pubkey).await?
+    } else {
+        let target = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
+        let actor = if is_self_remove {
+            None
+        } else {
+            get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey).await?
+        };
+        (actor, target)
+    };
     if !is_self_remove {
-        let actor_role_str = get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey)
-            .await?
+        let actor_role_str = actor_role
             .ok_or_else(|| DbError::AccessDenied("actor is not an active member".to_string()))?;
         let actor_role: MemberRole = actor_role_str.parse().map_err(|_| {
             DbError::InvalidData(format!("invalid role in database: {actor_role_str}"))
@@ -1323,10 +1361,7 @@ async fn remove_member_on(
         }
         // A conversion takes the same membership lock. Decide the DM right
         // here, before looking for delegated grants (which never apply in DMs).
-        // Signed removals also send a notice. If deletion won the lock,
-        // it already notified every member, including owned agents.
-        let privileged = actor_role.is_elevated() || owns_agent;
-        if delegation.is_some() || !privileged {
+        if !actor_role.is_elevated() && !owns_agent {
             use crate::user::DmRemoval;
             let right = crate::user::dm_removal_on(
                 tx.conn(),
@@ -1338,7 +1373,6 @@ async fn remove_member_on(
             .await?;
             let allowed = match (right, delegation) {
                 (DmRemoval::Missing, Some(_)) => return Err(DbError::ChannelNotFound(channel_id)),
-                _ if privileged => true,
                 (DmRemoval::InDm(allowed), _) => allowed,
                 (DmRemoval::NotDm, Some(policy)) => crate::agent_grant::lock_agent_admin_grants(
                     tx,
@@ -3620,6 +3654,49 @@ mod postgres_tests {
             ])
             .sign_with_keys(keys)
             .expect("sign removal")
+    }
+
+    /// An inner join on either membership would turn a missing member
+    /// into a missing channel. Replay the same refused command as the
+    /// actor joins, leaves and the channel is then deleted.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn signed_removal_distinguishes_missing_actor_target_and_channel() {
+        let pool = setup_pool().await;
+        let (community, channel, owner, _) =
+            channel_with_two_owners(&pool, "missing-removal-roles").await;
+        let keys = Keys::generate();
+        let actor = keys.public_key().to_bytes();
+        let target = random_pubkey();
+        for user in [actor.as_slice(), target.as_slice()] {
+            ensure_user(&pool, community, user).await.expect("user");
+        }
+        let db = Db::from_pool(pool.clone());
+        let event = removal_event(&keys, channel, &target);
+        let remove = || {
+            db.remove_member_with_event(Scope::Channel(community, channel), &target, &event, None)
+        };
+        assert!(matches!(remove().await, Err(DbError::AccessDenied(_))));
+        add_member(
+            &pool,
+            community,
+            channel,
+            &actor,
+            MemberRole::Admin,
+            Some(&owner),
+        )
+        .await
+        .expect("add admin");
+        assert!(matches!(remove().await, Err(DbError::MemberNotFound(id)) if id == channel));
+        remove_member(&pool, community, channel, &actor, &owner)
+            .await
+            .expect("remove admin");
+        assert!(matches!(remove().await, Err(DbError::AccessDenied(_))));
+        crate::channel::soft_delete_channel_capturing_members(&pool, community, channel)
+            .await
+            .expect("delete")
+            .expect("live channel");
+        assert!(matches!(remove().await, Err(DbError::ChannelNotFound(id)) if id == channel));
     }
 
     /// Skipping the locked channel read for admins or agent owners would
