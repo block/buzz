@@ -4551,6 +4551,9 @@ async fn ingest_event_in_mode(
                 Some(missing @ buzz_db::DbError::MemberNotFound(_)) => {
                     IngestError::Rejected(format!("invalid: {missing}"))
                 }
+                Some(buzz_db::DbError::ChannelNotFound(_)) => {
+                    IngestError::Rejected("invalid: channel not found".into())
+                }
                 _ => IngestError::Internal(format!("error: membership removal failed: {e}")),
             })?
     } else if kind_u32 == KIND_NIP29_EDIT_METADATA {
