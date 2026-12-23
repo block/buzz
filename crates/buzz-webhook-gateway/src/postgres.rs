@@ -139,9 +139,13 @@ impl PostgresStore {
         .rows_affected();
         let groups = sqlx::query(
             "DELETE FROM webhook_gateway_message_groups g
-             WHERE updated_at < $1 AND NOT EXISTS (
+             WHERE updated_at < $1
+               AND NOT EXISTS (
                  SELECT 1 FROM webhook_gateway_messages m
-                 WHERE m.group_id = g.id AND m.state = 'queued')",
+                 WHERE m.group_id = g.id AND m.state = 'queued')
+               AND NOT EXISTS (
+                 SELECT 1 FROM webhook_gateway_messages t
+                 WHERE t.thread_group_id = g.id AND t.state = 'queued')",
         )
         .bind(cutoff)
         .execute(&self.pool)
@@ -175,6 +179,8 @@ fn config_from_row(row: &PgRow) -> Result<IntegrationConfig, StoreError> {
             message_expr: row.try_get("message_expr")?,
             message_data_expr: row.try_get("message_data_expr")?,
             group_key_expr: row.try_get("group_key_expr")?,
+            mentions_expr: row.try_get("mentions_expr")?,
+            thread_key_expr: row.try_get("thread_key_expr")?,
         },
         group_key_action: row.try_get("group_key_action")?,
     })
@@ -270,7 +276,7 @@ impl Store for PostgresStore {
     async fn integration(&self, id: Uuid) -> Result<Option<Integration>, StoreError> {
         sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
-                    message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
+                    message_data_expr, group_key_expr, mentions_expr, thread_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1",
         )
         .bind(id)
@@ -313,7 +319,7 @@ impl Store for PostgresStore {
     ) -> Result<Vec<OwnedIntegration>, StoreError> {
         sqlx::query(
             "SELECT i.id, i.provider, i.revision, i.delivery_mode, i.channel_expr, i.message_expr,
-                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
+                    i.message_data_expr, i.group_key_expr, i.mentions_expr, i.thread_key_expr, i.group_key_action, b.agent_pubkey
              FROM webhook_gateway_integrations i
              JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id
              WHERE i.community_host = $1 AND b.owner_pubkey = $2
@@ -393,7 +399,7 @@ impl Store for PostgresStore {
     ) -> Result<Option<(Integration, Vec<IntegrationSecret>)>, StoreError> {
         let rows = sqlx::query(
             "SELECT i.id, i.community_host, i.provider, i.delivery_mode, i.channel_expr,
-                    i.message_expr, i.message_data_expr, i.group_key_expr, i.group_key_action, i.revision,
+                    i.message_expr, i.message_data_expr, i.group_key_expr, i.mentions_expr, i.thread_key_expr, i.group_key_action, i.revision,
                     i.disabled_at, i.updated_at,
                     s.id AS secret_id, s.secret_ciphertext,
                     s.created_at AS secret_created_at, s.expires_at
@@ -498,7 +504,7 @@ impl Store for PostgresStore {
         lock_integration(&mut tx, operation.integration_id).await?;
         let integration = sqlx::query(
             "SELECT id, community_host, provider, delivery_mode, channel_expr, message_expr,
-                    message_data_expr, group_key_expr, group_key_action, revision, disabled_at, updated_at
+                    message_data_expr, group_key_expr, mentions_expr, thread_key_expr, group_key_action, revision, disabled_at, updated_at
              FROM webhook_gateway_integrations WHERE id = $1 FOR UPDATE",
         )
         .bind(operation.integration_id)
@@ -539,13 +545,16 @@ impl Store for PostgresStore {
         sqlx::query(
             "INSERT INTO webhook_gateway_integrations
                  (id, community_host, provider, revision, disabled_at, updated_at,
-                  delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, group_key_action)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                  delivery_mode, channel_expr, message_expr, message_data_expr, group_key_expr, mentions_expr,
+                  thread_key_expr, group_key_action)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (id) DO UPDATE SET
                  channel_expr = EXCLUDED.channel_expr,
                  message_expr = EXCLUDED.message_expr,
                  message_data_expr = EXCLUDED.message_data_expr,
                  group_key_expr = EXCLUDED.group_key_expr,
+                 mentions_expr = EXCLUDED.mentions_expr,
+                 thread_key_expr = EXCLUDED.thread_key_expr,
                  revision = EXCLUDED.revision,
                  disabled_at = EXCLUDED.disabled_at,
                  updated_at = EXCLUDED.updated_at",
@@ -561,6 +570,8 @@ impl Store for PostgresStore {
         .bind(&next.config.expressions.message_expr)
         .bind(&next.config.expressions.message_data_expr)
         .bind(&next.config.expressions.group_key_expr)
+        .bind(&next.config.expressions.mentions_expr)
+        .bind(&next.config.expressions.thread_key_expr)
         .bind(next.config.group_key_action)
         .execute(&mut *tx)
         .await?;
@@ -785,7 +796,7 @@ impl Store for PostgresStore {
                  FROM webhook_gateway_deliveries d
                  JOIN webhook_gateway_integrations i ON i.id = d.integration_id
                  WHERE d.state = 'queued' AND d.next_attempt_at <= $1
-                   AND (i.group_key_expr IS NULL OR NOT EXISTS (
+                   AND ((i.group_key_expr IS NULL AND i.thread_key_expr IS NULL) OR NOT EXISTS (
                        SELECT 1 FROM webhook_gateway_deliveries older
                        WHERE older.integration_id = d.integration_id AND older.state = 'queued'
                          AND (older.received_at, older.delivery_id) < (d.received_at, d.delivery_id)))
@@ -803,7 +814,7 @@ impl Store for PostgresStore {
              )
              SELECT c.integration_id, c.delivery_id, c.event_type, c.body, c.received_at,
                     c.attempts, i.community_host, i.provider, i.delivery_mode, i.channel_expr, i.message_expr,
-                    i.message_data_expr, i.group_key_expr, i.group_key_action, b.agent_pubkey
+                    i.message_data_expr, i.group_key_expr, i.mentions_expr, i.thread_key_expr, i.group_key_action, b.agent_pubkey
              FROM claimed c
              JOIN webhook_gateway_integrations i ON i.id = c.integration_id
              LEFT JOIN webhook_gateway_agent_bindings b ON b.integration_id = i.id",

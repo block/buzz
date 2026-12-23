@@ -91,6 +91,10 @@ pub enum CompileError {
 pub enum Returns {
     Bool,
     String,
+    /// A string, or null for "no value".
+    OptionalString,
+    /// A list of strings, or null for "none".
+    StringList,
     /// Any value that converts to JSON, such as a map.
     Any,
 }
@@ -111,6 +115,20 @@ pub struct MessageExpr {
 /// that converts to JSON.
 #[derive(Debug, Clone)]
 pub struct MessageDataExpr {
+    expression: IdedExpr,
+}
+
+/// A checked thread key expression: a CEL expression that returns a string,
+/// or null when the delivery has no thread.
+#[derive(Debug, Clone)]
+pub struct ThreadKeyExpr {
+    expression: IdedExpr,
+}
+
+/// A checked mentions expression: a CEL expression that returns a list of
+/// strings, or null when nobody is mentioned.
+#[derive(Debug, Clone)]
+pub struct MentionsExpr {
     expression: IdedExpr,
 }
 
@@ -146,6 +164,20 @@ impl MessageDataExpr {
     }
 }
 
+impl ThreadKeyExpr {
+    /// The parsed expression.
+    pub fn expression(&self) -> &IdedExpr {
+        &self.expression
+    }
+}
+
+impl MentionsExpr {
+    /// The parsed expression.
+    pub fn expression(&self) -> &IdedExpr {
+        &self.expression
+    }
+}
+
 /// Check `source` as a filter.
 pub fn compile_filter(source: &str) -> Result<Filter, CompileError> {
     compile(source, Returns::Bool).map(|expression| Filter { expression })
@@ -159,6 +191,16 @@ pub fn compile_message_expr(source: &str) -> Result<MessageExpr, CompileError> {
 /// Check `source` as a message data expression.
 pub fn compile_message_data_expr(source: &str) -> Result<MessageDataExpr, CompileError> {
     compile(source, Returns::Any).map(|expression| MessageDataExpr { expression })
+}
+
+/// Check `source` as a thread key expression.
+pub fn compile_thread_key_expr(source: &str) -> Result<ThreadKeyExpr, CompileError> {
+    compile(source, Returns::OptionalString).map(|expression| ThreadKeyExpr { expression })
+}
+
+/// Check `source` as a mentions expression.
+pub fn compile_mentions_expr(source: &str) -> Result<MentionsExpr, CompileError> {
+    compile(source, Returns::StringList).map(|expression| MentionsExpr { expression })
 }
 
 /// Check `source` as an expression returning `returns`, without keeping it.
@@ -277,6 +319,7 @@ fn is_operator(name: &str) -> bool {
 /// Refuse a result that is a literal of the wrong type. Anything computed is
 /// checked when it is evaluated.
 fn check_result(expr: &Expr, returns: Returns) -> Result<(), CompileError> {
+    let null = matches!(expr, Expr::Literal(LiteralValue::Null));
     let wrong = match (returns, expr) {
         (Returns::Bool, Expr::Literal(LiteralValue::Boolean(_))) => false,
         (Returns::Bool, Expr::Literal(_) | Expr::List(_) | Expr::Map(_) | Expr::Struct(_)) => true,
@@ -284,12 +327,20 @@ fn check_result(expr: &Expr, returns: Returns) -> Result<(), CompileError> {
         (Returns::String, Expr::Literal(_) | Expr::List(_) | Expr::Map(_) | Expr::Struct(_)) => {
             true
         }
+        (Returns::OptionalString, Expr::Literal(LiteralValue::String(_))) => false,
+        (
+            Returns::OptionalString,
+            Expr::Literal(_) | Expr::List(_) | Expr::Map(_) | Expr::Struct(_),
+        ) => !null,
+        (Returns::StringList, Expr::List(_)) => false,
+        (Returns::StringList, Expr::Literal(_) | Expr::Map(_) | Expr::Struct(_)) => !null,
         _ => false,
     };
     if wrong {
         return Err(CompileError::WrongResult(match returns {
             Returns::Bool => "a boolean",
-            Returns::String | Returns::Any => "a string",
+            Returns::String | Returns::OptionalString | Returns::Any => "a string",
+            Returns::StringList => "a list of strings",
         }));
     }
     Ok(())

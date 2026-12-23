@@ -18,7 +18,7 @@ use std::time::Duration;
 use cel::objects::{Key, Map};
 use cel::{Context, Deadline, Env, ExecutionError, Interrupt, Value};
 
-use super::{Filter, MessageDataExpr, MessageExpr, PARSE_STACK_BYTES};
+use super::{Filter, MentionsExpr, MessageDataExpr, MessageExpr, ThreadKeyExpr, PARSE_STACK_BYTES};
 
 /// Why evaluating an expression failed. Each is the expression's fault, or its
 /// input's, except [`EvalError::Unavailable`].
@@ -101,6 +101,60 @@ impl MessageExpr {
             }
             Value::String(text) => Ok(text.to_string()),
             _ => Err(EvalError::WrongResult("a string")),
+        }
+    }
+}
+
+impl ThreadKeyExpr {
+    /// The thread key this expression yields for `delivery`; `None` for null.
+    pub fn render(
+        &self,
+        delivery: &Delivery,
+        budget: &Budget,
+    ) -> Result<Option<String>, EvalError> {
+        match evaluate(self.expression(), delivery, budget)? {
+            Value::Null => Ok(None),
+            Value::String(text) if text.len() > budget.max_output_bytes => {
+                Err(EvalError::TooLarge(budget.max_output_bytes))
+            }
+            Value::String(text) => Ok(Some(text.to_string())),
+            _ => Err(EvalError::WrongResult("a string")),
+        }
+    }
+}
+
+impl MentionsExpr {
+    /// The strings this expression yields for `delivery`. Null is an empty
+    /// list; an item that is not a string is skipped and counted in the
+    /// second element.
+    pub fn render(
+        &self,
+        delivery: &Delivery,
+        budget: &Budget,
+    ) -> Result<(Vec<String>, usize), EvalError> {
+        match evaluate(self.expression(), delivery, budget)? {
+            Value::Null => Ok((Vec::new(), 0)),
+            Value::List(items) => {
+                let mut bytes = 0usize;
+                let mut strings = Vec::new();
+                let mut skipped = 0;
+                for item in items.iter() {
+                    match item {
+                        Value::String(text) => {
+                            bytes = bytes
+                                .saturating_add(std::mem::size_of::<String>())
+                                .saturating_add(text.len());
+                            if bytes > budget.max_output_bytes {
+                                return Err(EvalError::TooLarge(budget.max_output_bytes));
+                            }
+                            strings.push(text.to_string());
+                        }
+                        _ => skipped += 1,
+                    }
+                }
+                Ok((strings, skipped))
+            }
+            _ => Err(EvalError::WrongResult("a list of strings")),
         }
     }
 }
@@ -216,6 +270,70 @@ mod tests {
                 "title": "Fix the build", "labels": [{"name": "sev1"}], "items": items,
             }),
         )
+    }
+
+    #[test]
+    fn mentions_charge_each_item_against_the_output_budget() {
+        use crate::filter::compile_mentions_expr;
+        let delivery = delivery();
+        let render = |source: &str, budget: &Budget| {
+            compile_mentions_expr(source)
+                .unwrap()
+                .render(&delivery, budget)
+        };
+        assert!(matches!(
+            render("payload.items.map(i, '')", &BUDGET),
+            Err(EvalError::TooLarge(_))
+        ));
+
+        let hex = "0123456789abcdef".repeat(4);
+        let budget = Budget {
+            max_output_bytes: 50 * (std::mem::size_of::<String>() + hex.len()),
+            ..BUDGET
+        };
+        let (strings, skipped) = render(
+            &format!("payload.items.filter(i, i < 50).map(i, '{hex}')"),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!((strings.len(), skipped), (50, 0));
+    }
+
+    #[test]
+    fn thread_key_and_mentions_render_their_results() {
+        use crate::filter::{compile_mentions_expr, compile_thread_key_expr};
+        let delivery = delivery();
+        let key = |source: &str| {
+            compile_thread_key_expr(source)
+                .unwrap()
+                .render(&delivery, &BUDGET)
+        };
+        assert_eq!(
+            key("payload.title").unwrap().as_deref(),
+            Some("Fix the build")
+        );
+        assert_eq!(key("null").unwrap(), None);
+        assert_eq!(key(r#""""#).unwrap().as_deref(), Some(""));
+        assert!(key("payload.number").is_err());
+
+        let list = |source: &str| {
+            compile_mentions_expr(source)
+                .unwrap()
+                .render(&delivery, &BUDGET)
+        };
+        assert_eq!(
+            list(r#"["@a", "b"] + (has(payload.missing) ? ["c"] : [])"#).unwrap(),
+            (vec!["@a".to_owned(), "b".to_owned()], 0)
+        );
+        assert_eq!(list("null").unwrap(), (vec![], 0));
+        assert_eq!(
+            list(r#"["a", 1, "b"]"#)
+                .map(|(v, skipped)| (v.len(), skipped))
+                .ok(),
+            Some((2, 1)),
+            "a non-string entry is skipped and counted"
+        );
+        assert!(list("payload.title").is_err());
     }
 
     #[test]

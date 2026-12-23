@@ -13,6 +13,8 @@ pub(super) async fn refuse_expressions(expressions: &IntegrationExpressions) -> 
         .filter_map(|(field, source)| {
             let returns = match field {
                 "message_data_expr" => Returns::Any,
+                "mentions_expr" => Returns::StringList,
+                "thread_key_expr" => Returns::OptionalString,
                 _ => Returns::String,
             };
             Some((field, source?.to_owned(), returns))
