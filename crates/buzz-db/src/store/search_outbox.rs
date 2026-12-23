@@ -263,6 +263,7 @@ pub(crate) async fn enqueue_author_in_transaction(
     if !ENABLED.load(Ordering::Relaxed) {
         return Ok(());
     }
+    crate::runtime::request_deadline::limit(conn).await?;
     sqlx::query(
         "INSERT INTO search_outbox (community_id, event_id, event_created_at) \
          SELECT community_id, id, created_at FROM events \

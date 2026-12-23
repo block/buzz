@@ -261,6 +261,65 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
     locker.close().await.ok();
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
+    let (db, scratch) = same_db_reader("preview_proof", 1).await;
+    let reader = db.read_pool.as_ref().unwrap();
+    db.read_pool_boot_ping_for_tests().await;
+    const SESSION: &str = "SELECT pg_backend_pid(), current_setting('statement_timeout')";
+    let before: (i32, String) = sqlx::query_as(SESSION).fetch_one(reader).await.unwrap();
+    let mut locker = sqlx::PgConnection::connect(scratch.url()).await.unwrap();
+    let mut lock = locker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE replica_heartbeat IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let actor = "ab".repeat(32);
+    let scope = Scope::Home(CommunityId::from_uuid(Uuid::new_v4()));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let membership = crate::with_request_deadline(deadline, db.is_relay_member(scope, &actor));
+    let blocked = async {
+        loop {
+            if sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+                .bind(before.0)
+                .fetch_one(&mut *lock)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (result, observed) = tokio::join!(membership, tokio::time::timeout_at(deadline, blocked));
+    observed.expect("membership must attempt the locked replica proof");
+    // The request timer may win the race with writer fallback.
+    if let Ok(result) = result {
+        assert!(!result.unwrap());
+    }
+    // SQLx may retire the cancelled connection. Allow the release check
+    // to finish before the pool's short checkout timeout starts.
+    let after: (i32, String) = tokio::time::timeout(Duration::from_millis(750), async {
+        while reader.size() != 0 && reader.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sqlx::query_as(SESSION).fetch_one(reader).await.unwrap()
+    })
+    .await
+    .expect("the sole reader must answer before the heartbeat is unlocked");
+    assert_eq!(after.1, before.1);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(before.0)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap()
+    );
+    lock.rollback().await.unwrap();
+}
+
 /// Route decisions keyed by `(decision, reason)`, zero counts dropped.
 type Routes = std::collections::HashMap<(String, String), u64>;
 

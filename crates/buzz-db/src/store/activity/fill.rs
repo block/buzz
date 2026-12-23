@@ -27,10 +27,11 @@ const MAX_WANTING: i64 = 4096;
 /// finishes; rows not reached are served as stored (a conversation without
 /// its preview, placed by its creation time) and the next read continues.
 const REBUILD_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Most of a person's live threads one read checks for a stale row, most
-/// recently engaged first. A missing row is looked for in every listed
-/// thread: it is one key lookup, and without it the thread is not listed at
-/// all, so a cap there would hide the same threads on every read.
+/// Most of a person's live threads one read checks for a stale row, the ones
+/// they follow and then the most recently engaged first. A missing row is
+/// looked for in every listed thread: it is one key lookup, and without it
+/// the thread is not listed at all, so a cap there would hide the same
+/// threads on every read.
 const MAX_THREAD_PROBES: i64 = 512;
 /// Rebuilds running at once in one relay process, and how long a read waits
 /// for a turn. Rebuilding takes writer connections that message writes need
@@ -222,7 +223,8 @@ pub(super) async fn wanting_threads(
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
                 SELECT f.channel_id, f.root_id, f.through_timestamp,
-                    row_number() OVER (ORDER BY f.engaged_at DESC NULLS LAST) AS probe_rank
+                    row_number() OVER (ORDER BY (f.state = 'followed') DESC,
+                        f.engaged_at DESC NULLS LAST) AS probe_rank
                 FROM personal_read_frontiers f
                 -- Ranked only among threads the read lists, so a left or
                 -- deleted channel's threads take no probe and are not rebuilt.

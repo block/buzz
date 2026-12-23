@@ -42,6 +42,46 @@ pub(crate) use writer::flush;
 pub use writer::{flush_pending, set_writer_enabled};
 pub(crate) use writer::{released, seen, stage, submit, Staged};
 
+/// Make the next activity `since` read of each of `actors` return `reset`
+/// once, when its marker was taken before `tx` commits. For a write that
+/// changes what kind of row a conversation is, which a `since` read cannot
+/// report as a change: call it on that write's own transaction, so the reset
+/// is ordered with the commit and a later marker never repeats it.
+///
+/// It moves each account's counter and records it as the reset point, locking
+/// the accounts in key order, as a personal write locks its own. An actor
+/// without an account gets one that has not started: a first read that races
+/// this write then waits for it on that row, so it either sees the change or
+/// takes a marker below the reset point.
+pub async fn force_reset(tx: &mut crate::CommunityTx, actors: &[Vec<u8>]) -> crate::Result<()> {
+    if actors.is_empty() {
+        return Ok(());
+    }
+    let community = tx.community();
+    sqlx::query(
+        "INSERT INTO personal_read_accounts (community_id, actor)
+         SELECT $1, actor FROM (SELECT DISTINCT unnest($2::bytea[]) AS actor) wanted
+         ORDER BY actor
+         ON CONFLICT (community_id, actor) DO NOTHING",
+    )
+    .bind(community.as_uuid())
+    .bind(actors)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "UPDATE personal_read_accounts a SET seq = a.seq + 1, reset_seq = a.seq + 1
+         FROM (SELECT actor FROM personal_read_accounts
+               WHERE community_id = $1 AND actor = ANY($2)
+               ORDER BY actor FOR UPDATE) locked
+         WHERE a.community_id = $1 AND a.actor = locked.actor",
+    )
+    .bind(community.as_uuid())
+    .bind(actors)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod postgres_tests;
 #[cfg(test)]

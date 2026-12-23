@@ -11,9 +11,17 @@ CREATE TABLE push_match_queue (
     lease_until TIMESTAMPTZ,
     claim_id UUID,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    ordinary_done BOOLEAN,
     PRIMARY KEY (community_id, event_id)
 );
 CREATE INDEX push_match_queue_due
     ON push_match_queue (next_attempt_at, created_at) WHERE state = 'pending';
 CREATE INDEX push_match_queue_recovery
     ON push_match_queue (lease_until) WHERE state = 'matching';
+-- Due order per matcher stage: both claims filter on
+-- COALESCE(ordinary_done, false) = <stage> and order by (next_attempt_at,
+-- created_at) (MATCH_CANDIDATE_SQL and MATCH_CLAIM_SQL in
+-- crates/buzz-db/src/store/push.rs). The two indexes above serve relays that
+-- predate the split and are dropped by a later contract migration.
+CREATE INDEX push_match_queue_due_stage
+    ON push_match_queue (COALESCE(ordinary_done, false), next_attempt_at, created_at);

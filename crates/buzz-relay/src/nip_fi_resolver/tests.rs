@@ -189,6 +189,24 @@ fn secs(s: f64) -> Duration {
     Duration::from_secs_f64(s)
 }
 
+#[tokio::test(start_paused = true)]
+async fn preview_joining_an_existing_lookup_only_limits_its_own_wait() {
+    let f = fixture(&["a"]);
+    *f.store.lookup_delay.lock().unwrap() = secs(0.3);
+    let ordinary = tokio::spawn({
+        let resolver = Arc::clone(&f.resolver);
+        async move { resolver.resolve(&host("a")).await.map(drop) }
+    });
+    tokio::time::sleep(secs(0.01)).await;
+    assert_eq!(f.resolver.pending_len(), 1);
+    let end = tokio::time::Instant::now() + secs(0.05);
+    assert!(buzz_db::with_request_deadline(end, f.resolve("a"))
+        .await
+        .is_err());
+    assert_eq!(ordinary.await.unwrap(), Ok(()));
+    assert_eq!(f.store.lookups_for("a"), 1);
+}
+
 // A lookup that panics still leaves the pending map, so the next admission
 // for that host runs a fresh lookup. Mutation: removing the entry only on the
 // normal path leaves the host denied by the dead lookup forever.
