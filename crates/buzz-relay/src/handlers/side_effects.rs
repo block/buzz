@@ -2336,6 +2336,7 @@ pub(crate) async fn persist_put_user(
 
     // A group gets no "joined" notices. An unknown type skips them too.
     let group = channel_type.as_deref().is_none_or(super::groups::is_group);
+    let mut notified = Vec::with_capacity(allowed.len());
     for (target, result) in allowed.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
@@ -2392,28 +2393,33 @@ pub(crate) async fn persist_put_user(
                 }
             }
         }
-
-        if let Some(channel_type) = &channel_type {
-            if let Err(e) = emit_typed_membership_notification(
-                tenant,
-                state,
-                channel_id,
-                channel_type,
-                &target.pubkey,
-                &actor_bytes,
-                KIND_MEMBER_ADDED_NOTIFICATION,
-                &[],
-            )
-            .await
-            {
-                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
-            }
-        }
+        notified.push(target.pubkey.as_slice());
     }
 
-    if !report.added.is_empty() || !report.updated.is_empty() || !report.already_member.is_empty() {
+    if !notified.is_empty() {
+        // Publish discovery (including kind:39002) once for the batch before
+        // sending any kind:44100 notice, so a client that re-reads its channel
+        // list on receipt already sees the updated roster.
         if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
             warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+        }
+        if let Some(channel_type) = &channel_type {
+            for target_pubkey in notified {
+                if let Err(e) = emit_typed_membership_notification(
+                    tenant,
+                    state,
+                    channel_id,
+                    channel_type,
+                    target_pubkey,
+                    &actor_bytes,
+                    KIND_MEMBER_ADDED_NOTIFICATION,
+                    &[],
+                )
+                .await
+                {
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+                }
+            }
         }
     }
 
