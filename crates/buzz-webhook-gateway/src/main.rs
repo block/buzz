@@ -5,6 +5,7 @@ use buzz_webhook_gateway::{
     fanout::Fanout,
     forwarder::Forwarder,
     http::IntakeLimits,
+    log_env_filter,
     postgres::PostgresStore,
     private_router,
     relay_client::NetworkRelayClient,
@@ -18,14 +19,6 @@ use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use tracing_subscriber::EnvFilter;
-
-/// Without `RUST_LOG`, keep the gateway's own warnings alongside `EnvFilter`'s
-/// error-level default for all other targets.
-fn log_env_filter(rust_log: Option<&str>) -> EnvFilter {
-    EnvFilter::new(rust_log.unwrap_or("error,buzz_webhook_gateway=warn"))
-}
-
 /// Both ring and aws-lc-rs are compiled in, so rustls cannot choose a
 /// process-wide provider and the first TLS connection would panic.
 fn install_crypto_provider() {
@@ -224,6 +217,7 @@ mod tests {
             .finish();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(target: "buzz_webhook_gateway", "gateway-info");
+            tracing::debug!(target: "buzz_webhook_gateway::delivery_outcome", "delivery-outcome");
             tracing::warn!(target: "buzz_webhook_gateway", "gateway-warn");
             tracing::warn!(target: "sqlx", "dependency-warn");
             tracing::error!(target: "sqlx", "dependency-error");
@@ -238,8 +232,11 @@ mod tests {
     fn default_log_filter_keeps_gateway_warnings_and_dependency_errors() {
         let logs = emitted(None);
         assert!(logs.contains("gateway-warn"), "{logs}");
+        assert!(!logs.contains("delivery-outcome"), "{logs}");
         assert!(logs.contains("dependency-error"), "{logs}");
         assert!(!logs.contains("gateway-info"), "{logs}");
         assert!(!logs.contains("dependency-warn"), "{logs}");
+        let custom_logs = emitted(Some("error"));
+        assert!(!custom_logs.contains("delivery-outcome"), "{custom_logs}");
     }
 }

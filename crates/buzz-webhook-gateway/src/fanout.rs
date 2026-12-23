@@ -24,7 +24,8 @@ use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
 use crate::metrics::{
-    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+    record_delivery_outcome, record_fanout, record_fanout_failure, record_queue_age, FanoutResult,
+    QueueStage,
 };
 use crate::signer::SignerError;
 use crate::store::{
@@ -34,7 +35,7 @@ use crate::store::{
 use crate::worker::{budget_spent, poll_forever, CLAIM_LEASE};
 use chrono::{DateTime, Duration, Utc};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::task::JoinSet;
 
 /// The limits on each expression. Rendered text is capped at the 256 KiB of
@@ -49,6 +50,8 @@ pub const BUDGET: Budget = Budget {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Evaluation {
     Settled(FanoutOutcome),
+    /// A caller-selected delivery whose expressions produced no message.
+    Unrendered(String),
     /// The evaluator itself was unavailable; the lease returns the delivery.
     Retry(String),
 }
@@ -76,12 +79,19 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
     let outcome = match rules {
         Some(rules) => fanned(delivery, &input, rules),
-        None => directed(delivery, &input),
+        None => {
+            let Some(author) = delivery.source_agent else {
+                return Evaluation::Settled(FanoutOutcome::Failed(
+                    "caller-selected routing requires a registered source-agent".to_owned(),
+                ));
+            };
+            directed(delivery, &input, author)
+        }
     };
     match outcome {
         Ok(outcome) => Evaluation::Settled(outcome),
         Err(EvalError::Unavailable(error)) => Evaluation::Retry(error),
-        Err(error) => Evaluation::Settled(FanoutOutcome::Failed(storable(&error.to_string()))),
+        Err(error) => Evaluation::Unrendered(storable(&error.to_string())),
     }
 }
 
@@ -128,11 +138,12 @@ fn fanned(
 }
 
 /// The one message for the channel that `channel_expr` selects.
-fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcome, EvalError> {
+fn directed(
+    delivery: &ClaimedDelivery,
+    input: &Delivery,
+    author: nostr::PublicKey,
+) -> Result<FanoutOutcome, EvalError> {
     let failed = |error: &str| EvalError::Failed(error.to_owned());
-    let author = delivery
-        .source_agent
-        .ok_or_else(|| failed("caller-selected routing requires a registered source-agent"))?;
     let source = delivery
         .config
         .expressions
@@ -293,6 +304,19 @@ impl Fanout {
     }
 }
 
+// A shared outage can defer every delivery. Bound warnings per process, even
+// across integrations, without keeping a map of sender or delivery IDs.
+fn allow_deferred_warning(last: &Mutex<Option<std::time::Instant>>) -> bool {
+    let Ok(mut last) = last.try_lock() else {
+        return false;
+    };
+    if last.is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(60)) {
+        return false;
+    }
+    *last = Some(std::time::Instant::now());
+    true
+}
+
 async fn fan_out(
     store: &dyn Store,
     delivery: ClaimedDelivery,
@@ -306,12 +330,17 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
+    let mut unrendered = false;
     let outcome = match evaluate_delivery(delivery, subscriptions).await {
         Evaluation::Settled(outcome) => outcome,
+        Evaluation::Unrendered(reason) => {
+            unrendered = true;
+            FanoutOutcome::Failed(reason)
+        }
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
         }
-        Evaluation::Retry(error) => {
+        Evaluation::Retry(_) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
             record_queue_age(
@@ -320,7 +349,11 @@ async fn fan_out(
                 received_at,
                 now(),
             );
-            tracing::warn!(%error, "webhook gateway fan-out deferred");
+            record_delivery_outcome("deferred");
+            static LAST_WARNING: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            if allow_deferred_warning(&LAST_WARNING) {
+                tracing::warn!(%integration_id, %delivery_id, outcome = "deferred", message_count = 0, error_class = "retryable", "webhook gateway delivery outcome");
+            }
             return Ok(());
         }
     };
@@ -332,6 +365,19 @@ async fn fan_out(
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
     let settled_at = now();
+    // A successful fan-out queues messages; it does not imply relay acceptance.
+    let (class, message_count, error_class) = match &outcome {
+        FanoutOutcome::Fanned { messages } if messages.is_empty() => ("no_matching_rule", 0, None),
+        FanoutOutcome::Fanned { messages }
+            if messages.iter().any(|message| message.content.is_err()) =>
+        {
+            ("render_failed", messages.len(), Some("expression_failed"))
+        }
+        FanoutOutcome::Fanned { messages } => ("queued", messages.len(), None),
+        FanoutOutcome::Directed { .. } => ("queued", 1, None),
+        FanoutOutcome::Failed(_) if unrendered => ("render_failed", 0, Some("expression_failed")),
+        FanoutOutcome::Failed(_) => ("failed", 0, None),
+    };
     match store
         .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
         .await?
@@ -339,6 +385,14 @@ async fn fan_out(
         FanoutCommit::Settled => {
             record_fanout(result);
             record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+            record_delivery_outcome(class);
+            if let Some(error_class) = error_class {
+                tracing::warn!(%integration_id, %delivery_id, outcome = class, message_count, error_class, "webhook gateway delivery outcome");
+            } else if class == "failed" {
+                tracing::warn!(%integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
+            } else {
+                tracing::debug!(target: "buzz_webhook_gateway::delivery_outcome", %integration_id, %delivery_id, outcome = class, message_count, "webhook gateway delivery outcome");
+            }
         }
         FanoutCommit::Lost => {}
     }
@@ -378,6 +432,30 @@ async fn evaluate_delivery(
         return Evaluation::Retry("channel subscriptions changed during fan-out".into());
     }
     evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")))
+}
+
+/// Run one real worker batch with in-memory channel rules for integration tests.
+#[cfg(feature = "test-support")]
+pub async fn run_test_batch(
+    store: Arc<crate::store::MemoryStore>,
+    rules: &[(uuid::Uuid, &str)],
+) -> Result<usize, StoreError> {
+    let mut subscriptions = crate::channel_subscriptions::fixtures::TestSubscriptions::default();
+    let agent = nostr::Keys::generate().public_key();
+    for &(id, filter) in rules {
+        subscriptions
+            .add(id, agent, uuid::Uuid::new_v4(), filter)
+            .await;
+    }
+    Fanout {
+        store,
+        subscriptions: Arc::new(subscriptions),
+        concurrency: 10,
+        retry_max_age: Duration::hours(24),
+        now: Utc::now,
+    }
+    .run_once()
+    .await
 }
 
 #[cfg(test)]
@@ -568,6 +646,16 @@ mod tests {
             .and_then(|value| value.parse().ok())
     }
 
+    #[test]
+    fn deferred_warnings_are_limited_per_process() {
+        let last = Mutex::new(None);
+        assert!(allow_deferred_warning(&last));
+        assert!(!allow_deferred_warning(&last));
+        *last.lock().unwrap() =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert!(allow_deferred_warning(&last));
+    }
+
     #[tokio::test]
     async fn each_retry_and_settlement_records_how_long_the_delivery_waited() {
         fn five_seconds_later() -> DateTime<Utc> {
@@ -608,6 +696,15 @@ mod tests {
 
         // The webhook arrived at t0: the retry came 5 s later, the fan-out 80 s.
         let scrape = handle.render();
+        for outcome in ["deferred", "queued"] {
+            assert!(
+                scrape.lines().any(|line| line
+                    == format!(
+                        "webhook_gateway_delivery_outcomes_total{{outcome=\"{outcome}\"}} 1"
+                    )),
+                "{scrape}"
+            );
+        }
         for (outcome, seconds) in [("retry", 5.0), ("fanned", 80.0)] {
             assert_eq!(
                 queue_age(&scrape, outcome, "sum"),

@@ -561,13 +561,9 @@ pub trait Store: OutboxStore + Send + Sync {
     ) -> Result<Vec<ClaimedDelivery>, StoreError>;
 }
 
-/// Give an outbox fixture a secret if its integration was created without one.
-#[cfg(test)]
-pub(crate) async fn seed_test_secret(
-    store: &dyn Store,
-    integration_id: Uuid,
-    now: DateTime<Utc>,
-) -> Uuid {
+/// Return an active secret for a test delivery, creating one when needed.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn seed_test_secret(store: &dyn Store, integration_id: Uuid, now: DateTime<Utc>) -> Uuid {
     if let Some(secret) = store
         .verifying_secrets(integration_id, now)
         .await

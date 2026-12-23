@@ -136,6 +136,11 @@ impl FanoutResult {
     }
 }
 
+/// One settled delivery or deferred attempt. Keep IDs out of metric labels.
+pub(crate) fn record_delivery_outcome(outcome: &'static str) {
+    metrics::counter!("webhook_gateway_delivery_outcomes_total", "outcome" => outcome).increment(1);
+}
+
 /// Record one delivery fan-out.
 pub fn record_fanout(result: FanoutResult) {
     if let FanoutResult::Fanned(messages) = result {
