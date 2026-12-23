@@ -3,7 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use buzz_core::{kind::KIND_STREAM_MESSAGE_EDIT, CommunityId};
+use buzz_core::{
+    kind::{KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_EDIT},
+    membership_authority::is_lower_hex_key,
+    CommunityId,
+};
 use chrono::{DateTime, Utc};
 use nostr::Event;
 use sqlx::{PgConnection, Row as _};
@@ -218,6 +222,23 @@ fn tagged(event: &Event) -> impl Iterator<Item = Id> + '_ {
     })
 }
 
+/// Whether the event is an agent's message sent through its signer's account:
+/// a kind 9 with exactly one `["relayed-from", <agent key>]` tag. The agent is
+/// not checked, since the claim only affects the signer's own read position.
+fn relayed(event: &Event) -> bool {
+    let mut claims = event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|parts| parts.first().map(String::as_str) == Some("relayed-from"));
+    u32::from(event.kind.as_u16()) == KIND_STREAM_MESSAGE
+        && claims
+            .next()
+            .and_then(|parts| parts.get(1))
+            .is_some_and(|agent| is_lower_hex_key(agent))
+        && claims.next().is_none()
+}
+
 /// Record that a just-inserted event of any kind belongs to `channel`, so the
 /// channel's row accounts for it. Every channel event insert calls this
 /// through `after_admitted_insert`.
@@ -297,14 +318,18 @@ pub(crate) fn stage(
     }
 
     // The author has read their own message, unless the relay sent it for
-    // them ([`released`]). A broadcast reply sits in both the thread and the
-    // channel timeline.
+    // them ([`released`]) or an agent wrote it ([`relayed`]): that only makes
+    // them part of its thread. A broadcast reply sits in both the thread and
+    // the channel timeline.
+    let read = (!relayed(event)).then_some((received_at, id));
     let mut scopes = vec![root];
     if root.is_some() && top_level {
         scopes.push(None);
     }
     for scope in scopes {
-        staged.engage((author, scope), Some((received_at, id)));
+        if read.is_some() || scope.is_some() {
+            staged.engage((author, scope), read);
+        }
     }
     // Nor does it pull anyone else into its thread, by a tag or by answering
     // them: that would list the thread for them, unread for earlier replies.
@@ -1461,6 +1486,31 @@ async fn apply_people(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relayed_takes_one_valid_claim_on_a_kind_9() {
+        let agent = "a".repeat(64);
+        let upper = "A".repeat(64);
+        let claim = ["relayed-from", &agent];
+        let is_relayed = |kind: u16, tags: &[&[&str]]| {
+            let tags = tags
+                .iter()
+                .map(|parts| nostr::Tag::parse(parts.iter().copied()).expect("tag"));
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind), "hi")
+                .tags(tags)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign");
+            relayed(&event)
+        };
+        assert!(is_relayed(9, &[&claim]));
+        assert!(is_relayed(9, &[&["relayed-from", &agent, "a-channel"]]));
+        assert!(!is_relayed(9, &[]));
+        assert!(!is_relayed(40002, &[&claim]));
+        assert!(!is_relayed(9, &[&claim, &claim]));
+        assert!(!is_relayed(9, &[&claim, &["relayed-from"]]));
+        assert!(!is_relayed(9, &[&["relayed-from"]]));
+        assert!(!is_relayed(9, &[&["relayed-from", &upper]]));
+    }
 
     /// Whatever order messages are added in, and however they are split into
     /// batches, the result is the newest and the newest by anyone other than

@@ -119,7 +119,8 @@ not this API.
     reads the conversation, without moving the conversation's position. A newer
     message from someone else is unread as usual. The preview itself can be your
     own, when the relay sent it for you at its
-    [scheduled](#scheduled-messages) time.
+    [scheduled](#scheduled-messages) time or an agent wrote it
+    ([relayed](#relayed-messages)).
   - thread: someone else's reply arrived after your read position, and you
     were last part of it (posted, were replied to, were tagged, by a reply that
     [earns attention](#what-earns-attention)) within 30 days, or you follow it,
@@ -451,7 +452,8 @@ again.
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours and is not tagged
   `["audience","agents"]` does the same for its thread's row. A message of yours
-  becomes the preview too, and reads the row if this client sent it. If it came
+  becomes the preview too, and reads the row if this client sent it, unless it
+  is [relayed](#relayed-messages), which leaves `unread` as it is. If it came
   from elsewhere, leave `unread` as it is: a post from another device read the
   row, but one the relay sent at its [scheduled](#scheduled-messages) time did
   not. Only the relay knows which, so if the row is unread, read `since` about
@@ -718,6 +720,13 @@ unread, for what others sent after `read_through`. `mark_through` with its
 `preview.id` reads it as usual. Clients cannot tell it from a live post: it is
 your own signed event, unchanged.
 
+<a id="relayed-messages"></a>
+A message an agent wrote and sent through your account does not move your read
+position either, and otherwise acts the same way. It is a kind 9 signed by you
+with exactly one `["relayed-from", "<agent pubkey>"]` tag, the key in 64
+lowercase hex characters; further tag elements are ignored. The relay does not
+check whose agent it is, because the tag affects only its signer's own position.
+
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
 same) or `invalid`, in request order. An ambiguous timeout or storage failure
@@ -895,7 +904,8 @@ does not search the log for unread messages.
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
   moves the author's read position (not for a
-  [scheduled](#scheduled-messages) message) and, for a reply that earns
+  [scheduled](#scheduled-messages) or [relayed](#relayed-messages) message)
+  and, for a reply that earns
   attention, marks the thread as one the parent's author and the people tagged
   are part of. Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
@@ -1027,7 +1037,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   update it. Where it is missing, the row is read for the head's author, as
   before, until someone else posts there.
 - The operator backfill (Rollout) cannot tell a scheduled reply from a live
-  one, so it moves its author's read position to it.
+  one, and does not look for [relayed](#relayed-messages) ones, so it moves
+  the author's read position to both.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
 - At most 64 people tagged by one message, and 1,024 people per channel per
