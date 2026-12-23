@@ -18,9 +18,13 @@ pub const REPORT_VERSION: u32 = 1;
 /// message also holds it elsewhere, so a win on them says little of ranking.
 pub(super) const CLEAR_WIN_SHAPES: [Shape; 2] = [Shape::Rare2, Shape::Rare3];
 
+/// The shapes whose picks count in the side-by-side. Links are among them
+/// because people search for them.
+pub(super) const SIDE_BY_SIDE_SHAPES: [Shape; 3] = [Shape::Rare2, Shape::Rare3, Shape::Url];
+
 /// Every shape but the half-typed words: links, and the two that need accents
 /// or word endings folded, too.
-const FULL_SHAPES: [Shape; 5] = [
+pub(super) const FULL_SHAPES: [Shape; 5] = [
     Shape::Rare2,
     Shape::Rare3,
     Shape::Url,
@@ -151,7 +155,7 @@ pub struct Scores {
     pub recall60: f64,
 }
 
-/// OpenSearch minus Postgres.
+/// A mean difference: OpenSearch minus Postgres, or later minus earlier.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Difference {
     /// The mean difference.
@@ -288,7 +292,7 @@ impl ProbeReport {
             dropped: measured.dropped,
             failed: measured.failed,
             gated_mean: mean(&CLEAR_WIN_SHAPES),
-            gated_mean_with_url: mean(&[Shape::Rare2, Shape::Rare3, Shape::Url]),
+            gated_mean_with_url: mean(&SIDE_BY_SIDE_SHAPES),
             full_mean: mean(&FULL_SHAPES),
             shapes: Shape::ALL
                 .into_iter()
@@ -302,6 +306,13 @@ impl ProbeReport {
     /// Read a saved report.
     pub fn from_json(json: &str) -> Result<Self, EvalError> {
         read_report(json)
+    }
+
+    /// Failed searches of the shapes the switch decision reads. Half-typed
+    /// words are in no gate.
+    pub(super) fn judged_shape_failures(&self) -> usize {
+        let judged = |failed: &&FailedSearch| FULL_SHAPES.contains(&failed.probe.shape);
+        self.failed.iter().filter(judged).count()
     }
 
     /// The probes of this run, to run again as they are.
@@ -386,25 +397,22 @@ fn mean_report(
     }
 }
 
-/// Each engine's scores over `shapes`, equally weighted. Empty when a shape
-/// has no probes.
+/// Each engine's scores over `shapes`, equally weighted. A message searched
+/// for more than once counts once. Empty when a shape has no probes.
 pub(super) fn scores(
     results: &[&ProbeResult],
     shapes: &[Shape],
     engines: &[Engine],
 ) -> BTreeMap<Engine, Scores> {
     let mean = |engine: Engine, measure: Measure| {
-        let of_shape = |shape: Shape| {
-            let values: Vec<f64> = results
-                .iter()
-                .filter(|result| result.probe.shape == shape)
-                .filter_map(|result| result.ranks.get(&engine))
-                .map(|rank| measure.of(rank.rank))
-                .collect();
-            (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
-        };
-        let means: Option<Vec<f64>> = shapes.iter().map(|shape| of_shape(*shape)).collect();
-        means.map(|means| means.iter().sum::<f64>() / means.len() as f64)
+        let mut values = ByMessage::default();
+        for result in results {
+            if let Some(rank) = result.ranks.get(&engine) {
+                let probe = &result.probe;
+                values.add(probe.event_id, probe.shape, measure.of(rank.rank));
+            }
+        }
+        values.mean(shapes)
     };
     engines
         .iter()
@@ -422,6 +430,13 @@ pub(super) fn scores(
         .collect()
 }
 
+/// The mean of `values` over `shapes`, as a difference with its interval.
+/// `None` when a shape has none.
+pub(super) fn difference(values: &ByMessage, shapes: &[Shape], seed: u64) -> Option<Difference> {
+    let (mean, [low, high]) = values.interval(shapes, seed)?;
+    Some(Difference { mean, low, high })
+}
+
 /// OpenSearch against Postgres over the results that have both, or `None`
 /// when a shape has none.
 pub(super) fn paired(results: &[&ProbeResult], shapes: &[Shape], seed: u64) -> Option<Paired> {
@@ -434,14 +449,13 @@ pub(super) fn paired(results: &[&ProbeResult], shapes: &[Shape], seed: u64) -> O
             Some((&result.probe, postgres, opensearch))
         })
         .collect();
-    let difference = |measure: Measure| {
+    let of = |measure: Measure| {
         let mut values = ByMessage::default();
         for (probe, postgres, opensearch) in &pairs {
             let value = measure.of(*opensearch) - measure.of(*postgres);
             values.add(probe.event_id, probe.shape, value);
         }
-        let (mean, [low, high]) = values.mean(shapes, seed)?;
-        Some(Difference { mean, low, high })
+        difference(&values, shapes, seed)
     };
     let count = |wanted: std::cmp::Ordering| {
         let order = |rank: Option<u32>| rank.unwrap_or(u32::MAX);
@@ -451,9 +465,9 @@ pub(super) fn paired(results: &[&ProbeResult], shapes: &[Shape], seed: u64) -> O
             .count() as u32
     };
     Some(Paired {
-        mrr: difference(Measure::ReciprocalRank)?,
-        top3: difference(Measure::Top3)?,
-        recall60: difference(Measure::Recall60)?,
+        mrr: of(Measure::ReciprocalRank)?,
+        top3: of(Measure::Top3)?,
+        recall60: of(Measure::Recall60)?,
         better: count(std::cmp::Ordering::Greater),
         worse: count(std::cmp::Ordering::Less),
         same: count(std::cmp::Ordering::Equal),
@@ -461,11 +475,16 @@ pub(super) fn paired(results: &[&ProbeResult], shapes: &[Shape], seed: u64) -> O
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::probes::{EventId, Selector};
     use super::*;
 
-    fn result(n: u8, shape: Shape, postgres: Option<u32>, opensearch: Option<u32>) -> ProbeResult {
+    pub fn result(
+        n: u8,
+        shape: Shape,
+        postgres: Option<u32>,
+        opensearch: Option<u32>,
+    ) -> ProbeResult {
         let rank = |rank, agents| EngineRank {
             rank,
             top10: AgentShare { hits: 10, agents },
@@ -491,7 +510,7 @@ mod tests {
         }
     }
 
-    fn report(results: Vec<ProbeResult>) -> ProbeReport {
+    pub fn report(results: Vec<ProbeResult>) -> ProbeReport {
         ProbeReport::new(
             Uuid::nil(),
             1_700_000_000,

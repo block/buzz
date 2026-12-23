@@ -16,7 +16,10 @@
 //! `docs/search-eval.md` says how to run it and read the results.
 
 mod canary;
+mod compare;
+mod gate;
 mod invariants;
+mod judge;
 mod probes;
 mod report;
 mod run;
@@ -33,8 +36,17 @@ use uuid::Uuid;
 
 pub use crate::backend::Engine;
 pub use canary::{canary_messages, CanaryAuthor, CanaryMessage};
+pub use compare::{Comparison, RankChange, ShapeChange};
+pub use gate::{
+    Gate, GateInput, GateReport, GateVerdict, MergedScores, Thresholds, CEILING,
+    MIN_DECISIVE_PICKS, MIN_REPORT_DAYS, MIN_SHAPE_MESSAGES,
+};
 pub use invariants::{
     Check, CheckCounts, Invariant, InvariantOptions, InvariantReport, Outcome, Source,
+};
+pub use judge::{
+    Graded, JudgingSummary, Judgment, Judgments, Pick, Picks, ShownHit, SideBySide, SkipReason,
+    Skipped, WinRate, JUDGED_HITS, TOP_GRADE,
 };
 pub use probes::{EventId, Probe, Selector, Shape};
 pub use report::{
@@ -114,6 +126,13 @@ impl Page {
         self.hits.iter().map(|hit| hit.event_id).collect()
     }
 }
+
+/// The engines a comparison is between.
+const BOTH_ENGINES: [Engine; 2] = [Engine::Postgres, Engine::OpenSearch];
+
+/// Failed searches in a row, retries included, after which a run gives up:
+/// the engine is down, and each search can take its whole timeout to fail.
+const MAX_FAILURES_IN_A_ROW: usize = 5;
 
 /// Why a message can't be searched for any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,7 +277,7 @@ impl Evaluator<'_> {
     ) -> Result<Result<EvalMessage, Changed>, EvalError> {
         let mut pages: Vec<_> = pages.into_iter().collect();
         let hits = pages.iter().flat_map(|page| &page.hits);
-        let mut keys: Vec<_> = hits.map(|hit| (hit.event_id, hit.created_at)).collect();
+        let mut keys: Vec<_> = hits.map(EvalMessage::key).collect();
         keys.push(key);
         keys.sort_unstable();
         keys.dedup();
