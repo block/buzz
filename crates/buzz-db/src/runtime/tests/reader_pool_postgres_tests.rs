@@ -265,14 +265,21 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
 #[ignore = "requires Postgres"]
 async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
     for budget in [Duration::from_millis(500), Duration::from_secs(2)] {
-        check_preview_reader(budget).await;
+        check_preview_reader(budget, false).await;
     }
+    check_preview_reader(Duration::from_secs(2), true).await;
 }
 
-async fn check_preview_reader(budget: Duration) {
+async fn check_preview_reader(budget: Duration, sql_first: bool) {
     let (db, scratch) = same_db_reader("preview_proof", 1).await;
     let reader = db.read_pool.as_ref().unwrap();
     db.read_pool_boot_ping_for_tests().await;
+    if sql_first {
+        sqlx::query("SET statement_timeout = '250ms'")
+            .execute(reader)
+            .await
+            .unwrap();
+    }
     const SESSION: &str = "SELECT pg_backend_pid(), current_setting('statement_timeout')";
     let before: (i32, String) = sqlx::query_as(SESSION).fetch_one(reader).await.unwrap();
     let mut locker = sqlx::PgConnection::connect(scratch.url()).await.unwrap();
@@ -308,9 +315,10 @@ async fn check_preview_reader(budget: Duration) {
         assert!(!result
             .expect("writer fallback before the preview deadline")
             .unwrap());
-        assert!(route_reasons(&snapshotter)
-            .keys()
-            .any(|(route, _)| route == "writer"));
+        assert_eq!(
+            route_reasons(&snapshotter).get(&("writer".into(), "reader_proof_timeout".into())),
+            Some(&1)
+        );
     } else if let Ok(answer) = result {
         // The shorter request can expire before writer fallback.
         assert!(!answer.unwrap());

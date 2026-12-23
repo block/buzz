@@ -1898,6 +1898,10 @@ impl Db {
                 Ok(None) => return Err("reader_validation_error"),
                 Err(e) => {
                     tracing::warn!(error = %e, "heartbeat observation failed");
+                    // The scoped SQL limit can fire before the proof timer.
+                    if previous.is_some() && DbError::from(e).is_statement_cancelled() {
+                        return Err("reader_proof_timeout");
+                    }
                     return Err("reader_validation_error");
                 }
             };
