@@ -540,8 +540,8 @@ async fn conversion_fences_refuse() {
 
 /// Two people converting the same DM at once: one converts it, and the other
 /// gets a refusal (`invalid:`), not a retryable failure (`error:`).
-/// Mutation: let `locked_dm_members`'s "not a DM" through unmapped in
-/// `convert_dm_in_transaction` → RED whenever both reach the store.
+/// Mutation: return a retryable error when `convert_dm_in_transaction`
+/// reads a stream under the lock → RED whenever both reach the store.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_second_conversion_at_once_is_refused() {
