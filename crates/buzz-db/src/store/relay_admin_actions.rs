@@ -787,18 +787,26 @@ pub async fn execute_kick_with_marker(
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
 
-    if crate::channel_members::remove_member_and_agents(
-        &mut tx,
-        channel_id,
-        target_pubkey,
-        actor_pubkey,
+    // scope-lint: roster: a kick removes any active member, writers included
+    let kick = sqlx::query(
+        r#"
+        UPDATE channel_members
+        SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
+        WHERE community_id = $2 AND channel_id = $3 AND pubkey = $4 AND removed_at IS NULL
+        "#,
     )
-    .await?
-    .is_none()
-    {
+    .bind(actor_pubkey)
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(target_pubkey)
+    .execute(tx.conn())
+    .await?;
+
+    if kick.rows_affected() == 0 {
         tx.rollback().await?;
         return Ok(KickWithMarkerResult::AlreadyGone);
     }
+    crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, target_pubkey).await?;
 
     let marker = sqlx::query(
         r#"
@@ -1745,17 +1753,28 @@ pub async fn deploy_kick_member(
     // commits before the removal.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
-    let removed = crate::channel_members::remove_member_and_agents(
-        &mut tx,
-        channel_id,
-        target_pubkey,
-        actor_pubkey,
+    // Use a direct UPDATE to avoid the tenant ownership check in channel::remove_member.
+    // This is the deployment-authority primitive: no actor role check.
+    // scope-lint: roster: a kick removes any active member, writers included
+    let result = sqlx::query(
+        r#"
+        UPDATE channel_members
+        SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
+        WHERE community_id = $2 AND channel_id = $3 AND pubkey = $4 AND removed_at IS NULL
+        "#,
     )
-    .await?
-    .is_some();
+    .bind(actor_pubkey)
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(target_pubkey)
+    .execute(tx.conn())
+    .await?;
+    if result.rows_affected() > 0 {
+        crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, target_pubkey).await?;
+    }
     tx.commit().await?;
 
-    if removed {
+    if result.rows_affected() > 0 {
         Ok(KickResult::Removed)
     } else {
         Ok(KickResult::AlreadyGone)

@@ -1362,9 +1362,7 @@ async fn remove_member_on(
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
     let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
-    let actor_is_owner = if is_self_remove {
-        target_role.as_deref() == Some("owner")
-    } else {
+    if !is_self_remove {
         let actor_role_str = get_active_role_tx(tx.conn(), community_id, channel_id, actor_pubkey)
             .await?
             .ok_or_else(|| DbError::AccessDenied("actor is not an active member".to_string()))?;
@@ -1388,19 +1386,12 @@ async fn remove_member_on(
                 "only owners/admins, the agent's owner, or a person removing an agent from a DM may remove other members".to_string(),
             ));
         }
-        actor_role == MemberRole::Owner
-    };
+    }
 
     let agents = remove_member_and_agents(tx, channel_id, pubkey, actor_pubkey)
         .await?
         .ok_or(DbError::MemberNotFound(channel_id))?;
-    let removed_owner = agents.iter().any(|(_, role)| role == "owner");
-    if removed_owner && !is_self_remove && !actor_is_owner {
-        return Err(DbError::AccessDenied(
-            "only owners may remove another owner".to_string(),
-        ));
-    }
-    if removed_owner || target_role.as_deref() == Some("owner") {
+    if target_role.as_deref() == Some("owner") {
         let has_owner: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL)",
         )
@@ -1414,23 +1405,27 @@ async fn remove_member_on(
             ));
         }
     }
-    Ok(agents.into_iter().map(|(key, _)| key).collect())
+    Ok(agents)
 }
 
 /// Called under the channel membership lock after authorization. A missing
 /// target is a no-op, including for agents invited after an earlier removal.
-pub(crate) async fn remove_member_and_agents(
+async fn remove_member_and_agents(
     tx: &mut CommunityTx,
     channel_id: Uuid,
     pubkey: &[u8],
     actor_pubkey: &[u8],
-) -> Result<Option<Vec<(Vec<u8>, String)>>> {
+) -> Result<Option<Vec<Vec<u8>>>> {
     let community_id = tx.community();
     // scope-lint: roster: removal applies to any active member, writers included
-    let removed_at: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-        "UPDATE channel_members SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
-         WHERE community_id = $2 AND channel_id = $3 AND pubkey = $4 AND removed_at IS NULL
-         RETURNING removed_at",
+    let removed = sqlx::query(
+        "UPDATE channel_members cm
+         SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
+         FROM channels c
+         WHERE cm.community_id = $2 AND cm.channel_id = $3 AND cm.pubkey = $4 AND cm.removed_at IS NULL
+           AND c.community_id = cm.community_id AND c.id = cm.channel_id
+         RETURNING cm.removed_at, c.visibility = 'private' AND c.channel_type <> 'dm' AS private_channel,
+                   c.ttl_seconds IS NOT NULL AS expiring, c.created_by",
     )
     .bind(actor_pubkey)
     .bind(community_id.as_uuid())
@@ -1438,23 +1433,39 @@ pub(crate) async fn remove_member_and_agents(
     .bind(pubkey)
     .fetch_optional(tx.conn())
     .await?;
-    let Some(removed_at) = removed_at else {
+    let Some(removed) = removed else {
         return Ok(None);
     };
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
+    if !removed.try_get::<bool, _>("private_channel")? {
+        return Ok(Some(Vec::new()));
+    }
+    // A Huddle hang-up uses the same leave event as an ordinary channel.
+    if removed.try_get::<bool, _>("expiring")?
+        && crate::event::huddle_link_in_transaction(
+            tx,
+            None,
+            channel_id,
+            removed.try_get("created_by")?,
+        )
+        .await?
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let removed_at: DateTime<Utc> = removed.try_get("removed_at")?;
+
     // Ownership is distinct from delegated access. Only the recorded owner's
     // departure removes an agent, and only in a private non-DM channel.
     // scope-lint: roster: remove all active personal agents, including writers
-    let agents = sqlx::query_as(
+    let agents = sqlx::query_scalar(
         "UPDATE channel_members cm
          SET removed_at = $5, sync_modified_at = clock_timestamp(), removed_by = $1
-         FROM users u, channels c
+         FROM users u
          WHERE cm.community_id = $2 AND cm.channel_id = $3 AND cm.removed_at IS NULL
-           AND c.community_id = cm.community_id AND c.id = cm.channel_id
-           AND c.visibility = 'private' AND c.channel_type <> 'dm'
+           AND cm.role <> 'owner'
            AND u.community_id = cm.community_id AND u.pubkey = cm.pubkey AND u.agent_owner_pubkey = $4
-         RETURNING cm.pubkey, cm.role::text",
+         RETURNING cm.pubkey",
     )
     .bind(actor_pubkey)
     .bind(community_id.as_uuid())
@@ -3211,35 +3222,6 @@ impl Db {
         }
         tx.commit().await?;
         Ok((stored, group_state))
-    }
-
-    /// Reconstruct the same removal on a moderator kick retry. The membership
-    /// fence still checks for a subsequent re-add before evicting subscriptions.
-    #[datastore_span(name = "agents_removed_with_member", system = "postgresql")]
-    pub async fn agents_removed_with_member(
-        &self,
-        scope: Scope,
-        target: &[u8],
-    ) -> Result<Vec<Vec<u8>>> {
-        let (community_id, channel_id) = scope.channel_key()?;
-        let mut connection = crate::observability::acquire_writer(
-            &self.pool,
-            crate::observability::WriterOperation::Authorization,
-        )
-        .await?;
-        Ok(sqlx::query_scalar(
-            "SELECT agent.pubkey FROM channel_members person
-             JOIN channel_members agent ON agent.community_id = person.community_id
-               AND agent.channel_id = person.channel_id AND agent.removed_at = person.removed_at
-             JOIN users u ON u.community_id = agent.community_id AND u.pubkey = agent.pubkey
-             WHERE person.community_id = $1 AND person.channel_id = $2 AND person.pubkey = $3
-               AND u.agent_owner_pubkey = person.pubkey AND agent.pubkey <> person.pubkey",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(target)
-        .fetch_all(&mut *connection)
-        .await?)
     }
 
     /// Removes a member from a channel.

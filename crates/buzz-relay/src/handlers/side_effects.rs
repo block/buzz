@@ -93,23 +93,10 @@ pub(crate) async fn apply_kick_live_side_effects(
     channel_id: Uuid,
     target_pubkey: &[u8],
 ) -> Result<(), anyhow::Error> {
-    let agents = state
-        .db
-        .agents_removed_with_member(
-            Scope::Channel(tenant.community(), channel_id),
-            target_pubkey,
-        )
-        .await?;
-    let mut removed = Vec::new();
-    for key in std::iter::once(target_pubkey).chain(agents.iter().map(Vec::as_slice)) {
-        if cleanup_kicked_member(tenant, state, channel_id, key).await? {
-            removed.push(key.to_vec());
-        }
-    }
-    if removed.is_empty() {
+    state.invalidate_membership(tenant, channel_id, target_pubkey);
+    if !cleanup_kicked_member(tenant, state, channel_id, target_pubkey).await? {
         return Ok(());
     }
-
     // The removal is committed: refresh the channel's discovery roster, then
     // tell the kicked member, as a kind:9001 removal does. The notice tells a
     // client to re-read that roster, so a failed refresh returns before it and
@@ -133,14 +120,18 @@ pub(crate) async fn apply_kick_live_side_effects(
             )
             .await?;
     }
-    notify_removed_members(
+    if let Err(e) = emit_membership_notification(
         tenant,
         state,
         channel_id,
+        target_pubkey,
         state.relay_keypair.public_key().as_bytes(),
-        &removed,
+        KIND_MEMBER_REMOVED_NOTIFICATION,
     )
-    .await;
+    .await
+    {
+        warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+    }
     Ok(())
 }
 
@@ -150,9 +141,6 @@ async fn cleanup_kicked_member(
     channel_id: Uuid,
     target_pubkey: &[u8],
 ) -> anyhow::Result<bool> {
-    // Cache invalidation is unconditionally safe — drops a stale positive.
-    state.invalidate_membership(tenant, channel_id, target_pubkey);
-
     // Acquire the membership advisory lock and check that the member is still
     // removed. The fence guard keeps the lock alive through eviction and
     // workflow-disable so no concurrent add_member can commit in that window.
@@ -224,7 +212,7 @@ async fn cleanup_kicked_member(
     Ok(true)
 }
 
-async fn cleanup_removed_members(
+pub(super) async fn cleanup_removed_members(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
@@ -232,30 +220,10 @@ async fn cleanup_removed_members(
 ) {
     for key in removed {
         state.invalidate_membership(tenant, channel_id, key);
-        evict_live_channel_subscriptions(tenant, state, channel_id, key).await;
-        disable_departed_member_workflows(tenant, state, channel_id, key).await;
     }
-}
-
-async fn notify_removed_members(
-    tenant: &TenantContext,
-    state: &Arc<AppState>,
-    channel_id: Uuid,
-    actor: &[u8],
-    removed: &[Vec<u8>],
-) {
     for key in removed {
-        if let Err(e) = emit_membership_notification(
-            tenant,
-            state,
-            channel_id,
-            key,
-            actor,
-            KIND_MEMBER_REMOVED_NOTIFICATION,
-        )
-        .await
-        {
-            warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+        if let Err(e) = cleanup_kicked_member(tenant, state, channel_id, key).await {
+            warn!(channel = %channel_id, error = %e, "removal live effects failed");
         }
     }
 }
@@ -2556,21 +2524,52 @@ pub(crate) async fn persist_remove_user(
     removed.push(target_pubkey);
     cleanup_removed_members(tenant, state, channel_id, &removed).await;
 
-    let group = channel_is_group(tenant, state, channel_id).await;
-    if let Err(e) = match group {
-        Ok(group) => {
-            emit_member_notice(tenant, state, channel_id, group, notice, chrono::Utc::now()).await
+    let channel_type = match state
+        .db
+        .channel_type_of(Scope::Channel(tenant.community(), channel_id))
+        .await
+    {
+        Ok(channel_type) => channel_type,
+        Err(e) => {
+            warn!(channel = %channel_id, error = %e, "removal channel lookup failed");
+            None
         }
-        Err(e) => Err(e),
-    } {
-        warn!(channel = %channel_id, error = %e, "removal system message failed");
+    };
+    if let Some(channel_type) = channel_type.as_deref() {
+        if let Err(e) = emit_member_notice(
+            tenant,
+            state,
+            channel_id,
+            super::groups::is_group(channel_type),
+            notice,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            warn!(channel = %channel_id, error = %e, "removal system message failed");
+        }
     }
-
     if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
     }
-
-    notify_removed_members(tenant, state, channel_id, &actor_bytes, &removed).await;
+    if let Some(channel_type) = channel_type.as_deref() {
+        for key in &removed {
+            if let Err(e) = emit_typed_membership_notification(
+                tenant,
+                state,
+                channel_id,
+                channel_type,
+                key,
+                &actor_bytes,
+                KIND_MEMBER_REMOVED_NOTIFICATION,
+                &[],
+            )
+            .await
+            {
+                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+            }
+        }
+    }
 
     Ok((stored, true))
 }
