@@ -92,6 +92,7 @@ anyhow    = "1"
 # Utilities
 uuid    = { version = "1", features = ["v4", "v7", "serde"] }
 chrono  = { version = "0.4", features = ["serde"] }
+jiff    = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
 httpdate = "1"
 
 # JWT / JWS verification (NIP-FI federated identity assertions)

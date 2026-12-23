@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cron_schedule::CronSchedule;
 use crate::error::WorkflowError;
 
 /// Top-level workflow definition, authored in YAML and stored as canonical JSON.
@@ -59,7 +60,10 @@ pub enum TriggerDef {
     },
     /// Fires on a cron schedule.
     Schedule {
-        /// Cron expression (UTC). Mutually exclusive with `interval`.
+        /// Cron expression, read in UTC unless it starts with a time zone, as in
+        /// `CRON_TZ=America/New_York 0 9 * * *`. A local time that a clock change
+        /// skips does not fire, and one that it repeats fires only the first time.
+        /// Mutually exclusive with `interval`.
         #[serde(default)]
         cron: Option<String>,
         /// Simple interval string (e.g. "1h", "30m"). Mutually exclusive with `cron`.
@@ -261,7 +265,7 @@ impl WorkflowDef {
             }
 
             if let Some(expr) = cron {
-                validate_cron(expr)?;
+                CronSchedule::parse(expr)?;
             }
 
             if let Some(dur) = interval {
@@ -295,33 +299,6 @@ pub(crate) fn validate_dm_recipient(to: &str) -> Result<(), WorkflowError> {
     }
 }
 
-/// Validate a cron expression using the `cron` crate.
-///
-/// The `cron` crate requires 7 fields: `sec min hour dom month dow year`.
-/// Standard 5-field cron (`min hour dom month dow`) is normalized by prepending
-/// `0` (seconds) and appending `*` (any year).
-fn validate_cron(expr: &str) -> Result<(), WorkflowError> {
-    let normalized = normalize_cron(expr);
-    normalized.parse::<cron::Schedule>().map_err(|e| {
-        WorkflowError::InvalidDefinition(format!("invalid cron expression '{expr}': {e}"))
-    })?;
-    Ok(())
-}
-
-/// Normalize a cron expression to the 7-field format required by the `cron` crate.
-///
-/// - 5 fields (`min hour dom month dow`) → prepend `0` (sec), append `*` (year)
-/// - 6 fields → append `*` (year)
-/// - 7 fields → unchanged
-pub(crate) fn normalize_cron(expr: &str) -> String {
-    let field_count = expr.split_whitespace().count();
-    match field_count {
-        5 => format!("0 {expr} *"),
-        6 => format!("{expr} *"),
-        _ => expr.to_owned(),
-    }
-}
-
 /// Parse a YAML workflow definition, validate it, and return the canonical JSON.
 ///
 /// Returns `(WorkflowDef, canonical_json)` on success.
@@ -336,6 +313,7 @@ pub fn parse_yaml(yaml: &str) -> Result<(WorkflowDef, String), WorkflowError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cron_schedule::normalize_cron;
 
     #[test]
     fn parse_simple_message_posted_workflow() {

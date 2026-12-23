@@ -738,7 +738,7 @@ Note: Both `TriggerDef` and `ActionDef` use serde internally-tagged enums. Trigg
 
 **Approval gates:** `request_approval` action returns `StepResult::Suspended` with a generated UUID token, but the engine does not yet persist the token or resume execution — runs that hit an approval gate are marked as failed (🚧 WF-08). `execute_from_step()` exists for future resumption support.
 
-**Cron scheduler:** loop ticks every 60 seconds, evaluates cron expressions with window-based matching, and creates workflow runs for matched triggers. Fully implemented.
+**Cron scheduler:** loop ticks every 60 seconds, evaluates cron expressions with window-based matching, and creates workflow runs for matched triggers. Fully implemented. A cron expression is read in UTC unless it starts with a time zone, as in `CRON_TZ=America/New_York 0 9 * * *`. A local time that a clock change skips does not fire, and one that it repeats fires only the first time.
 
 **Deletion and recreation:** An authorized kind:5 `a`-tag deletion commits its
 public event, executable workflow removal, and visible kind:30620 removal in one
