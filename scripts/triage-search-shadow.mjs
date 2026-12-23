@@ -10,10 +10,10 @@
 //
 // Everything after `--` is the command to run in place of `buzz-admin`, for
 // example one that runs it inside a pod. Exits 0 when every lookup answered,
-// 1 when one failed (its ids are "unresolved" in the report) or when no shadow
-// line was given, 2 on bad usage. A failure is named by kind
-// only: what the command printed can name an operator, so run it yourself to
-// see that.
+// 1 when one failed (its ids are "unresolved" in the report), when the index
+// could not answer and is not retired, or when no shadow line was given, 2 on
+// bad usage. A failure is named by kind only: what the command printed can name
+// an operator, so run it yourself to see that.
 //
 // Run it every few minutes: an edit, an owner link or a rebuild repairs a
 // document, and then lag can no longer be told from a gap. Leave out lines
