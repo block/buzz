@@ -28,25 +28,58 @@ The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD", "S
 
 ## Browser login
 
-The client MUST generate a high-entropy handoff secret, start a loopback callback listener, and open:
+The client MUST generate a high-entropy handoff secret and a `state`, prepare to receive its [callback](#callbacks), and open:
 
 ```text
-GET {adapter_base}/v1/login/start?return_to={callback_url}&handoff_challenge={base64url(sha256(handoff_secret))}&handoff_challenge_method=S256
+GET {adapter_base}/v1/login/start?return_to={callback_url}&handoff_challenge={base64url(sha256(handoff_secret))}&handoff_challenge_method=S256&state={state}
 ```
 
-The client's `callback_url` MUST use the `http` scheme with a loopback IP literal host (`127.0.0.1` or `[::1]`), as defined in [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3).
+`state` is an unpadded base64url string of 22 to 128 characters that decodes to at least 16 random bytes, new for every login. A client with a loopback callback MAY omit it if the path of its `return_to` carries an unguessable value, new for every login, such as a random UUID. It SHOULD do so unless it knows that the adapter returns `state`.
 
-The adapter authenticates the user however the operator chooses, binds the completed browser login to `handoff_challenge`, and redirects to the exact `return_to` loopback callback. Adapters SHOULD accept loopback callbacks on any port, as recommended by [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3), and MUST reject any `return_to` whose host is not exactly `127.0.0.1` or `[::1]`, including `localhost` and other `127.0.0.0/8` addresses. Success redirects to:
+The adapter authenticates the user however the operator chooses, binds the completed browser login to `handoff_challenge`, and redirects to the exact `return_to`. Success redirects to:
 
 ```text
-{callback_url}?code={single_use_code}
+{callback_url}?code={single_use_code}&iss={adapter_base}&state={state}
 ```
 
-Failures MAY redirect to the same callback with `error` and optional `error_description` query parameters.
+Failures MAY redirect to the same callback with `error`, `iss`, `state`, and optional `error_description` query parameters.
+
+On every redirect to the callback, success or failure:
+
+- The adapter MUST add `iss`, its own `{adapter_base}`, which tells the client which adapter answered ([RFC 9207](https://www.rfc-editor.org/rfc/rfc9207)). Operators and clients MUST configure `{adapter_base}` with the `https` scheme, a lowercase host, no default port, and no trailing slash, query, or fragment, so that both hold the same string. It can differ from the `iss` claim of the NIP-FI assertions the adapter returns.
+- The adapter MUST return the client's `state` unchanged, and MUST leave `state` out if the client sent none.
+- The adapter MUST form-encode every value it adds, so that a value such as `state` cannot add or hide another parameter.
 
 The code alone is not a credential. The adapter MUST accept it only when the exchange presents the matching handoff secret, MUST accept each code at most once, and SHOULD expire unexchanged codes within minutes. Adapters MUST reject any `handoff_challenge_method` other than `S256`.
 
 Browser navigation MAY follow the adapter's identity-provider redirects. The non-browser adapter calls below MUST NOT depend on redirect handling.
+
+### Callbacks
+
+The client's `callback_url` MUST take one of these forms, and MUST NOT contain user information, a query, or a fragment:
+
+| Form | Example | Rule |
+|---|---|---|
+| Loopback ([RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3)) | `http://127.0.0.1:49152/callback` | The `http` scheme with a loopback IP literal host (`127.0.0.1` or `[::1]`) |
+| Claimed `https` URL ([RFC 8252 §7.2](https://www.rfc-editor.org/rfc/rfc8252#section-7.2)) | `https://app.example.com/auth/callback` | A URL on a domain the app's publisher controls, which the operating system opens in that app |
+| Private-use scheme ([RFC 8252 §7.1](https://www.rfc-editor.org/rfc/rfc8252#section-7.1)) | `com.example.app:/auth/callback` | A scheme that is a domain name the app's publisher controls, in reverse order |
+
+Adapters SHOULD accept loopback callbacks on any port, as recommended by [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252#section-7.3), and with any path. They MUST reject any `http` callback whose host is not exactly `127.0.0.1` or `[::1]`, including `localhost` and other `127.0.0.0/8` addresses.
+
+The other two forms are app callbacks. Adapters MUST reject every `return_to` that is neither a loopback callback nor an app callback their operator configured. They MUST compare app callbacks as whole strings, exactly ([RFC 9700 §2.1](https://www.rfc-editor.org/rfc/rfc9700#section-2.1)), and MUST NOT accept a pattern, a prefix, or every URL of a scheme or host. Publishers SHOULD document the exact app callbacks of each app, so that operators can configure them.
+
+Adapters MUST NOT redirect to a callback they reject, not even with an `error`.
+
+Clients SHOULD use a claimed `https` URL rather than a private-use scheme where the platform allows it, because the operating system then guarantees which app receives the callback. Any app can register a private-use scheme, start its own login with its own handoff secret, and receive the code. Before redirecting a code to a private-use scheme, the adapter SHOULD therefore have the user act in the browser during that login, by signing in or by confirming the account, and SHOULD NOT complete the login silently ([RFC 8252 §8.6](https://www.rfc-editor.org/rfc/rfc8252#section-8.6)). It MAY do the same for loopback callbacks, which any program on the device can use.
+
+### Checking the callback
+
+Before it acts on `code` or `error`, the client MUST check that:
+
+1. **The callback belongs to this login.** It carries exactly one `state`, equal to the one the client sent. If the client put the value in the path instead, the path matches. The client MUST NOT act on any other callback, and SHOULD keep waiting for the right one, so that a forged callback cannot cancel the login.
+2. **The adapter is the one the login started with.** The callback carries exactly one `iss`, and its decoded value equals the `{adapter_base}` the client opened, compared as strings. If not, the client MUST end the login and MUST NOT exchange the code.
+
+A client that can only interact with one adapter MAY skip the second check ([RFC 9700 §4.4.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.4.2)). Every other client MUST treat a missing `iss` as a failed check, unless its publisher configured the adapter the login started with and knows that this adapter does not send `iss` yet.
 
 ## Code exchange
 
@@ -306,7 +339,7 @@ The adapter MUST check the signature, that the key thumbprint equals the session
 The client generates or loads its key, and adds its thumbprint to the [browser login](#browser-login) URL:
 
 ```text
-GET {adapter_base}/v1/login/start?return_to={callback_url}&handoff_challenge={challenge}&handoff_challenge_method=S256&dpop_jkt={thumbprint}
+GET {adapter_base}/v1/login/start?return_to={callback_url}&handoff_challenge={challenge}&handoff_challenge_method=S256&state={state}&dpop_jkt={thumbprint}
 ```
 
 `dpop_jkt` is valid only together with `handoff_challenge`. The adapter records it with the login. The [code exchange](#code-exchange) then adds a proof without `ath`, signed by that key:
@@ -402,7 +435,9 @@ an identity provider can skip both operations and complete local cleanup.
 
 - Clients MUST send `session_token` only to the adapter's origin (the scheme, host, and port of `{adapter_base}`), and MUST NOT send it to a relay or any other origin. A leaked session token lets its holder request assertions for a key they control until the adapter binds the user to a key.
 - Clients MUST send agent grants only to the adapter's origin, under the same rule. Clients MUST NOT send a session token or agent grant through, or replay it to, a redirect target.
-- Clients and adapters MUST NOT log credentials: the `Authorization`, `Nostr-Authorization`, and `DPoP` header values on every adapter request, including `/v1/session`; the `handoff_secret` and `session_token` values in the code exchange request and response; `subject_token`, `owner_attestation`, and `access_token` in the agent grant exchange.
+- Clients and adapters MUST NOT log credentials: the `Authorization`, `Nostr-Authorization`, and `DPoP` header values on every adapter request, including `/v1/session`; the `code` in the callback URL; the `code`, `handoff_secret`, and `session_token` values in the code exchange request and response; `subject_token`, `owner_attestation`, and `access_token` in the agent grant exchange.
+- A claimed `https` callback opens as a web page when the app is not installed. Someone who gets a user to open a login they started holds that login's handoff secret, and could redeem a code that leaks from the page. The page MUST NOT log or keep the query. It SHOULD NOT load third-party resources, and SHOULD send `Referrer-Policy: no-referrer` ([RFC 9700 §4.2.4](https://www.rfc-editor.org/rfc/rfc9700#section-4.2.4)).
+- The handoff secret does not stop a mix-up ([RFC 9700 §4.4](https://www.rfc-editor.org/rfc/rfc9700#section-4.4)). A hostile adapter can send the browser on to an honest adapter with the client's own `return_to`, `handoff_challenge`, and `state`. The honest adapter returns its code to the client, which would then hand the code and the handoff secret to the hostile adapter. The client's `iss` check stops this before the exchange. A [bound login](#bound-login) does not, because the hostile adapter can send a `dpop_jkt` of its own.
 
 - A bound session resists a leaked session token, not a leaked key. A key stored in software can be copied by malware that runs as the user; a non-extractable hardware key resists that. This NIP does not define key attestation, so the adapter cannot tell the two apart.
 - `ES256` is not post-quantum cryptography. Moving to a larger elliptic curve alone does not provide post-quantum security. The ML-DSA-87 profile upgrades the device proof only; it does not upgrade NIP-98, NIP-42, NIP-FI issuer signatures, TLS, or the upstream identity provider. Operators SHOULD inventory those dependencies and plan their migration separately. See the [NSA's December 2026 transition advisory](https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/).
