@@ -615,6 +615,8 @@ mod tests {
         let (owner, agent) = (Keys::generate(), Keys::generate());
         let json = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "").unwrap();
         let tag = Tag::parse(serde_json::from_str::<Vec<String>>(&json).unwrap()).unwrap();
+        // Only Unix has a desktop provider to add below.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut agents = vec![
             crate::credentials::Credentials::from_keys(agent.clone()).with_auth_tag(tag, json)
         ];
