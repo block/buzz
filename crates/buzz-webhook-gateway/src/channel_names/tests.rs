@@ -148,6 +148,44 @@ mod postgres_tests {
     }
 
     #[tokio::test]
+    async fn resolver_counts_channel_name_characters() {
+        let integration = Uuid::new_v4();
+        let resolver = ChannelNames::new(
+            PgPool::connect_lazy("postgres://localhost/unused").unwrap(),
+            Arc::new(NoSigner),
+            RelayScheme::Https,
+            None,
+            integration,
+            Keys::generate().public_key(),
+        );
+        let delivery = ClaimedDelivery {
+            community_host: "relay.example.org".into(),
+            source_agent: None,
+            config: IntegrationConfig::default(),
+            integration_id: integration,
+            delivery_id: "delivery".into(),
+            provider: Provider::Github,
+            event_type: "push".into(),
+            body: b"{}".to_vec(),
+            received_at: chrono::Utc::now(),
+            attempts: 0,
+        };
+        let limit = buzz_core::channel::MAX_CHANNEL_NAME_CHARS;
+        for name in ["é".repeat(limit), format!("#{}", "é".repeat(limit))] {
+            assert!(matches!(
+                resolver.resolve(&delivery, &name).await,
+                Err(SignerError::Unconfigured(e)) if e == "channel-name routing requires a registered source-agent"
+            ));
+        }
+        for name in ["é".repeat(limit + 1), "a".repeat(limit + 1)] {
+            assert!(matches!(
+                resolver.resolve(&delivery, &name).await,
+                Err(SignerError::Unconfigured(e)) if e == "invalid channel_name"
+            ));
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
     async fn resolver_uses_scoped_durable_and_cached_bindings() {
         let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap();

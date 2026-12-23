@@ -69,7 +69,10 @@ impl ChannelNames {
         name: &str,
     ) -> Result<Uuid, SignerError> {
         let name = name.strip_prefix('#').unwrap_or(name).to_ascii_lowercase();
-        if name.is_empty() || name.len() > 255 || name.contains('\0') {
+        if name.is_empty()
+            || name.chars().count() > buzz_core::channel::MAX_CHANNEL_NAME_CHARS
+            || name.contains('\0')
+        {
             return Err(SignerError::Unconfigured("invalid channel_name".into()));
         }
         let agent = delivery.source_agent.ok_or_else(|| {
