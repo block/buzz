@@ -264,6 +264,12 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres"]
 async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
+    for budget in [Duration::from_millis(500), Duration::from_secs(2)] {
+        check_preview_reader(budget).await;
+    }
+}
+
+async fn check_preview_reader(budget: Duration) {
     let (db, scratch) = same_db_reader("preview_proof", 1).await;
     let reader = db.read_pool.as_ref().unwrap();
     db.read_pool_boot_ping_for_tests().await;
@@ -278,7 +284,10 @@ async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
 
     let actor = "ab".repeat(32);
     let scope = Scope::Home(CommunityId::from_uuid(Uuid::new_v4()));
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let deadline = tokio::time::Instant::now() + budget;
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let membership = crate::with_request_deadline(deadline, db.is_relay_member(scope, &actor));
     let blocked = async {
         loop {
@@ -295,9 +304,16 @@ async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
     };
     let (result, observed) = tokio::join!(membership, tokio::time::timeout_at(deadline, blocked));
     observed.expect("membership must attempt the locked replica proof");
-    // The request timer may win the race with writer fallback.
-    if let Ok(result) = result {
-        assert!(!result.unwrap());
+    if budget > Db::READER_PROOF_TIMEOUT {
+        assert!(!result
+            .expect("writer fallback before the preview deadline")
+            .unwrap());
+        assert!(route_reasons(&snapshotter)
+            .keys()
+            .any(|(route, _)| route == "writer"));
+    } else if let Ok(answer) = result {
+        // The shorter request can expire before writer fallback.
+        assert!(!answer.unwrap());
     }
     // SQLx may retire the cancelled connection. Allow the release check
     // to finish before the pool's short checkout timeout starts.
@@ -309,6 +325,9 @@ async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
     })
     .await
     .expect("the sole reader must answer before the heartbeat is unlocked");
+    if budget > Db::READER_PROOF_TIMEOUT {
+        assert!(tokio::time::Instant::now() < deadline);
+    }
     assert_eq!(after.1, before.1);
     assert!(
         !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
@@ -318,6 +337,18 @@ async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
             .unwrap()
     );
     lock.rollback().await.unwrap();
+
+    // A successful proof hands the same transaction to the membership read.
+    // The proof budget must not become that read's statement timeout.
+    let (mut tx, _) = crate::with_request_deadline(
+        tokio::time::Instant::now() + Duration::from_secs(2),
+        db.proved_reader(reader, crate::observability::ReaderOperation::Authorization),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let restored: (i32, String) = sqlx::query_as(SESSION).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(restored.1, before.1);
 }
 
 /// Route decisions keyed by `(decision, reason)`, zero counts dropped.
