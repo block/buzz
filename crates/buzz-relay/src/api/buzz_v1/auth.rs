@@ -173,7 +173,9 @@ async fn admission_checks(
     headers: &HeaderMap,
     principal: &Principal,
 ) -> Result<(), (Error, crate::access::AuthResult)> {
-    relay_members::enforce_relay_membership(
+    use crate::nip_fi_http::pending_owner_check;
+    pending_owner_check(Some("owner_check_unavailable"));
+    let membership = relay_members::enforce_relay_membership(
         state,
         &principal.tenant,
         &principal.actor.to_bytes(),
@@ -181,8 +183,9 @@ async fn admission_checks(
         principal.signed_at,
         principal.token_owner,
     )
-    .await
-    .map_err(|refusal| {
+    .await;
+    pending_owner_check(None);
+    membership.map_err(|refusal| {
         let result = refusal.auth_result();
         let error = match refusal {
             relay_members::MembershipRefusal::Api(
@@ -204,6 +207,7 @@ async fn admission_checks(
         };
         (error, crate::access::AuthResult::Denied(reason))
     };
+    pending_owner_check(Some("owner_ban_unavailable"));
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
     let restrictions = state
@@ -212,18 +216,19 @@ async fn admission_checks(
             Scope::Home(principal.tenant.community()),
             &principal.actor.to_bytes(),
         )
-        .await
-        .map_err(|_| {
-            crate::nip_fi_http::owner_refused(
-                DenialClass::AuthorizationUnavailable,
-                "owner_ban_unavailable",
-            );
-            refuse(
-                DenialClass::AuthorizationUnavailable,
-                Error::unavailable(),
-                crate::access::AuthReason::BanCheckUnavailable,
-            )
-        })?;
+        .await;
+    pending_owner_check(None);
+    let restrictions = restrictions.map_err(|_| {
+        crate::nip_fi_http::owner_refused(
+            DenialClass::AuthorizationUnavailable,
+            "owner_ban_unavailable",
+        );
+        refuse(
+            DenialClass::AuthorizationUnavailable,
+            Error::unavailable(),
+            crate::access::AuthReason::BanCheckUnavailable,
+        )
+    })?;
     if restrictions.banned {
         if !restrictions.own_banned {
             crate::nip_fi_http::owner_refused(DenialClass::AuthorizationDenied, "owner_banned");

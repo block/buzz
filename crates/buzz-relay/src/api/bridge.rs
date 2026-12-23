@@ -9206,14 +9206,12 @@ pub(crate) mod postgres_tests {
                 let (expected, reason) = match case {
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
-                    "timeout" => ("", None),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
                 if case == "timeout" {
                     assert!(!headers.contains_key(header::RETRY_AFTER));
-                } else {
-                    assert_eq!(records, [expected], "{case} {route}: {lines:?}");
                 }
+                assert_eq!(records, [expected], "{case} {route}: {lines:?}");
                 if let Some(reason) = reason {
                     assert!(
                         lines.len() == 1 && lines[0].contains(&format!("reason=\"{reason}\"")),
