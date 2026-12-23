@@ -341,8 +341,12 @@ impl IssuerShard {
         &mut self,
         pubkey_hex: &str,
         entry: DenyEntry,
+        source: DenySource,
         now: DateTime<Utc>,
     ) -> Result<bool, CapacityExceeded> {
+        if source == DenySource::Stored && !entry.is_active(now) {
+            return Ok(false);
+        }
         // Overwriting an existing (active or expired) entry never grows the
         // map, and a pending key already holds the slot this entry fills.
         if !self.entries.contains_key(pubkey_hex)
@@ -435,13 +439,21 @@ pub enum DenyStatus {
     Unavailable,
 }
 
+/// Whether a deny came from a live command or a snapshot of active entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenySource {
+    /// A delivered command still closes its target after expiry.
+    Live,
+    /// A stored row only applies while active.
+    Stored,
+}
+
 /// Outcome of a cross-pod deny merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrossPodMergeResult {
     /// Entry was inserted or its `until` extended.
     Merged,
-    /// An entry with an equal or later `until` was already held; the map is
-    /// unchanged.
+    /// The map already covered the entry or the stored row expired.
     Unchanged,
     /// Issuer is not locally configured; message rejected.
     UnknownIssuer,
@@ -685,7 +697,19 @@ impl NipFiDenyMap {
         entry: impl Into<DenyEntry>,
         now: impl FnOnce() -> DateTime<Utc>,
     ) -> CrossPodMergeResult {
-        let entry = entry.into();
+        self.merge_deny(issuer, pubkey, entry.into(), DenySource::Live, now)
+    }
+
+    /// Merge a live command or a stored deny, judging activity under the
+    /// issuer lock before a stored row can consume a slot or trigger a close.
+    pub fn merge_deny(
+        &self,
+        issuer: &str,
+        pubkey: &PublicKey,
+        entry: DenyEntry,
+        source: DenySource,
+        now: impl FnOnce() -> DateTime<Utc>,
+    ) -> CrossPodMergeResult {
         let pubkey_hex = pubkey.to_hex();
         // Only operate on pre-configured shards — never allocate for unknown issuers.
         match self.shards.get(issuer) {
@@ -698,7 +722,7 @@ impl NipFiDenyMap {
                     // fail-closed without any explicit write.
                     CrossPodMergeResult::ShardPoisoned
                 }
-                Ok(mut guard) => match guard.merge_entry(&pubkey_hex, entry, now()) {
+                Ok(mut guard) => match guard.merge_entry(&pubkey_hex, entry, source, now()) {
                     Ok(true) => CrossPodMergeResult::Merged,
                     Ok(false) => CrossPodMergeResult::Unchanged,
                     Err(CapacityExceeded) => {
@@ -1811,6 +1835,24 @@ mod tests {
             m.merge_cross_pod_deny(iss(), &k, b, || now);
             assert!(m.denies(iss(), &k, at(1_100), now));
             assert!(!m.denies(iss(), &k, at(1_101), now));
+        }
+    }
+
+    #[test]
+    fn stored_deny_checks_expiry_under_the_shard_lock_before_insertion() {
+        let map = scoped_map();
+        let shard = map.shards.get(iss()).unwrap();
+        let entry = DenyEntry::whole_key(at(1_500));
+        for now in [entry.until, entry.until + Duration::nanoseconds(1)] {
+            let result = map.merge_deny(iss(), &key(), entry, DenySource::Stored, || {
+                assert!(matches!(
+                    shard.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                now
+            });
+            assert_eq!(result, CrossPodMergeResult::Unchanged);
+            assert!(shard.lock().unwrap().entries.is_empty());
         }
     }
 

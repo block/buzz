@@ -48,6 +48,7 @@ use axum::{
 use serde::Deserialize;
 use tracing::{debug, warn};
 
+use buzz_auth::nip_fi::deny_map::DenySource;
 use buzz_auth::{
     CommandError, CommandIssuerPolicy, CommandVerifier, IssuerCapacity, JwksFetcher, NipFiDenyMap,
     NipFiMode, ProductionJwksSource,
@@ -351,7 +352,15 @@ async fn restore_stored_denies(
         return (0, Ok(()));
     };
     let mut changed = 0;
-    let result = merge_stored_denies(state, deny_map, sources, admission, &mut changed).await;
+    let result = merge_stored_denies(
+        state,
+        deny_map,
+        sources,
+        admission,
+        &mut changed,
+        chrono::Utc::now,
+    )
+    .await;
     (changed, result)
 }
 
@@ -389,6 +398,7 @@ async fn merge_stored_denies(
     sources: &[Arc<dyn buzz_auth::CommandReplayGuard>],
     mut admission: Admission,
     changed: &mut usize,
+    merge_now: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> Result<(), &'static str> {
     use buzz_auth::CrossPodMergeResult;
     // Keep going past a failure so every reachable target is closed in this
@@ -446,7 +456,7 @@ async fn merge_stored_denies(
                     virtual_through: None,
                 };
                 // Judge expiry at the merge, not at the read before it.
-                match merge_nip_fi_disconnect(state, &message, chrono::Utc::now) {
+                match merge_nip_fi_disconnect(state, &message, DenySource::Stored, &merge_now) {
                     NipFiDisconnectApplyResult::Applied(CrossPodMergeResult::Merged) => {
                         close_nip_fi_sessions(state, &message, "restored");
                         *changed += 1;
@@ -823,7 +833,7 @@ pub fn apply_nip_fi_disconnect(
     if let Some(closed) = crate::nip_fi_virtual_trust::apply_virtual_revocation(state, message) {
         return NipFiDisconnectApplyResult::VirtualRevoked(closed);
     }
-    let result = merge_nip_fi_disconnect(state, message, now);
+    let result = merge_nip_fi_disconnect(state, message, DenySource::Live, now);
     if let NipFiDisconnectApplyResult::Applied(merge) = result {
         close_after_merge(state, message, merge);
     }
@@ -834,6 +844,7 @@ pub fn apply_nip_fi_disconnect(
 fn merge_nip_fi_disconnect(
     state: &crate::state::AppState,
     message: &buzz_pubsub::NipFiDisconnect,
+    source: DenySource,
     now: impl Fn() -> chrono::DateTime<chrono::Utc>,
 ) -> NipFiDisconnectApplyResult {
     let deny_map = match state.nip_fi_deny_map.as_deref() {
@@ -903,11 +914,12 @@ fn merge_nip_fi_disconnect(
         until,
         scope: buzz_auth::DenyScope::from_revoke_through(message.revoke_through),
     };
-    NipFiDisconnectApplyResult::Applied(deny_map.merge_cross_pod_deny(
+    NipFiDisconnectApplyResult::Applied(deny_map.merge_deny(
         &message.issuer,
         &pubkey,
         entry,
-        &now,
+        source,
+        now,
     ))
 }
 
@@ -4704,7 +4716,7 @@ pub(crate) mod route_integration_tests {
             "a partial load leaves it restoring"
         );
         assert_eq!(
-            merge_nip_fi_disconnect(&pod, &message, chrono::Utc::now),
+            merge_nip_fi_disconnect(&pod, &message, DenySource::Stored, chrono::Utc::now),
             NipFiDisconnectApplyResult::Applied(buzz_auth::CrossPodMergeResult::Unchanged),
             "the readable record was applied"
         );
@@ -5888,6 +5900,70 @@ pub(crate) mod route_integration_tests {
             session.assert_closed("source after an unreadable record");
         }
         closed(&pod);
+    }
+
+    async fn expired_snapshot(reuse_slot: bool) {
+        let source = Arc::new(FailingReplayGuard {
+            load_stall_secs: 1.into(),
+            ..Default::default()
+        });
+        let pod = store_pod(1, source.clone()).await;
+        let map = pod.nip_fi_deny_map.as_deref().unwrap();
+        let a = nostr::Keys::generate().public_key();
+        let b = nostr::Keys::generate().public_key();
+        let message = store_deny(&source.inner, &a).await;
+        let expiry =
+            chrono::DateTime::from_timestamp(message.until_unix, message.until_unix_nanos).unwrap();
+        if reuse_slot {
+            apply_nip_fi_disconnect(&pod, &message, chrono::Utc::now);
+            assert!(is_denied(&pod, &a));
+        }
+
+        // Start the read while A is active. The load keeps its original
+        // timestamp, but the merge sees exactly A's expiry.
+        tokio::time::pause();
+        let sources = [source as Arc<dyn buzz_auth::CommandReplayGuard>];
+        let mut changed = 0;
+        let result = {
+            let pass =
+                merge_stored_denies(&pod, map, &sources, Admission::Open, &mut changed, || {
+                    expiry
+                });
+            tokio::pin!(pass);
+            assert!(futures::poll!(&mut pass).is_pending());
+            if reuse_slot {
+                assert_eq!(
+                    map.merge_cross_pod_deny(
+                        TEST_ISS,
+                        &b,
+                        expiry + chrono::Duration::minutes(1),
+                        || expiry
+                    ),
+                    buzz_auth::CrossPodMergeResult::Merged
+                );
+            }
+            let fresh = IssuerSessions::register_issued(&pod, TEST_ISS, &a, expiry);
+            let result = pass.await;
+            assert!(map.is_restored(), "expired A closed admission");
+            fresh.assert_open("A reconnected after expiry");
+            result
+        };
+        assert_eq!(result, Ok(()));
+        assert_eq!(changed, 0);
+        assert!(!map.is_denied(TEST_ISS, &a, expiry));
+        if reuse_slot {
+            assert!(map.is_denied(TEST_ISS, &b, expiry));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_snapshot_with_reused_slot() {
+        expired_snapshot(true).await;
+    }
+
+    #[tokio::test]
+    async fn expired_snapshot_with_spare_capacity() {
+        expired_snapshot(false).await;
     }
 
     /// Live delivery still closes sessions when the entry is unchanged.
