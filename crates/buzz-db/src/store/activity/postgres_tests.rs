@@ -4832,8 +4832,8 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     );
 
     // The other member replies to their own message: no broadcast, no tag,
-    // so no mention, no thread row of mine and no new preview. The relay
-    // stores it and clears the hide in one transaction.
+    // so no mention and no new conversation preview. The relay stores it
+    // (pulling me into the DM thread) and clears the hide in one transaction.
     let reply = f.event(&f.other, 9, "and another thing", 20, vec![]);
     let at = |event: &Event| {
         DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
@@ -4877,13 +4877,15 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
 
     let resurfaced = f.read(&since(marker)).await;
     let ids: Vec<&str> = resurfaced.rows.iter().map(|row| row.id.as_str()).collect();
+    let thread_id = hello.id.to_hex();
+    let dm_id = dm.to_string();
     assert_eq!(
         ids,
-        [dm.to_string().as_str()],
-        "the resurfaced DM is reported"
+        [thread_id.as_str(), dm_id.as_str()],
+        "the resurfaced DM and its new thread are reported"
     );
     let totals = resurfaced.totals.expect("fresh totals");
-    assert_eq!((totals.dm, totals.channel), (1, 1));
+    assert_eq!((totals.dm, totals.channel, totals.thread), (1, 1, 1));
 
     // Hidden again, then re-opened without a message: reported too.
     let me = f.me.public_key().to_bytes();
@@ -4999,7 +5001,7 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     let totals = restored.totals.expect("fresh totals");
     assert_eq!(
         (totals.dm, totals.channel, totals.thread, totals.mention),
-        (2, 2, 1, 1)
+        (2, 2, 2, 1)
     );
 }
 
@@ -5799,4 +5801,115 @@ async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
         .await
         .expect("wanting threads");
     assert!(threads.is_empty());
+}
+
+/// In a DM, a reply that earns attention makes every current member part of
+/// its thread even when the sender replies on their own message without
+/// tagging anyone. The same reply in a regular channel, or an agents-only
+/// reply in a DM, leaves the other member off the thread.
+///
+/// Mutations: drop the DM branch in `apply_people` → RED (missing from `me`'s
+/// list and `since`); drop `chan.channel_type = 'dm'` → RED (channel reply
+/// leaks into `me`'s list); stage `dm_root` before the `earns` guard → RED
+/// (agents-only DM reply engages `me`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() {
+    let mut f = fixture().await;
+    let channel = f.channel;
+    f = f.in_a_dm().await;
+    let dm = f.channel;
+    // Start both accounts before any message arrives.
+    let start = f.list().await.marker.expect("marker");
+    f.db.activity(
+        f.community,
+        &f.other.public_key(),
+        DEFAULT_RETENTION_SECONDS,
+        &all(),
+    )
+    .await
+    .expect("start sender account");
+
+    // 1. DM: sender replies on their own message without tagging `me`.
+    let dm_root = f.post(&f.other, "dm root", 10).await;
+    let dm_reply = f.reply(&f.other, &dm_root, "dm follow-up", 20).await;
+    let changed = f
+        .read(&Query {
+            select: Select::Since(start),
+            ..all()
+        })
+        .await;
+    let thread_row = changed
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread returned by since");
+    assert!(thread_row.unread);
+    assert_eq!(
+        thread_row.preview.as_ref().map(|p| p.id.as_str()),
+        Some(dm_reply.id.to_hex().as_str())
+    );
+    assert_eq!(changed.totals.expect("totals").thread, 1);
+    assert!(f.row(&dm_root.id.to_hex()).await.unread);
+
+    // Sender's own read position still advanced: the thread is read for them.
+    let sender_page =
+        f.db.activity(
+            f.community,
+            &f.other.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await
+        .expect("sender list");
+    let sender_thread = sender_page
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread listed for sender");
+    assert!(!sender_thread.unread);
+
+    // 2. Regular channel: the same self-reply does not list or unread for `me`.
+    let ch_root = f.event(&f.other, 9, "channel root", 30, vec![]);
+    f.store(&ch_root, channel, None).await;
+    let ch_reply = f.event(&f.other, 9, "channel follow-up", 40, vec![]);
+    f.store(&ch_reply, channel, Some((&ch_root, false))).await;
+    assert!(!f.listed(&ch_root).await);
+
+    // 3. DM, agents-only reply: stays silent and does not list for `me`.
+    let quiet_root = f.post(&f.other, "dm quiet root", 50).await;
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet_reply = f.event(&f.other, 9, "agents only", 60, vec![agents_tag]);
+    f.store(&quiet_reply, dm, Some((&quiet_root, false))).await;
+    assert!(!f.listed(&quiet_root).await);
+    assert_eq!(f.list().await.totals.expect("totals").thread, 1);
+
+    // 4. Backfill reproduces the same rule when thread frontiers are missing.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+    assert!(!f.listed(&dm_root).await);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/maintenance/backfill-activity.sql");
+    let output = tokio::process::Command::new("psql")
+        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&script)
+        .arg("--dbname")
+        .arg(crate::test_support::database_url())
+        .output()
+        .await
+        .expect("run backfill");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0|0");
+    assert!(f.row(&dm_root.id.to_hex()).await.unread);
+    assert!(!f.listed(&ch_root).await);
+    assert!(!f.listed(&quiet_root).await);
 }

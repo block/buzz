@@ -180,6 +180,12 @@ pub(crate) struct Staged {
     /// `(thread root, parent id, parent author time)`: the parent's author is
     /// part of the thread.
     parents: BTreeSet<(Id, Id, DateTime<Utc>)>,
+    /// Thread roots with a reply that earns attention: in a DM, every current
+    /// member becomes part of the thread.
+    dm_roots: BTreeSet<Id>,
+    /// Count of `dm_roots` dropped at [`MAX_STAGED_THREADS`]; counted under
+    /// [`PEOPLE_DROPPED`] only when the channel turns out to be a DM.
+    dm_roots_dropped: u64,
     /// An edit was dropped at the bound. `seen` still covers it, and a read's
     /// probe looks only for new messages, so the write marks the channel's row
     /// unverified and the next read rebuilds it, edit included.
@@ -306,11 +312,13 @@ pub(crate) fn stage(
     for scope in scopes {
         staged.engage((author, scope), Some((received_at, id)));
     }
-    // Nor does it pull anyone else into its thread, by a tag or by answering
-    // them: that would list the thread for them, unread for earlier replies.
+    // Nor does it pull anyone else into its thread, by a tag, by answering
+    // them, or as a member of its DM: that would list the thread for them,
+    // unread for earlier replies.
     let Some(root) = root.filter(|_| earns) else {
         return;
     };
+    staged.dm_root(root);
     for person in tagged(event).filter(|p| *p != author).take(MAX_TAGGED) {
         staged.engage((person, Some(root)), None);
     }
@@ -379,8 +387,16 @@ impl Staged {
         }
     }
 
+    fn dm_root(&mut self, root: Id) {
+        if self.dm_roots.len() < MAX_STAGED_THREADS || self.dm_roots.contains(&root) {
+            self.dm_roots.insert(root);
+        } else {
+            self.dm_roots_dropped = self.dm_roots_dropped.saturating_add(1);
+        }
+    }
+
     fn has_people(&self) -> bool {
-        !self.people.is_empty() || !self.parents.is_empty()
+        !self.people.is_empty() || !self.parents.is_empty() || !self.dm_roots.is_empty()
     }
 
     /// Fold a later transaction's contribution into this one, newer wins.
@@ -429,6 +445,10 @@ impl Staged {
         for parent in other.parents {
             self.parent(parent);
         }
+        for root in other.dm_roots {
+            self.dm_root(root);
+        }
+        self.dm_roots_dropped = self.dm_roots_dropped.saturating_add(other.dm_roots_dropped);
     }
 }
 
@@ -651,6 +671,8 @@ async fn write_round(
             // since, such as "mark unread from here".
             staged.people.clear();
             staged.parents.clear();
+            staged.dm_roots.clear();
+            staged.dm_roots_dropped = 0;
         }
         if staged.attempts < WRITE_ATTEMPTS {
             again.insert(channel, staged);
@@ -1345,14 +1367,15 @@ async fn apply_one(
 
 /// Move authors' read positions and mark the people a reply pulls into its
 /// thread. Rows are made only for a channel that exists and, for anyone but
-/// the author, only for its current members.
+/// the author, only for its current members. In a DM, every current member
+/// becomes part of any thread that gets a reply earning attention.
 async fn apply_people(
     conn: &mut PgConnection,
     community: CommunityId,
     channel: Uuid,
     staged: &Staged,
 ) -> Result<()> {
-    if staged.people.is_empty() && staged.parents.is_empty() {
+    if !staged.has_people() {
         return Ok(());
     }
     let mut actors: Vec<Option<Vec<u8>>> = Vec::new();
@@ -1377,22 +1400,51 @@ async fn apply_people(
         read_ats.push(None);
         read_ids.push(None);
     }
+    let dm_roots: Vec<Vec<u8>> = staged.dm_roots.iter().map(|root| root.to_vec()).collect();
+    if staged.dm_roots_dropped > 0 {
+        let is_dm: Option<bool> = sqlx::query_scalar(
+            "SELECT channel_type = 'dm' FROM channels WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if is_dm == Some(true) {
+            metrics::counter!(PEOPLE_DROPPED).increment(staged.dm_roots_dropped);
+        }
+    }
     // One row per (person, scope), the latest read position first. The
-    // parent's author is read from the stored parent.
+    // parent's author is read from the stored parent; in a DM, every current
+    // non-writer member joins each thread that got a reply earning attention.
     let rows = sqlx::query(
-        "SELECT DISTINCT ON (r.actor, t.root) r.actor, t.root, t.read_at, t.read_id \
-         FROM unnest($3::bytea[], $4::bytea[], $5::timestamptz[], $6::bytea[], \
-                $7::timestamptz[], $8::bytea[]) \
-            AS t(actor, parent, parent_at, root, read_at, read_id) \
-         CROSS JOIN LATERAL (SELECT COALESCE(t.actor, (SELECT e.pubkey FROM events e \
-            WHERE e.community_id = $1 AND e.created_at = t.parent_at AND e.id = t.parent \
-                AND e.channel_id = $2)) AS actor) r \
-         WHERE r.actor IS NOT NULL \
-            AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2) \
-            AND (t.read_at IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members m \
-                WHERE m.community_id = $1 AND m.channel_id = $2 AND m.pubkey = r.actor \
-                    AND m.removed_at IS NULL AND m.role::text <> 'writer')) \
-         ORDER BY r.actor, t.root, t.read_at DESC NULLS LAST",
+        "WITH chan AS ( \
+            SELECT channel_type FROM channels WHERE community_id = $1 AND id = $2 \
+         ) \
+         SELECT DISTINCT ON (u.actor, u.root) u.actor, u.root, u.read_at, u.read_id \
+         FROM ( \
+            (SELECT r.actor, t.root, t.read_at, t.read_id \
+             FROM unnest($3::bytea[], $4::bytea[], $5::timestamptz[], $6::bytea[], \
+                    $7::timestamptz[], $8::bytea[]) \
+                AS t(actor, parent, parent_at, root, read_at, read_id) \
+             CROSS JOIN LATERAL (SELECT COALESCE(t.actor, (SELECT e.pubkey FROM events e \
+                WHERE e.community_id = $1 AND e.created_at = t.parent_at AND e.id = t.parent \
+                    AND e.channel_id = $2)) AS actor) r \
+             WHERE r.actor IS NOT NULL \
+                AND EXISTS (SELECT 1 FROM chan) \
+                AND (t.read_at IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members m \
+                    WHERE m.community_id = $1 AND m.channel_id = $2 AND m.pubkey = r.actor \
+                        AND m.removed_at IS NULL AND m.role::text <> 'writer'))) \
+            UNION ALL \
+            (SELECT m.pubkey AS actor, d.root, NULL::timestamptz AS read_at, NULL::bytea AS read_id \
+             FROM chan \
+             JOIN channel_members m ON m.community_id = $1 AND m.channel_id = $2 \
+                AND m.removed_at IS NULL AND m.role::text <> 'writer' \
+             CROSS JOIN unnest($9::bytea[]) AS d(root) \
+             WHERE chan.channel_type = 'dm' \
+             ORDER BY d.root, m.pubkey \
+             LIMIT $10) \
+         ) u \
+         ORDER BY u.actor, u.root, u.read_at DESC NULLS LAST",
     )
     .bind(community.as_uuid())
     .bind(channel)
@@ -1402,6 +1454,8 @@ async fn apply_people(
     .bind(&roots)
     .bind(&read_ats)
     .bind(&read_ids)
+    .bind(&dm_roots)
+    .bind(MAX_STAGED_PEOPLE as i64)
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
