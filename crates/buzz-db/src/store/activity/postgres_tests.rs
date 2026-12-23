@@ -5893,6 +5893,11 @@ async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() 
     .await
     .expect("clear thread frontiers");
     assert!(!f.listed(&dm_root).await);
+    // An agents-only reply in a thread with an earlier reply for everyone.
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet = f.event(&f.other, 9, "agents only again", 70, vec![agents_tag]);
+    f.store(&quiet, dm, Some((&dm_root, false))).await;
+    assert!(!f.listed(&dm_root).await);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../scripts/maintenance/backfill-activity.sql");
     let output = tokio::process::Command::new("psql")
