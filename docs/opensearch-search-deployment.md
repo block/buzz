@@ -792,8 +792,9 @@ its original date. One searched before its import is indexed is therefore
 `missing`, not lag.
 
 The script exits 1, with its ids `unresolved`, when a lookup fails, answers for
-another community or index, or answers in part. It also exits 1 when it was
-given no shadow line. It names a failure only by kind, because what the command printed may
+another community or index, or answers in part. It also exits 1 when the index
+could not answer, unless that index is `retired`, and when it was given no
+shadow line. It names a failure only by kind, because what the command printed may
 name an operator: run the lookup yourself to see the rest.
 
 ## Changing the mapping

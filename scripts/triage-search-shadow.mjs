@@ -348,6 +348,7 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
   const missed = missedIds(lines);
   const answers = new Map();
   const failures = [];
+  const failed = ({ community, index }, error) => failures.push({ community, index, error });
   for (const batch of batches(missed)) {
     try {
       const lookup = look(batch);
@@ -355,9 +356,17 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
       for (const found of lookup.messages) {
         answers.set(key({ ...batch, event_id: found.event_id }), { found, lookup });
       }
+      // What Postgres said still counts. A retired index is gone for good, so
+      // its silence is no failure.
+      if (
+        lookup.index_state !== "retired" &&
+        lookup.messages.some(({ index }) => index.status === "error")
+      ) {
+        failed(batch, "the index could not answer");
+      }
     } catch (error) {
       const kind = error instanceof LookupFailure ? error.message : "the lookup failed";
-      failures.push({ community: batch.community, index: batch.index, error: kind });
+      failed(batch, kind);
     }
   }
   const shapes = {};

@@ -65,10 +65,13 @@ const answered = (messages, fields = {}) => ({
 
 /** The cause given to id 1 in `list`, when a lookup 10 minutes after the
  * search answers `found`. */
-function causeOf(list, found = message(), { answer = {}, fields = {} } = {}) {
+function causeOf(list, found = message(), { answer = {}, fields = {}, failures = [] } = {}) {
   const lookup = answered([found], answer);
   const report = triage([line({ [list]: id(1), ...fields })], () => lookup);
-  assert.deepEqual(report.failures, []);
+  assert.deepEqual(
+    report.failures.map((failure) => failure.error),
+    failures,
+  );
   assert.equal(report.messages.length, 1);
   return report.messages[0].cause;
 }
@@ -146,9 +149,10 @@ test("an index replaced since the search proves nothing by lacking a new message
 
 test("an index error is never a missing message", () => {
   const index = { status: "error", error: "timed out" };
+  const failures = ["the index could not answer"];
   for (const list of ["pg_unindexed_ids", "pg_late_ids", "pg_unmatched_ids", "pg_only_ids"]) {
     const fields = list === "pg_only_ids" ? { pg_only_check: "failed" } : {};
-    assert.equal(causeOf(list, message({ index }), { fields }), "unresolved", list);
+    assert.equal(causeOf(list, message({ index }), { fields, failures }), "unresolved", list);
   }
 });
 
@@ -290,7 +294,6 @@ test("an answer to another question is refused", () => {
   for (const whole of [
     message({ postgres: gone, index: leftover }),
     message({ postgres: { status: "absent", received_at: null }, index: leftover }),
-    message({ index: { status: "error", error: "timeout" } }),
   ]) {
     assert.deepEqual(judge(answered([whole])).failures, [], JSON.stringify(whole));
   }
@@ -395,6 +398,29 @@ test("a failed lookup leaves its ids unresolved and is reported", () => {
   assert.equal(report.failures[0].error, "the lookup failed");
 });
 
+test("an index that could not answer is a failure, unless it is retired", () => {
+  const index = { status: "error", error: "secretword" };
+  const report = (index_state) =>
+    triage([line({ pg_unindexed_ids: `${id(1)},${id(2)}` })], () =>
+      answered([message({ index, postgres: OLD }), message({ index, event_id: id(2) })], {
+        index_state,
+      }),
+    );
+  for (const state of ["active", "retiring"]) {
+    assert.deepEqual(
+      report(state).failures,
+      [{ community: COMMUNITY, index: INDEX, error: "the index could not answer" }],
+      state,
+    );
+  }
+  // What Postgres said is kept, and a retired index can never answer.
+  assert.deepEqual(
+    report("retired").messages.map((judged) => judged.cause),
+    report("active").messages.map((judged) => judged.cause),
+  );
+  assert.deepEqual(report("retired").failures, []);
+});
+
 test("a line without an index, or with odd values, reaches no command", () => {
   const bad = [
     { index_name: undefined },
@@ -432,10 +458,12 @@ test("the command runs the lookup and reports its failure", () => {
   try {
     const admin = join(dir, "admin.mjs");
     const lookup = answered([message()]);
+    const silent = answered([message({ index: { status: "error", error: "secretword" } })]);
     writeFileSync(
       admin,
       `const args = process.argv.slice(2);
        const wanted = ["in-pod", "search-index", "lookup", "--index=${INDEX}", "${COMMUNITY}", "${id(1)}"];
+       if (args[0] === "silent") { console.log(${JSON.stringify(JSON.stringify(silent))}); process.exit(0); }
        if (args[0] === "garbled") { console.log("someone@example.org said secretword"); process.exit(0); }
        if (JSON.stringify(args) !== JSON.stringify(wanted)) {
          console.log("secretword");
@@ -464,6 +492,7 @@ test("the command runs the lookup and reports its failure", () => {
     for (const [first, kind] of [
       ["elsewhere", /the lookup exited with 3/],
       ["garbled", /the lookup printed no JSON/],
+      ["silent", /the index could not answer/],
     ]) {
       const bad = run(first);
       assert.equal(bad.status, 1);
