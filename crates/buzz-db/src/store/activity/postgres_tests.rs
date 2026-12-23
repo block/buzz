@@ -5810,8 +5810,8 @@ async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
 ///
 /// Mutations: drop the DM branch in `apply_people` → RED (missing from `me`'s
 /// list and `since`); drop `chan.channel_type = 'dm'` → RED (channel reply
-/// leaks into `me`'s list); stage `dm_root` before the `earns` guard → RED
-/// (agents-only DM reply engages `me`).
+/// leaks into `me`'s list); drop the `thread.newest.head.is_some()` filter →
+/// RED (agents-only DM reply engages `me`).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() {
