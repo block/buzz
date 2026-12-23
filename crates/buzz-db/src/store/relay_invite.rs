@@ -378,7 +378,8 @@ pub(crate) async fn principal_restricted(
     let bytes = hex::decode(pubkey)
         .map_err(|_| crate::DbError::InvalidData("invalid invitation principal".into()))?;
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM community_bans \
+        "SELECT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$2)
+         OR EXISTS (SELECT 1 FROM community_bans \
          WHERE community_id = $1 AND pubkey IN (\
              SELECT $2::bytea UNION ALL \
              SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2\
@@ -402,7 +403,8 @@ async fn has_revoking_restriction(
     legacy_admission: bool,
 ) -> Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM community_bans restriction \
+        "SELECT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$2)
+         OR EXISTS (SELECT 1 FROM community_bans restriction \
          WHERE restriction.community_id = $1 \
            AND (restriction.pubkey = $2 OR restriction.pubkey = ( \
                SELECT agent_owner_pubkey FROM users \

@@ -537,6 +537,24 @@ pub static MEDIA_READ_MODE: Startup<crate::api::media_access::MediaReadMode> = s
     }),
     "Media read authorization mode.",
 );
+pub static KEY_REVOCATION_REPLICA: Startup<Text> = startup(
+    "BUZZ_KEY_REVOCATION_REPLICA",
+    ACCESS,
+    Parse::Lenient(Cow::Borrowed(""), text),
+    "Stable exclusive slot in the key revocation roster.",
+);
+pub static KEY_REVOCATION_ROSTER: Startup<Text> = startup(
+    "BUZZ_KEY_REVOCATION_ROSTER",
+    ACCESS,
+    Parse::Lenient(Cow::Borrowed(""), text),
+    "Comma-separated list of all serving slots. Configure before enabling intake.",
+);
+pub static ACCEPT_AGENT_KEY_REVOCATIONS: Startup<bool> = startup(
+    "BUZZ_ACCEPT_AGENT_KEY_REVOCATIONS",
+    ACCESS,
+    strict_bool!("BUZZ_ACCEPT_AGENT_KEY_REVOCATIONS", false),
+    "Accept owner revocations only after all serving slots enforce them.",
+);
 pub static GROUPS_ENABLED: Startup<bool> = startup(
     "BUZZ_GROUPS_ENABLED",
     ACCESS,
@@ -1831,6 +1849,9 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &WORKFLOW_ALLOW_HTTP_WEBHOOKS,
     &AGE_ATTESTATION_REQUIRED,
     &MEDIA_READ_MODE,
+    &KEY_REVOCATION_REPLICA,
+    &KEY_REVOCATION_ROSTER,
+    &ACCEPT_AGENT_KEY_REVOCATIONS,
     &GROUPS_ENABLED,
     &MENTIONABLE_GROUPS,
     &AUDIT_ENABLED,

@@ -548,6 +548,16 @@ pub(crate) async fn nip11_document(
                 .startup(&crate::settings::MAX_NOT_BEFORE_DELTA),
         );
     }
+    if state
+        .config
+        .key_revocation
+        .as_ref()
+        .is_some_and(|fleet| fleet.accept)
+    {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("agent-key-revocation-v1".into());
+    }
     // `channel_type = group` (NOSTR.md, Groups). A relay without it refuses
     // the type on create; `BUZZ_GROUPS_ENABLED=false` turns creation off.
     if state.config.groups_enabled {

@@ -3425,7 +3425,7 @@ mod tests {
             assert_eq!((stages, verifier.calls()), (vec!["nip98".to_owned()], 1));
         }
 
-        fn nip98(keys: &nostr::Keys, url: &str, method: &str) -> String {
+        pub(super) fn nip98(keys: &nostr::Keys, url: &str, method: &str) -> String {
             use base64::Engine as _;
             let event = nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
                 .tags([

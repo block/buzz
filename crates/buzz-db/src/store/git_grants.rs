@@ -162,6 +162,7 @@ pub(crate) async fn live_on(
     let rows = sqlx::query(concat!(
         "SELECT level, expires_at FROM git_grants \
          WHERE community_id = $1 AND agent_pubkey = $3 AND owner_pubkey = $4 \
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$3) \
          AND (repo_owner IS NULL OR (repo_owner = $5 AND repo_id = $6)) AND ",
         live!()
     ))
@@ -265,6 +266,7 @@ pub async fn prepare_command(
             level,
             expires_at,
         } => {
+            super::agent_key_revocation::ensure_available(tx, agent.as_bytes()).await?;
             let replay = sqlx::query(
                 "SELECT level, expires_at FROM git_grants \
                  WHERE community_id = $1 AND grant_event_id = $2",
@@ -462,7 +464,9 @@ pub async fn list(
     let rows = sqlx::query(concat!(
         "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent,
                 repo_owner IS NULL AS everywhere, level, expires_at, created_at
-         FROM git_grants g WHERE community_id = $1 AND ",
+         FROM git_grants g WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id=$1 AND r.agent_pubkey=g.agent_pubkey) AND ",
         live!(),
         " AND ((repo_owner = $3 AND repo_id = $4) OR (
              repo_owner IS NULL

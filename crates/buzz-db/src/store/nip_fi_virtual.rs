@@ -451,7 +451,9 @@ impl Db {
              FROM communities WHERE id = $1
                AND archived_at IS NULL AND deleted_at IS NULL AND deletion_state = 'active'
                AND EXISTS (SELECT 1 FROM relay_members WHERE community_id = $1
-                           AND pubkey = $2 AND role IN ('owner', 'admin'))",
+                           AND pubkey = $2 AND role IN ('owner', 'admin')
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey))",
         )
         .bind(community_id)
         .bind(hex::encode(actor))
@@ -499,7 +501,9 @@ impl Db {
             ));
         };
         let role: Option<String> = sqlx::query_scalar(
-            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+            "SELECT role FROM relay_members WHERE community_id = $1 AND pubkey = $2
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) FOR SHARE",
         )
         .bind(community_id)
         .bind(hex::encode(actor))

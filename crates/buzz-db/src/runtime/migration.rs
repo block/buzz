@@ -1635,6 +1635,7 @@ mod postgres_tests {
             "scheduled_sends",
             "moderation_reports",
             "moderation_actions",
+            "agent_key_revocations",
             "agent_grant_admissions",
             "reactions",
             "backfills",
@@ -1828,6 +1829,7 @@ mod postgres_tests {
         );
 
         for table in [
+            "agent_key_revocations",
             "communities",
             "community_auth_upgrades",
             "community_serving_write_leases",

@@ -156,6 +156,10 @@ mode. Virtual evidence requires strict proofs even in Off or Shadow. A
 matching server cannot override a mismatched `x` hash on a read. Off requests
 without virtual evidence retain permissive verification.
 
+[Permanent agent key revocation](nips/NIP-KR.md) also applies to signed
+Blossom uploads, GET and HEAD requests. The relay returns HTTP 403 for
+a revoked key even when the media proof is valid.
+
 ## Upload usage
 
 An upload may say how its image will be displayed with one `usage` tag in its

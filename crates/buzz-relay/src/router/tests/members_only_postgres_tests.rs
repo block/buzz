@@ -75,18 +75,28 @@ mod postgres_tests {
         host: &str,
         closed: bool,
     ) {
-        use base64::Engine as _;
-        use sha2::Digest as _;
-        use tower::ServiceExt as _;
         let body = serde_json::json!({
             "community_id": community.as_uuid(), "expected_host": host,
             "require_relay_membership": closed,
         })
         .to_string();
+        operator_post(state, operator, POLICY_PATH, body, StatusCode::OK).await;
+    }
+
+    async fn operator_post(
+        state: &Arc<AppState>,
+        operator: &nostr::Keys,
+        path: &str,
+        body: String,
+        expected: StatusCode,
+    ) {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        use tower::ServiceExt as _;
         let payload = hex::encode(sha2::Sha256::digest(body.as_bytes()));
         let event = nostr::EventBuilder::new(nostr::Kind::HttpAuth, "")
             .tags([
-                nostr::Tag::parse(["u", &format!("http://{OPERATOR_HOST}{POLICY_PATH}")]).unwrap(),
+                nostr::Tag::parse(["u", &format!("http://{OPERATOR_HOST}{path}")]).unwrap(),
                 nostr::Tag::parse(["method", "POST"]).unwrap(),
                 nostr::Tag::parse(["payload", &payload]).unwrap(),
             ])
@@ -94,7 +104,7 @@ mod postgres_tests {
             .unwrap();
         let auth = base64::engine::general_purpose::STANDARD
             .encode(serde_json::to_string(&event).unwrap());
-        let request = axum::http::Request::post(POLICY_PATH)
+        let request = axum::http::Request::post(path)
             .header("host", OPERATOR_HOST)
             .header("authorization", format!("Nostr {auth}"))
             .header("content-type", "application/json")
@@ -105,7 +115,7 @@ mod postgres_tests {
         let body = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
-        assert_eq!(status, StatusCode::OK, "{host} -> {closed}: {body:?}");
+        assert_eq!(status, expected, "{path}: {body:?}");
     }
 
     async fn admitted(
@@ -181,6 +191,426 @@ mod postgres_tests {
             addr,
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() }),
         )
+    }
+
+    async fn denied_http(state: &Arc<AppState>, host: &str, key: &nostr::Keys) {
+        use super::super::postgres_tests::nip98;
+        use base64::Engine as _;
+        use nostr::{EventBuilder, Kind, Tag, Timestamp};
+        use sha2::Digest as _;
+        use tower::ServiceExt as _;
+        let body = b"example";
+        let sha = hex::encode(sha2::Sha256::digest(body));
+        let filter = br#"{"kinds":[1],"limit":1}"#.to_vec();
+        for (method, path, payload) in [
+            ("POST", "/query".to_owned(), filter.clone()),
+            ("POST", "/count".to_owned(), filter),
+            (
+                "GET",
+                "/git/o/r.git/info/refs?service=git-upload-pack".to_owned(),
+                vec![],
+            ),
+            ("PUT", "/upload".to_owned(), body.to_vec()),
+            ("GET", format!("/media/{sha}"), vec![]),
+        ] {
+            let proof = if path == "/upload" || path.starts_with("/media/") {
+                let expiration = (Timestamp::now().as_secs() + 55).to_string();
+                let event = EventBuilder::new(Kind::from(24242), "Authorize blob")
+                    .tags([
+                        Tag::parse(["t", if method == "PUT" { "upload" } else { "get" }]).unwrap(),
+                        Tag::parse(["expiration", &expiration]).unwrap(),
+                        Tag::parse(["server", host]).unwrap(),
+                        Tag::parse(["x", &sha]).unwrap(),
+                    ])
+                    .sign_with_keys(key)
+                    .unwrap();
+                format!(
+                    "Nostr {}",
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(serde_json::to_vec(&event).unwrap())
+                )
+            } else {
+                let signed_path = path.split("/info/refs").next().unwrap();
+                nip98(key, &format!("http://{host}{signed_path}"), method)
+            };
+            let response = build_router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(&path)
+                        .header("host", host)
+                        .header("authorization", proof)
+                        .header("x-sha-256", &sha)
+                        .header(
+                            "content-type",
+                            if method == "PUT" {
+                                "application/octet-stream"
+                            } else {
+                                "application/json"
+                            },
+                        )
+                        .body(axum::body::Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "{method} {path}"
+            );
+        }
+    }
+
+    async fn set_icon(client: &mut Client, keys: &nostr::Keys, icon: &str, allowed: bool) {
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(9033), "")
+            .tag(nostr::Tag::parse(["icon", icon]).unwrap())
+            .sign_with_keys(keys)
+            .unwrap();
+        client
+            .send(Message::Text(
+                serde_json::json!(["EVENT", event]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let Some(Message::Text(text)) = frame(client).await else {
+            panic!("missing profile reply")
+        };
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reply[0], "OK");
+        assert_eq!(reply[1], event.id.to_hex());
+        assert_eq!(reply[2], allowed, "{reply}");
+        if !allowed {
+            assert_eq!(
+                reply[3],
+                "invalid: actor not authorized: must be admin or owner"
+            );
+        }
+    }
+
+    /// The two test relays have separate registries and no Redis subscriber.
+    /// A passive REQ must close even when connection-control is lost.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn agent_key_revocation_drains_two_real_relays() {
+        use crate::handlers::agent_key_revocation::{run, Fleet};
+        use nostr::{EventBuilder, Keys, Kind, Tag};
+        use serde_json::{json, Value};
+        let owner = Keys::generate();
+        let agent = Keys::generate();
+        let sibling = Keys::generate();
+        let host = format!("revocation-{}.example", uuid::Uuid::new_v4());
+        let configure = |mut relay: Arc<AppState>, slot: &str| {
+            Arc::make_mut(&mut Arc::make_mut(&mut relay).config).key_revocation =
+                Fleet::parse(slot, "one,two", slot == "one").unwrap();
+            relay
+        };
+        let (relay, operator) = relay_state(true).await;
+        let first = configure(relay, "one");
+        let second = configure(relay_state(true).await.0, "two");
+        let buzz_db::CreateCommunityWithOwnerResult::Created(community) = first
+            .db
+            .create_community_with_owner(
+                Scope::Fleet,
+                &host,
+                &owner.public_key().to_hex(),
+                &first.relay_keypair,
+            )
+            .await
+            .unwrap()
+            .outcome
+        else {
+            panic!("community")
+        };
+        let _ = first
+            .db
+            .add_relay_member(
+                Scope::Home(community.id),
+                &agent.public_key().to_hex(),
+                "member",
+                None,
+                &first.relay_keypair,
+            )
+            .await
+            .unwrap();
+        for (relay, enabled) in [(&first, true), (&second, false)] {
+            let info = crate::nip11::nip11_document(relay, &host).await.unwrap();
+            assert_eq!(
+                info.supported_extensions
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| e == "agent-key-revocation-v1"),
+                enabled
+            );
+        }
+        let (a, server_a) = serve(&first).await;
+        let (b, server_b) = serve(&second).await;
+        let mut signer = admitted(a, &host, &owner, None).await;
+        let tag = nip_oa(&owner, &agent);
+        let mut local = admitted(a, &host, &agent, Some(&tag)).await;
+        let mut remote = admitted(b, &host, &agent, None).await;
+        let mut peer = admitted(b, &host, &sibling, Some(&nip_oa(&owner, &sibling))).await;
+        let scope = || Scope::Home(community.id);
+        let target = agent.public_key().to_hex();
+        let _ = first
+            .db
+            .transfer_ownership(
+                scope(),
+                &target,
+                &owner.public_key().to_hex(),
+                &first.relay_keypair,
+            )
+            .await
+            .unwrap();
+        // The signer is an active member, but does not own this target.
+        let stranger = Keys::generate();
+        let _ = first
+            .db
+            .add_relay_member(
+                Scope::Home(community.id),
+                &stranger.public_key().to_hex(),
+                "member",
+                None,
+                &first.relay_keypair,
+            )
+            .await
+            .unwrap();
+        let mut unauthorized = admitted(a, &host, &stranger, None).await;
+        assert!(!crate::members_only::authoritative(&first, community.id)
+            .await
+            .unwrap());
+        set_icon(
+            &mut unauthorized,
+            &stranger,
+            "https://before.example/icon",
+            false,
+        )
+        .await;
+        let denied = EventBuilder::new(Kind::Custom(4612), "")
+            .tags([
+                Tag::parse(["p", &agent.public_key().to_hex()]).unwrap(),
+                Tag::parse(["aud", &host]).unwrap(),
+            ])
+            .sign_with_keys(&stranger)
+            .unwrap();
+        unauthorized
+            .send(Message::Text(json!(["EVENT", denied]).to_string().into()))
+            .await
+            .unwrap();
+        let Some(Message::Text(rejection)) = frame(&mut unauthorized).await else {
+            panic!("missing rejection")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&rejection).unwrap(),
+            json!(["OK", denied.id, false, "restricted: not agent owner"])
+        );
+        alive(&mut local).await;
+        alive(&mut remote).await;
+
+        remote
+            .send(Message::Text(
+                json!(["REQ","quiet",{"kinds":[1]}]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let Some(Message::Text(eose)) = frame(&mut remote).await else {
+            panic!("EOSE")
+        };
+        assert_eq!(serde_json::from_str::<Value>(&eose).unwrap()[0], "EOSE");
+        let event = EventBuilder::new(Kind::Custom(4612), "")
+            .tags([
+                Tag::parse(["p", &agent.public_key().to_hex()]).unwrap(),
+                Tag::parse(["aud", &host]).unwrap(),
+            ])
+            .sign_with_keys(&owner)
+            .unwrap();
+        let send = Message::Text(json!(["EVENT", event]).to_string().into());
+        // Subscribe before the decision. Drain history before checking live delivery.
+        let mut observer = admitted(a, &host, &stranger, None).await;
+        observer
+            .send(Message::Text(
+                json!(["REQ","roster",{"kinds":[13534]}]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let Some(Message::Text(initial)) = frame(&mut observer).await else {
+            panic!("initial list")
+        };
+        let initial: Value = serde_json::from_str(&initial).unwrap();
+        let has_target = |list: &Value| {
+            list[2]["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tag| tag[0] == "member" && tag[1] == target)
+        };
+        assert!(has_target(&initial));
+        let Some(Message::Text(eose)) = frame(&mut observer).await else {
+            panic!("roster EOSE")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&eose).unwrap(),
+            json!(["EOSE", "roster"])
+        );
+        // The second slot misses Redis and starts with a different roster.
+        // It still closes its passive socket, but must never count as a vote.
+        let mut mismatched = (*second).clone();
+        Arc::make_mut(&mut mismatched.config).key_revocation =
+            Fleet::parse("two", "one,two,extra", false).unwrap();
+        let wrong_worker = tokio::spawn(run(Arc::new(mismatched)));
+        let worker_a = tokio::spawn(run(first.clone()));
+        signer.send(send.clone()).await.unwrap();
+        dropped(&mut local).await;
+        let Some(Message::Text(text)) = frame(&mut signer).await else {
+            panic!("timeout response")
+        };
+        let failure: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            failure,
+            json!([
+                "OK",
+                event.id,
+                false,
+                "error: replica enforcement incomplete, retry"
+            ])
+        );
+        dropped(&mut remote).await;
+        let Some(Message::Text(update)) = frame(&mut observer).await else {
+            panic!("updated list")
+        };
+        let update: Value = serde_json::from_str(&update).unwrap();
+        assert_eq!(update[0], "EVENT");
+        assert_eq!(update[1], "roster");
+        assert_eq!(update[2]["kind"], 13534);
+        assert_ne!(update[2]["id"], initial[2]["id"]);
+        assert!(!has_target(&update));
+        let signed: nostr::Event = serde_json::from_value(update[2].clone()).unwrap();
+        signed.verify().unwrap();
+        set_icon(
+            &mut unauthorized,
+            &stranger,
+            "https://after.example/icon",
+            false,
+        )
+        .await;
+        assert!(first
+            .db
+            .get_community_icon(scope())
+            .await
+            .unwrap()
+            .is_none());
+        wrong_worker.abort();
+        let _ = wrong_worker.await;
+        let votes: Vec<String> = sqlx::query_scalar(
+            "SELECT acknowledged FROM agent_key_revocations
+             WHERE community_id=$1 AND agent_pubkey=$2 AND enforced_at IS NULL",
+        )
+        .bind(community.id.as_uuid())
+        .bind(agent.public_key().as_bytes().as_slice())
+        .fetch_one(first.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(votes, ["one"]);
+        // Restore the original roster. Recovery needs no new decision.
+        let worker_b = tokio::spawn(run(second.clone()));
+        signer.send(send).await.unwrap();
+        let Some(Message::Text(text)) = frame(&mut signer).await else {
+            panic!("receipt")
+        };
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!(["OK", event.id, true, format!("revoked:{}", event.id)])
+        );
+        assert!(second
+            .conn_manager
+            .connection_ids_for_pubkey_in_community(community.id, agent.public_key().as_bytes())
+            .is_empty());
+        alive(&mut peer).await;
+        alive(&mut signer).await;
+        // A retry must not publish a second copy.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), frame(&mut observer))
+                .await
+                .is_err()
+        );
+        // The stored sole owner remains the transfer precondition. It has
+        // no authority to reconnect or to bootstrap itself.
+        let owners: Vec<String> = sqlx::query_scalar(
+            "SELECT pubkey FROM relay_members WHERE community_id=$1 AND role='owner'",
+        )
+        .bind(community.id.as_uuid())
+        .fetch_all(first.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(owners.as_slice(), std::slice::from_ref(&target));
+        assert!(first
+            .db
+            .bootstrap_owner(scope(), &target, &first.relay_keypair)
+            .await
+            .is_err());
+        let (_, denied) = auth(a, &host, &agent, None).await;
+        assert_eq!(denied[3], "blocked: agent key revoked");
+        let replacement = Keys::generate();
+        let clean = replacement.public_key().to_hex();
+        let transfer = json!({
+            "community_id": community.id.as_uuid(), "expected_owner_pubkey": target,
+            "new_owner_pubkey": clean,
+        })
+        .to_string();
+        let path = "/operator/communities/transfer";
+        // Same body. A community owner cannot act as a deployment operator.
+        operator_post(
+            &first,
+            &agent,
+            path,
+            transfer.clone(),
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        operator_post(&first, &operator, path, transfer, StatusCode::OK).await;
+        assert_eq!(
+            first
+                .db
+                .get_relay_member(scope(), &clean)
+                .await
+                .unwrap()
+                .unwrap()
+                .role,
+            "owner"
+        );
+        assert!(!first
+            .db
+            .is_relay_member_writer(scope(), &target)
+            .await
+            .unwrap());
+        let mut recovered = admitted(a, &host, &replacement, None).await;
+        alive(&mut recovered).await;
+        let icon = "https://replacement.example/icon";
+        set_icon(&mut recovered, &replacement, icon, true).await;
+        assert_eq!(
+            first
+                .db
+                .get_community_icon(scope())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(icon)
+        );
+        server_a.abort();
+        server_b.abort();
+        worker_a.abort();
+        worker_b.abort();
+
+        // A fresh process without intake or any cache must enforce both paths.
+        let fresh = relay_state(true).await.0;
+        denied_http(&fresh, &host, &agent).await;
+        let (restarted, server) = serve(&fresh).await;
+        for proof in [None, Some(tag.as_str())] {
+            let (_, ok) = auth(restarted, &host, &agent, proof).await;
+            assert_eq!(ok[2], false, "{ok}");
+            assert_eq!(ok[3], "blocked: agent key revoked");
+        }
+        server.abort();
     }
 
     #[tokio::test]

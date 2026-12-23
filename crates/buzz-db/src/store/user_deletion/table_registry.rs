@@ -81,6 +81,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("agent_grant_admissions", Handled, &[PurgeAccount],
         "Delete identity-provider receipts for the user's agent role grants; content \
          cleanup has already deleted the grant events (kind 30181) they belong to."),
+    t("agent_key_revocations", Keep, &[],
+        "Keep permanent denials and their signed evidence until community purge."),
     t("api_tokens", Handled, &[PurgeAccount],
         "Delete tokens the user owns; clear revoked_by on other people's tokens."),
     t("archived_identities", Handled, &[PurgeAccount, PurgeProfile],

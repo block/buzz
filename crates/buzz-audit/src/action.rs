@@ -18,6 +18,8 @@ pub enum AuditAction {
     GitRefused,
     /// A governed repository's content or state was shown to a key.
     GitRead,
+    /// An owner permanently denied one agent key in this community.
+    AgentKeyRevoked,
     /// A Nostr event was created.
     EventCreated,
     /// A Nostr event was deleted.
@@ -52,6 +54,7 @@ impl AuditAction {
             Self::GitLanded => "git_landed",
             Self::GitRefused => "git_refused",
             Self::GitRead => "git_read",
+            Self::AgentKeyRevoked => "agent_key_revoked",
             Self::EventCreated => "event_created",
             Self::EventDeleted => "event_deleted",
             Self::ChannelCreated => "channel_created",
@@ -73,6 +76,7 @@ impl AuditAction {
         Self::GitLanded,
         Self::GitRefused,
         Self::GitRead,
+        Self::AgentKeyRevoked,
         Self::EventCreated,
         Self::EventDeleted,
         Self::ChannelCreated,

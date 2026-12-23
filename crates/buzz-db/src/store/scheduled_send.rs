@@ -678,7 +678,7 @@ async fn trim_ended_instructions(tx: &mut CommunityTx, author: &[u8], max: i32) 
     delete_instruction_rows(tx, &erased).await
 }
 
-async fn lock_author_schedules(tx: &mut CommunityTx, author: &[u8]) -> Result<()> {
+pub(super) async fn lock_author_schedules(tx: &mut CommunityTx, author: &[u8]) -> Result<()> {
     sqlx::query(
         "SELECT pg_advisory_xact_lock(\
              hashtextextended('buzz_scheduled_sends:' || $1::text || ':' || encode($2, 'hex'), 0))",
@@ -787,6 +787,9 @@ async fn write_instruction(
     let id = event.id.as_bytes().as_slice();
     let created_at = event.created_at.as_secs() as i64;
     lock_author_schedules(tx, &author).await?;
+    if super::agent_key_revocation::revoked(tx, &author).await? {
+        return Ok((InstructionOutcome::Disconnected, false));
+    }
 
     let head_row = sqlx::query(
         "SELECT generation, state, instruction_id, instruction_created_at, instruction_stored, \
@@ -1219,6 +1222,11 @@ pub async fn mark_schedule_sent_in_transaction<F>(
 where
     F: FnOnce() -> Result<(i64, Event)>,
 {
+    // A pending row is also locked by bulk cancellation. A release either
+    // commits before that cancellation or loses its pending generation.
+    if super::agent_key_revocation::revoked(tx, schedule.author).await? {
+        return Ok(MarkSentOutcome::Disconnected);
+    }
     if let Some(fi) = due_nip_fi {
         let author: [u8; 32] = schedule
             .author

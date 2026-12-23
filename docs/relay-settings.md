@@ -92,6 +92,9 @@ Read once at startup.
 | `BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS` | `false` | Allow plain-HTTP workflow webhooks. |
 | `BUZZ_AGE_ATTESTATION_REQUIRED` | `false` | Require an age attestation to join. |
 | `BUZZ_MEDIA_READ_MODE` | `off` | Media read authorization mode. |
+| `BUZZ_KEY_REVOCATION_REPLICA` | `not set` | Stable exclusive slot in the key revocation roster. |
+| `BUZZ_KEY_REVOCATION_ROSTER` | `not set` | Comma-separated list of all serving slots. Configure before enabling intake. |
+| `BUZZ_ACCEPT_AGENT_KEY_REVOCATIONS` | `false` | Accept owner revocations only after all serving slots enforce them. |
 | `BUZZ_GROUPS_ENABLED` | `true` | Enable groups. |
 | `BUZZ_MENTIONABLE_GROUPS` | `false` | Let messages mention mentionable groups. Turn on only after a Stable desktop with group mentions has shipped: an older Stable desktop's Retry can resend a group mention under a stale label. |
 | `BUZZ_AUDIT_ENABLED` | `true` | Write the audit log. |

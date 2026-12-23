@@ -5132,6 +5132,7 @@ mod sec005_postgres_tests {
     #[test]
     fn durable_ban_denies_git_even_with_otherwise_valid_auth() {
         let restriction = buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: true,
             own_banned: true,
             muted_until: None,
@@ -5143,6 +5144,7 @@ mod sec005_postgres_tests {
     #[test]
     fn timeout_without_ban_does_not_revoke_git_access() {
         let restriction = buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: false,
             own_banned: false,
             muted_until: Some(chrono::Utc::now()),
@@ -5153,6 +5155,7 @@ mod sec005_postgres_tests {
 
     fn restriction(banned: bool) -> buzz_db::moderation::RestrictionState {
         buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned,
             own_banned: banned,
             muted_until: None,
