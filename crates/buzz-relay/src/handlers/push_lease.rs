@@ -19,6 +19,15 @@ pub(crate) const PUSH_KINDS: &[u64] = &[9, 40_002, 45_001, 45_003];
 
 /// NIP-PL addressable push-lease event kind.
 pub const KIND_PUSH_LEASE: u32 = 30_350;
+
+/// The NIP-11 `supported_extensions` name that offers lease plaintext v2,
+/// which adds [`LeasePlaintext::skip_aware`]. Every relay of this build
+/// accepts v2, but one built before it rejects a v2 lease, so the name is
+/// listed only once an operator says every relay node behind the origin
+/// accepts it (`BUZZ_PUSH_LEASE_V2_ADVERTISED`), and a client sends v2 only
+/// where it is listed. It is a name rather than a push-descriptor member
+/// because shipped phones reject a descriptor with a member they don't know.
+pub const LEASE_V2_EXTENSION: &str = "buzz-push-lease-v2";
 /// Largest integer represented exactly by interoperable JSON number implementations.
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1_u64 << 53) - 1;
 
@@ -39,6 +48,10 @@ pub struct LeasePlaintext {
     pub transport: Option<String>,
     pub endpoint: Option<String>,
     pub subscriptions: Option<Vec<Subscription>>,
+    /// The installation can exclude skipped messages from opaque previews.
+    /// Only an active v2 lease can opt in, and the default is false.
+    #[serde(default)]
+    pub skip_aware: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -49,7 +62,45 @@ pub struct Subscription {
     #[serde(default)]
     pub ignore: Vec<Map<String, Value>>,
     pub suppress: Option<Suppress>,
+    /// Opt-in to group mentions (`buzz-push-groups`): members of a
+    /// mentionable group the event tags with `g` count as `p`-tagged. It is
+    /// the lease's: set on every subscription or none, since a queued wake
+    /// records its lease, not the subscription that matched. Accepted on the
+    /// wire only; the relay stores it as the lease's `groups_generation`,
+    /// never in the stored subscriptions. Without it, matching reads only
+    /// literal `p` tags. Whether the key was sent is kept, null included
+    /// (`Some(None)` is not `None`), so a relay with the switch off can
+    /// refuse the key as an unknown field whatever its value, as a relay
+    /// without groups does, and one with it on can refuse a null.
+    #[serde(
+        default,
+        deserialize_with = "key_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub groups: Option<Option<bool>>,
 }
+
+/// Deserialize a key that is present, null or not, as `Some(..)`; an absent
+/// key stays `None` through `#[serde(default)]`.
+fn key_present<'de, D>(deserializer: D) -> Result<Option<Option<bool>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<bool>::deserialize(deserializer).map(Some)
+}
+
+impl Subscription {
+    /// Whether the subscription opts into group mentions.
+    pub(crate) fn opts_into_groups(&self) -> bool {
+        self.groups == Some(Some(true))
+    }
+}
+
+/// The largest `p_tags_max` a `groups` subscription may set. A group
+/// subscription must set one, so matching never needs more than
+/// [`buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP`] members of a
+/// group: that many proves the limit is exceeded.
+pub(crate) const GROUP_P_TAGS_MAX: u64 = 20;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +122,9 @@ pub struct LeaseLimits<'a> {
     pub max_ignore: usize,
     pub max_endpoint_len: usize,
     pub max_string_len: usize,
+    /// Whether the relay accepts `groups` subscriptions: it advertises
+    /// `buzz-push-groups` (push and group mentions on).
+    pub groups: bool,
 }
 
 /// Validate the signed event's public tags and lease lifetime.
@@ -170,7 +224,10 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     } else {
         &["v", "origin", "generation", "active"]
     };
-    let optional: &[&str] = &[];
+    // v1 stays exactly as it shipped; only an active v2 lease may carry
+    // `skip_aware`.
+    let v2 = object.get("v").and_then(Value::as_u64) == Some(2);
+    let optional: &[&str] = if active && v2 { &["skip_aware"] } else { &[] };
     if let Some(key) = required.iter().find(|key| !object.contains_key(**key)) {
         return Err(format!("missing {key}"));
     }
@@ -183,9 +240,29 @@ pub fn parse_plaintext(input: &str, max_plaintext_len: usize) -> Result<LeasePla
     serde_json::from_value(value).map_err(|e| format!("invalid lease schema: {e}"))
 }
 
-/// Validate a parsed v1 plaintext against the server-resolved descriptor policy.
+/// The subscriptions a lease stores for matching, and its group opt-in. The
+/// stored form never carries `groups`: a relay that predates the opt-in
+/// parses stored subscriptions with unknown keys refused, so it must find
+/// only keys it knows after a rollback or beside newer pods.
+pub(crate) fn stored_subscriptions(
+    subscriptions: &[Subscription],
+) -> Result<(Value, bool), String> {
+    let groups = subscriptions.iter().any(Subscription::opts_into_groups);
+    let stored: Vec<Subscription> = subscriptions
+        .iter()
+        .cloned()
+        .map(|sub| Subscription {
+            groups: None,
+            ..sub
+        })
+        .collect();
+    let stored = serde_json::to_value(stored).map_err(|_| "invalid subscriptions".to_string())?;
+    Ok((stored, groups))
+}
+
+/// Validate a parsed v1 or v2 plaintext against the server-resolved descriptor policy.
 pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Result<(), String> {
-    if body.v != 1 {
+    if !matches!(body.v, 1 | 2) {
         return Err("unsupported version".into());
     }
     if body.generation == 0 || body.generation > MAX_SAFE_JSON_INTEGER {
@@ -220,6 +297,12 @@ pub fn validate_plaintext(body: &LeasePlaintext, limits: &LeaseLimits<'_>) -> Re
     for subscription in subscriptions {
         validate_subscription(subscription, limits)?;
     }
+    // The group opt-in is the whole lease's (see `Subscription::groups`).
+    if subscriptions.iter().any(Subscription::opts_into_groups)
+        && !subscriptions.iter().all(Subscription::opts_into_groups)
+    {
+        return Err("groups must be set on every subscription of a lease or none".into());
+    }
     Ok(())
 }
 
@@ -237,6 +320,28 @@ fn validate_subscription(sub: &Subscription, limits: &LeaseLimits<'_>) -> Result
     }
     if sub.suppress.as_ref().is_some_and(|s| s.p_tags_max == 0) {
         return Err("p_tags_max must be positive".into());
+    }
+    if sub.groups.is_some() && !limits.groups {
+        // Without the switch the key is refused as any unknown key is, the
+        // way a relay that predates groups refuses it, whichever its value.
+        return Err(
+            "invalid lease schema: unknown field `groups`, expected one of \
+             `filter`, `class`, `ignore`, `suppress`"
+                .into(),
+        );
+    }
+    if sub.groups == Some(None) {
+        return Err("groups must be true or false".into());
+    }
+    if sub.opts_into_groups()
+        && !sub
+            .suppress
+            .as_ref()
+            .is_some_and(|s| s.p_tags_max <= GROUP_P_TAGS_MAX)
+    {
+        return Err(format!(
+            "groups requires suppress.p_tags_max of at most {GROUP_P_TAGS_MAX}"
+        ));
     }
     Ok(())
 }
@@ -483,6 +588,7 @@ pub async fn accept(
         max_ignore: 8,
         max_endpoint_len: 4096,
         max_string_len: 512,
+        groups: state.config.mentionable_groups,
     };
     validate_plaintext(&body, &limits)?;
     let generation =
@@ -512,13 +618,18 @@ pub async fn accept(
             .max_by_key(|class| class_rank(class))
             .ok_or_else(|| "active lease has no subscriptions".to_string())?;
         capability = endpoint.to_owned();
-        subscriptions = serde_json::to_value(body_subscriptions)
-            .map_err(|_| "invalid subscriptions".to_string())?;
+        // The opt-in is stored in its own column, never in `subscriptions`:
+        // a relay that predates it refuses unknown keys there, so a rollback
+        // would fail every job that reached the lease.
+        let groups;
+        (subscriptions, groups) = stored_subscriptions(body_subscriptions)?;
         Some(buzz_db::push::ActiveLease {
             endpoint_hash: &endpoint_hash,
             endpoint_grant: &capability,
             max_class,
             subscriptions: &subscriptions,
+            skip_aware: body.skip_aware,
+            groups,
         })
     } else {
         None
@@ -631,6 +742,245 @@ mod tests {
         );
     }
 
+    /// An active v2 lease may say it is skip-aware (NIP-PL `skip_aware`);
+    /// v1 stays exactly as it shipped and rejects the member, and a lease
+    /// without it parses as before and is not skip-aware. An inactive lease
+    /// keeps its minimal schema, the member must be a boolean, and no other
+    /// version is accepted. Mutations: let v1 carry the member → RED; drop it
+    /// from v2's optional list → RED; allow it on an inactive lease → RED;
+    /// default it to true → RED; accept any version → RED.
+    #[test]
+    fn active_v2_leases_may_say_they_are_skip_aware() {
+        let lease = |v: u8, extra: &str| {
+            format!(
+                r##"{{"v":{v},"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[]{extra}}}"##
+            )
+        };
+        let skip_aware = |body: &str| parse_plaintext(body, 4096).map(|lease| lease.skip_aware);
+        assert_eq!(skip_aware(&lease(1, "")), Ok(false), "v1 lease");
+        assert_eq!(skip_aware(&lease(2, "")), Ok(false), "v2 lease without it");
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":true"#)), Ok(true));
+        assert_eq!(skip_aware(&lease(2, r#","skip_aware":false"#)), Ok(false));
+        assert_eq!(
+            skip_aware(&lease(1, r#","skip_aware":true"#)),
+            Err("unknown field: skip_aware".to_string()),
+            "v1 is unchanged"
+        );
+        assert!(
+            skip_aware(&lease(2, r#","skip_aware":"yes""#))
+                .unwrap_err()
+                .starts_with("invalid lease schema"),
+            "a non-boolean is rejected"
+        );
+        assert_eq!(
+            parse_plaintext(
+                r##"{"v":2,"origin":"o","generation":1,"active":false,"skip_aware":true}"##,
+                1024,
+            )
+            .unwrap_err(),
+            "unknown field: skip_aware"
+        );
+        let version = |v: u8| {
+            let body = parse_plaintext(
+                &format!(r##"{{"v":{v},"origin":"o","generation":1,"active":false}}"##),
+                1024,
+            )
+            .expect("inactive lease parses");
+            validate_plaintext(&body, &limits())
+        };
+        assert_eq!(version(1), Ok(()));
+        assert_eq!(version(2), Ok(()));
+        assert_eq!(version(3), Err("unsupported version".to_string()));
+    }
+
+    /// The stored subscriptions of an opted-in lease carry no `groups` key,
+    /// so they parse under the subscription schema of a relay that predates
+    /// it (unknown keys refused); the opt-in comes back separately.
+    /// Mutation: store the subscriptions as received → RED.
+    #[test]
+    fn stored_subscriptions_leave_the_opt_in_out() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderSubscription {
+            filter: Map<String, Value>,
+            class: String,
+            #[serde(default)]
+            ignore: Vec<Map<String, Value>>,
+            suppress: Option<Suppress>,
+        }
+        let received: Vec<Subscription> = serde_json::from_value(serde_json::json!([{
+            "filter": {"kinds": [9]}, "class": "default",
+            "groups": true, "suppress": {"p_tags_max": 20},
+        }]))
+        .unwrap();
+        let (stored, groups) = stored_subscriptions(&received).unwrap();
+        assert!(groups);
+        assert!(!stored.to_string().contains("groups"), "{stored}");
+        serde_json::from_value::<Vec<OlderSubscription>>(stored).expect("an older relay reads it");
+        let (_, groups) = stored_subscriptions(&[Subscription {
+            groups: Some(Some(false)),
+            ..received[0].clone()
+        }])
+        .unwrap();
+        assert!(!groups);
+    }
+
+    /// `groups` is accepted only where the relay advertises
+    /// `buzz-push-groups`, with a `p_tags_max` of at most 20, on every
+    /// subscription of the lease or none.
+    /// Mutations: drop any of the three checks → RED.
+    #[test]
+    fn groups_needs_the_advertisement_a_bounded_limit_and_the_whole_lease() {
+        let sub = |groups: Option<Value>, max: Option<u64>| -> Value {
+            let mut sub = serde_json::json!({
+                "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+                "class": "default",
+            });
+            if let Some(groups) = groups {
+                sub["groups"] = groups;
+            }
+            if let Some(max) = max {
+                sub["suppress"] = serde_json::json!({"p_tags_max": max});
+            }
+            sub
+        };
+        let lease = |subs: Vec<Value>| -> LeasePlaintext {
+            parse_plaintext(
+                &serde_json::json!({
+                    "v": 1, "origin": "o", "generation": 1, "active": true,
+                    "transport": "apns", "endpoint": "token", "subscriptions": subs,
+                })
+                .to_string(),
+                4096,
+            )
+            .unwrap()
+        };
+        let mut on = limits();
+        on.groups = true;
+        let mut off = limits();
+        off.groups = false;
+        assert!(
+            validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), Some(20))]), &on).is_ok()
+        );
+        assert!(validate_plaintext(&lease(vec![sub(None, None)]), &off).is_ok());
+        assert_eq!(
+            validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), Some(20))]), &off)
+                .unwrap_err(),
+            REFUSED_AS_UNKNOWN
+        );
+        for max in [None, Some(21)] {
+            assert!(
+                validate_plaintext(&lease(vec![sub(Some(Value::Bool(true)), max)]), &on)
+                    .unwrap_err()
+                    .contains("p_tags_max of at most 20")
+            );
+        }
+        // With the switch on, a present key must be a boolean: null is refused.
+        assert_eq!(
+            validate_plaintext(&lease(vec![sub(Some(Value::Null), Some(20))]), &on).unwrap_err(),
+            "groups must be true or false"
+        );
+        // A non-boolean never parses.
+        assert!(parse_plaintext(
+            &serde_json::json!({
+                "v": 1, "origin": "o", "generation": 1, "active": true,
+                "transport": "apns", "endpoint": "token",
+                "subscriptions": [sub(Some(Value::String("yes".into())), Some(20))],
+            })
+            .to_string(),
+            4096,
+        )
+        .is_err());
+        assert_eq!(
+            validate_plaintext(
+                &lease(vec![sub(Some(Value::Bool(true)), Some(5)), sub(None, None)]),
+                &on
+            )
+            .unwrap_err(),
+            "groups must be set on every subscription of a lease or none"
+        );
+    }
+
+    /// What a relay without groups says of the key (unknown keys refused).
+    const REFUSED_AS_UNKNOWN: &str = "invalid lease schema: unknown field `groups`, expected one of `filter`, `class`, `ignore`, `suppress`";
+
+    /// With the switch off, `groups` is refused as an unknown field whenever
+    /// the key is present (true, false or null), with the error a relay that
+    /// predates groups gives. With it on, an explicit `false` is the same as
+    /// leaving the key out, and null is refused.
+    /// Mutations: treat an explicit `false` or null as absent, or refuse only
+    /// `true` → RED.
+    #[test]
+    fn with_the_switch_off_groups_is_refused_as_an_unknown_field_whatever_its_value() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderSubscription {
+            filter: Map<String, Value>,
+            class: String,
+            #[serde(default)]
+            ignore: Vec<Map<String, Value>>,
+            suppress: Option<Suppress>,
+        }
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct OlderLease {
+            v: u64,
+            origin: String,
+            generation: u64,
+            active: bool,
+            transport: Option<String>,
+            endpoint: Option<String>,
+            subscriptions: Option<Vec<OlderSubscription>>,
+        }
+        let body = |groups: Option<Value>| -> String {
+            let mut sub = serde_json::json!({
+                "filter": {"kinds": [9], "#p": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+                "class": "default", "suppress": {"p_tags_max": 20},
+            });
+            if let Some(groups) = groups {
+                sub["groups"] = groups;
+            }
+            serde_json::json!({
+                "v": 1, "origin": "o", "generation": 1, "active": true,
+                "transport": "apns", "endpoint": "token", "subscriptions": [sub],
+            })
+            .to_string()
+        };
+        let mut off = limits();
+        off.groups = false;
+        let mut on = limits();
+        on.groups = true;
+        for groups in [
+            Some(Value::Bool(false)),
+            Some(Value::Bool(true)),
+            Some(Value::Null),
+        ] {
+            let sent = body(groups.clone());
+            let older =
+                serde_json::from_value::<OlderLease>(serde_json::from_str::<Value>(&sent).unwrap())
+                    .unwrap_err();
+            assert_eq!(format!("invalid lease schema: {older}"), REFUSED_AS_UNKNOWN);
+            let parsed = parse_plaintext(&sent, 4096).unwrap();
+            assert_eq!(
+                validate_plaintext(&parsed, &off).unwrap_err(),
+                REFUSED_AS_UNKNOWN,
+                "groups: {groups:?}"
+            );
+        }
+        let omitted = parse_plaintext(&body(None), 4096).unwrap();
+        assert!(validate_plaintext(&omitted, &off).is_ok());
+        let explicit_false = parse_plaintext(&body(Some(Value::Bool(false))), 4096).unwrap();
+        assert!(validate_plaintext(&explicit_false, &on).is_ok());
+        let null = parse_plaintext(&body(Some(Value::Null)), 4096).unwrap();
+        assert_eq!(
+            validate_plaintext(&null, &on).unwrap_err(),
+            "groups must be true or false"
+        );
+    }
+
     #[test]
     fn legacy_application_selector_is_rejected() {
         let body = r#"{"v":1,"origin":"o","generation":1,"active":true,"app_profile":"legacy","transport":"apns","endpoint":"token","subscriptions":[]}"#;
@@ -655,6 +1005,7 @@ mod tests {
             max_ignore: 2,
             max_endpoint_len: 128,
             max_string_len: 128,
+            groups: true,
         }
     }
 

@@ -611,6 +611,8 @@ impl DatabaseResolver {
     /// pending map) even if every waiter goes away.
     fn spawn_lookup(self: &Arc<Self>, host: String) -> PendingLookup {
         let this = Arc::clone(self);
+        // Only the caller creating this flight supplies a deadline.
+        let deadline = buzz_db::current_request_deadline();
         let task = tokio::spawn(async move {
             // Leaves the pending map even if the lookup panics, so the host
             // is not stuck behind a dead entry.
@@ -626,7 +628,7 @@ impl DatabaseResolver {
             }
             let _leave = Leave(&this, &host);
             let sequence = this.sequence.load(Ordering::Acquire);
-            let outcome = this.lookup_once(&host).await;
+            let outcome = this.lookup_once(&host, deadline).await;
             if matches!(outcome, Ok(None)) {
                 this.store_negative(&host, sequence);
             }
@@ -637,7 +639,7 @@ impl DatabaseResolver {
             .shared()
     }
 
-    async fn lookup_once(&self, host: &str) -> MissOutcome {
+    async fn lookup_once(&self, host: &str, deadline: Option<tokio::time::Instant>) -> MissOutcome {
         let permit = match tokio::time::timeout(
             self.bounds.permit_wait,
             Arc::clone(&self.permits).acquire_owned(),
@@ -653,11 +655,13 @@ impl DatabaseResolver {
         // Every waiter on this lookup shares this deadline origin.
         let read_started = self.clock.now();
         let timer = std::time::Instant::now();
-        let read = tokio::time::timeout(
-            self.bounds.lookup_timeout,
-            self.source.lookup(host, &self.registry),
-        )
-        .await;
+        let cutoff = tokio::time::Instant::now() + self.bounds.lookup_timeout;
+        let lookup = self.source.lookup(host, &self.registry);
+        let read = match deadline {
+            Some(end) if end <= tokio::time::Instant::now() => return Err(()),
+            Some(end) => buzz_db::with_request_deadline(end.min(cutoff), lookup).await,
+            None => tokio::time::timeout_at(cutoff, lookup).await,
+        };
         drop(permit);
         metrics::histogram!("buzz_nip_fi_resolver_lookup_duration_seconds")
             .record(timer.elapsed().as_secs_f64());
