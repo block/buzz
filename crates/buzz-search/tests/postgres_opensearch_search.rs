@@ -48,7 +48,7 @@ search_suite_tests! {
     fn prefix_mode_preserves_storage_level_privacy_exclusions,
 }
 
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -256,6 +256,25 @@ async fn the_indexer_lease_hands_over() {
     index.delete().await.expect("delete index");
 }
 
+/// End the session that holds the indexer lease: a session advisory lock on
+/// one bigint key, which pg_locks shows as its high and low halves.
+async fn end_lease_session(db: &Db) {
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+             SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND classid = $1::bigint::oid AND objid = $2::bigint::oid \
+         ) ended",
+    )
+    .bind(0x4255_5A5A_i64)
+    .bind(0x5345_4152_i64)
+    .fetch_one(db.pool())
+    .await
+    .expect("end the lease session");
+    assert_eq!(ended, 1);
+}
+
 /// A relay that loses the indexer lease stops exporting the queue gauges it
 /// sampled while it held it, so a `max` across relays never reads a stale
 /// lag from a former lease holder, even from a sample whose read was still
@@ -333,22 +352,7 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
         "the sample waits for the held connection"
     );
 
-    // End the lease's session: a session advisory lock on one bigint key,
-    // which pg_locks shows as its high and low halves.
-    let ended: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM ( \
-             SELECT pg_terminate_backend(pid) FROM pg_locks \
-             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
-               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-               AND classid = $1::bigint::oid AND objid = $2::bigint::oid \
-         ) ended",
-    )
-    .bind(0x4255_5A5A_i64)
-    .bind(0x5345_4152_i64)
-    .fetch_one(db.pool())
-    .await
-    .expect("end the lease session");
-    assert_eq!(ended, 1);
+    end_lease_session(&db).await;
     wait_for_gauge(&scrape, OUTBOX_DEPTH_GAUGE, 0).await;
     wait_for_gauge(&scrape, INDEX_LAG_GAUGE, 0).await;
 
@@ -370,6 +374,78 @@ async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
         .execute(db.pool())
         .await
         .expect("clear the queued rows");
+    index.delete().await.expect("delete index");
+}
+
+/// Only the lease holder runs the lease task, also while indexing is paused,
+/// and it stops with the lease: a relay that takes the lease again runs one,
+/// not two.
+/// Mutation: drop `RunningTask`'s abort → RED (one runs after the indexer
+/// stops).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_lease_task_runs_on_the_lease_holder_only() {
+    /// Counts one more running task until it is dropped.
+    struct Running(Arc<AtomicUsize>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    let (started, running) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let relay = || {
+        let (started, running) = (Arc::clone(&started), Arc::clone(&running));
+        let indexer = Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .with_flags(Arc::new(|| {
+                Some(IndexerFlags {
+                    indexing: false,
+                    backfill: false,
+                    workers: 1,
+                })
+            }))
+            .with_lease_task(Arc::new(move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                running.fetch_add(1, Ordering::SeqCst);
+                let running = Running(Arc::clone(&running));
+                Box::pin(async move {
+                    let _running = running;
+                    std::future::pending::<()>().await
+                })
+            }));
+        tokio::spawn(indexer.run())
+    };
+    let count = |of: &Arc<AtomicUsize>| of.load(Ordering::SeqCst);
+    // The relays look at the lease every few seconds, each on its own clock:
+    // the new holder can start its task before the old one stops its own.
+    let settles = |expected: (usize, usize)| {
+        let (started, running) = (&started, &running);
+        async move {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while (count(started), count(running)) != expected {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("never {expected:?} started and running"))
+        }
+    };
+    let relays = [relay(), relay()];
+    settles((1, 1)).await;
+    // Longer than the random wait before a relay first tries for the lease.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!((count(&started), count(&running)), (1, 1));
+
+    end_lease_session(&db).await;
+    settles((2, 1)).await;
+
+    for relay in relays {
+        relay.abort();
+        let _ = relay.await;
+    }
+    settles((2, 0)).await;
     index.delete().await.expect("delete index");
 }
 

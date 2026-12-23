@@ -11,7 +11,9 @@
 mod search_suite;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
@@ -19,8 +21,8 @@ use buzz_db::channel::ChannelUpdate;
 use buzz_db::{Db, Scope, SearchStore};
 use buzz_search::eval::{
     canary_messages, CanaryAuthor, Engine, EvalError, Evaluator, Invariant, InvariantOptions,
-    InvariantReport, Judgments, Outcome, Pick, Probe, ProbeOptions, ProbeReport, ProbeSource,
-    Shape, SideBySide, SkipReason, Source, FOLDED_LETTERS, STEM_PAIRS,
+    InvariantReport, Judgments, Monitor, MonitorSettings, Outcome, Pick, Probe, ProbeOptions,
+    ProbeReport, ProbeSource, Shape, SideBySide, SkipReason, Source, FOLDED_LETTERS, STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
@@ -82,6 +84,14 @@ impl World {
         };
         world.channel = world.open_channel("general").await;
         world
+    }
+
+    async fn host(&self) -> String {
+        sqlx::query_scalar("SELECT host FROM communities WHERE id = $1")
+            .bind(self.community.as_uuid())
+            .fetch_one(&self.pool)
+            .await
+            .expect("host")
     }
 
     async fn open_channel(&self, name: &str) -> Uuid {
@@ -884,4 +894,289 @@ async fn the_index_folds_and_stems_as_the_probes_assume() {
     let folded = analyzed(name, "message", &accented.join(" ")).await;
     assert_eq!(folded, expected);
     index.delete().await.expect("delete test index");
+}
+
+/// Every search series of `scrape`, by name and labels, with its value.
+type Series = BTreeMap<String, f64>;
+
+fn series(scrape: &metrics_exporter_prometheus::PrometheusHandle) -> Series {
+    scrape
+        .render()
+        .lines()
+        .filter(|line| line.starts_with("buzz_search_"))
+        // Without buckets, a histogram also has quantiles.
+        .filter(|line| !line.contains("quantile="))
+        .map(|line| {
+            let (name, value) = line.rsplit_once(' ').expect("a sample");
+            (name.to_owned(), value.parse().expect("a number"))
+        })
+        .collect()
+}
+
+/// The sum of the series called `name` whose labels include all of `labels`.
+fn total(series: &Series, name: &str, labels: &[(&str, &str)]) -> f64 {
+    series
+        .iter()
+        .filter(|(key, _)| key.split('{').next() == Some(name))
+        .filter(|(key, _)| {
+            labels
+                .iter()
+                .all(|(label, value)| key.contains(&format!("{label}=\"{value}\"")))
+        })
+        .map(|(_, value)| value)
+        .sum()
+}
+
+fn runs(series: &Series, outcome: &str) -> f64 {
+    total(
+        series,
+        "buzz_search_probe_runs_total",
+        &[("outcome", outcome)],
+    )
+}
+
+/// Wait until `scrape` shows what `ready` looks for, and return it.
+async fn scraped(
+    scrape: &metrics_exporter_prometheus::PrometheusHandle,
+    ready: impl Fn(&Series) -> bool,
+) -> Series {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let series = series(scrape);
+            if ready(&series) {
+                return series;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the monitor gets there")
+}
+
+impl World {
+    /// A monitor of `service`, for this world's community only while `on`,
+    /// that runs several times a second.
+    fn monitor(&self, service: &SearchService, on: &Arc<AtomicBool>) -> Monitor {
+        let (community, on) = (self.community, Arc::clone(on));
+        let settings = MonitorSettings {
+            enabled: Arc::new(move |asked| asked == community && on.load(Ordering::Relaxed)),
+            interval: Arc::new(|| Duration::from_millis(200)),
+        };
+        Monitor::new(service.clone(), self.db.clone(), [9; 32], settings)
+            .with_scrape_wait(Duration::from_millis(300))
+    }
+}
+
+/// The monitor counts what a report would show, starting every series it can
+/// count at zero, and counts nothing as serving traffic.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitor_counts_an_enabled_communitys_scores_from_zero() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let world = World::new().await;
+    world.seed().await;
+    world.post_canary().await;
+    world.index_all().await;
+    // Never enabled.
+    search_suite::mk_community(&world.pool, "quiet.eval.example").await;
+
+    // The test runtime has one thread, so the spawned monitor records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let on = Arc::new(AtomicBool::new(false));
+    let monitor = tokio::spawn(world.monitor(&world.service, &on).lease_task()());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(series(&scrape), Series::new(), "off by default");
+
+    on.store(true, Ordering::Relaxed);
+    let zeros = scraped(&scrape, |series| !series.is_empty()).await;
+    assert!(zeros.values().all(|value| *value == 0.0), "{zeros:?}");
+    let done = scraped(&scrape, |series| runs(series, "ok") >= 1.0).await;
+    on.store(false, Ordering::Relaxed);
+    monitor.abort();
+
+    // No series started at a count, which `increase()` would not see, and
+    // there is none of serving traffic or shadow searches.
+    assert_eq!(
+        zeros.keys().collect::<Vec<_>>(),
+        done.keys().collect::<Vec<_>>()
+    );
+    let host = format!("community=\"{}\"", world.host().await);
+    assert!(done.keys().all(|key| key.contains(&host)), "{done:?}");
+    assert_eq!(runs(&done, "failed") + runs(&done, "timed_out"), 0.0);
+
+    let results = "buzz_search_probe_results_total";
+    let rank = "buzz_search_probe_reciprocal_rank";
+    let (sum, count) = (format!("{rank}_sum"), format!("{rank}_count"));
+    for (backend, shape, band, mrr) in [
+        ("opensearch", "rare2", "1", 1.0),
+        ("opensearch", "accent", "1", 1.0),
+        ("postgres", "rare2", "1", 1.0),
+        ("postgres", "accent", "missed", 0.0),
+    ] {
+        let of = [("backend", backend), ("shape", shape)];
+        let probes = total(&done, &count, &of);
+        assert!(probes > 0.0, "{backend} {shape}");
+        assert_eq!(total(&done, results, &of), probes, "{backend} {shape}");
+        let in_band = [of[0], of[1], ("rank", band)];
+        assert_eq!(total(&done, results, &in_band), probes);
+        assert_eq!(total(&done, &sum, &of) / probes, mrr, "{backend} {shape}");
+    }
+    for author in ["person", "agent"] {
+        let hits = total(
+            &done,
+            "buzz_search_probe_top10_hits_total",
+            &[("author_kind", author)],
+        );
+        assert!(hits > 0.0, "{author}");
+    }
+    let checks = |outcome| {
+        total(
+            &done,
+            "buzz_search_invariant_checks_total",
+            &[("backend", "opensearch"), ("outcome", outcome)],
+        )
+    };
+    assert!(checks("pass") > 0.0);
+    assert_eq!(checks("fail"), 0.0);
+    world.close().await;
+}
+
+/// A community that is turned off gets no more runs, though the monitor goes
+/// on, and a run that can't finish says how it ended.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitor_stops_when_turned_off_and_says_how_a_run_ended() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+    let nowhere = SearchIndex::new(&OpenSearchConfig {
+        url: "http://127.0.0.1:1".into(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: "nowhere-".into(),
+        index_settings: Default::default(),
+    })
+    .expect("client");
+    let no_opensearch =
+        SearchService::with_opensearch(SearchStore::from_pool(world.pool.clone()), nowhere);
+    let on = Arc::new(AtomicBool::new(true));
+    let late = world
+        .monitor(&world.service, &on)
+        .with_deadline(Duration::from_millis(1));
+    for (monitor, outcome) in [
+        (late, "timed_out"),
+        (world.monitor(&no_opensearch, &on), "failed"),
+    ] {
+        on.store(true, Ordering::Relaxed);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let monitor = tokio::spawn(monitor.lease_task()());
+        // Off again before the run its zeros announce.
+        scraped(&scrape, |series| !series.is_empty()).await;
+        on.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(runs(&series(&scrape), outcome), 0.0);
+
+        on.store(true, Ordering::Relaxed);
+        let done = scraped(&scrape, |series| runs(series, outcome) >= 2.0).await;
+        assert_eq!(runs(&done, "ok"), 0.0, "{outcome}");
+
+        on.store(false, Ordering::Relaxed);
+        // Longer than the wait before a run and the one between two.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let stopped = runs(&series(&scrape), outcome);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(runs(&series(&scrape), outcome), stopped);
+        monitor.abort();
+    }
+    world.close().await;
+}
+
+/// A round that panics is the only one lost, and stopping the monitor stops the
+/// round it is in.
+/// Mutation: run the round in the monitor's own task → RED (no round follows);
+/// detach the round → RED (it goes on after the stop).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitor_goes_on_after_a_panic() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let (community, reads) = (world.community, Arc::new(AtomicUsize::new(0)));
+    let settings = MonitorSettings {
+        enabled: Arc::new({
+            let reads = Arc::clone(&reads);
+            move |asked| {
+                let earlier = reads.fetch_add(1, Ordering::Relaxed);
+                assert!(earlier > 0, "the first read");
+                asked == community
+            }
+        }),
+        interval: Arc::new(|| Duration::from_millis(200)),
+    };
+    let monitor = Monitor::new(world.service.clone(), world.db.clone(), [9; 32], settings)
+        .with_scrape_wait(Duration::from_secs(1));
+    let monitor = tokio::spawn(monitor.lease_task()());
+    scraped(&scrape, |series| !series.is_empty()).await;
+    // Before this round reads the setting again, to start its run.
+    monitor.abort();
+    let _ = monitor.await;
+    let stopped = reads.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(reads.load(Ordering::Relaxed), stopped);
+    world.close().await;
+}
+
+/// The lease moves from one relay to another part-way through a soak. The
+/// second counts from its own zeros, so ratios of increases summed over both
+/// are what one relay would show.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitors_ratios_survive_a_lease_move() {
+    let world = World::new().await;
+    world.seed().await;
+    world.index_all().await;
+    let on = Arc::new(AtomicBool::new(true));
+    let mut increases: Vec<Series> = Vec::new();
+    for _relay in 0..2 {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let scrape = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let indexer = Indexer::new(world.db.clone(), world.index.clone())
+            .with_lease_task(world.monitor(&world.service, &on).lease_task());
+        let relay = tokio::spawn(indexer.run());
+        let is_probe = |key: &String| key.starts_with("buzz_search_probe_");
+        let before = scraped(&scrape, |series| series.keys().any(is_probe)).await;
+        let mut after = scraped(&scrape, |series| runs(series, "ok") >= 1.0).await;
+        // The relay goes away, and its lease and monitor with it.
+        relay.abort();
+        let _ = relay.await;
+        after.retain(|key, _| is_probe(key));
+        for (key, value) in &mut after {
+            *value -= before.get(key).unwrap_or_else(|| panic!("no zero: {key}"));
+        }
+        increases.push(after);
+    }
+    let rank = "buzz_search_probe_reciprocal_rank";
+    let summed = |name: &str, labels: &[(&str, &str)]| {
+        let of_each: Vec<f64> = increases.iter().map(|s| total(s, name, labels)).collect();
+        assert!(
+            of_each.iter().all(|value| *value > 0.0),
+            "{name} {labels:?}"
+        );
+        of_each.iter().sum::<f64>()
+    };
+    let rare = [("backend", "opensearch"), ("shape", "rare2")];
+    let mrr = summed(&format!("{rank}_sum"), &rare) / summed(&format!("{rank}_count"), &rare);
+    assert_eq!(mrr, 1.0);
+    let accent = [("backend", "postgres"), ("shape", "accent")];
+    let missed = [accent[0], accent[1], ("rank", "missed")];
+    let results = "buzz_search_probe_results_total";
+    assert_eq!(summed(results, &missed) / summed(results, &accent), 1.0);
+    world.close().await;
 }

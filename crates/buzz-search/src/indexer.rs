@@ -48,11 +48,15 @@
 //! panic before any read leaves indexing paused.
 //!
 //! The lease holder also measures how long a sample of new messages takes to
-//! become searchable, refresh included (see the `visibility` module).
+//! become searchable, refresh included (see the `visibility` module), and
+//! runs the task of [`Indexer::with_lease_task`], which `indexer-enabled` does
+//! not pause.
 
 mod prepare;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -307,21 +311,41 @@ enum PassOutcome {
 
 /// Shared handle to the leader's session advisory lock so `pass()` and
 /// concurrent `drain_worker()` tasks can re-check liveness mid-pass. It also
-/// owns the lease holder's visibility probe, which stops with the lease.
+/// owns the lease holder's visibility probe and task, which stop with the
+/// lease.
 #[derive(Clone)]
 struct LeaseGuard {
     leader: Arc<tokio::sync::Mutex<buzz_db::SessionLeader>>,
     lost: Arc<AtomicBool>,
     probe: Arc<visibility::ProbeSlot>,
+    task: Option<Arc<RunningTask>>,
+}
+
+/// Work that only the lease holder does, started anew each time a relay
+/// acquires the lease, for [`Indexer::with_lease_task`].
+pub type LeaseTask = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// A [`LeaseTask`] that is running, stopped when this is dropped.
+struct RunningTask(tokio::task::AbortHandle);
+
+impl Drop for RunningTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl LeaseGuard {
-    /// The lease `leader` holds, which owns `probe`.
-    fn new(leader: buzz_db::SessionLeader, probe: visibility::ProbeSlot) -> Self {
+    /// The lease `leader` holds, which owns `probe` and starts `task`.
+    fn new(
+        leader: buzz_db::SessionLeader,
+        probe: visibility::ProbeSlot,
+        task: Option<&LeaseTask>,
+    ) -> Self {
         Self {
             leader: Arc::new(tokio::sync::Mutex::new(leader)),
             lost: Arc::new(AtomicBool::new(false)),
             probe: Arc::new(probe),
+            task: task.map(|task| Arc::new(RunningTask(tokio::spawn(task()).abort_handle()))),
         }
     }
 
@@ -332,9 +356,12 @@ impl LeaseGuard {
         let live = self.leader.lock().await.is_live().await;
         if !live {
             self.lost.store(true, Ordering::Relaxed);
-            // The probe stops now, not when the pass ends, and no worker
-            // still running offers it another.
+            // The probe and the task stop now, not when the pass ends, and no
+            // worker still running offers another probe.
             self.probe.close();
+            if let Some(task) = &self.task {
+                task.0.abort();
+            }
         }
         live
     }
@@ -388,6 +415,16 @@ impl std::fmt::Debug for FlagsReader {
     }
 }
 
+/// The task for [`Indexer::with_lease_task`].
+#[derive(Clone)]
+struct LeaseTaskStarter(LeaseTask);
+
+impl std::fmt::Debug for LeaseTaskStarter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LeaseTask")
+    }
+}
+
 /// Moves queued events from `search_outbox` into a [`SearchIndex`].
 #[derive(Debug, Clone)]
 pub struct Indexer {
@@ -408,6 +445,7 @@ pub struct Indexer {
     leading: Arc<AtomicBool>,
     queue_gauges: crate::outbox_metrics::QueueGauges,
     flags: Option<FlagsReader>,
+    lease_task: Option<LeaseTaskStarter>,
 }
 
 impl Indexer {
@@ -433,6 +471,7 @@ impl Indexer {
             leading: Arc::new(AtomicBool::new(false)),
             queue_gauges: Default::default(),
             flags: None,
+            lease_task: None,
         }
     }
 
@@ -484,6 +523,14 @@ impl Indexer {
     /// [`Indexer::drain`] and [`Indexer::retry_parked`]) never read them.
     pub fn with_flags(mut self, flags: IndexerFlagsGetter) -> Self {
         self.flags = Some(FlagsReader(flags));
+        self
+    }
+
+    /// Start `task` each time [`Indexer::run`] acquires the lease, and stop it
+    /// when the lease is lost or the indexer stops. It runs beside the indexer
+    /// and keeps running while indexing is paused.
+    pub fn with_lease_task(mut self, task: LeaseTask) -> Self {
+        self.lease_task = Some(LeaseTaskStarter(task));
         self
     }
 
@@ -1634,6 +1681,7 @@ impl Indexer {
                         leader = Some(LeaseGuard::new(
                             acquired,
                             visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
+                            self.lease_task.as_ref().map(|LeaseTaskStarter(task)| task),
                         ));
                         self.queue_gauges.lead();
                         self.leading.store(true, Ordering::Relaxed);
@@ -1894,5 +1942,61 @@ mod tests {
         let unread = panicking.unread_settings();
         assert!(!unread.indexing);
         assert_eq!(panicking.pass_settings(unread), unread, "a first panic");
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    /// The lease task stops as soon as one worker finds the lease lost, while
+    /// another still holds the lease guard for a slow write.
+    /// Mutation: drop the abort in `LeaseGuard::is_live` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_lease_task_stops_while_a_worker_still_holds_the_lease() {
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL").expect("BUZZ_TEST_DATABASE_URL");
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        // A key of its own, so that ending its session ends no other.
+        let key: i64 = rand::random();
+        let leader = Db::from_pool(pool.clone())
+            .try_lock_session_leader(key)
+            .await
+            .expect("lock")
+            .expect("the lease is free");
+        // Dropped with the task's future, which closes the channel.
+        let (running, stopped) = tokio::sync::oneshot::channel::<()>();
+        let running = Mutex::new(Some(running));
+        let task: LeaseTask = Arc::new(move || {
+            let running = running.lock().expect("lock").take();
+            Box::pin(async move {
+                let _running = running;
+                std::future::pending::<()>().await
+            })
+        });
+        let probe = visibility::ProbeSlot::new(Duration::from_secs(1), Duration::from_secs(1));
+        let lease = LeaseGuard::new(leader, probe, Some(&task));
+        let busy_worker = lease.clone();
+        assert!(lease.is_live().await);
+
+        // pg_locks shows a bigint key as its high and low halves. This waits
+        // up to five seconds for the session to end.
+        let ended: i64 = sqlx::query_scalar(
+            "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid, 5000)) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND ((classid::bigint << 32) | objid::bigint) = $1",
+        )
+        .bind(key)
+        .fetch_one(&pool)
+        .await
+        .expect("end the lease session");
+        assert_eq!(ended, 1);
+        assert!(!lease.is_live().await);
+        tokio::time::timeout(Duration::from_secs(5), stopped)
+            .await
+            .expect("the task stops while a worker holds the lease")
+            .expect_err("nothing is sent");
+        drop(busy_worker);
     }
 }

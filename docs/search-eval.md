@@ -220,6 +220,67 @@ fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says
 what kept each gate from passing. A message drawn on several days counts once
 in the intervals.
 
+## Watch the trend
+
+A relay can run the probes and the invariants itself, on both engines, and
+publish the results as metrics. Use it to see a change between reports, for
+example after an index rebuild. The [verdict](#reach-a-verdict) reads saved
+reports only.
+
+Turn on the live setting `buzz.relay.search.probe-enabled` for a community (off
+by default). `BUZZ_SEARCH_PROBE_ENABLED=true` turns it on for every community.
+The relay needs OpenSearch configured.
+
+- One relay runs it, the one that holds the search indexer lease, also while
+  indexing is paused. If the lease moves, the new holder starts over with a
+  random wait of up to one interval.
+- It waits about 6 hours after each round. `buzz.relay.search.probe-interval-secs`
+  changes that, down to 60 seconds, and applies within a minute, without a
+  restart.
+- Each round first makes sure that every series exists, new ones at zero, and
+  waits a minute for a scrape to see them. Scrape at least that often.
+- It takes the enabled communities in turn, one search at a time, and gives each
+  up to 10 minutes. A community turned on during a round starts with the next.
+- [Post the canary](#post-the-canary) first. Without it, those checks count as
+  `inconclusive`.
+
+| Metric | Counts |
+| --- | --- |
+| `buzz_search_probe_results_total` | Probes, by `backend`, `shape` and the `rank` of the message: `1`, `2_3`, `4_60` or `missed` |
+| `buzz_search_probe_reciprocal_rank` | A histogram of the reciprocal rank, by `backend` and `shape` |
+| `buzz_search_probe_top10_hits_total` | Messages in the first ten hits, by `backend` and `author_kind`: `person` or `agent` |
+| `buzz_search_invariant_checks_total` | Checks, by `backend`, `invariant` and `outcome`: `pass`, `fail` or `inconclusive` |
+| `buzz_search_probe_runs_total` | Runs, by `outcome`: `ok`, `failed` or `timed_out` |
+
+Each has a `community` label, the community's host: about 230 series for each
+community, so turn it on for a few. They are counters and histograms, so sum
+them over all relays and read ratios over a day or more. A shorter window can
+hold one run or none:
+
+```promql
+# Mean reciprocal rank
+sum by (community, backend, shape) (increase(buzz_search_probe_reciprocal_rank_sum[24h]))
+  / sum by (community, backend, shape) (increase(buzz_search_probe_reciprocal_rank_count[24h]))
+
+# Share of messages found first
+sum by (community, backend, shape) (increase(buzz_search_probe_results_total{rank="1"}[24h]))
+  / sum by (community, backend, shape) (increase(buzz_search_probe_results_total[24h]))
+```
+
+A run that ends as `failed` may have counted its probes already: they are counted
+before the invariants start. Searches of the monitor count in none of the
+serving or shadow metrics.
+
+Alert when `buzz_search_probe_runs_total{outcome="ok"}` doesn't rise for a day:
+no run has finished successfully, so the other metrics are missing results or
+have no new ones.
+
+Each run also logs the scores of each shape, the number of probes left out, and
+the canary's verdict on target `buzz_search::eval`. The invariants metric counts
+canary and live checks together, so read the canary's verdict there. The logs hold
+no message text. For each probe's ids and ranks, run
+`buzz-admin search-eval probe`.
+
 ## Read an invariants report
 
 | Rule | Meaning |
