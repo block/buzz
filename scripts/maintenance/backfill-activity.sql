@@ -4,8 +4,9 @@
 -- For messages created within the last 30 days it fills:
 --   * event_mentions.received_at and root_id, so the mention is in the feed;
 --   * personal_read_frontiers rows for the people a thread reply pulls into
---     its thread (its author, the author of the message it answers, and the
---     members it tags), so the thread is in their list.
+--     its thread (its author, the author of the message it answers, the
+--     members it tags, and in a DM every current member), so the thread is in
+--     their list.
 --
 -- Run in psql, outside a transaction, after every relay runs the release
 -- that writes these rows:
@@ -135,6 +136,17 @@ BEGIN
                         AND m.pubkey_hex ~ '^[0-9a-f]{64}$'
                         AND m.pubkey_hex <> encode(r.pubkey, 'hex')
                     ORDER BY m.pubkey_hex LIMIT tagged_per_reply) m
+                WHERE r.earns
+                UNION ALL
+                -- In a DM, every current non-writer member becomes part of a
+                -- thread that gets a reply earning attention.
+                SELECT cm.pubkey, r.channel_id, r.root_id, r.received_at, NULL, NULL
+                FROM replies r
+                JOIN channels c ON c.community_id = community AND c.id = r.channel_id
+                    AND c.channel_type = 'dm'
+                JOIN channel_members cm ON cm.community_id = community
+                    AND cm.channel_id = r.channel_id
+                    AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 WHERE r.earns
             )
             SELECT p.actor, p.channel_id, p.root_id, max(p.engaged_at), max(p.read_at),
