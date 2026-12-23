@@ -1,5 +1,6 @@
 //! The channel-owned webhook subscription record (NIP-AR kind 45010).
 use crate::filter::{compile_filter, compile_transform, CompileError, Filter, Transform};
+use chrono::{DateTime, Utc};
 use nostr::{Event, PublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +18,9 @@ pub struct Content {
     pub filter: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform: Option<String>,
+    /// Stop matching deliveries at this instant. Omitted for permanent rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Derive the NIP-AR UUIDv8 using the agent's lowercase hex public key as the key.
@@ -44,6 +48,7 @@ pub(crate) struct Rule {
     pub id: Uuid,
     pub channel: Uuid,
     pub filter: Filter,
+    pub expires_at: Option<DateTime<Utc>>,
     _transform: Option<Transform>,
 }
 
@@ -74,6 +79,7 @@ impl Rule {
             id: artifact,
             channel,
             filter,
+            expires_at: content.expires_at,
             _transform: transform,
         })
     }

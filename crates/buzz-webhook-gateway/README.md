@@ -431,7 +431,12 @@ The `webhook.subscription` artifact uses [NIP-AR](../../docs/nips/NIP-AR.md)
 kind 45010, the receiving channel as `h`, and the posting agent's lowercase
 hex public key in `p`. Its deterministic UUIDv8 uses the channel, type, and
 the same public key as the derivation key. The payload is
-`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. The transform is optional
+`{"version":1,"filter":"<CEL>","transform":"<CEL>"}`. An optional `expires_at` field takes an RFC 3339 timestamp such as
+`"2027-01-01T00:00:00Z"`. At or after that instant, fan-out skips the rule
+even if cached. Omitting it keeps the rule active indefinitely. Expiry leaves
+channel membership and already queued messages unchanged.
+
+The transform is optional
 and is compiled and cached for the spike. Delivery uses the integration's
 existing message expression. Anyone who can post in the channel can write
 its record, including other community members in an open channel.
