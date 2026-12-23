@@ -33,11 +33,16 @@ impl CronSchedule {
                 let (name, fields) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 // The bundled database and not the host's, so that every relay on
                 // one build computes the same fire instant.
-                let zone = TimeZoneDatabase::bundled().get(name).map_err(|_| {
-                    invalid(format!(
-                        "unknown time zone '{name}', expected an IANA name such as 'America/New_York'"
-                    ))
-                })?;
+                let zone = TimeZoneDatabase::bundled()
+                    .get(name)
+                    .ok()
+                    // jiff reads `Etc/Unknown` as UTC.
+                    .filter(|zone| !zone.is_unknown())
+                    .ok_or_else(|| {
+                        invalid(format!(
+                            "unknown time zone '{name}', expected an IANA name such as 'America/New_York'"
+                        ))
+                    })?;
                 (zone, fields)
             }
         };
@@ -254,6 +259,7 @@ mod tests {
     fn unknown_or_missing_zone_is_refused() {
         for expr in [
             "CRON_TZ=Mars/Olympus 0 9 * * *",
+            "CRON_TZ=Etc/Unknown 0 9 * * *",
             "CRON_TZ= 0 9 * * *",
             "CRON_TZ=0 9 * * *",
             "CRON_TZ=America/New_York",
