@@ -5211,6 +5211,53 @@ async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
     assert!(!joined.unread, "no one else has replied");
 }
 
+/// A message an agent wrote and the relay stored as mine (`relayed-from`) reads
+/// nothing before it, in the channel or the thread, and is never unread for me.
+/// It still makes me part of its thread. My own posts move my position.
+///
+/// Mutation: ignore `relayed` in `stage` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_relayed_message_leaves_earlier_messages_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let channel = f.channel.to_string();
+    let agent = Keys::generate().public_key().to_hex();
+    let relayed = |text: &str, offset| {
+        let tag = Tag::parse(["relayed-from", &agent]).expect("tag");
+        f.event(&f.me, 9, text, offset, vec![tag])
+    };
+
+    let mine = f.post(&f.me, "mine", 10).await;
+    f.store(&relayed("quiet", 20), f.channel, None).await;
+    assert_eq!(f.seen(&channel).await, ("quiet".into(), false, hex(&mine)));
+    let theirs = f.post(&f.other, "a question", 30).await;
+    f.store(&relayed("an update", 40), f.channel, None).await;
+    assert_eq!(
+        f.seen(&channel).await,
+        ("an update".into(), true, hex(&mine))
+    );
+
+    // A broadcast reply is in both timelines and moves neither.
+    let thread = theirs.id.to_hex();
+    let reply = f.reply(&f.me, &theirs, "my reply", 50).await;
+    f.reply(&f.other, &theirs, "their reply", 60).await;
+    f.store(&relayed("to both", 70), f.channel, Some((&theirs, true)))
+        .await;
+    assert_eq!(f.seen(&thread).await, ("to both".into(), true, hex(&reply)));
+    assert_eq!(f.seen(&channel).await, ("to both".into(), true, hex(&mine)));
+
+    let joined = f.post(&f.other, "a new topic", 80).await;
+    f.store(&relayed("joining", 90), f.channel, Some((&joined, false)))
+        .await;
+    let row = f.row(&joined.id.to_hex()).await;
+    assert_eq!(preview_text(&row), Some("joining"));
+    assert!(!row.unread, "no one else has replied");
+
+    let back = f.post(&f.me, "back", 100).await;
+    assert_eq!(f.seen(&channel).await, ("back".into(), false, hex(&back)));
+}
+
 impl Fixture {
     /// Store more events of `kind` than one rebuild reads, without the writer
     /// seeing them. They are signed at `offset` and arrive now, as replies to
