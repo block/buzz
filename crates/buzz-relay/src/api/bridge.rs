@@ -9100,8 +9100,14 @@ pub(crate) mod postgres_tests {
         use crate::nip_fi_test_hooks::http_ban_recheck_hook::arm;
         use axum::http::{header, StatusCode};
 
-        for case in ["banned", "owner_banned", "unavailable", "timeout"] {
-            let routes: &[&str] = if case == "timeout" {
+        for case in [
+            "banned",
+            "owner_banned",
+            "unavailable",
+            "timeout",
+            "membership_timeout",
+        ] {
+            let routes: &[&str] = if matches!(case, "timeout" | "membership_timeout") {
                 &["preview"]
             } else {
                 &["buzz_v1", "git_settings"]
@@ -9114,7 +9120,7 @@ pub(crate) mod postgres_tests {
                 config.buzz_v1_enabled = true;
                 config.push_enabled = route == "preview";
                 state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
-                let state = Arc::new(state);
+                let mut state = Arc::new(state);
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
                 let community = state
                     .db
@@ -9136,11 +9142,33 @@ pub(crate) mod postgres_tests {
                     .map(|write| write.outcome)
                     .expect("add owner");
 
-                let (arrived, release) = arm(community);
+                // Force PostgreSQL to cancel membership before the router timer.
+                let mut membership_lock = None;
+                let hook = if case == "membership_timeout" {
+                    use crate::api::buzz_v1::postgres_tests::{
+                        assert_preview_test_database, preview_writer,
+                    };
+                    let pool = state.db.pool();
+                    assert_preview_test_database(pool).await;
+                    let writer = preview_writer(pool, "250ms").await;
+                    let mut lock = pool.begin().await.unwrap();
+                    sqlx::query("LOCK TABLE relay_members IN ACCESS EXCLUSIVE MODE")
+                        .execute(&mut *lock)
+                        .await
+                        .unwrap();
+                    membership_lock = Some(lock);
+                    Arc::make_mut(&mut state).db = buzz_db::Db::from_pool(writer);
+                    None
+                } else {
+                    Some(arm(community))
+                };
                 let db = state.db.clone();
                 let agent_bytes = agent.public_key().to_bytes();
                 let owner_bytes = owner.public_key().to_bytes();
                 let refuse = tokio::spawn(async move {
+                    let Some((arrived, release)) = hook else {
+                        return;
+                    };
                     arrived.await.expect("ban reread reached");
                     if case == "timeout" {
                         // Hold the owner check until the outer preview deadline fires.
@@ -9199,16 +9227,20 @@ pub(crate) mod postgres_tests {
                         payload,
                     ))
                     .await;
+                drop(membership_lock);
                 refuse.await.expect("refusal task");
                 // The reread's refusal is the request's one verdict: an
                 // unreadable ban state is the owner step's, as shadow records
                 // it; the agent's own ban is not an owner refusal.
                 let (expected, reason) = match case {
+                    "membership_timeout" => {
+                        ("http owner/unavailable", Some("owner_check_unavailable"))
+                    }
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
-                if case == "timeout" {
+                if route == "preview" {
                     assert!(!headers.contains_key(header::RETRY_AFTER));
                 }
                 assert_eq!(records, [expected], "{case} {route}: {lines:?}");

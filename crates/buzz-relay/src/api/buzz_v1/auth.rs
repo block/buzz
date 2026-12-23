@@ -187,6 +187,19 @@ async fn admission_checks(
     pending_owner_check(None);
     membership.map_err(|refusal| {
         let result = refusal.auth_result();
+        // PostgreSQL can cancel membership before the preview timer fires.
+        // Record the same verdict whichever deadline wins.
+        if buzz_db::has_request_deadline()
+            && matches!(
+                result,
+                crate::access::AuthResult::Denied(crate::access::AuthReason::MembershipUnavailable)
+            )
+        {
+            crate::nip_fi_http::owner_refused(
+                DenialClass::AuthorizationUnavailable,
+                "owner_check_unavailable",
+            );
+        }
         let error = match refusal {
             relay_members::MembershipRefusal::Api(
                 crate::access::AuthReason::MembershipUnavailable,

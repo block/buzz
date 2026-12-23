@@ -2613,7 +2613,7 @@ async fn eligible_pushes_recheck_a_delegated_owners_ban_after_selection() {
     assert_eq!(lookup().await.unwrap().status(), StatusCode::FORBIDDEN);
 }
 
-async fn assert_preview_test_database(pool: &sqlx::PgPool) {
+pub(in crate::api) async fn assert_preview_test_database(pool: &sqlx::PgPool) {
     // Only lock the database allocated to this test attempt.
     let identity = [
         "NEXTEST_RUN_ID",
@@ -2644,7 +2644,10 @@ async fn eligible_pushes_release_the_writer_when_first_owner_link_is_blocked() {
     }
 }
 
-async fn preview_writer(pool: &sqlx::PgPool, statement_timeout: &'static str) -> sqlx::PgPool {
+pub(in crate::api) async fn preview_writer(
+    pool: &sqlx::PgPool,
+    statement_timeout: &'static str,
+) -> sqlx::PgPool {
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .after_connect(move |conn, _| {
