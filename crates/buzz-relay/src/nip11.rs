@@ -555,6 +555,14 @@ pub(crate) async fn nip11_document(
             .get_or_insert_default()
             .push("buzz-groups".to_string());
     }
+    if tenant
+        .as_ref()
+        .is_some_and(|tenant| crate::api::bridge::search_backend_enabled(state, tenant))
+    {
+        info.supported_extensions
+            .get_or_insert_default()
+            .push("buzz-search-backend".to_string());
+    }
     info.webhook_gateway_api = state.config.webhook_gateway_api.clone();
     info.requires_nip_fi = policy.required;
     info.workflow_agent_mentions = state.config.workflow_agent_mentions;

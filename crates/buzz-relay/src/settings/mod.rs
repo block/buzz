@@ -1345,6 +1345,16 @@ pub static SEARCH_SHADOW_SAMPLE_PERCENT: Live<i64> = Live {
     group: SEARCH,
     doc: "Percent of searches mirrored in shadow mode, clamped to 0..=100.",
 };
+pub static SEARCH_BACKEND_CHOICE_ENABLED: Live<bool> = Live {
+    env: "BUZZ_SEARCH_BACKEND_CHOICE_ENABLED",
+    alias: None,
+    key: "buzz.relay.search.backend-choice-enabled",
+    default: false,
+    scope: Scope::Community,
+    check: crate::settings::registry::any,
+    group: SEARCH,
+    doc: "Let a /query search name its engine with search_backend, to compare the two. Needs OpenSearch.",
+};
 
 pub static SEARCH_INDEXER_WORKER_LIMIT: Live<i64> = Live {
     env: "BUZZ_SEARCH_INDEXER_WORKER_LIMIT",
@@ -1772,6 +1782,7 @@ pub static RELAY_SETTINGS: Registry = Registry {
         &SCHEDULED_SENDS_ACCEPTING,
         &SEARCH_BACKEND_MODE,
         &SEARCH_SHADOW_SAMPLE_PERCENT,
+        &SEARCH_BACKEND_CHOICE_ENABLED,
         &SEARCH_INDEXER_WORKER_LIMIT,
         &SEARCH_BACKFILL_ENABLED,
         &SEARCH_INDEXER_ENABLED,

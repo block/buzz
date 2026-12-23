@@ -152,6 +152,36 @@ The verdict needs 30 counted picks that weren't ties. Two comparisons in five
 are of `accent` and `stem`, and rare words often give equal lists, so ask for
 many more than 30. To judge only what counts, add `--shapes rare2,rare3,url`.
 
+## Compare on your own searches
+
+Probes are made from public messages. To see how the engines do on what people
+really look for, direct messages included, let them compare their own searches.
+Turn on the live setting `buzz.relay.search.backend-choice-enabled` for the
+community (off by default; `BUZZ_SEARCH_BACKEND_CHOICE_ENABLED=true` without a
+flag provider). The relay needs OpenSearch configured. Each person then runs:
+
+```bash
+buzz messages compare "quarterly planning notes"
+```
+
+- It shows the first five hits of each engine without saying which is whose, and
+  asks for the better list or a tie. It finds only what that person can read.
+- The answer is added to a file on their computer, one for each relay and
+  account: message ids, the number of words, the length of the last word and the
+  pick. No text is saved.
+- The lists are for a person to judge, so it needs a terminal and refuses an
+  agent's credentials when they have an auth tag or come from the desktop app.
+  It can't recognize a bare agent key, or tell who types the answer.
+- Nothing is compared unless each engine confirms that it answered, so a relay
+  that is part-way through an upgrade gives an error. So does a message that was
+  deleted while the lists were being fetched. Run it again.
+- A search that OpenSearch can't serve, such as a `"quoted phrase"`, is an
+  error. Postgres never answers in its place.
+
+`buzz messages compare --summary` prints the counts and the share of picks
+OpenSearch won, with its 95% interval. It is no part of the
+[verdict](#reach-a-verdict): a few people's searches are too few to decide on.
+
 ## Reach a verdict
 
 `gate` reads saved reports and says whether they support moving searches to

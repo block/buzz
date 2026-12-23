@@ -236,6 +236,11 @@ buzz messages thread \
 buzz messages search --query "Hello" | jq .
 buzz messages search --query "CLI test" --limit 5 | jq .
 
+# messages compare: in a terminal, without an agent's auth tag, on a relay with
+# OpenSearch and BUZZ_SEARCH_BACKEND_CHOICE_ENABLED=true
+buzz messages compare "Hello" --file /tmp/comparisons.jsonl
+buzz messages compare --summary --file /tmp/comparisons.jsonl | jq .
+
 # messages edit
 buzz messages edit --event "$EVENT_ID" --content "Edited by CLI test" | jq .
 # Explicit removal stays removed in a subsequent text edit.

@@ -677,6 +677,13 @@ kinds stay on Postgres at every value (`unindexed_kinds`), as do full-text
 searches with a `"quoted phrase"`, a `-word` to exclude or `or` between
 words (`unsupported_syntax`), which OpenSearch does not read yet.
 
+To let people [compare the engines on their own
+searches](search-eval.md#compare-on-your-own-searches), turn on
+`buzz.relay.search.backend-choice-enabled` for their community. A `/query`
+search can then name its engine with `search_backend`, and the answer confirms
+which engine it is from. Other searches still go where the table says, and named
+ones count in neither the search nor the shadow metrics.
+
 The backends differ on edited messages: Postgres matches the text a message
 was stored with, and the index holds its latest edit. In a multi-word
 `SearchMode::Prefix` relevance search, OpenSearch requires every completed word

@@ -851,6 +851,28 @@ pub enum MessagesCmd {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Compare the relay's two search engines on a search of your own
+    ///
+    /// Shows the first 5 results of each, without saying which engine they
+    /// are from, and asks which list is better. Your answer is added to a
+    /// file on this computer with the message ids and the number of words,
+    /// but no text. For a person at a terminal, not with an agent's
+    /// credentials, on a relay that advertises `buzz-search-backend`.
+    #[command(
+        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare --summary"
+    )]
+    Compare {
+        /// What to search for
+        #[arg(required_unless_present = "summary", conflicts_with = "summary")]
+        query: Option<String>,
+        /// Print how often each engine was picked, instead of searching
+        #[arg(long)]
+        summary: bool,
+        /// Results file (default: one for each relay and account, under
+        /// `buzz-cli/search-comparisons` in your data directory)
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+    },
     /// Upvote or downvote a forum post
     Vote {
         /// Event ID of the post to vote on (64-char hex)
@@ -3417,6 +3439,7 @@ mod tests {
         assert_eq!(
             names(&cmd, "messages"),
             vec![
+                "compare",
                 "delete",
                 "edit",
                 "get",
@@ -3585,7 +3608,7 @@ mod tests {
             ("huddles", 2),
             ("issues", 6),
             ("media", 1),
-            ("messages", 9),
+            ("messages", 10),
             ("pack", 2),
             ("patches", 4),
             ("pr", 5),
