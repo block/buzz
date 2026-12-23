@@ -480,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn validate_accepts_cron_with_a_known_time_zone_only() {
+        let yaml = |zone: &str| {
+            format!("name: Zoned\ntrigger:\n  on: schedule\n  cron: 'CRON_TZ={zone} 0 9 * * *'\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n")
+        };
+        let (def, _) = parse_yaml(&yaml("America/New_York")).expect("known zone");
+        match def.trigger {
+            TriggerDef::Schedule { cron, .. } => {
+                assert_eq!(cron.as_deref(), Some("CRON_TZ=America/New_York 0 9 * * *"));
+            }
+            other => panic!("unexpected trigger {other:?}"),
+        }
+        let err = parse_yaml(&yaml("Mars/Olympus")).expect_err("unknown zone");
+        assert!(matches!(err, WorkflowError::InvalidDefinition(_)), "{err}");
+    }
+
+    #[test]
     fn validate_rejects_schedule_without_cron_or_interval() {
         let yaml = "name: Empty Schedule\ntrigger:\n  on: schedule\nsteps:\n  - id: s1\n    action: send_message\n    text: hi\n";
         let err = parse_yaml(yaml).unwrap_err();

@@ -63,22 +63,42 @@ impl CronSchedule {
             .zone
             .to_offset(Timestamp::from_second(after.timestamp()).ok()?);
         let local = after + Duration::seconds(offset.seconds().into());
-        self.schedule
-            .after(&local)
-            .filter_map(|wall| self.first_instant(wall))
+        self.candidates(local)
+            .flatten()
             // During the repeated hour, wall times ahead of `after` already fired.
             .find(|instant| *instant > after)
     }
 
-    /// The first instant at which clocks in the zone show `wall`, if they ever do.
-    fn first_instant(&self, wall: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let civil = Offset::UTC.to_datetime(Timestamp::from_second(wall.timestamp()).ok()?);
-        let offset = match self.zone.to_ambiguous_timestamp(civil).offset() {
-            AmbiguousOffset::Unambiguous { offset } => offset,
-            AmbiguousOffset::Fold { before, .. } => before,
-            AmbiguousOffset::Gap { .. } => return None,
-        };
-        Some(wall - Duration::seconds(offset.seconds().into()))
+    /// The first instant of each wall time the fields name after `local`.
+    ///
+    /// Times that one clock change skips give a single `None` between them. Trying
+    /// each would cost thousands of steps a year when the fields name no other time.
+    fn candidates(
+        &self,
+        mut local: DateTime<Utc>,
+    ) -> impl Iterator<Item = Option<DateTime<Utc>>> + '_ {
+        std::iter::from_fn(move || {
+            let wall = self.schedule.after(&local).next()?;
+            let civil = Offset::UTC.to_datetime(Timestamp::from_second(wall.timestamp()).ok()?);
+            let offset = match self.zone.to_ambiguous_timestamp(civil).offset() {
+                AmbiguousOffset::Unambiguous { offset } => offset,
+                AmbiguousOffset::Fold { before, .. } => before,
+                AmbiguousOffset::Gap { after, .. } => {
+                    let before_change = wall.timestamp() - i64::from(after.seconds());
+                    let change = self
+                        .zone
+                        .following(Timestamp::from_second(before_change).ok()?)
+                        .next()?;
+                    // The cron search starts one second later, when the gap ends.
+                    let last_skipped =
+                        change.timestamp().as_second() + i64::from(after.seconds()) - 1;
+                    local = DateTime::from_timestamp(last_skipped, 0)?;
+                    return Some(None);
+                }
+            };
+            local = wall;
+            Some(Some(wall - Duration::seconds(offset.seconds().into())))
+        })
     }
 }
 
@@ -253,6 +273,30 @@ mod tests {
             1
         )
         .is_empty());
+    }
+
+    #[test]
+    fn times_skipped_together_are_searched_as_one() {
+        // Every second from 02:00 to 02:59:59, only on the days New York skips them.
+        let schedule =
+            CronSchedule::parse("CRON_TZ=America/New_York * * 2 8-14 3 SUN").expect("expression");
+        let start = at("2026-01-01T00:00:00Z");
+        assert_eq!(schedule.next_after(start), None);
+        // One step for each year up to 2100, the last the cron crate knows.
+        assert_eq!(schedule.candidates(start).count(), 75);
+    }
+
+    #[test]
+    fn first_time_after_a_skipped_hour_fires() {
+        // 03:00:00 is the first second New York's clocks show after 01:59:59.
+        assert_eq!(
+            fires(
+                "CRON_TZ=America/New_York * * 2-3 * * *",
+                "2026-03-08T05:00:00Z",
+                2
+            ),
+            instants(&["2026-03-08T07:00:00Z", "2026-03-08T07:00:01Z"])
+        );
     }
 
     #[test]
