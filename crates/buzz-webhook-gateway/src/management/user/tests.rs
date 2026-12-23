@@ -2,7 +2,6 @@ use super::*;
 use crate::signer::GatewayKeySigner;
 use crate::{
     http::IntakeLimits,
-    intake::RateLimiter,
     postgres::PostgresStore,
     secrets::{SecretKey, SecretKeyring},
     store::{MemoryStore, Store},
@@ -149,7 +148,7 @@ async fn exercise(store: Arc<dyn Store>) {
             timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
@@ -758,7 +757,7 @@ fn app_state(
             timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: chrono::Utc::now,
         draining: tokio_util::sync::CancellationToken::new(),
         public_scheme: RelayScheme::Https,
@@ -1002,13 +1001,19 @@ async fn registration_rejects_combined_group_action() {
 
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    let h = Harness::new().await;
-    let config = h.configure("github", 1);
-    let (status, body) = h.save("POST", "/v1/integrations", &config).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "secret_required");
-    let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
-    assert!(h.store.applied_operation(op).await.unwrap().is_none());
+    for provider in ["github", "buildkite"] {
+        let h = Harness::new().await;
+        let mut config = h.configure(provider, 1);
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "secret_required");
+        let op = Uuid::parse_str(config["operation_id"].as_str().unwrap()).unwrap();
+        assert!(h.store.applied_operation(op).await.unwrap().is_none());
+        config["secret"] = "example-token".into();
+        let (status, body) = h.save("POST", "/v1/integrations", &config).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["provider"], provider);
+    }
 }
 
 #[tokio::test]

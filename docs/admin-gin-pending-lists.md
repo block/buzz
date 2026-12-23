@@ -49,4 +49,6 @@ before any cleanup. A dry run is not an authorization or future-success proof.
 
 This is an explicit operator command, not startup behavior or a migration. It
 does not change `fastupdate`, pending-list limits, vacuum policy or other tuning.
-Review load and latency before running a broad cleanup on a busy writer.
+To inspect, tune, or reset `gin_pending_list_limit` and `fastupdate` online, see
+[docs/admin-gin-tuning.md](admin-gin-tuning.md). Review load and latency before
+running a broad cleanup on a busy writer.

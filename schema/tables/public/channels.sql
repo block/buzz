@@ -19,6 +19,9 @@ CREATE TABLE channels (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     archived_at     TIMESTAMPTZ,
+    -- When `archived_at` was last cleared (the channel was restored), for
+    -- `/buzz/v1` `since` reads. NULL when never restored.
+    unarchived_at   TIMESTAMPTZ,
     deleted_at      TIMESTAMPTZ,
     nip29_group_id  VARCHAR(255),
     topic_required  BOOLEAN NOT NULL DEFAULT FALSE,

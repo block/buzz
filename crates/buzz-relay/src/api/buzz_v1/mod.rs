@@ -2,6 +2,7 @@
 
 mod agents;
 mod auth;
+mod eligible;
 mod handlers;
 mod signal;
 
@@ -34,11 +35,29 @@ pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 /// it wherever `buzz_v1` is served, since the route is mounted with it.
 pub const COMMUNITY_AGENTS_EXTENSION: &str = "buzz-v1-community-agents";
 
+/// The installation-scoped push preview lookup.
+pub const PUSH_ELIGIBLE_EXTENSION: &str = "buzz-v1-push-eligible";
+
+/// Application timeout for a preview outside protected NIP-FI admission.
+pub(crate) fn preview_unavailable() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    auth::Error::unavailable().into_response()
+}
+
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    let mut router = Router::new();
+    // Existing v2 leases still need lookups while advertisement rolls back.
+    if state.config.push_enabled {
+        router = router.route(
+            "/push/eligible",
+            post(eligible::lookup).layer(axum::extract::DefaultBodyLimit::max(8192)),
+        );
+    }
+    router
         .route("/me/activity", get(handlers::activity))
         .route("/me/mentions", get(handlers::mentions))
+        .route("/me/follows", get(handlers::follows))
         .route("/me/read-state", post(handlers::write))
         .route("/community/agents", get(agents::list))
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })

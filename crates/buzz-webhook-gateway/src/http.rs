@@ -1,6 +1,5 @@
 //! HTTP routes for webhook intake, owner management, Kubernetes probes and Prometheus metrics.
 use crate::config::RelayScheme;
-use crate::intake::RateLimiter;
 use crate::secrets::SecretKeyring;
 use crate::store::{Provider, Store};
 use axum::{
@@ -29,8 +28,8 @@ pub struct AppState {
     pub user_management: Option<Arc<crate::management::user::UserManagement>>,
     /// Public intake bounds from configuration.
     pub intake: IntakeLimits,
-    /// Per-integration intake rate limiter.
-    pub rate_limiter: Arc<RateLimiter>,
+    /// Maximum verified delivery attempts per integration per minute.
+    pub rate_limit_per_minute: u32,
     /// Injectable clock so tests can drive secret grace windows.
     pub now: fn() -> DateTime<Utc>,
     /// Signals shutdown to readiness checks.
@@ -220,7 +219,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(10),
                 timestamp_tolerance_seconds: 30,
             },
-            rate_limiter: Arc::new(RateLimiter::new(100)),
+            rate_limit_per_minute: 100,
             now: Utc::now,
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
@@ -273,7 +272,7 @@ mod tests {
                 timeout: std::time::Duration::from_secs(10),
                 timestamp_tolerance_seconds: 30,
             },
-            rate_limiter: Arc::new(RateLimiter::new(100)),
+            rate_limit_per_minute: 100,
             now: Utc::now,
             draining: CancellationToken::new(),
             public_scheme: RelayScheme::Https,
