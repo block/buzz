@@ -19,6 +19,12 @@ const MISS_TTL: Duration = Duration::from_secs(5);
 const PAGE_SIZE: usize = 200;
 const MAX_PAGES: usize = 50;
 
+struct LookupMiss {
+    key: Key,
+    at: tokio::time::Instant,
+    reason: String,
+}
+
 /// An integration-scoped pilot. Cached bindings are durable in Postgres.
 pub struct ChannelNames {
     pool: PgPool,
@@ -28,7 +34,7 @@ pub struct ChannelNames {
     pub(crate) integration: Uuid,
     relay_pubkey: PublicKey,
     cache: Mutex<HashMap<Key, Uuid>>,
-    flights: Vec<tokio::sync::Mutex<Option<(Key, tokio::time::Instant)>>>,
+    flights: Vec<tokio::sync::Mutex<Option<LookupMiss>>>,
 }
 
 impl ChannelNames {
@@ -99,12 +105,11 @@ impl ChannelNames {
         }
         // One recent miss per lock keeps a burst of typos from serially
         // scanning the directory. Never remember transport or storage failures.
-        let missing = || SignerError::Unconfigured("channel name not found".into());
-        if last_miss
+        if let Some(miss) = last_miss
             .as_ref()
-            .is_some_and(|(k, at)| k == &key && at.elapsed() < MISS_TTL)
+            .filter(|m| m.key == key && m.at.elapsed() < MISS_TTL)
         {
-            return Err(missing());
+            return Err(SignerError::Unconfigured(miss.reason.clone()));
         }
         let unavailable = |_| SignerError::Unavailable("channel binding store unavailable".into());
         let read = || {
@@ -136,16 +141,28 @@ impl ChannelNames {
             .map_err(|_| {
                 SignerError::Unavailable("channel listing connection unavailable".into())
             })?;
-            let Some(id) = lookup(&mut relay, &key.3, self.relay_pubkey).await? else {
-                *last_miss = Some((key, tokio::time::Instant::now()));
-                return Err(missing());
-            };
+            let result = lookup(&mut relay, &key.3, self.relay_pubkey)
+                .await
+                .and_then(|id| {
+                    id.ok_or_else(|| SignerError::Unconfigured("channel name not found".into()))
+                });
+            if let Err(SignerError::Unconfigured(reason)) = &result {
+                *last_miss = Some(LookupMiss {
+                    key: key.clone(),
+                    at: tokio::time::Instant::now(),
+                    reason: reason.clone(),
+                });
+            }
+            let id = result?;
             // Other gateway instances may have resolved the same name in parallel.
             // Only the first binding wins, even if the channel was renamed meanwhile.
+            // Order the insert with integration deletion without locking during relay I/O.
             let inserted = sqlx::query_scalar::<_, Uuid>(
                 "INSERT INTO webhook_gateway_channel_name_bindings
                  (community_host, integration_id, agent, channel_name, channel_id)
-                 VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING RETURNING channel_id",
+                 SELECT $1, id, $3, $4, $5 FROM webhook_gateway_integrations
+                 WHERE id = $2 FOR KEY SHARE
+                 ON CONFLICT DO NOTHING RETURNING channel_id",
             )
             .bind(&key.0)
             .bind(key.1)
@@ -190,6 +207,34 @@ async fn lookup(
     Ok(None)
 }
 
+async fn next_event(
+    relay: &mut RelaySession,
+    sub: &str,
+) -> Result<Option<Box<Event>>, SignerError> {
+    loop {
+        match relay
+            .next(Duration::from_secs(10))
+            .await
+            .map_err(|_| SignerError::Unavailable("channel listing unavailable".into()))?
+        {
+            RelayMessage::Event {
+                subscription_id,
+                event,
+            } if subscription_id == sub => return Ok(Some(event)),
+            RelayMessage::Eose { subscription_id } if subscription_id == sub => return Ok(None),
+            RelayMessage::Closed {
+                subscription_id, ..
+            } if subscription_id == sub => {
+                return Err(SignerError::Unavailable("channel listing closed".into()))
+            }
+            RelayMessage::Notice { .. } => {
+                return Err(SignerError::Unavailable("channel listing rejected".into()))
+            }
+            _ => {}
+        }
+    }
+}
+
 async fn scan(
     relay: &mut RelaySession,
     name: &str,
@@ -212,43 +257,22 @@ async fn scan(
             .map_err(|_| SignerError::Unavailable("channel listing request failed".into()))?;
         let boundary = cursor;
         let mut count = 0;
-        loop {
-            match relay
-                .next(Duration::from_secs(10))
-                .await
-                .map_err(|_| SignerError::Unavailable("channel listing unavailable".into()))?
+        while let Some(event) = next_event(relay, &sub).await? {
+            let key = (Reverse(event.created_at.as_secs()), event.id);
+            if boundary.is_some_and(|last| key <= last)
+                || count == PAGE_SIZE
+                || !valid_author(&event, author)
             {
-                RelayMessage::Event {
-                    subscription_id,
-                    event,
-                } if subscription_id == sub => {
-                    let key = (Reverse(event.created_at.as_secs()), event.id);
-                    if boundary.is_some_and(|last| key <= last)
-                        || count == PAGE_SIZE
-                        || !valid_author(&event, author)
-                    {
-                        return Err(SignerError::Unavailable("invalid channel listing".into()));
-                    }
-                    count += 1;
-                    cursor = cursor.max(Some(key));
-                    if let Some(id) = eligible(&event, name) {
-                        if found.replace((id, event.id)).is_some() {
-                            return Err(SignerError::Unconfigured(
-                                "channel name is ambiguous".into(),
-                            ));
-                        }
-                    }
+                return Err(SignerError::Unavailable("invalid channel listing".into()));
+            }
+            count += 1;
+            cursor = cursor.max(Some(key));
+            if let Some(id) = eligible(&event, name) {
+                if found.replace((id, event.id)).is_some() {
+                    return Err(SignerError::Unconfigured(
+                        "channel name is ambiguous".into(),
+                    ));
                 }
-                RelayMessage::Eose { subscription_id } if subscription_id == sub => break,
-                RelayMessage::Closed {
-                    subscription_id, ..
-                } if subscription_id == sub => {
-                    return Err(SignerError::Unavailable("channel listing closed".into()))
-                }
-                RelayMessage::Notice { .. } => {
-                    return Err(SignerError::Unavailable("channel listing rejected".into()))
-                }
-                _ => {}
             }
         }
         relay
@@ -279,38 +303,13 @@ async fn confirm(
         .await
         .map_err(|_| SignerError::Unavailable("channel confirmation request failed".into()))?;
     let mut confirmed = false;
-    loop {
-        match relay
-            .next(Duration::from_secs(10))
-            .await
-            .map_err(|_| SignerError::Unavailable("channel confirmation unavailable".into()))?
-        {
-            RelayMessage::Event {
-                subscription_id,
-                event,
-            } if subscription_id == sub => {
-                if confirmed || !valid_confirmation(&event, name, author, id, original) {
-                    return Err(SignerError::Unavailable(
-                        "channel changed during lookup".into(),
-                    ));
-                }
-                confirmed = true;
-            }
-            RelayMessage::Eose { subscription_id } if subscription_id == sub => break,
-            RelayMessage::Closed {
-                subscription_id, ..
-            } if subscription_id == sub => {
-                return Err(SignerError::Unavailable(
-                    "channel confirmation closed".into(),
-                ))
-            }
-            RelayMessage::Notice { .. } => {
-                return Err(SignerError::Unavailable(
-                    "channel confirmation rejected".into(),
-                ))
-            }
-            _ => {}
+    while let Some(event) = next_event(relay, &sub).await? {
+        if confirmed || !valid_confirmation(&event, name, author, id, original) {
+            return Err(SignerError::Unavailable(
+                "channel changed during lookup".into(),
+            ));
         }
+        confirmed = true;
     }
     relay
         .close(&sub)

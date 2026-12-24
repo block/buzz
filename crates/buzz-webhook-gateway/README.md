@@ -441,15 +441,34 @@ The first lookup scans signed metadata and confirms the matching event by
 UUID before saving the binding. Later sends use that UUID for the same
 community, integration, agent and normalized name, even after a rename
 or reuse of the old name. The normal membership and posting checks still
-apply. To target the replacement explicitly, supply its UUID. There is no
-automatic remapping or administrative reset for these bindings.
+apply. To target the replacement explicitly, supply its UUID. The gateway never
+automatically redirects alerts to a new channel with the same name.
+
+For a name-only sender, verify the replacement UUID and posting permissions
+first. Pause the sender, drain pending deliveries and stop every gateway
+process for this deployment to clear in-memory bindings. In the gateway
+database, remove only the old binding using these parameters in order:
+community host, integration UUID, agent public key (hex), normalized name
+and old channel UUID.
+
+```sql
+DELETE FROM webhook_gateway_channel_name_bindings
+WHERE community_host = $1 AND integration_id = $2 AND agent = $3
+  AND channel_name = $4 AND channel_id = $5
+RETURNING channel_id;
+```
+
+Verify that exactly the old UUID was returned. Restart all gateway processes
+and send one test delivery. Confirm the saved UUID and the destination
+before resuming traffic.
 
 Only enable this for a trusted sender that authorizes the requested
 destination. A name is a routing hint, not an authorization check.
 The gateway keeps up to 1,024 positive bindings per process. Concurrent
 requests for the same new name share a successful lookup in that process.
 A cache miss checks PostgreSQL first. Each process remembers up to 64
-recent misses for five seconds. During that window a newly created
+recent lookup failures (missing, ambiguous or over the scan limit) for
+five seconds. Transient failures are never cached. During that window a newly created
 channel may still appear missing. Distinct unknown names can each trigger
 a full scan. Prefer IDs for high-volume senders with many distinct
 destinations.

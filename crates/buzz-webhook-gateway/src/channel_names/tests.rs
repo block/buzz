@@ -284,6 +284,139 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
+    async fn named_delivery_routes_persists_and_respects_deletion() {
+        use crate::fanout::Fanout;
+        use crate::store::{
+            seed_test_secret, DeliveryMode, IntegrationExpressions, Mutation, NewDelivery,
+            Operation, Registration, Store,
+        };
+        let pool = PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
+            .await
+            .unwrap();
+        PostgresStore::migrate_scratch(&pool).await.unwrap();
+        let store = Arc::new(PostgresStore::new(pool.clone()));
+        let agent = Keys::generate();
+        let owner = Keys::generate().public_key();
+        let author = Keys::generate();
+        let integration_id = Uuid::new_v4();
+        let host = "127.0.0.1";
+        let now = chrono::Utc::now();
+        let config = IntegrationConfig {
+            delivery_mode: DeliveryMode::CallerSelectsChannel,
+            expressions: IntegrationExpressions {
+                channel_expr: Some("payload.channel_id".into()),
+                message_expr: Some("payload.message".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        store
+            .apply(
+                Operation {
+                    operation_id: Uuid::new_v4(),
+                    revision: 1,
+                    integration_id,
+                    mutation: Mutation::CreateIntegration {
+                        registration: Some(Registration {
+                            agent: agent.public_key(),
+                            owner,
+                            secret: Some(vec![1]),
+                        }),
+                        community_host: host.into(),
+                        provider: Provider::Internal,
+                        config: config.clone(),
+                    },
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let body = json!({"channel_name":"ops","message":"alert"})
+            .to_string()
+            .into_bytes();
+        store
+            .insert_delivery(NewDelivery {
+                integration_id,
+                secret_id: seed_test_secret(store.as_ref(), integration_id, now).await,
+                delivery_id: "first".into(),
+                event_type: "alert".into(),
+                body: body.clone(),
+                received_at: now,
+            })
+            .await
+            .unwrap();
+        let id = Uuid::new_v4();
+        let event = channel(&author, id, "ops", 1);
+        let resolver = |port: u16| {
+            ChannelNames::new(
+                pool.clone(),
+                Arc::new(crate::signer::GatewayKeySigner::new(agent.clone())),
+                RelayScheme::HttpOnPort(port.try_into().unwrap()),
+                None,
+                integration_id,
+                author.public_key(),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = serve(
+            listener,
+            author.public_key(),
+            vec![vec![event.clone()], vec![event.clone()]],
+        );
+        let fanout = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(
+                crate::channel_subscriptions::fixtures::TestSubscriptions::default(),
+            ),
+            concurrency: 1,
+            retry_max_age: chrono::Duration::hours(1),
+            now: chrono::Utc::now,
+            channel_names: None,
+        }
+        .with_channel_names(Arc::new(resolver(port)));
+        assert_eq!(fanout.run_once().await.unwrap(), 1);
+        let queued = sqlx::query_scalar::<_,Uuid>("SELECT channel_id FROM webhook_gateway_messages WHERE integration_id=$1 AND state='queued'")
+            .bind(integration_id).fetch_all(&pool).await.unwrap();
+        assert_eq!(queued, vec![id]);
+        server.await.unwrap();
+        let delivery = ClaimedDelivery {
+            community_host: host.into(),
+            source_agent: Some(agent.public_key()),
+            config,
+            integration_id,
+            delivery_id: "next".into(),
+            provider: Provider::Internal,
+            event_type: "alert".into(),
+            body,
+            received_at: now,
+            attempts: 0,
+        };
+        assert_eq!(resolver(port).resolve(&delivery, "ops").await.unwrap(), id);
+        assert!(store
+            .delete_owned_integration(integration_id, host, owner, chrono::Utc::now())
+            .await
+            .unwrap());
+        let bindings = || {
+            sqlx::query_scalar::<_,i64>("SELECT count(*) FROM webhook_gateway_channel_name_bindings WHERE integration_id=$1").bind(integration_id)
+        };
+        assert_eq!(bindings().fetch_one(&pool).await.unwrap(), 0);
+        // A worker that claimed before deletion must not recreate the binding.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let late = resolver(listener.local_addr().unwrap().port());
+        let server = serve(
+            listener,
+            author.public_key(),
+            vec![vec![event.clone()], vec![event]],
+        );
+        let result = late.resolve(&delivery, "ops").await;
+        assert_eq!(bindings().fetch_one(&pool).await.unwrap(), 0);
+        assert!(matches!(result, Err(SignerError::Unavailable(_))));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
     async fn concurrent_misses_share_one_scan_then_expire() {
         let pool = PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
             .await
@@ -291,46 +424,55 @@ mod postgres_tests {
         PostgresStore::migrate_scratch(&pool).await.unwrap();
         let agent = Keys::generate();
         let author = Keys::generate();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let delivery = ClaimedDelivery {
-            community_host: "127.0.0.1".into(),
-            source_agent: Some(agent.public_key()),
-            config: IntegrationConfig::default(),
-            integration_id: Uuid::new_v4(),
-            delivery_id: "delivery".into(),
-            provider: Provider::Internal,
-            event_type: "alert".into(),
-            body: b"{}".to_vec(),
-            received_at: chrono::Utc::now(),
-            attempts: 0,
-        };
-        let resolver = ChannelNames::new(
-            pool,
-            Arc::new(crate::signer::GatewayKeySigner::new(agent)),
-            RelayScheme::HttpOnPort(port.try_into().unwrap()),
-            None,
-            delivery.integration_id,
-            author.public_key(),
-        );
-        let server = serve(listener, author.public_key(), vec![vec![]]);
-        let results =
-            futures_util::future::join_all((0..16).map(|_| resolver.resolve(&delivery, "ops")))
-                .await;
-        server.await.unwrap();
-        for result in results {
-            assert!(
-                matches!(result,Err(SignerError::Unconfigured(ref e)) if e=="channel name not found"),
-                "{result:?}"
+        let duplicates = vec![
+            channel(&author, Uuid::new_v4(), "ops", 1),
+            channel(&author, Uuid::new_v4(), "ops", 2),
+        ];
+        for (events, reason) in [
+            (vec![], "channel name not found"),
+            (duplicates, "channel name is ambiguous"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let delivery = ClaimedDelivery {
+                community_host: "127.0.0.1".into(),
+                source_agent: Some(agent.public_key()),
+                config: IntegrationConfig::default(),
+                integration_id: Uuid::new_v4(),
+                delivery_id: "delivery".into(),
+                provider: Provider::Internal,
+                event_type: "alert".into(),
+                body: b"{}".to_vec(),
+                received_at: chrono::Utc::now(),
+                attempts: 0,
+            };
+            let resolver = ChannelNames::new(
+                pool.clone(),
+                Arc::new(crate::signer::GatewayKeySigner::new(agent.clone())),
+                RelayScheme::HttpOnPort(port.try_into().unwrap()),
+                None,
+                delivery.integration_id,
+                author.public_key(),
             );
+            let server = serve(listener, author.public_key(), vec![events]);
+            let results =
+                futures_util::future::join_all((0..16).map(|_| resolver.resolve(&delivery, "ops")))
+                    .await;
+            server.await.unwrap();
+            for result in results {
+                assert!(
+                    matches!(result,Err(SignerError::Unconfigured(ref e)) if e==reason),
+                    "{result:?}"
+                );
+            }
+            // The relay is gone. After expiry, another lookup must attempt a connection.
+            tokio::time::pause();
+            tokio::time::advance(MISS_TTL).await;
+            tokio::time::resume();
+            assert!(matches!(
+                resolver.resolve(&delivery, "ops").await,
+                Err(SignerError::Unavailable(_))
+            ));
         }
-        // The relay is gone. After expiry, another lookup must attempt a connection.
-        tokio::time::pause();
-        tokio::time::advance(MISS_TTL).await;
-        tokio::time::resume();
-        assert!(matches!(
-            resolver.resolve(&delivery, "ops").await,
-            Err(SignerError::Unavailable(_))
-        ));
     }
 }
