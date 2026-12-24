@@ -34,6 +34,7 @@ mod sidebar_doc;
 mod sidebar_flags;
 mod sidebar_sort;
 mod sidebar_sync;
+mod sidebar_workspaces;
 pub mod social;
 pub mod upload;
 pub mod users;
