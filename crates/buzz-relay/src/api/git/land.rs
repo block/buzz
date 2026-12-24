@@ -208,12 +208,15 @@ pub(super) async fn land(
             } else {
                 #[cfg(test)]
                 crate::nip_fi_test_hooks::before_git_swap(tx.community()).await;
+                let grant_until = authority.valid_until;
+                #[cfg(test)]
+                let grant_until = swap_hooks::grant_until(grant_until);
                 let swapped = git_land::swap(
                     &mut tx,
                     change.repo,
                     change.seen,
                     change.new,
-                    authority.valid_until,
+                    grant_until,
                     change.issuer_until,
                     change.virtual_grant,
                 )
@@ -350,6 +353,25 @@ async fn commit_notice(
         )));
     }
     Ok(stored)
+}
+
+/// Test-only: inside a future scoped with `LAPSED`, a swap deadline equal to
+/// the carried one has already passed, as if that grant lapsed after the
+/// decision. Other deadlines are untouched.
+#[cfg(test)]
+pub(crate) mod swap_hooks {
+    use chrono::{DateTime, Utc};
+
+    tokio::task_local! {
+        pub(crate) static LAPSED: DateTime<Utc>;
+    }
+
+    pub(crate) fn grant_until(until: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        until.map(|until| match LAPSED.try_with(|lapsed| *lapsed == until) {
+            Ok(true) => DateTime::UNIX_EPOCH,
+            _ => until,
+        })
+    }
 }
 
 enum Judged {
