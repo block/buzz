@@ -399,6 +399,7 @@ pub async fn handle_side_effects(
     event: &Event,
     state: &Arc<AppState>,
     repo_reservation: Option<RepoReservation>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     match kind {
         0 => handle_kind0_profile(tenant, event, state).await,
@@ -411,7 +412,7 @@ pub async fn handle_side_effects(
         9002 => Err(anyhow::anyhow!("kind:9002 requires atomic persistence")),
         // kind:9005 belongs to the atomic deletion path in ingest.
         9005 => Err(anyhow::anyhow!("kind:9005 requires persist_deletion")),
-        9007 => handle_create_group(tenant, event, state).await,
+        9007 => handle_create_group(tenant, event, state, co_owner).await,
         9008 => handle_delete_group(tenant, event, state).await,
         9009 => {
             warn!(
@@ -815,6 +816,25 @@ pub async fn validate_admin_event(
                             || has_agent_removal_authority(
                                 state,
                                 tenant.community(),
+                                &target_pubkey,
+                                &actor_bytes,
+                            )
+                            .await?
+                        {
+                            Ok(())
+                        } else {
+                            Err(ChannelAuthzError::ActorNotAuthorized.into())
+                        }
+                    }
+                    // Only the agent's verified owner, never a delegate, may
+                    // remove an agent that holds the owner role. The locked
+                    // write promotes the owner first when the agent is the
+                    // last owner.
+                    RemoveOtherDecision::CheckOwnsOwnerAgent => {
+                        if state
+                            .db
+                            .is_agent_owner(
+                                Scope::Home(tenant.community()),
                                 &target_pubkey,
                                 &actor_bytes,
                             )
@@ -2481,6 +2501,10 @@ pub(crate) async fn persist_remove_user(
         return Ok((stored, false));
     }
     state.invalidate_membership(tenant, channel_id, &target_pubkey);
+    if target_pubkey != actor_bytes {
+        // Removing a last-owner agent promotes its owner in the same write.
+        state.invalidate_membership(tenant, channel_id, &actor_bytes);
+    }
     evict_live_channel_subscriptions(tenant, state, channel_id, &target_pubkey).await;
     disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
 
@@ -2981,10 +3005,13 @@ async fn emit_group_deletion_tombstone(
     Ok(())
 }
 
+/// `co_owner` is the agent creator's owner that ingest's create added beyond
+/// the event's `p` tags.
 async fn handle_create_group(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let name =
         extract_tag_value(event, "name").ok_or_else(|| anyhow::anyhow!("missing name tag"))?;
@@ -3106,7 +3133,9 @@ async fn handle_create_group(
     // kind:9000 would. A failed announcement for one member must not cost the
     // rest theirs: a resend writes nothing, so nothing would retry them.
     let members = if members_added {
-        initial_members(event)?
+        let mut members = initial_members(event)?;
+        members.extend(co_owner);
+        members
     } else {
         Vec::new()
     };
