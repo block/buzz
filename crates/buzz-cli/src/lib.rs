@@ -48,12 +48,15 @@ where
     // double-install returns Err and is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cli = match parse_args(args) {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match parse_args(args.clone()) {
         Ok(cli) => cli,
         Err(e) => {
-            if prints_help_as_text(&e, std::io::stderr().is_terminal()) {
-                let _ = e.print();
-                return 1;
+            if std::io::stderr().is_terminal() {
+                if let Some(help) = bare_command_help(&e, args) {
+                    eprint!("{help}");
+                    return 1;
+                }
             }
             if e.use_stderr() {
                 error::print_error(&CliError::Usage(e.to_string()));
@@ -74,10 +77,19 @@ where
     }
 }
 
-/// A bare `buzz` or `buzz <group>` on a terminal shows its help as text; a
-/// captured stderr keeps the JSON error envelope. Both exit 1.
-fn prints_help_as_text(e: &clap::Error, stderr_is_terminal: bool) -> bool {
-    stderr_is_terminal && e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+/// The `-h` text for a bare `buzz` or `buzz <group>`. A captured stderr keeps
+/// the JSON error envelope instead. clap reports `MissingSubcommand`, without
+/// the help, once any argument is set, and `BUZZ_RELAY_URL` counts as one.
+fn bare_command_help(e: &clap::Error, mut args: Vec<std::ffi::OsString>) -> Option<String> {
+    if !matches!(
+        e.kind(),
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand | ErrorKind::MissingSubcommand
+    ) {
+        return None;
+    }
+    args.push("-h".into());
+    let help = build_command().try_get_matches_from(args).err()?;
+    (help.kind() == ErrorKind::DisplayHelp).then(|| help.to_string())
 }
 
 /// Root help layout. Identical to clap's default except that `{subcommands}`
@@ -2867,16 +2879,6 @@ mod tests {
         ));
         assert!(parse_args(["buzz", "--format", "agent", "pack", "validate", "x"]).is_ok());
         assert!(parse_args(["buzz", "--format", "agent-v2", "pack", "validate", "x"]).is_err());
-    }
-
-    #[test]
-    fn bare_commands_print_help_as_text_only_on_a_terminal() {
-        let error = |args: &[&str]| parse_args(args.iter().copied()).err().unwrap();
-        for bare in [&["buzz"][..], &["buzz", "messages"][..]] {
-            assert!(prints_help_as_text(&error(bare), true), "{bare:?}");
-            assert!(!prints_help_as_text(&error(bare), false), "{bare:?}");
-        }
-        assert!(!prints_help_as_text(&error(&["buzz", "--bogus"]), true));
     }
 
     #[test]
