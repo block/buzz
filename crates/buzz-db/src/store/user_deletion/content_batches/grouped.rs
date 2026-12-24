@@ -357,8 +357,8 @@ async fn forget_activity_previews(
     .await?;
     sqlx::query(
         "UPDATE channel_heads h SET person_id = NULL, person_created_at = NULL,
-            person_received_at = NULL, person_known_from = NULL, seen_at = NULL,
-            updated_at = clock_timestamp()
+            person_received_at = NULL, person_known_from = NULL, person_checked_at = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
         FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
             JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
                 AND e.created_at = (w.row_key->>'created_at')::timestamptz
@@ -411,8 +411,8 @@ async fn forget_activity_previews(
     .await?;
     sqlx::query(
         "UPDATE thread_heads h SET person_id = NULL, person_created_at = NULL,
-            person_received_at = NULL, person_known_from = NULL, seen_at = NULL,
-            updated_at = clock_timestamp()
+            person_received_at = NULL, person_known_from = NULL, person_checked_at = NULL,
+            seen_at = NULL, updated_at = clock_timestamp()
         FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
             JOIN thread_metadata tm ON tm.community_id = $1
                 AND tm.event_id = decode(w.row_key->>'id','hex')
@@ -507,7 +507,7 @@ pub(super) async fn forget_stale_previews(
             head_edit_at = NULL, head_edit_id = NULL, other_id = NULL,
             other_created_at = NULL, other_received_at = NULL, person_id = NULL,
             person_created_at = NULL, person_received_at = NULL, person_known_from = NULL,
-            seen_at = NULL, updated_at = clock_timestamp()
+            person_checked_at = NULL, seen_at = NULL, updated_at = clock_timestamp()
         WHERE community_id = $1 AND channel_id = ANY($2) AND head_pubkey = ANY($3)",
     )
     .bind(community)
@@ -520,7 +520,8 @@ pub(super) async fn forget_stale_previews(
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
             other_id = NULL, other_created_at = NULL, other_received_at = NULL,
             person_id = NULL, person_created_at = NULL, person_received_at = NULL,
-            person_known_from = NULL, seen_at = NULL, updated_at = clock_timestamp()
+            person_known_from = NULL, person_checked_at = NULL, seen_at = NULL,
+            updated_at = clock_timestamp()
         WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
     )
     .bind(community)

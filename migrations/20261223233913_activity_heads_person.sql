@@ -13,10 +13,12 @@ ALTER TABLE channel_heads
     ADD COLUMN person_id BYTEA,
     ADD COLUMN person_created_at TIMESTAMPTZ,
     ADD COLUMN person_received_at TIMESTAMPTZ,
-    ADD COLUMN person_known_from TIMESTAMPTZ;
+    ADD COLUMN person_known_from TIMESTAMPTZ,
+    ADD COLUMN person_checked_at TIMESTAMPTZ;
 
 ALTER TABLE thread_heads
     ADD COLUMN person_id BYTEA,
     ADD COLUMN person_created_at TIMESTAMPTZ,
     ADD COLUMN person_received_at TIMESTAMPTZ,
-    ADD COLUMN person_known_from TIMESTAMPTZ;
+    ADD COLUMN person_known_from TIMESTAMPTZ,
+    ADD COLUMN person_checked_at TIMESTAMPTZ;

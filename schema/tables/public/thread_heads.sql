@@ -25,10 +25,14 @@ CREATE TABLE thread_heads (
     -- users.agent_owner_pubkey): its id, author time and relay arrival.
     -- `person_known_from` is the bounded scan floor when a repair rebuild hit
     -- FILL_SCAN without reading full history; NULL means no gap since
-    -- BUZZ_V1_HUMAN_UNREAD_SINCE. No CHECK, as in migration 20261223233913.
+    -- BUZZ_V1_HUMAN_UNREAD_SINCE. `person_checked_at` is the fill-only
+    -- freshness watermark (capped at statement_timestamp() - COMMIT_SKEW_SECONDS)
+    -- so idle agent-topped threads do not repeat tag lookups on older
+    -- non-attention person replies. No CHECK, as in migration 20261223233913.
     person_id BYTEA,
     person_created_at TIMESTAMPTZ,
     person_received_at TIMESTAMPTZ,
     person_known_from TIMESTAMPTZ,
+    person_checked_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, root_id)
 );

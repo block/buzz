@@ -147,12 +147,13 @@ impl Newest {
 
     fn merge(&mut self, newer: Newest) {
         self.overflowed |= newer.overflowed;
-        for message in newer
-            .authors
-            .into_values()
-            .chain(newer.other)
-            .chain(newer.head)
-        {
+        let other = newer
+            .other
+            .filter(|m| !newer.authors.contains_key(&m.pubkey));
+        let head = newer
+            .head
+            .filter(|m| !newer.authors.contains_key(&m.pubkey));
+        for message in newer.authors.into_values().chain(other).chain(head) {
             self.add(message);
         }
     }
@@ -843,6 +844,37 @@ pub(super) async fn write_late_for_test(
         .expect("write late");
 }
 
+/// Coalesce a slice of `(event, received_at)` channel contributions into one
+/// `Staged` batch (via [`Newest::merge`]) and apply them in a single writer
+/// call, without racing the background flush timer.
+#[cfg(test)]
+pub(super) async fn write_coalesced_for_test(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channel: Uuid,
+    messages: &[(&Event, DateTime<Utc>)],
+) {
+    let mut staged = Staged::default();
+    for &(event, received_at) in messages {
+        let created_at =
+            DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp");
+        let mut single = Newest::default();
+        single.add(Message {
+            id: *event.id.as_bytes(),
+            created_at,
+            received_at,
+            pubkey: event.pubkey.to_bytes(),
+            text: preview_text(&event.content),
+        });
+        staged.head.merge(single);
+        keep_later(&mut staged.seen, created_at);
+    }
+    let mut conn = pool.acquire().await.expect("acquire connection");
+    apply_one(&mut conn, community, channel, &staged)
+        .await
+        .expect("write coalesced");
+}
+
 /// Write a coalesced contribution whose last edit, `edit` of `target`, came
 /// after the staged edits were full and was dropped, as the writer does: the
 /// channel's `seen` still moves past it.
@@ -1071,7 +1103,8 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) ->
         .execute(tx.conn())
         .await?;
     sqlx::query(
-        "UPDATE channel_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+        "UPDATE channel_heads SET seen_at = NULL, person_checked_at = NULL, \
+            updated_at = clock_timestamp() \
          WHERE community_id = $1 AND channel_id = ANY($2) AND seen_at IS NOT NULL",
     )
     .bind(community.as_uuid())
@@ -1080,7 +1113,8 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) ->
     .await?;
     if !roots.is_empty() {
         sqlx::query(
-            "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+            "UPDATE thread_heads SET seen_at = NULL, person_checked_at = NULL, \
+                updated_at = clock_timestamp() \
              WHERE community_id = $1 AND root_id = ANY($2) AND seen_at IS NOT NULL",
         )
         .bind(community.as_uuid())
@@ -1237,19 +1271,26 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str, from_fill: boo
     let (known_set, updated_extra, where_extra) = if from_fill {
         let known = person_known_from_sql();
         let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
+        let checked_changed = "(EXCLUDED.person_checked_at IS NOT NULL \
+            AND (h.person_checked_at IS NULL OR EXCLUDED.person_checked_at > h.person_checked_at))";
         // Becoming verified (`seen_at` NULL -> non-NULL) can only change
         // `unread_from_person` when the head is ahead of the newest person
         // message (an agent-led row); when the head itself is a person's,
         // `unread_from_person` was already true for every unread viewer.
+        // Advancing `person_checked_at` alone does not change visible row data,
+        // so it must not bump `updated_at` and churn `since` readers.
         let verified_changed = format!(
             "(h.seen_at IS NULL AND {seen_first} IS NOT NULL \
              AND h.head_received_at IS NOT NULL \
              AND (h.person_received_at IS NULL OR h.person_received_at < h.head_received_at))"
         );
         (
-            format!("person_known_from = {known}, "),
+            format!(
+                "person_known_from = {known}, \
+                 person_checked_at = GREATEST(h.person_checked_at, EXCLUDED.person_checked_at), "
+            ),
             format!(" OR {known_changed} OR {verified_changed}"),
-            format!(" OR {known_changed}"),
+            format!(" OR {known_changed} OR {checked_changed}"),
         )
     } else {
         (String::new(), String::new(), String::new())
@@ -1296,15 +1337,20 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str, from_fill: bool
     let (known_set, updated_extra, where_extra) = if from_fill {
         let known = person_known_from_sql();
         let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
+        let checked_changed = "(EXCLUDED.person_checked_at IS NOT NULL \
+            AND (h.person_checked_at IS NULL OR EXCLUDED.person_checked_at > h.person_checked_at))";
         let verified_changed = format!(
             "(h.seen_at IS NULL AND {seen_first} IS NOT NULL \
              AND h.activity_at IS NOT NULL \
              AND (h.person_received_at IS NULL OR h.person_received_at < h.activity_at))"
         );
         (
-            format!("person_known_from = {known}, "),
+            format!(
+                "person_known_from = {known}, \
+                 person_checked_at = GREATEST(h.person_checked_at, EXCLUDED.person_checked_at), "
+            ),
             format!(" OR {known_changed} OR {verified_changed}"),
-            format!(" OR {known_changed}"),
+            format!(" OR {known_changed} OR {checked_changed}"),
         )
     } else {
         (String::new(), String::new(), String::new())
@@ -1490,7 +1536,8 @@ async fn apply_one(
             .await?;
         if thread.newest.overflowed {
             sqlx::query(
-                "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+                "UPDATE thread_heads SET seen_at = NULL, person_checked_at = NULL, \
+                    updated_at = clock_timestamp() \
                  WHERE community_id = $1 AND root_id = $2 AND seen_at IS NOT NULL",
             )
             .bind(community.as_uuid())
@@ -1501,7 +1548,8 @@ async fn apply_one(
     }
     if staged.distrust || staged.head.overflowed {
         sqlx::query(
-            "UPDATE channel_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+            "UPDATE channel_heads SET seen_at = NULL, person_checked_at = NULL, \
+                updated_at = clock_timestamp() \
              WHERE community_id = $1 AND channel_id = $2 AND seen_at IS NOT NULL",
         )
         .bind(community.as_uuid())
@@ -1681,6 +1729,10 @@ mod tests {
         assert_eq!(first.authors.len(), MAX_STAGED_AUTHORS);
         assert!(!first.overflowed);
 
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
         let mut second = Newest::default();
         second.add(make((MAX_STAGED_AUTHORS + 1) as u8, 100));
         first.merge(second);
@@ -1689,6 +1741,23 @@ mod tests {
         assert_eq!(
             first.head.as_ref().map(|m| m.id[0]),
             Some((MAX_STAGED_AUTHORS + 1) as u8)
+        );
+        let dropped: u64 = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter_map(|(key, _, _, value)| match value {
+                metrics_util::debugging::DebugValue::Counter(count)
+                    if key.key().name() == SHARED_DROPPED =>
+                {
+                    Some(count)
+                }
+                _ => None,
+            })
+            .sum();
+        assert_eq!(
+            dropped, 1,
+            "an overflowed author present in both authors and head must be counted once"
         );
     }
 

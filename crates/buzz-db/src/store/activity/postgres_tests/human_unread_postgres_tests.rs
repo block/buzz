@@ -4,6 +4,28 @@
 
 use super::*;
 use chrono::Utc;
+use sqlx::Row as _;
+
+async fn db_now(f: &Fixture) -> DateTime<Utc> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&f.pool)
+        .await
+        .expect("db clock_timestamp")
+}
+
+async fn set_account_start(f: &Fixture, actor: &Keys, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO personal_read_accounts (community_id, actor, started_at) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (community_id, actor) DO UPDATE SET started_at = EXCLUDED.started_at",
+    )
+    .bind(f.community.as_uuid())
+    .bind(actor.public_key().to_bytes().as_slice())
+    .bind(at)
+    .execute(&f.pool)
+    .await
+    .expect("set account start");
+}
 
 fn since_query(marker: Marker) -> Query {
     Query {
@@ -84,8 +106,10 @@ async fn human_unread_core_rules_for_conversations_threads_and_mentions() {
         join_channel(&f, f.channel, member).await;
     }
 
-    // Start `me` after a cutover in the past so `me`'s read floor >= cutover.
-    let cutover = Utc::now() - chrono::Duration::seconds(5);
+    // Start `me` explicitly at/after `cutover` on DB clock so `me`'s read floor >= cutover.
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(60);
+    set_account_start(&f, &f.me, now - chrono::Duration::seconds(30)).await;
     let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
 
     // 1. Agent-only post: unset cutover omits field; set cutover reports false.
@@ -265,16 +289,43 @@ async fn human_unread_core_rules_for_conversations_threads_and_mentions() {
     assert!(!ch.unread);
     assert_eq!(ch.unread_from_person, Some(false));
 
-    // 7. Coalescing: Person A -> Agent B -> Agent C in one un-flushed batch retains Person A.
+    // 7. Coalescing: Person A -> Agent B -> Agent C in one deterministic batch retains Person A.
     let p_a = f.event(&f.other, 9, "person A", 18, vec![]);
     let a_b = f.event(&agent, 9, "agent B", 19, vec![]);
     let a_c = f.event(&agent2, 9, "agent C", 20, vec![]);
-    f.insert(&p_a, f.channel, None).await;
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    f.insert(&a_b, f.channel, None).await;
-    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-    f.insert(&a_c, f.channel, None).await;
-    flush().await;
+    f.lose(&p_a, None).await;
+    f.lose(&a_b, None).await;
+    f.lose(&a_c, None).await;
+    let base_at = db_now(&f).await;
+    let t_a = base_at + chrono::Duration::milliseconds(10);
+    let t_b = base_at + chrono::Duration::milliseconds(20);
+    let t_c = base_at + chrono::Duration::milliseconds(30);
+    f.arrive(&p_a, t_a).await;
+    f.arrive(&a_b, t_b).await;
+    f.arrive(&a_c, t_c).await;
+    writer::write_coalesced_for_test(
+        &f.pool,
+        f.community,
+        f.channel,
+        &[(&p_a, t_a), (&a_b, t_b), (&a_c, t_c)],
+    )
+    .await;
+    // Verify the coalesced batch stored head = a_c, other = a_b, person = p_a BEFORE any read.
+    let row = sqlx::query(
+        "SELECT head_id, other_id, person_id FROM channel_heads \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("read coalesced head");
+    let stored_head: Option<Vec<u8>> = row.try_get("head_id").expect("head_id");
+    let stored_other: Option<Vec<u8>> = row.try_get("other_id").expect("other_id");
+    let stored_person: Option<Vec<u8>> = row.try_get("person_id").expect("person_id");
+    assert_eq!(stored_head.as_deref(), Some(a_c.id.as_bytes().as_slice()));
+    assert_eq!(stored_other.as_deref(), Some(a_b.id.as_bytes().as_slice()));
+    assert_eq!(stored_person.as_deref(), Some(p_a.id.as_bytes().as_slice()));
     let page = read_as(&f, &f.me, Some(cutover), &all()).await;
     let ch = find_row(&page, &f.channel.to_string());
     assert!(ch.unread);
@@ -381,7 +432,9 @@ async fn human_unread_lost_person_write_behind_two_agents_is_repaired() {
         join_channel(&f, f.channel, member).await;
     }
 
-    let cutover = Utc::now() - chrono::Duration::seconds(5);
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(60);
+    set_account_start(&f, &f.me, now - chrono::Duration::seconds(30)).await;
     let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
 
     // Seed a thread root so both channel and thread are tested.
@@ -469,26 +522,31 @@ async fn human_unread_lost_person_write_behind_two_agents_is_repaired() {
 
 /// Old relay's late write before `$cutover` fails safe to `true`; after reading
 /// past `$cutover`, an agent post is `false`, and a late-arriving person write
-/// behind an agent head bumps `updated_at` so `since` reports `true`.
+/// behind two distinct newer agents bumps `updated_at` (without changing `head`
+/// or `other`) so `since` reports `true`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn human_unread_cutover_and_late_person_write_since() {
     let f = fixture().await;
     let owner = Keys::generate();
-    let agent = Keys::generate();
-    register_agent(&f, &agent, Some(&owner)).await;
-    join_channel(&f, f.channel, &agent).await;
+    let agent1 = Keys::generate();
+    let agent2 = Keys::generate();
+    register_agent(&f, &agent1, Some(&owner)).await;
+    register_agent(&f, &agent2, Some(&owner)).await;
+    join_channel(&f, f.channel, &agent1).await;
+    join_channel(&f, f.channel, &agent2).await;
 
-    // Account starts BEFORE the cutover.
-    let _ = read_as(&f, &f.me, None, &all()).await;
-    let cutover = Utc::now() + chrono::Duration::milliseconds(20);
-    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    // Set account start and cutover explicitly on DB clock (no host/DB clock skew):
+    // account starts strictly BEFORE `cutover`, while posts arrive AFTER `cutover`.
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(60);
+    set_account_start(&f, &f.me, cutover - chrono::Duration::seconds(60)).await;
 
     // An old relay wrote a channel head without populating person_*.
-    let pre_agent = f.post(&agent, "agent after cutover", 10).await;
+    let pre_agent = f.post(&agent1, "agent after cutover", 10).await;
     sqlx::query(
         "UPDATE channel_heads SET person_id = NULL, person_created_at = NULL, \
-            person_received_at = NULL, person_known_from = NULL \
+            person_received_at = NULL, person_known_from = NULL, person_checked_at = NULL \
          WHERE community_id = $1 AND channel_id = $2",
     )
     .bind(f.community.as_uuid())
@@ -503,20 +561,24 @@ async fn human_unread_cutover_and_late_person_write_since() {
     assert!(ch.unread);
     assert_eq!(ch.unread_from_person, Some(true));
 
-    // Once viewer reads past `cutover`, the next agent post yields `false`.
+    // Once viewer reads past `cutover`, two distinct newer agents post top-level
+    // so `head = agent2` and `other = agent1`, yielding `false`.
     assert_eq!(
         f.mark_through(None, &pre_agent).await,
         IntentOutcome::Applied
     );
-    let head_agent = f.post(&agent, "newer agent", 20).await;
-    let head_at = f.received(&head_agent).await;
+    let other_agent = f.post(&agent1, "newer agent 1", 20).await;
+    let other_at = f.received(&other_agent).await;
+    let head_agent = f.post(&agent2, "newer agent 2", 21).await;
     let page = read_as(&f, &f.me, Some(cutover), &all()).await;
     assert_eq!(
         find_row(&page, &f.channel.to_string()).unread_from_person,
         Some(false)
     );
-    // Push the cutover, read position, and head update behind the 30 s
-    // commit-skew window so `since(marker)` is quiet until the late person write.
+
+    // Push cutover, read position, account start, membership sync, and head
+    // update behind the 30 s commit-skew window so `since(marker)` is quiet
+    // until the late person write.
     let old_cutover = cutover - chrono::Duration::seconds(120);
     sqlx::query(
         "UPDATE personal_read_frontiers \
@@ -529,12 +591,7 @@ async fn human_unread_cutover_and_late_person_write_since() {
     .execute(&f.pool)
     .await
     .expect("age frontier");
-    sqlx::query("UPDATE personal_read_accounts SET started_at = $2 WHERE community_id = $1")
-        .bind(f.community.as_uuid())
-        .bind(old_cutover)
-        .execute(&f.pool)
-        .await
-        .expect("age account start");
+    set_account_start(&f, &f.me, old_cutover).await;
     f.quiet().await;
     let marker = read_as(&f, &f.me, Some(old_cutover), &all())
         .await
@@ -548,11 +605,20 @@ async fn human_unread_cutover_and_late_person_write_since() {
         "quiet before late person write"
     );
 
-    // Late-arriving person message whose `received_at` is behind `head_agent`
-    // (but after viewer's `read_through`) updates `person_*` and bumps `updated_at`.
+    let updated_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("updated_at before");
+
+    // Late-arriving person message strictly behind BOTH `head_agent` and `other_agent`
+    // (but after viewer's `read_through`) updates only `person_*` and bumps `updated_at`.
     let late_person = f.event(&f.other, 9, "late person", 19, vec![]);
     f.lose(&late_person, None).await;
-    let late_at = head_at - chrono::Duration::milliseconds(1);
+    let late_at = other_at - chrono::Duration::milliseconds(1);
     f.arrive(&late_person, late_at).await;
     writer::write_late_for_test(
         &f.pool,
@@ -566,6 +632,41 @@ async fn human_unread_cutover_and_late_person_write_since() {
         },
     )
     .await;
+
+    // Verify stored `person_id`, untouched `head`/`other`, and bumped `updated_at`
+    // BEFORE any read can repair the row.
+    let row = sqlx::query(
+        "SELECT head_id, other_id, person_id, updated_at FROM channel_heads \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("stored head after late person write");
+    let stored_head: Option<Vec<u8>> = row.try_get("head_id").expect("head_id");
+    let stored_other: Option<Vec<u8>> = row.try_get("other_id").expect("other_id");
+    let stored_person: Option<Vec<u8>> = row.try_get("person_id").expect("person_id");
+    let updated_after: DateTime<Utc> = row.try_get("updated_at").expect("updated_at");
+    assert_eq!(
+        stored_head.as_deref(),
+        Some(head_agent.id.as_bytes().as_slice()),
+        "head must stay agent2"
+    );
+    assert_eq!(
+        stored_other.as_deref(),
+        Some(other_agent.id.as_bytes().as_slice()),
+        "other must stay agent1"
+    );
+    assert_eq!(
+        stored_person.as_deref(),
+        Some(late_person.id.as_bytes().as_slice()),
+        "late write must store person_id directly"
+    );
+    assert!(
+        updated_after > updated_before,
+        "person_id update behind two newer agents must bump updated_at directly"
+    );
 
     let delta = read_as(&f, &f.me, Some(old_cutover), &since_query(marker)).await;
     let ch = find_row(&delta, &f.channel.to_string());
@@ -596,14 +697,17 @@ async fn human_unread_distrusted_scan_floor_preserves_valid_floor_and_fails_safe
     join_channel(&f, f.channel, &agent).await;
     join_channel(&f, f.channel, &viewer_above).await;
 
-    let cutover = Utc::now() - chrono::Duration::seconds(7200);
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(7200);
+    set_account_start(&f, &f.me, cutover).await;
+    set_account_start(&f, &viewer_above, cutover).await;
     let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
     let _ = read_as(&f, &viewer_above, Some(cutover), &all()).await;
 
     // Seed 525 agent events spaced 3 seconds apart (spanning 1575 s > 900 s
     // so `oldest_scanned_created_at + 900s` sits cleanly between `oldest` and `newest`,
     // while the newest events stay inside ingest's `created_at` floor).
-    let start_ts = Timestamp::now().as_secs() - 2000;
+    let start_ts = (now.timestamp() - 2000) as u64;
     let mut events = Vec::with_capacity(525);
     let mut ids = Vec::with_capacity(525);
     let mut created_ats = Vec::with_capacity(525);
@@ -764,14 +868,19 @@ async fn human_unread_second_viewer_since_sees_first_viewers_repair() {
     join_channel(&f, f.channel, &agent).await;
     join_channel(&f, f.channel, &viewer2).await;
 
-    let cutover = Utc::now() - chrono::Duration::seconds(5);
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(120);
+    set_account_start(&f, &f.me, now - chrono::Duration::seconds(60)).await;
+    set_account_start(&f, &viewer2, now - chrono::Duration::seconds(60)).await;
     let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
     let _ = read_as(&f, &viewer2, Some(cutover), &all()).await;
 
     let _msg = f.post(&agent, "agent ping", 10).await;
-    // Distrust the row (`seen_at = NULL`) and age `updated_at` behind the skew window.
+    // Distrust the row (`seen_at = NULL`) and age every shared/membership stamp
+    // (including `viewer2`'s `channel_members.sync_modified_at`) behind the 30 s
+    // skew window so a recent join cannot return the row on `since`.
     sqlx::query(
-        "UPDATE channel_heads SET seen_at = NULL, updated_at = updated_at - interval '1 hour' \
+        "UPDATE channel_heads SET seen_at = NULL, person_checked_at = NULL \
          WHERE community_id = $1 AND channel_id = $2",
     )
     .bind(f.community.as_uuid())
@@ -779,15 +888,32 @@ async fn human_unread_second_viewer_since_sees_first_viewers_repair() {
     .execute(&f.pool)
     .await
     .expect("distrust row");
+    f.quiet().await;
 
     // Viewer 2 reads while repair stalls -> sees fail-safe `true` and records `marker`.
     set_freshness(f.community, Some(Freshness::Stalls(HookQuery::Channels)));
     let before = read_as(&f, &viewer2, Some(cutover), &all()).await;
-    set_freshness(f.community, None);
     let ch_before = find_row(&before, &f.channel.to_string());
     assert!(ch_before.unread);
     assert_eq!(ch_before.unread_from_person, Some(true));
     let marker = before.marker.expect("marker");
+    assert!(
+        read_as(&f, &viewer2, Some(cutover), &since_query(marker))
+            .await
+            .rows
+            .is_empty(),
+        "viewer2's aged membership must keep since quiet before repair"
+    );
+    set_freshness(f.community, None);
+
+    let updated_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("updated_at before repair");
 
     // Viewer 1's read repairs the row (`seen_at` NULL -> non-NULL, bumping `updated_at`).
     let repaired = read_as(&f, &f.me, Some(cutover), &all()).await;
@@ -795,10 +921,181 @@ async fn human_unread_second_viewer_since_sees_first_viewers_repair() {
         find_row(&repaired, &f.channel.to_string()).unread_from_person,
         Some(false)
     );
+    let updated_after: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("updated_at after repair");
+    assert!(
+        updated_after > updated_before,
+        "repairing distrusted agent-led row must bump updated_at"
+    );
 
     // Viewer 2's `since` read now receives the row with `unread_from_person = false`.
     let delta = read_as(&f, &viewer2, Some(cutover), &since_query(marker)).await;
     let ch_after = find_row(&delta, &f.channel.to_string());
     assert!(ch_after.unread);
     assert_eq!(ch_after.unread_from_person, Some(false));
+}
+
+/// Idle agent-topped channel with older non-broadcast human thread replies:
+/// - with cutover unset, `wanting_channels` is empty;
+/// - with cutover set, the first read advances `person_checked_at` without
+///   bumping `updated_at` (keeping `since` quiet), and subsequent reads find
+///   `wanting_channels` empty instead of repeating thread/tag lookups;
+/// - a missed top-level person message arriving after `person_checked_at`
+///   behind two newer agents is still detected and repaired.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn human_unread_idle_thread_replies_advance_person_checked_at_without_churn() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let agent1 = Keys::generate();
+    let agent2 = Keys::generate();
+    register_agent(&f, &agent1, Some(&owner)).await;
+    register_agent(&f, &agent2, Some(&owner)).await;
+    for member in [&owner, &agent1, &agent2] {
+        join_channel(&f, f.channel, member).await;
+    }
+
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(600);
+    set_account_start(&f, &f.me, cutover).await;
+    let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
+
+    // Seed a root, an older non-broadcast person thread reply (> 30 s old),
+    // and two newer top-level agent posts (> 30 s old so channel is idle).
+    let root = f.event(&agent1, 9, "root", 10, vec![]);
+    let reply = f.event(&f.other, 9, "person thread reply", 15, vec![]);
+    let a1 = f.event(&agent1, 9, "agent1 top", 20, vec![]);
+    let a2 = f.event(&agent2, 9, "agent2 top", 21, vec![]);
+    f.store(&root, f.channel, None).await;
+    f.store(&reply, f.channel, Some((&root, false))).await;
+    f.store(&a1, f.channel, None).await;
+    f.store(&a2, f.channel, None).await;
+
+    // Backdate arrivals past the 30 s commit-skew window (still within the 900 s probe window).
+    let t_root = now - chrono::Duration::seconds(200);
+    let t_reply = now - chrono::Duration::seconds(120);
+    let t_a1 = now - chrono::Duration::seconds(60);
+    let t_a2 = now - chrono::Duration::seconds(50);
+    f.arrive(&root, t_root).await;
+    f.arrive(&reply, t_reply).await;
+    f.arrive(&a1, t_a1).await;
+    f.arrive(&a2, t_a2).await;
+    sqlx::query(
+        "UPDATE channel_heads \
+         SET head_id = $3, head_created_at = $4, head_received_at = $5, head_pubkey = $6, \
+             other_id = $7, other_created_at = $8, other_received_at = $9, \
+             person_id = NULL, person_created_at = NULL, person_received_at = NULL, \
+             person_known_from = NULL, person_checked_at = NULL, seen_at = $4 \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(a2.id.as_bytes().as_slice())
+    .bind(DateTime::from_timestamp(a2.created_at.as_secs() as i64, 0).expect("ts"))
+    .bind(t_a2)
+    .bind(agent2.public_key().to_bytes().as_slice())
+    .bind(a1.id.as_bytes().as_slice())
+    .bind(DateTime::from_timestamp(a1.created_at.as_secs() as i64, 0).expect("ts"))
+    .bind(t_a1)
+    .execute(&f.pool)
+    .await
+    .expect("seed idle agent-topped head");
+    f.quiet().await;
+
+    let me = f.me.public_key().to_bytes();
+    let mut conn = f.pool.acquire().await.expect("conn");
+    // Unset cutover: zero extra work.
+    assert!(
+        fill::wanting_channels(&mut conn, f.community, &me, None, None)
+            .await
+            .expect("wanting unset")
+            .is_empty()
+    );
+    drop(conn);
+
+    let updated_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("updated_at before");
+
+    // Take a marker before Read #1 runs `person_checked_at` fill.
+    let marker = read_as(&f, &f.me, None, &all())
+        .await
+        .marker
+        .expect("marker");
+
+    // Read #1 with cutover set stamps `person_checked_at` without bumping `updated_at`.
+    let page = read_as(&f, &f.me, Some(cutover), &all()).await;
+    let ch = find_row(&page, &f.channel.to_string());
+    assert!(ch.unread);
+    assert_eq!(ch.unread_from_person, Some(false));
+
+    let (checked_at, updated_after): (Option<DateTime<Utc>>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT person_checked_at, updated_at FROM channel_heads \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("checked_at after read 1");
+    assert_eq!(
+        checked_at,
+        Some(t_a2),
+        "idle channel advances watermark to head_received_at"
+    );
+    assert_eq!(
+        updated_after, updated_before,
+        "advancing person_checked_at alone must not bump updated_at"
+    );
+    assert!(
+        read_as(&f, &f.me, Some(cutover), &since_query(marker))
+            .await
+            .rows
+            .is_empty(),
+        "since must stay quiet after watermark-only fill"
+    );
+
+    // Read #2: `wanting_channels` is now empty.
+    let mut conn = f.pool.acquire().await.expect("conn");
+    assert!(
+        fill::wanting_channels(&mut conn, f.community, &me, None, Some(cutover))
+            .await
+            .expect("wanting read 2")
+            .is_empty(),
+        "repeated unchanged read must skip already-checked thread replies"
+    );
+
+    // A later lost top-level person message behind two newer agents (arriving
+    // after `person_checked_at`) is still caught and repaired.
+    let missed = f.event(&f.other, 9, "missed person", 25, vec![]);
+    f.lose(&missed, None).await;
+    let t_missed = now - chrono::Duration::seconds(10);
+    f.arrive(&missed, t_missed).await;
+    let _a3 = f.post(&agent1, "agent1 newer", 26).await;
+    let _a4 = f.post(&agent2, "agent2 newer", 27).await;
+
+    assert_eq!(
+        fill::wanting_channels(&mut conn, f.community, &me, None, Some(cutover))
+            .await
+            .expect("wanting after lost person"),
+        vec![f.channel]
+    );
+    drop(conn);
+
+    let repaired = read_as(&f, &f.me, Some(cutover), &all()).await;
+    assert_eq!(
+        find_row(&repaired, &f.channel.to_string()).unread_from_person,
+        Some(true)
+    );
 }

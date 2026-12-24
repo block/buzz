@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{
     attention::{earns_attention_sql, is_person_sql},
-    model::{FILL_SCAN, HORIZON_SECONDS, LATE_ARRIVAL, PREVIEW_CHARS},
+    model::{COMMIT_SKEW_SECONDS, FILL_SCAN, HORIZON_SECONDS, LATE_ARRIVAL, PREVIEW_CHARS},
     writer::{channel_merge_sql, not_future, thread_merge_sql},
 };
 use crate::{
@@ -54,61 +54,59 @@ const WARM_WINDOW_HOURS: i64 = 24;
 /// `seen_at`: did a message that could be the head arrive after the head? It
 /// finds a message signed at or before `seen_at` whose hand-off was lost. It
 /// looks only at the newest [`FILL_SCAN`] events, the ones a rebuild reads, so
-/// it costs at most that many rows and a rebuild always clears it. Materializing
-/// that bounded slice once keeps the `head`/`other` branch free of
-/// `thread_metadata` and `tags` work on up-to-date rows, while the person
-/// branch (active only when `cutover` is set and the head is ahead of the
-/// newest person message) deduplicates authors and probes `users_pkey` once per
-/// distinct author before touching `thread_metadata` or `tags`. `missing_other`
-/// extends the `other` check when `other_received_at` is NULL (for a reader
-/// whose own head sits ahead of their read position), leaving legacy rows
-/// untouched on rollout.
+/// it costs at most that many rows and a rebuild always clears it. A single
+/// scan filters rows to candidate `head`/`other` or `person` messages before
+/// touching `thread_metadata` (checked before `tags` so non-broadcast thread
+/// replies skip JSONB scanning). When a person event behind `head` has aged
+/// past [`COMMIT_SKEW_SECONDS`], the probe triggers one fill to advance the
+/// fill-only `person_checked_at` watermark (without bumping `updated_at`), so
+/// repeated unchanged reads on idle agent-topped channels skip older thread
+/// replies in O(1). `missing_other` extends the `other` check when
+/// `other_received_at` is NULL (for a reader whose own head sits ahead of
+/// their read position), leaving legacy rows untouched on rollout.
 fn channel_wanting(missing_other: &str, cutover: &str) -> String {
+    let person_floor = format!(
+        "GREATEST(COALESCE(h.person_received_at, '-infinity'), \
+            COALESCE(h.person_checked_at, '-infinity'), {cutover})"
+    );
     format!(
         "(h.channel_id IS NULL
     OR EXISTS (SELECT 1 FROM events n
         WHERE n.community_id = c.community_id AND n.channel_id = c.id
             AND n.created_at > COALESCE(h.seen_at, '-infinity')
             AND n.created_at <= clock_timestamp())
-    OR EXISTS (
-        WITH recent AS MATERIALIZED (
-            SELECT raw.id, raw.created_at, raw.received_at, raw.pubkey, raw.tags
-            FROM (
-                SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags FROM events
-                WHERE community_id = c.community_id AND channel_id = c.id
-                    AND created_at > h.seen_at - {LATE_ARRIVAL}
-                ORDER BY created_at DESC, id LIMIT {FILL_SCAN}
-            ) raw
-            WHERE raw.kind IN ({kinds}) AND raw.deleted_at IS NULL
-        )
-        SELECT 1 FROM recent n
-        LEFT JOIN thread_metadata tm ON tm.community_id = c.community_id
-            AND tm.event_created_at = n.created_at AND tm.event_id = n.id
-        WHERE (n.received_at > COALESCE(h.head_received_at, '-infinity')
-                OR (n.pubkey <> h.head_pubkey
-                    AND (n.received_at > h.other_received_at{missing_other})))
-            AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-            AND {earns}
-        UNION ALL
-        SELECT 1
-        FROM (
-            SELECT DISTINCT n.pubkey
-            FROM recent n
-            WHERE {cutover} IS NOT NULL
-                AND h.head_received_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-                AND n.received_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-        ) p
-        WHERE {is_person}
-            AND EXISTS (
-                SELECT 1 FROM recent n
-                LEFT JOIN thread_metadata tm ON tm.community_id = c.community_id
-                    AND tm.event_created_at = n.created_at AND tm.event_id = n.id
-                WHERE n.pubkey = p.pubkey
-                    AND n.received_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-                    AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-                    AND {earns}
-            )
-    )
+    OR EXISTS (SELECT 1 FROM (
+            SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags FROM events
+            WHERE community_id = c.community_id AND channel_id = c.id
+                AND created_at > h.seen_at - {LATE_ARRIVAL}
+            ORDER BY created_at DESC, id LIMIT {FILL_SCAN}
+        ) n
+        WHERE n.kind IN ({kinds}) AND n.deleted_at IS NULL
+            AND CASE (
+                CASE
+                    WHEN n.received_at > COALESCE(h.head_received_at, '-infinity')
+                        OR (n.pubkey <> h.head_pubkey
+                            AND (n.received_at > h.other_received_at{missing_other}))
+                        THEN 1
+                    WHEN {cutover} IS NOT NULL
+                        AND h.head_received_at > {person_floor}
+                        AND n.received_at > {person_floor}
+                        AND n.received_at <= h.head_received_at
+                        AND {is_person}
+                        THEN CASE WHEN n.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                            THEN 2 ELSE 1 END
+                    ELSE 0
+                END)
+                WHEN 2 THEN true
+                WHEN 1 THEN CASE WHEN NOT EXISTS (SELECT 1 FROM thread_metadata tm
+                    WHERE tm.community_id = c.community_id
+                        AND tm.event_created_at = n.created_at AND tm.event_id = n.id
+                        AND NOT (tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
+                    OFFSET 0)
+                    THEN {earns}
+                    ELSE false END
+                ELSE false
+            END)
     OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
             AND e.id = h.head_id AND e.deleted_at IS NULL))
@@ -118,12 +116,15 @@ fn channel_wanting(missing_other: &str, cutover: &str) -> String {
     OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.other_created_at
             AND e.id = h.other_id AND e.deleted_at IS NULL))
-    OR (h.person_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+    OR (h.person_id IS NOT NULL
+        AND h.person_id IS DISTINCT FROM h.head_id
+        AND h.person_id IS DISTINCT FROM h.other_id
+        AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.person_created_at
             AND e.id = h.person_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
         earns = earns_attention_sql("n.tags"),
-        is_person = is_person_sql("c.community_id", "p.pubkey"),
+        is_person = is_person_sql("c.community_id", "n.pubkey"),
     )
 }
 
@@ -132,59 +133,59 @@ fn channel_wanting(missing_other: &str, cutover: &str) -> String {
 /// [`channel_wanting`], over the thread's replies (the newest [`FILL_SCAN`]
 /// of them for the arrival probe, as a rebuild reads).
 fn thread_wanting(root: &str, channel: &str, missing_other: &str, cutover: &str) -> String {
+    let person_floor = format!(
+        "GREATEST(COALESCE(h.person_received_at, '-infinity'), \
+            COALESCE(h.person_checked_at, '-infinity'), {cutover})"
+    );
     format!(
         "(h.root_id IS NULL
     OR EXISTS (SELECT 1 FROM thread_metadata n
         WHERE n.community_id = $1 AND n.root_event_id = {root}
             AND n.event_created_at > COALESCE(h.seen_at, '-infinity')
             AND n.event_created_at <= clock_timestamp())
-    OR EXISTS (
-        WITH recent AS MATERIALIZED (
-            SELECT e.received_at, e.pubkey, e.tags
-            FROM (
-                SELECT event_id, event_created_at FROM thread_metadata
-                WHERE community_id = $1 AND root_event_id = {root}
-                    AND event_created_at > h.seen_at - {LATE_ARRIVAL}
-                ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
-            ) n
-            JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
-                AND e.id = n.event_id
-            WHERE e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
-        )
-        SELECT 1 FROM recent e
-        WHERE (e.received_at > COALESCE(h.activity_at, '-infinity')
-                OR (e.pubkey <> h.activity_pubkey
-                    AND (e.received_at > h.other_received_at{missing_other})))
-            AND {earns}
-        UNION ALL
-        SELECT 1
-        FROM (
-            SELECT DISTINCT e.pubkey
-            FROM recent e
-            WHERE {cutover} IS NOT NULL
-                AND h.activity_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-                AND e.received_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-        ) p
-        WHERE {is_person}
-            AND EXISTS (
-                SELECT 1 FROM recent e
-                WHERE e.pubkey = p.pubkey
-                    AND e.received_at > GREATEST(COALESCE(h.person_received_at, '-infinity'), {cutover})
-                    AND {earns}
-            )
-    )
+    OR EXISTS (SELECT 1 FROM (
+            SELECT event_id, event_created_at FROM thread_metadata
+            WHERE community_id = $1 AND root_event_id = {root}
+                AND event_created_at > h.seen_at - {LATE_ARRIVAL}
+            ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
+        ) n
+        JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
+            AND e.id = n.event_id
+        WHERE e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+            AND CASE (
+                CASE
+                    WHEN e.received_at > COALESCE(h.activity_at, '-infinity')
+                        OR (e.pubkey <> h.activity_pubkey
+                            AND (e.received_at > h.other_received_at{missing_other}))
+                        THEN 1
+                    WHEN {cutover} IS NOT NULL
+                        AND h.activity_at > {person_floor}
+                        AND e.received_at > {person_floor}
+                        AND e.received_at <= h.activity_at
+                        AND {is_person}
+                        THEN CASE WHEN e.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                            THEN 2 ELSE 1 END
+                    ELSE 0
+                END)
+                WHEN 2 THEN true
+                WHEN 1 THEN {earns}
+                ELSE false
+            END)
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
             AND e.id = h.activity_id AND e.deleted_at IS NULL))
     OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.other_created_at
             AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns}))
-    OR (h.person_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+    OR (h.person_id IS NOT NULL
+        AND h.person_id IS DISTINCT FROM h.activity_id
+        AND h.person_id IS DISTINCT FROM h.other_id
+        AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.person_created_at
             AND e.id = h.person_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
         earns = earns_attention_sql("e.tags"),
-        is_person = is_person_sql("$1", "p.pubkey"),
+        is_person = is_person_sql("$1", "e.pubkey"),
     )
 }
 
@@ -417,7 +418,8 @@ impl Db {
             // unverified so `fill_channels` records its bounded scan floor.
             sqlx::query(
                 "UPDATE channel_heads h SET person_id = NULL, person_created_at = NULL, \
-                    person_received_at = NULL, person_known_from = NULL, seen_at = NULL, \
+                    person_received_at = NULL, person_known_from = NULL, \
+                    person_checked_at = NULL, seen_at = NULL, \
                     updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.channel_id = ANY($2) AND h.person_id IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM events e \
@@ -480,7 +482,8 @@ impl Db {
             .await?;
             sqlx::query(
                 "UPDATE thread_heads h SET person_id = NULL, person_created_at = NULL, \
-                    person_received_at = NULL, person_known_from = NULL, seen_at = NULL, \
+                    person_received_at = NULL, person_known_from = NULL, \
+                    person_checked_at = NULL, seen_at = NULL, \
                     updated_at = clock_timestamp() \
                  WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.person_id IS NOT NULL \
                     AND NOT EXISTS (SELECT 1 FROM events e \
@@ -678,11 +681,12 @@ async fn fill_channels(
         r#"INSERT INTO channel_heads AS h (community_id, channel_id, head_id, head_created_at,
                 head_received_at, head_pubkey, head_text, head_edit_at, head_edit_id, seen_at,
                 updated_at, other_id, other_created_at, other_received_at,
-                person_id, person_created_at, person_received_at, person_known_from)
+                person_id, person_created_at, person_received_at, person_known_from,
+                person_checked_at)
             SELECT $1, c.id, t.id, t.created_at, t.received_at, t.pubkey, left(COALESCE(edit.content, t.content), $5), edit.created_at, edit.id,
                 newest.created_at, clock_timestamp(), t.other_id, t.other_created_at,
                 t.other_received_at, t.person_id, t.person_created_at, t.person_received_at,
-                t.person_known_from
+                t.person_known_from, t.person_checked_at
             FROM unnest($2::uuid[]) AS c(id)
             LEFT JOIN LATERAL (
                 SELECT created_at FROM events
@@ -730,7 +734,10 @@ async fn fill_channels(
                     person.id AS person_id, person.created_at AS person_created_at,
                     person.received_at AS person_received_at,
                     CASE WHEN bounds.scanned < $4 THEN NULL
-                         ELSE bounds.oldest_created_at + {LATE_ARRIVAL} END AS person_known_from
+                         ELSE bounds.oldest_created_at + {LATE_ARRIVAL} END AS person_known_from,
+                    CASE WHEN head.received_at IS NOT NULL
+                         THEN LEAST(head.received_at, statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds')
+                    END AS person_checked_at
                 FROM bounds
                 LEFT JOIN head ON true
                 LEFT JOIN person ON true
@@ -776,11 +783,13 @@ async fn fill_threads(
         r#"INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,
                 seen_at, updated_at, other_id, other_created_at, other_received_at,
-                person_id, person_created_at, person_received_at, person_known_from)
+                person_id, person_created_at, person_received_at, person_known_from,
+                person_checked_at)
             SELECT $1, t.root, t.channel, a.received_at, a.id, a.created_at, a.pubkey,
                 left(a.content, $6), newest.event_created_at, clock_timestamp(),
                 a.other_id, a.other_created_at, a.other_received_at,
-                a.person_id, a.person_created_at, a.person_received_at, a.person_known_from
+                a.person_id, a.person_created_at, a.person_received_at, a.person_known_from,
+                a.person_checked_at
             FROM unnest($2::uuid[], $3::bytea[]) AS t(channel, root)
             LEFT JOIN LATERAL (
                 SELECT event_created_at FROM thread_metadata
@@ -827,7 +836,10 @@ async fn fill_threads(
                     person.id AS person_id, person.created_at AS person_created_at,
                     person.received_at AS person_received_at,
                     CASE WHEN bounds.scanned < $5 THEN NULL
-                         ELSE bounds.oldest_created_at + {LATE_ARRIVAL} END AS person_known_from
+                         ELSE bounds.oldest_created_at + {LATE_ARRIVAL} END AS person_known_from,
+                    CASE WHEN head.received_at IS NOT NULL
+                         THEN LEAST(head.received_at, statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds')
+                    END AS person_checked_at
                 FROM bounds
                 LEFT JOIN head ON true
                 LEFT JOIN person ON true

@@ -142,6 +142,11 @@ not this API.
   Because it is strictly additive, clients that want to keep agent-only
   conversations quiet should treat `unread_from_person === false` as the only
   quiet signal and fail safe to bold when the field is absent or `true`.
+  Unchanged cached rows can continue to lack the field after rollout until
+  touched or refreshed, and edge cases where the server cannot prove an unread
+  row is agent-only (such as your own scheduled post behind an earlier unread
+  or a broadcast reply already read in its thread before reconciliation) can
+  keep a row bold.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
   you follow is `default`.
 - **`follow`** is `"followed"` on a thread you follow, and on a mention of you
@@ -467,7 +472,11 @@ again.
   this client sent it. If it came from elsewhere, leave `unread` as it is: a
   post from another device read the row, but one the relay sent at its
   [scheduled](#scheduled-messages) time did not. Only the relay knows which, so
-  if the row is unread, read `since` about a second later. A message that tags
+  if the row is unread, read `since` about a second later. When a live message
+  makes a row unread and its author is a person or unknown (not known to be a
+  verified agent), clear any cached `unread_from_person: false` on that row
+  (treat it as `true` or absent) so it turns bold immediately instead of staying
+  quiet until the next `since` read. A message that tags
   you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
@@ -1125,8 +1134,9 @@ is null, a choice written by that relay remains open to a late `carry_state`.
 `other_received_at` to `channel_heads` and `thread_heads`, with no default, no
 CHECK and no index. A relay built before it never reads or writes them, and no
 existing row is filled in. 20261223233913 adds the nullable columns
-`person_id`, `person_created_at`, `person_received_at` and `person_known_from`
-to `channel_heads` and `thread_heads`, with no default, no CHECK and no index.
+`person_id`, `person_created_at`, `person_received_at`, `person_known_from`
+and `person_checked_at` to `channel_heads` and `thread_heads`, with no default,
+no CHECK and no index.
 A relay built before it never reads or writes them, and no existing row is
 filled in.
 0119's inline build is bounded; on a large `event_mentions` build the index
