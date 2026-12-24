@@ -2862,3 +2862,31 @@ async fn revalidating_a_completed_backfill_reports_failure_and_keeps_completion(
         )
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn mode_two_refuses_a_direct_operator_start_but_not_an_automatic_one() {
+    let (store, pool) = setup(3).await;
+    let definition = Items::new("test.items", 10);
+    let id = Backfill::id(&definition).clone();
+    store.register(&id, "items").await.expect("register");
+    sqlx::query(
+        "INSERT INTO operator_signer_mode (singleton, signers, command_id) \
+         VALUES (true, 2, gen_random_uuid())",
+    )
+    .execute(&pool)
+    .await
+    .expect("set signer mode");
+    let refused = store.start(&definition, &limits(), &op()).await;
+    assert!(
+        matches!(refused, Err(DbError::DualControlRequired)),
+        "{refused:?}"
+    );
+    let record = store.get(&id).await.expect("get").expect("row");
+    assert_eq!(record.state, BackfillState::Pending, "nothing started");
+    // Automatic starts are not operator actions.
+    store
+        .start_when_due(&definition, &limits())
+        .await
+        .expect("automatic start");
+}

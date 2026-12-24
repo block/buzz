@@ -21,11 +21,12 @@ use crate::error::{DbError, Result};
 /// mutations of different operators never contend.
 const OPERATOR_LOCK_NAMESPACE: &str = "relay_operator:";
 
-/// Well-known advisory-lock key for roster-wide serialization. Operator-
-/// removing mutations (demote/delete) take this single lock so the last-
+/// Well-known advisory-lock key for roster-wide serialization. Every roster
+/// and service-operator mutation takes this single lock, so the last-
 /// operator invariant is computed against a snapshot no concurrent removal can
 /// invalidate — a per-target lock cannot see a race between two *different*
-/// targets both dropping to zero. Always acquired before any per-target lock,
+/// targets both dropping to zero — and one key never becomes both kinds of
+/// operator. Always acquired before any per-target lock,
 /// giving a consistent lock order (deadlock-free: `remove` takes only this
 /// lock, `upsert` takes this then per-target).
 const OPERATOR_ROSTER_LOCK: &str = "relay_operator_roster";
@@ -42,9 +43,13 @@ async fn acquire_operator_lock(tx: &mut Transaction<'_, Postgres>, pubkey: &[u8]
 }
 
 /// Take the transaction-scoped roster-wide advisory lock. Serializes all
-/// operator-removing mutations against each other so the last-operator check
-/// sees a stable count.
+/// roster mutations against each other so the last-operator check sees a
+/// stable count.
+///
+/// The signer-mode lock is taken shared first, so every roster writer orders
+/// its locks mode-then-roster, the order a signer-mode change uses.
 pub(crate) async fn acquire_roster_lock(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    crate::store::operator_commands::signer_mode_for_write(tx).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(OPERATOR_ROSTER_LOCK)
         .execute(&mut **tx)
@@ -60,6 +65,19 @@ async fn db_operator_count(tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
             .fetch_one(&mut **tx)
             .await?;
     Ok(count)
+}
+
+/// In two-signer mode, refuse a removal that leaves fewer distinct eligible
+/// operator keys than the mode. The caller holds the roster lock.
+async fn enforce_signer_quorum(
+    tx: &mut Transaction<'_, Postgres>,
+    config_keys: &[Vec<u8>],
+) -> Result<()> {
+    let signers = crate::store::operator_commands::signer_mode_for_write(tx).await?;
+    if signers > 1 {
+        check_quorum(tx, config_keys, signers).await?;
+    }
+    Ok(())
 }
 
 /// A row in `relay_operators`.
@@ -89,8 +107,10 @@ pub struct RelayOperatorRecord {
 /// is effective. A demotion (`role == "moderator"`) that would leave no
 /// effective operator — no config operator and no remaining DB `operator` row —
 /// is rolled back with [`DbError::LastOperator`]. Grants and promotions to
-/// operator never remove an operator, so they take neither the roster lock nor
-/// the invariant check.
+/// operator never remove an operator, so they skip the invariant check. In
+/// signer mode 2 this direct write is refused with
+/// [`DbError::DualControlRequired`]; only an operator command changes the
+/// roster then.
 pub(crate) async fn upsert(
     pool: &PgPool,
     pubkey: &[u8],
@@ -104,18 +124,32 @@ pub(crate) async fn upsert(
     )
     .await?;
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    crate::store::operator_commands::require_single_signer(&mut tx).await?;
+    upsert_in_transaction(&mut tx, pubkey, role, added_by, config_operator_exists, &[]).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    // A demotion to moderator can drop the effective-operator count; serialize
-    // it against every other operator-removing mutation via the roster-wide
-    // lock BEFORE the per-target lock so the post-mutation count is race-free (a
-    // per-target lock cannot observe a concurrent removal of a *different*
-    // operator). We take the lock whenever the target role is `moderator` —
-    // before the pre-image is known — and only enforce the invariant below once
-    // the pre-image confirms this actually demoted an operator.
+/// [`upsert`] inside a caller's transaction, such as a completing operator
+/// command. `config_keys` are the configured operator keys counted by the
+/// signer-mode quorum check (see [`crate::store::operator_commands`]).
+pub(crate) async fn upsert_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    pubkey: &[u8],
+    role: &str,
+    added_by: &[u8],
+    config_operator_exists: bool,
+    config_keys: &[Vec<u8>],
+) -> Result<()> {
+    // Take the roster-wide lock BEFORE the per-target lock on every upsert. A
+    // demotion can drop the effective-operator count, so its post-mutation
+    // count must be race-free (a per-target lock cannot observe a concurrent
+    // removal of a *different* operator); a promotion must not race a
+    // service-operator grant of the same key, which takes only this lock.
+    // The invariant below is enforced only once the pre-image confirms this
+    // actually demoted an operator.
+    acquire_roster_lock(tx).await?;
     let demotion_candidate = role == "moderator";
-    if demotion_candidate {
-        acquire_roster_lock(&mut tx).await?;
-    }
 
     // Serialize concurrent mutations of the SAME target before the pre-image
     // read. `SELECT ... FOR UPDATE` locks nothing when the row is absent, so
@@ -127,14 +161,26 @@ pub(crate) async fn upsert(
     // concurrent mutation of the same target. `remove` needs no such lock: its
     // `DELETE ... RETURNING` takes the row lock and reads the pre-image in one
     // statement, so there is no absent-row read gap to widen.
-    acquire_operator_lock(&mut tx, pubkey).await?;
+    acquire_operator_lock(tx, pubkey).await?;
+
+    // A key is an ordinary operator or a service operator, never both.
+    let service: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM service_operators WHERE pubkey = $1)")
+            .bind(pubkey)
+            .fetch_one(&mut **tx)
+            .await?;
+    if service {
+        return Err(DbError::AccessDenied(
+            "a service operator cannot also be an ordinary operator".into(),
+        ));
+    }
 
     // Pre-image read inside the transaction: the role the upsert overwrites,
     // or NULL when the target has no prior row.
     let prev_role: Option<String> =
         sqlx::query_scalar("SELECT role FROM relay_operators WHERE pubkey = $1 FOR UPDATE")
             .bind(pubkey)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
 
     sqlx::query(
@@ -149,7 +195,7 @@ pub(crate) async fn upsert(
     .bind(pubkey)
     .bind(role)
     .bind(added_by)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     sqlx::query(
@@ -163,7 +209,7 @@ pub(crate) async fn upsert(
     .bind(pubkey)
     .bind(prev_role.as_deref())
     .bind(role)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     // Enforce the last-operator invariant only when this mutation actually
@@ -173,11 +219,12 @@ pub(crate) async fn upsert(
     // roster is empty. Dropping the tx without committing rolls the demotion and
     // its audit row back.
     let demotion = demotion_candidate && prev_role.as_deref() == Some("operator");
-    if demotion && !config_operator_exists && db_operator_count(&mut tx).await? == 0 {
+    if demotion && !config_operator_exists && db_operator_count(tx).await? == 0 {
         return Err(DbError::LastOperator);
     }
-
-    tx.commit().await?;
+    if demotion {
+        enforce_signer_quorum(tx, config_keys).await?;
+    }
     Ok(())
 }
 
@@ -192,7 +239,9 @@ pub(crate) async fn upsert(
 /// no config operator and no remaining DB `operator` row — is rolled back with
 /// [`DbError::LastOperator`]. The roster-wide lock (taken before the delete)
 /// serializes this against every other operator-removing mutation so two
-/// concurrent deletes of different operators cannot both race to zero.
+/// concurrent deletes of different operators cannot both race to zero. In
+/// signer mode 2 this direct write is refused with
+/// [`DbError::DualControlRequired`].
 pub(crate) async fn remove(
     pool: &PgPool,
     pubkey: &[u8],
@@ -205,8 +254,9 @@ pub(crate) async fn remove(
     )
     .await?;
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
-
-    let removed = remove_in_transaction(&mut tx, pubkey, actor, config_operator_exists).await?;
+    crate::store::operator_commands::require_single_signer(&mut tx).await?;
+    let removed =
+        remove_in_transaction(&mut tx, pubkey, actor, config_operator_exists, &[]).await?;
     tx.commit().await?;
     Ok(removed)
 }
@@ -217,6 +267,7 @@ pub(crate) async fn remove_in_transaction(
     pubkey: &[u8],
     actor: &[u8],
     config_operator_exists: bool,
+    config_keys: &[Vec<u8>],
 ) -> Result<bool> {
     // Serialize against every other operator-removing mutation before the
     // delete so the post-delete count reflects a stable roster.
@@ -250,6 +301,7 @@ pub(crate) async fn remove_in_transaction(
         if !config_operator_exists && db_operator_count(tx).await? == 0 {
             return Err(DbError::LastOperator);
         }
+        enforce_signer_quorum(tx, config_keys).await?;
     }
 
     Ok(removed)
@@ -354,6 +406,191 @@ impl crate::ControlPlane {
         config_operator_exists: bool,
     ) -> Result<bool> {
         remove(&self.pool, pubkey, actor, config_operator_exists).await
+    }
+}
+
+/// Distinct eligible ordinary operator keys after the change in `tx`: every
+/// config key and every stored `operator` row, each key once, minus service
+/// operators. The caller holds the roster lock.
+pub(crate) async fn eligible_operator_count(
+    tx: &mut Transaction<'_, Postgres>,
+    config_keys: &[Vec<u8>],
+) -> Result<i64> {
+    let count: i64 = sqlx::query_scalar(
+        r#"SELECT count(*) FROM (
+               SELECT pubkey FROM relay_operators WHERE role = 'operator'
+               UNION SELECT unnest($1::bytea[])
+           ) keys(pubkey)
+           WHERE NOT EXISTS (SELECT 1 FROM service_operators s WHERE s.pubkey = keys.pubkey)"#,
+    )
+    .bind(config_keys)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(count)
+}
+
+/// Enforce the quorum invariant on the roster `tx` is about to commit. The
+/// caller holds the roster lock and has applied its change.
+pub(crate) async fn check_quorum(
+    tx: &mut Transaction<'_, Postgres>,
+    config_keys: &[Vec<u8>],
+    signers: u8,
+) -> Result<()> {
+    if eligible_operator_count(tx, config_keys).await? < i64::from(signers) {
+        return Err(DbError::OperatorCommand(
+            crate::store::operator_commands::CommandRefusal::Quorum,
+        ));
+    }
+    Ok(())
+}
+
+/// Roster-touching steps of a completing operator command.
+impl crate::store::operator_commands::CommandCompletion {
+    /// Change the signer mode inside a completing `signer_mode` command.
+    /// Runs only from a quiet state and, when raising, only with enough
+    /// eligible operator keys.
+    #[datastore_span(name = "command_set_signer_mode", system = "postgresql")]
+    pub async fn set_signer_mode(&mut self, signers: u8, config_keys: &[Vec<u8>]) -> Result<()> {
+        if !(1..=2).contains(&signers) {
+            return Err(DbError::InvalidData(format!("signer mode {signers}")));
+        }
+        let tx = &mut self.tx;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(crate::store::operator_commands::SIGNER_MODE_LOCK)
+            .execute(&mut **tx)
+            .await?;
+        if !crate::store::operator_commands::is_quiet(tx, self.command.id).await? {
+            return Err(DbError::OperatorCommand(
+                crate::store::operator_commands::CommandRefusal::NotQuiet,
+            ));
+        }
+        acquire_roster_lock(tx).await?;
+        check_quorum(tx, config_keys, signers).await?;
+        sqlx::query(
+            "INSERT INTO operator_signer_mode (singleton, signers, command_id) VALUES (true, $1, $2) \
+             ON CONFLICT (singleton) DO UPDATE SET signers = EXCLUDED.signers, \
+             command_id = EXCLUDED.command_id, updated_at = now()",
+        )
+        .bind(i16::from(signers))
+        .bind(self.command.id)
+        .execute(&mut **tx)
+        .await?;
+        self.signers = signers;
+        Ok(())
+    }
+
+    /// Grant the service role inside a completing command. A key holding an
+    /// ordinary roster row or a config operator key cannot also be a service
+    /// operator; the grant must not break the quorum it no longer counts in.
+    #[datastore_span(name = "command_grant_service_operator", system = "postgresql")]
+    pub async fn grant_service_operator(
+        &mut self,
+        pubkey: &[u8],
+        config_keys: &[Vec<u8>],
+    ) -> Result<bool> {
+        let tx = &mut self.tx;
+        acquire_roster_lock(tx).await?;
+        let ordinary: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM relay_operators WHERE pubkey = $1)")
+                .bind(pubkey)
+                .fetch_one(&mut **tx)
+                .await?;
+        if ordinary || config_keys.iter().any(|k| k == pubkey) {
+            return Err(DbError::AccessDenied(
+                "a service operator cannot also be an ordinary operator".into(),
+            ));
+        }
+        let granted = sqlx::query(
+            "INSERT INTO service_operators (pubkey, command_id) VALUES ($1, $2) \
+             ON CONFLICT (pubkey) DO NOTHING",
+        )
+        .bind(pubkey)
+        .bind(self.command.id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected()
+            == 1;
+        Ok(granted)
+    }
+
+    /// Whether `pubkey` may still sign this command: a config operator key or
+    /// a stored `operator` row, and not a service operator. Read under the
+    /// roster lock, so no concurrent roster change or service grant lands
+    /// between this check and the command's execution.
+    #[datastore_span(name = "command_signer_eligible", system = "postgresql")]
+    pub async fn signer_eligible(
+        &mut self,
+        pubkey: &[u8],
+        config_keys: &[Vec<u8>],
+    ) -> Result<bool> {
+        let tx = &mut self.tx;
+        acquire_roster_lock(tx).await?;
+        let eligible: bool = sqlx::query_scalar(
+            r#"SELECT ($2 OR EXISTS (SELECT 1 FROM relay_operators
+                                     WHERE pubkey = $1 AND role = 'operator'))
+                  AND NOT EXISTS (SELECT 1 FROM service_operators WHERE pubkey = $1)"#,
+        )
+        .bind(pubkey)
+        .bind(config_keys.iter().any(|key| key == pubkey))
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(eligible)
+    }
+
+    /// Revoke the service role inside a completing command.
+    #[datastore_span(name = "command_revoke_service_operator", system = "postgresql")]
+    pub async fn revoke_service_operator(&mut self, pubkey: &[u8]) -> Result<bool> {
+        let tx = &mut self.tx;
+        acquire_roster_lock(tx).await?;
+        Ok(
+            sqlx::query("DELETE FROM service_operators WHERE pubkey = $1")
+                .bind(pubkey)
+                .execute(&mut **tx)
+                .await?
+                .rows_affected()
+                == 1,
+        )
+    }
+
+    /// Grant or change a roster role inside this command, with the
+    /// signer-mode quorum check counting `config_keys`.
+    #[datastore_span(name = "command_upsert_operator", system = "postgresql")]
+    pub async fn upsert_operator(
+        &mut self,
+        pubkey: &[u8],
+        role: &str,
+        config_operator_exists: bool,
+        config_keys: &[Vec<u8>],
+    ) -> Result<()> {
+        let actor = self.command.proposed_by.clone();
+        upsert_in_transaction(
+            &mut self.tx,
+            pubkey,
+            role,
+            &actor,
+            config_operator_exists,
+            config_keys,
+        )
+        .await
+    }
+
+    /// Remove a roster row inside this command; `true` if one was removed.
+    #[datastore_span(name = "command_remove_operator", system = "postgresql")]
+    pub async fn remove_operator(
+        &mut self,
+        pubkey: &[u8],
+        config_operator_exists: bool,
+        config_keys: &[Vec<u8>],
+    ) -> Result<bool> {
+        let actor = self.command.proposed_by.clone();
+        remove_in_transaction(
+            &mut self.tx,
+            pubkey,
+            &actor,
+            config_operator_exists,
+            config_keys,
+        )
+        .await
     }
 }
 

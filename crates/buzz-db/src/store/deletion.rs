@@ -201,7 +201,21 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
 /// names the source community and the `SET` clause that clears it. The clause
 /// is a literal so the event-floor source scan
 /// (`tests/observability_source.rs`) can read the column it assigns.
-const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
+const PROVENANCE_TABLES: [(&str, &str, &str); 3] = [
+    // Operator commands are deployment-global audit; the intent and receipt
+    // can carry community data (such as channel names), so they are redacted
+    // while id, kind, signers and timestamps stay. A still-pending command
+    // is cancelled with no canceller (`cancelled_by` stays NULL) so it cannot later be approved
+    // against a redacted intent.
+    (
+        "operator_commands",
+        "target_community",
+        "SET target_community = NULL, intent = jsonb_build_object('redacted', true), \
+         effects_pending = NULL, \
+         receipt = CASE WHEN receipt IS NULL THEN NULL ELSE jsonb_build_object('redacted', true) END, \
+         cancelled_at = CASE WHEN executed_at IS NULL AND cancelled_at IS NULL \
+             THEN now() ELSE cancelled_at END",
+    ),
     (
         "product_feedback",
         "community_id",
@@ -1512,6 +1526,11 @@ impl DeletionStore {
     }
 
     /// Approve the exact frozen inventory and move inventoried → approved.
+    ///
+    /// `approved_by` is free text from a pod command; it is never treated as
+    /// signed evidence, so in two-signer mode this approval is refused before
+    /// anything is written. The shared mode lock keeps the mode from rising
+    /// to 2 until this transaction commits.
     pub async fn approve(
         &self,
         request_id: Uuid,
@@ -1519,55 +1538,16 @@ impl DeletionStore {
         note: Option<&str>,
     ) -> Result<DeletionRequest> {
         let mut tx = self.pool.begin().await?;
-        let (community_id, digest, inventory_manifest): (Uuid, Vec<u8>, serde_json::Value) =
-            sqlx::query_as(
-                "SELECT community_id, inventory_digest, inventory_manifest \
-                 FROM community_deletion_requests \
-                 WHERE id = $1 AND stage = 'inventoried' AND blocked_at IS NULL FOR UPDATE",
-            )
-            .bind(request_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| {
-                DbError::DeletionSafety(format!(
-                    "deletion {request_id} is not an unblocked inventoried request"
-                ))
-            })?;
-        let inventory: FrozenInventory = serde_json::from_value(inventory_manifest)?;
-        let recomputed_digest = inventory.digest()?;
-        if digest.as_slice() != recomputed_digest {
+        if crate::store::operator_commands::signer_mode_for_write(&mut tx).await? >= 2 {
             return Err(DbError::DeletionSafety(format!(
-                "deletion {request_id} frozen inventory digest does not match its manifest"
+                "deletion {request_id}: the relay is in two-signer mode, so a free-text \
+                 approval is refused; approve with `buzz operator propose \
+                 community-deletion-approve --request-id {request_id} --inventory-digest <hex>`"
             )));
         }
-        sqlx::query(
-            "INSERT INTO community_deletion_approvals \
-             (request_id, community_id, inventory_digest, approved_by, approval_origin, note) \
-             VALUES ($1, $2, $3, $4, 'operator', $5)",
-        )
-        .bind(request_id)
-        .bind(community_id)
-        .bind(&digest)
-        .bind(approved_by)
-        .bind(note)
-        .execute(&mut *tx)
-        .await?;
-        let row = sqlx::query(
-            "UPDATE community_deletion_requests \
-             SET stage = 'approved', updated_at = now(), next_attempt_at = now() \
-             WHERE id = $1 AND stage = 'inventoried' AND blocked_at IS NULL \
-             RETURNING *",
-        )
-        .bind(request_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| {
-            DbError::DeletionSafety(format!(
-                "deletion {request_id} changed before approval could be recorded"
-            ))
-        })?;
+        let request = approve_in_transaction(&mut tx, request_id, approved_by, note, None).await?;
         tx.commit().await?;
-        row_to_request(row)
+        Ok(request)
     }
 
     /// Claim a specific runnable request. Expired claims may be reclaimed.
@@ -1700,6 +1680,7 @@ impl DeletionStore {
         let storage = serde_json::to_value(&inventory.storage)?;
         let frozen = serde_json::to_value(inventory)?;
         let mut tx = self.pool.begin().await?;
+        let signers = crate::store::operator_commands::signer_mode_for_write(&mut tx).await?;
 
         lock_community_deletion_shared(&mut tx, token.community_id).await?;
         let community = sqlx::query(
@@ -1822,6 +1803,20 @@ impl DeletionStore {
                 token.request_id
             )));
         }
+        if signers > 1 {
+            // Two-signer mode: owner intake stops at the frozen inventory and
+            // waits for a command approval; release the preparation lease.
+            let row = sqlx::query(
+                "UPDATE community_deletion_requests SET lease_owner = NULL, lease_until = NULL, \
+                 retry_count = 0, retry_stage = NULL, last_error = NULL, last_error_at = NULL, \
+                 updated_at = now() WHERE id = $1 RETURNING *",
+            )
+            .bind(token.request_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return row_to_request(row);
+        }
         sqlx::query(
             "INSERT INTO community_deletion_approvals \
              (request_id, community_id, inventory_digest, approved_by, approval_origin) \
@@ -1854,11 +1849,21 @@ impl DeletionStore {
     ) -> Result<Option<ClaimedDeletion>> {
         let lease_seconds = i64::try_from(lease_duration.as_secs()).unwrap_or(i64::MAX);
         let mut tx = self.pool.begin().await?;
+        // Two-signer mode claims only approvals that an executed operator
+        // command of the matching kind recorded for this request and digest.
+        let signers = crate::store::operator_commands::signer_mode_for_write(&mut tx).await?;
         let candidate = sqlx::query(
             r#"SELECT request.* FROM community_deletion_requests request
             JOIN community_deletion_approvals approval ON approval.request_id = request.id
              AND approval.community_id = request.community_id
              AND approval.inventory_digest = request.inventory_digest
+             AND ($2::smallint = 1 OR EXISTS (SELECT 1 FROM operator_commands command
+                     WHERE command.id = approval.command_id
+                       AND command.kind = 'community_deletion_approve'
+                       AND command.executed_at IS NOT NULL
+                       AND (command.intent->>'request_id')::uuid = request.id
+                       AND command.intent->>'inventory_digest'
+                           = encode(approval.inventory_digest, 'hex')))
             WHERE ($1::uuid IS NULL OR request.id = $1)
               AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed',
                                     'postgres_purged', 'cache_purged', 'logically_verified')
@@ -1868,6 +1873,7 @@ impl DeletionStore {
             FOR UPDATE OF request SKIP LOCKED LIMIT 1"#,
         )
         .bind(request_id)
+        .bind(i16::from(signers))
         .fetch_optional(&mut *tx)
         .await?;
         let Some(candidate_row) = candidate else {
@@ -2448,6 +2454,53 @@ impl DeletionStore {
             detail,
         )
         .await
+    }
+
+    /// Run a community's deletion through its Postgres purge with an empty
+    /// storage manifest, for tests outside this crate. Needs signer mode 1.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn purge_postgres_for_test(&self, community_host: &str) -> Result<()> {
+        let submitted = self
+            .submit(Some(community_host), "test-operator", None, None)
+            .await?;
+        let community = submitted.community_id;
+        let empty = |prefix: String| PrefixManifest {
+            prefix,
+            object_count: 0,
+            total_bytes: 0,
+            keys_digest: KeyStreamDigest::new().finish().0,
+        };
+        let storage = StorageManifest {
+            version: 4,
+            prefixes: vec![
+                empty(format!("_meta/{community}/")),
+                empty(format!("_uploads/{community}/")),
+                empty(format!("repos/{community}/")),
+            ],
+        };
+        let inventory = FrozenInventory {
+            schema: self.inventory_schema(community).await?,
+            storage,
+        };
+        self.freeze_inventory(submitted.id, &inventory).await?;
+        self.approve(submitted.id, "test-approver", None).await?;
+        let claim = self
+            .claim_specific(submitted.id, "test-executor", DEFAULT_LEASE_DURATION)
+            .await?
+            .ok_or_else(|| DbError::DeletionSafety("deletion claim lost".into()))?;
+        self.begin_quiescing(&claim.lease).await?;
+        let fence_generation = Some(self.fence(&claim.lease).await?);
+        let token = LeaseToken {
+            fence_generation,
+            ..claim.lease
+        };
+        self.freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await?;
+        self.mark_drained(&token).await?;
+        self.mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await?;
+        self.purge_postgres(&token).await?;
+        Ok(())
     }
 
     /// Purge every scoped PostgreSQL table in bounded batches, then write the
@@ -3722,6 +3775,153 @@ enum ManifestChunkWrite {
     VerifiedCleanup,
 }
 
+/// An executing operator command approving one exact frozen inventory.
+struct CommandApproval<'a> {
+    command_id: Uuid,
+    inventory_digest: &'a [u8],
+}
+
+async fn approve_in_transaction(
+    tx: &mut Transaction<'_, Postgres>,
+    request_id: Uuid,
+    approved_by: &str,
+    note: Option<&str>,
+    command: Option<CommandApproval<'_>>,
+) -> Result<DeletionRequest> {
+    if command.is_some() {
+        recheck_owner_intake(tx, request_id).await?;
+    }
+    let (community_id, digest, inventory_manifest): (Uuid, Vec<u8>, serde_json::Value) =
+        sqlx::query_as(
+            "SELECT community_id, inventory_digest, inventory_manifest \
+                 FROM community_deletion_requests \
+                 WHERE id = $1 AND stage = 'inventoried' AND blocked_at IS NULL FOR UPDATE",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or_else(|| {
+            DbError::DeletionSafety(format!(
+                "deletion {request_id} is not an unblocked inventoried request"
+            ))
+        })?;
+    if let Some(command) = &command {
+        if digest.as_slice() != command.inventory_digest {
+            return Err(DbError::DeletionSafety(format!(
+                "deletion {request_id} frozen inventory differs from the approved digest"
+            )));
+        }
+    }
+    let inventory: FrozenInventory = serde_json::from_value(inventory_manifest)?;
+    let recomputed_digest = inventory.digest()?;
+    if digest.as_slice() != recomputed_digest {
+        return Err(DbError::DeletionSafety(format!(
+            "deletion {request_id} frozen inventory digest does not match its manifest"
+        )));
+    }
+    sqlx::query(
+        "INSERT INTO community_deletion_approvals \
+             (request_id, community_id, inventory_digest, approved_by, approval_origin, note, \
+              command_id) VALUES ($1, $2, $3, $4, 'operator', $5, $6)",
+    )
+    .bind(request_id)
+    .bind(community_id)
+    .bind(&digest)
+    .bind(approved_by)
+    .bind(note)
+    .bind(command.as_ref().map(|command| command.command_id))
+    .execute(&mut **tx)
+    .await?;
+    let row = sqlx::query(
+        "UPDATE community_deletion_requests \
+             SET stage = 'approved', updated_at = now(), next_attempt_at = now() \
+             WHERE id = $1 AND stage = 'inventoried' AND blocked_at IS NULL \
+             RETURNING *",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        DbError::DeletionSafety(format!(
+            "deletion {request_id} changed before approval could be recorded"
+        ))
+    })?;
+    row_to_request(row)
+}
+
+/// `archived_at`, `deletion_state`, `deleted_at` of a community row.
+type CommunityLifecycleRow = (Option<DateTime<Utc>>, String, Option<DateTime<Utc>>);
+
+/// For owner intake, re-check that the community is still archived, active
+/// and solely owned by the requesting owner, taking the same locks in the
+/// same order as owner preparation.
+async fn recheck_owner_intake(tx: &mut Transaction<'_, Postgres>, request_id: Uuid) -> Result<()> {
+    let (community_id, origin): (Uuid, String) = sqlx::query_as(
+        "SELECT community_id, request_origin FROM community_deletion_requests WHERE id = $1",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| DbError::NotFound(format!("deletion {request_id}")))?;
+    if origin != "owner" {
+        return Ok(());
+    }
+    lock_community_deletion_shared(tx, CommunityId::from_uuid(community_id)).await?;
+    let community: Option<CommunityLifecycleRow> = sqlx::query_as(
+        "SELECT archived_at, deletion_state, deleted_at FROM communities \
+             WHERE id = $1 FOR UPDATE",
+    )
+    .bind(community_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let owners: Vec<String> = sqlx::query_scalar(
+        "SELECT pubkey FROM relay_members \
+         WHERE community_id = $1 AND role = 'owner' ORDER BY pubkey FOR UPDATE",
+    )
+    .bind(community_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let requester: Option<String> = sqlx::query_scalar(
+        "SELECT owner_pubkey FROM community_deletion_requests WHERE id = $1 FOR UPDATE",
+    )
+    .bind(request_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let archived_active = matches!(
+        community,
+        Some((Some(_), ref state, None)) if state == "active"
+    );
+    if !archived_active || owners.len() != 1 || owners.first() != requester.as_ref() {
+        return Err(DbError::DeletionSafety(format!(
+            "owner deletion {request_id} community archive, lifecycle, or sole-owner authority drifted"
+        )));
+    }
+    Ok(())
+}
+
+impl crate::store::operator_commands::CommandCompletion {
+    /// Approve a community deletion inside this executing command: the
+    /// request must be inventoried with exactly `inventory_digest` (hex), and
+    /// owner intake must still have its archived, sole-owner community. The
+    /// approval row links this command, which two-signer claims require.
+    pub async fn approve_community_deletion(
+        &mut self,
+        request_id: Uuid,
+        inventory_digest: &str,
+        approved_by: &str,
+    ) -> Result<DeletionRequest> {
+        let digest = hex::decode(inventory_digest)
+            .ok()
+            .filter(|digest| digest.len() == 32)
+            .ok_or_else(|| DbError::InvalidData("inventory_digest must be 64 hex".into()))?;
+        let command = CommandApproval {
+            command_id: self.command.id,
+            inventory_digest: &digest,
+        };
+        approve_in_transaction(&mut self.tx, request_id, approved_by, None, Some(command)).await
+    }
+}
+
 /// Serialize chunk writes with manifest freeze on the request row. Both chunk
 /// insertion and pre-freeze replacement use this check; terminal cleanup is
 /// admitted only after the logical-verification stage is persisted in the same
@@ -4840,7 +5040,10 @@ mod tests {
     #[test]
     fn provenance_clear_clauses_name_their_column() {
         for (table, column, clear) in PROVENANCE_TABLES {
-            assert_eq!(clear, format!("SET {column} = NULL"), "{table}");
+            assert!(
+                clear.starts_with(&format!("SET {column} = NULL")),
+                "{table}"
+            );
         }
     }
 
@@ -5344,6 +5547,9 @@ pub(crate) mod owner_provenance_contract {
         );
     }
 }
+
+#[cfg(test)]
+mod dual_control_postgres_tests;
 
 #[cfg(test)]
 pub(crate) mod postgres_tests {
@@ -5921,7 +6127,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    fn empty_storage_manifest(community: CommunityId) -> StorageManifest {
+    pub(super) fn empty_storage_manifest(community: CommunityId) -> StorageManifest {
         StorageManifest {
             version: 4,
             prefixes: vec![
@@ -5932,7 +6138,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         }
     }
 
-    async fn inventoried_request(
+    pub(super) async fn inventoried_request(
         db: &Db,
         store: &DeletionStore,
     ) -> (DeletionRequest, FrozenInventory) {
@@ -5960,7 +6166,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         (request, inventory)
     }
 
-    async fn archived_owned_community(db: &Db) -> (String, String, CommunityId) {
+    pub(super) async fn archived_owned_community(db: &Db) -> (String, String, CommunityId) {
         let host = format!("owner-delete-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
@@ -12507,7 +12713,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     /// A database of its own, so tables a test adds stay out of other tests'
     /// catalogs.
-    async fn scratch_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
+    pub(super) async fn scratch_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
         let scratch = ScratchDb::create(&crate::test_support::database_url(), prefix).await;
         let db = Db::new(&DbConfig {
             database_url: scratch.url().to_owned(),
@@ -12972,6 +13178,120 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .verify_postgres_logically_deleted(&token)
             .await
             .expect("verify after straggler removed");
+    }
+
+    /// Purge severs and redacts the community's operator commands: the row
+    /// keeps who approved what kind when, but no longer names the community
+    /// or carries its data. Another community's command is untouched.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_postgres_severs_and_redacts_operator_commands() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        let bystander = *db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("create bystander community")
+            .id
+            .as_uuid();
+        let seed = |target: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO operator_commands
+                     (id, kind, intent, target_community, proposed_by, approved_by,
+                      approved_at, executed_at, receipt)
+                     VALUES ($1, 'channel_rename', $2, $3, $4, $5, now(), now(), $6)",
+                )
+                .bind(id)
+                .bind(serde_json::json!({"channel": "old-name", "new_name": "new-name"}))
+                .bind(target)
+                .bind([7u8; 32].as_slice())
+                .bind([8u8; 32].as_slice())
+                .bind(serde_json::json!({"old_name": "old-name", "new_name": "new-name"}))
+                .execute(&pool)
+                .await
+                .expect("seed operator command");
+                id
+            }
+        };
+        let target_command = seed(community).await;
+        let other_command = seed(bystander).await;
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        store.purge_postgres(&token).await.expect("purge postgres");
+
+        let row = |id: Uuid| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_as::<
+                    _,
+                    (
+                        Option<Uuid>,
+                        serde_json::Value,
+                        Option<serde_json::Value>,
+                        String,
+                        bool,
+                    ),
+                >(
+                    "SELECT target_community, intent, receipt, kind,
+                            approved_by IS NOT NULL AND executed_at IS NOT NULL
+                     FROM operator_commands WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .expect("read operator command")
+            }
+        };
+        let redacted = serde_json::json!({"redacted": true});
+        let (target, intent, receipt, kind, audit) = row(target_command).await;
+        assert_eq!(target, None);
+        assert_eq!(intent, redacted);
+        assert_eq!(receipt, Some(redacted));
+        assert_eq!(kind, "channel_rename");
+        assert!(audit, "signers and timestamps survive");
+        let (target, intent, receipt, _, _) = row(other_command).await;
+        assert_eq!(target, Some(bystander));
+        assert_eq!(intent["channel"], "old-name");
+        assert_eq!(receipt.unwrap()["old_name"], "old-name");
+
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify");
     }
 
     /// A database bootstrapped from `schema/schema.sql` (the pgschema

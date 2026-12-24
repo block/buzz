@@ -375,7 +375,8 @@ async fn mutate(
         .map_err(|_| invalid("invalid actor"))?;
         // Conservatively require a surviving DB operator: local CLI environment
         // is not evidence of the configuration on every serving relay.
-        if !crate::store::relay_operators::remove_in_transaction(tx, &target, &actor, false).await?
+        if !crate::store::relay_operators::remove_in_transaction(tx, &target, &actor, false, &[])
+            .await?
         {
             return Err(invalid("selected role changed; current batch rolled back"));
         }

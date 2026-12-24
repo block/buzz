@@ -43,6 +43,8 @@ async fn scratch(prefix: &str) -> (PgPool, crate::test_support::ScratchDb, Backf
         BACKFILL_AUDIT_TABLE,
     )
     .await;
+    // An operator start reads the signer mode, added by a later migration.
+    crate::test_support::stand_in_signer_mode(&pool).await;
     let db = Db::new(&DbConfig {
         database_url: scratch.url().to_owned(),
         ..DbConfig::default()

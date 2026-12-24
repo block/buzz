@@ -208,6 +208,8 @@ async fn contract_applies_after_the_backfill() {
         BACKFILL_AUDIT_TABLE,
     )
     .await;
+    // An operator start reads the signer mode, added by a later migration.
+    crate::test_support::stand_in_signer_mode(&pool).await;
     seed(&pool, None).await;
     seed(&pool, Some(Uuid::nil())).await;
     let db = Db::from_pool(pool.clone());

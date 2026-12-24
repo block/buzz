@@ -1680,9 +1680,13 @@ async fn operator_may_rename(
         && !channel.unlisted
         && matches!(channel.channel_type.as_str(), "stream" | "forum")
         && channel.deleted_at.is_none();
+    // With two signers the exception is off: such a rename goes through an
+    // approved `channel_rename` command. The store reads the mode again under
+    // its lock, so a switch after this read is still seen.
     Ok(listed
         && is_rename_only(event)
-        && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?)
+        && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?
+        && state.db.control_plane().operator_signer_mode().await? < 2)
 }
 
 /// True when the only metadata a kind:9002 changes is the channel name.
@@ -2642,7 +2646,9 @@ pub(crate) async fn persist_edit_metadata(
     // repaired. Without channel authority the rename applies only to a
     // listed channel. The store decides both under the channel row lock, so
     // an owner who makes the channel private or unlisted meanwhile is seen.
-    // Channel authority is looked up only for an operator's rename.
+    // Channel authority is looked up only for an operator's rename. With two
+    // signers the store, reading the mode under its lock, grants neither
+    // exception and treats the rename as an ordinary channel-admin edit.
     edit.operator_rename =
         is_rename_only(event) && actor_is_relay_operator(state, event.pubkey.to_bytes()).await?;
     edit.channel_authority = edit.operator_rename
