@@ -296,6 +296,8 @@ impl RelayInfo {
             "buzz-search-sort".to_string(),
             // Bridge `/query` search accepts `search_from: "people" | "agents"`.
             "buzz-search-from".to_string(),
+            // NIP-FI: Git proofs can bind the exact endpoint and HTTP method.
+            "buzz-git-exact-proof".to_string(),
             // kind:9002 `unlisted` (NOSTR.md, Unlisted channels). A relay
             // without it ignores the tag beside `visibility`, so a client
             // checks this before opening a channel as unlisted.
@@ -1290,6 +1292,7 @@ mod tests {
         assert!(extensions.contains(&"nip-cl".to_string()));
         assert!(extensions.contains(&"buzz-search-sort".to_string()));
         assert!(extensions.contains(&"buzz-search-from".to_string()));
+        assert!(extensions.contains(&"buzz-git-exact-proof".to_string()));
         assert!(
             !extensions.contains(&"buzz-search-has".to_string()),
             "buzz-search-has must not be advertised by default (Postgres)"

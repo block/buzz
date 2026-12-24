@@ -171,6 +171,7 @@ Read once at startup.
 | `BUZZ_GIT_MAX_REPOS_PER_PUBKEY` | `100` | Repositories per pubkey. |
 | `BUZZ_GIT_MAX_CONCURRENT_OPS` | `20` | Concurrent git operations. |
 | `BUZZ_GIT_HOOK_HMAC_SECRET` | secret | Git hook HMAC secret, at least 32 characters; random when unset. |
+| `BUZZ_GIT_LEGACY_ROOT_PROOFS` | `true` | Allow legacy repository-root proofs as a fallback in NIP-FI Enforce. Set false to require exact Git endpoint and method proofs. |
 | `BUZZ_SERVE_GIT_WEB_GUI` | `false` | Serve the git web GUI. |
 
 ### Push notifications
@@ -247,6 +248,7 @@ Read once at startup.
 | `BUZZ_AUTO_MIGRATE` | `false` | Run database migrations at startup. |
 | `BUZZ_AUTOMATIC_BACKFILLS` | `false` | Run registered data backfills automatically (docs/data-backfills.md). |
 | `BUZZ_EXAMPLE_BACKFILL` | `false` | Register the read-only example backfill (docs/data-backfills.md). |
+| `BUZZ_GIT_RELAY_TRACE` | `not set` | New JSONL file for Git authorization traces. Unset or empty disables tracing. |
 | `BUZZ_GIT_CONFORMANCE_PROBE` | `true` | Run the git storage conformance probe before the mesh boots. |
 | `BUZZ_GIT_PROBE_WRITERS` | `32` | Concurrent writers in the git probe race. |
 | `BUZZ_GIT_PROBE_ROUNDS` | `3` | Rounds in the git probe race. |

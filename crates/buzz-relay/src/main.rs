@@ -772,6 +772,19 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    if let Some(path) = env
+        .var_os(settings::GIT_RELAY_TRACE.name)
+        .filter(|p| !p.is_empty())
+    {
+        let trace_path = std::path::Path::new(&path);
+        let sink = buzz_relay::conformance::open_git_auth_jsonl_sink(trace_path).map_err(|e| {
+            anyhow::anyhow!(
+                "BUZZ_GIT_RELAY_TRACE failed to open {}: {e}",
+                trace_path.display()
+            )
+        })?;
+        app_state.git_auth_tracer = Some(sink);
+    }
     #[cfg(feature = "nip-fi-conformance-breakpoint")]
     if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
         let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {

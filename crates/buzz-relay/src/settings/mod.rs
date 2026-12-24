@@ -997,6 +997,12 @@ pub static GIT_HOOK_HMAC_SECRET: Startup<Option<Text>> = secret(
     Parse::Lenient(None, opt_text),
     "Git hook HMAC secret, at least 32 characters; random when unset.",
 );
+pub static GIT_LEGACY_ROOT_PROOFS: Startup<bool> = startup(
+    "BUZZ_GIT_LEGACY_ROOT_PROOFS",
+    GIT,
+    strict_bool!("BUZZ_GIT_LEGACY_ROOT_PROOFS", true),
+    "Allow legacy repository-root proofs as a fallback in NIP-FI Enforce. Set false to require exact Git endpoint and method proofs.",
+);
 pub static SERVE_GIT_WEB_GUI: Startup<bool> = startup(
     "BUZZ_SERVE_GIT_WEB_GUI",
     GIT,
@@ -1624,6 +1630,12 @@ process!(
     pe::opt_in,
     "Register the read-only example backfill (docs/data-backfills.md)."
 );
+raw!(
+    GIT_RELAY_TRACE,
+    "BUZZ_GIT_RELAY_TRACE",
+    PROCESS,
+    "New JSONL file for Git authorization traces. Unset or empty disables tracing."
+);
 process!(
     GIT_CONFORMANCE_PROBE,
     "BUZZ_GIT_CONFORMANCE_PROBE",
@@ -1883,6 +1895,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_MAX_REPOS_PER_PUBKEY,
     &GIT_MAX_CONCURRENT_OPS,
     &GIT_HOOK_HMAC_SECRET,
+    &GIT_LEGACY_ROOT_PROOFS,
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,
     &PUSH_SKIP_AGENTS_ONLY_ENABLED,
@@ -1932,6 +1945,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &AUTO_MIGRATE,
     &AUTOMATIC_BACKFILLS,
     &EXAMPLE_BACKFILL,
+    &GIT_RELAY_TRACE,
     &GIT_CONFORMANCE_PROBE,
     &GIT_PROBE_WRITERS,
     &GIT_PROBE_ROUNDS,
@@ -2026,6 +2040,7 @@ mod tests {
             "BUZZ_ADMIN_TOKEN",
             "BUZZ_WORKFLOW_ALLOW_HTTP_WEBHOOKS",
             "BUZZ_NIP_FI_MODE",
+            "BUZZ_GIT_LEGACY_ROOT_PROOFS",
         ] {
             assert!(
                 RELAY_SETTINGS.startup.iter().any(|s| s.name() == name),
