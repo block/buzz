@@ -13,7 +13,6 @@
 //! leader change re-sends the latest one. Receivers must treat a repeated
 //! community and `measured_at` as already recorded.
 
-use buzz_db::Scope;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -138,21 +137,24 @@ struct DbUsageSource<'a> {
 impl UsageSource for DbUsageSource<'_> {
     async fn completed_at(&self) -> Result<Option<DateTime<Utc>>, String> {
         self.db
-            .load_storage_accounting_completed_at(Scope::Fleet)
+            .control_plane()
+            .load_storage_accounting_completed_at()
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn snapshot(&self) -> Result<Option<StoredStorageSnapshot>, String> {
         self.db
-            .load_storage_accounting_snapshot(Scope::Fleet)
+            .control_plane()
+            .load_storage_accounting_snapshot()
             .await
             .map_err(|error| error.to_string())
     }
 
     async fn communities(&self) -> Result<Vec<StorageUsageCommunity>, String> {
         self.db
-            .storage_usage_communities(Scope::Fleet)
+            .control_plane()
+            .storage_usage_communities()
             .await
             .map_err(|error| error.to_string())
     }

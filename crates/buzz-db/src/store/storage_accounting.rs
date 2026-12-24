@@ -1,12 +1,18 @@
-//! Durable handoff for isolated media-storage accounting.
+//! Durable handoff for isolated media-storage accounting, and the object-store
+//! taxonomy sweep record, on the control-plane store ([`crate::ControlPlane`]).
+//!
+//! The worker's leader lock is not a control-plane method: it is a session
+//! advisory lock on a dedicated connection, like
+//! [`crate::leader_lock::SessionLeader`], so [`Db::try_lock_storage_accounting`]
+//! stays on [`Db`]. The leader writes the snapshot through that same session.
 
-use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use sqlx::{postgres::PgConnection, Connection};
 use uuid::Uuid;
 
-use crate::{observability, Db, DbError, Result};
+use crate::{observability, ControlPlane, Db, DbError, Result};
 
 /// Deployment-global advisory lock for the run-once storage worker.
 pub const STORAGE_ACCOUNTING_LOCK_KEY: i64 = 0x4255_5a5a_5354_4f52;
@@ -41,6 +47,35 @@ pub struct StoredStorageSnapshot {
     /// Image or source revision supplied by the worker.
     pub code_sha: String,
 }
+
+/// One durable fleet-wide object-store taxonomy sweep record.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaxonomySweep {
+    /// Sweep identity.
+    pub id: Uuid,
+    /// Listing start time.
+    pub started_at: DateTime<Utc>,
+    /// Record time.
+    pub completed_at: DateTime<Utc>,
+    /// Total objects listed.
+    pub listed_objects: i64,
+    /// Exact count of keys outside the known writer taxonomy.
+    pub unknown_object_count: i64,
+    /// Bounded sample of unknown keys.
+    pub unknown_key_sample: Vec<String>,
+    /// Fleet object cap the sweep ran under.
+    pub object_cap: i64,
+}
+
+type TaxonomySweepRow = (
+    Uuid,
+    DateTime<Utc>,
+    DateTime<Utc>,
+    i64,
+    i64,
+    sqlx::types::Json<Vec<String>>,
+    i64,
+);
 
 impl StorageAccountingLeader {
     /// Atomically replace the singleton through the lock-owning session.
@@ -115,16 +150,12 @@ impl Db {
             connection: connection.detach(),
         }))
     }
+}
 
+impl ControlPlane {
     /// Load the newest complete worker snapshot from the writer.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_storage_accounting_snapshot", system = "postgresql")]
-    pub async fn load_storage_accounting_snapshot(
-        &self,
-        scope: Scope,
-    ) -> Result<Option<StoredStorageSnapshot>> {
-        scope.fleet_key()?;
+    pub async fn load_storage_accounting_snapshot(&self) -> Result<Option<StoredStorageSnapshot>> {
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -147,14 +178,8 @@ impl Db {
 
     /// Load only the newest snapshot's commit time, so a poller can detect a
     /// new snapshot without decoding the full per-community payload.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_storage_accounting_completed_at", system = "postgresql")]
-    pub async fn load_storage_accounting_completed_at(
-        &self,
-        scope: Scope,
-    ) -> Result<Option<DateTime<Utc>>> {
-        scope.fleet_key()?;
+    pub async fn load_storage_accounting_completed_at(&self) -> Result<Option<DateTime<Utc>>> {
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -166,14 +191,8 @@ impl Db {
     }
 
     /// List every community with its host and whether it is still serving.
-    ///
-    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "storage_usage_communities", system = "postgresql")]
-    pub async fn storage_usage_communities(
-        &self,
-        scope: Scope,
-    ) -> Result<Vec<StorageUsageCommunity>> {
-        scope.fleet_key()?;
+    pub async fn storage_usage_communities(&self) -> Result<Vec<StorageUsageCommunity>> {
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -188,6 +207,77 @@ impl Db {
             .into_iter()
             .map(|(id, host, active)| StorageUsageCommunity { id, host, active })
             .collect())
+    }
+
+    /// Record one completed fleet-wide taxonomy sweep.
+    pub async fn record_taxonomy_sweep(
+        &self,
+        started_at: DateTime<Utc>,
+        listed_objects: u64,
+        unknown_object_count: u64,
+        unknown_key_sample: &[String],
+        object_cap: u64,
+    ) -> Result<TaxonomySweep> {
+        let listed = i64::try_from(listed_objects)
+            .map_err(|_| DbError::DeletionSafety("sweep object count overflow".to_string()))?;
+        let unknown = i64::try_from(unknown_object_count)
+            .map_err(|_| DbError::DeletionSafety("sweep unknown count overflow".to_string()))?;
+        let cap = i64::try_from(object_cap)
+            .map_err(|_| DbError::DeletionSafety("sweep object cap overflow".to_string()))?;
+        // Completion is authoritative database time. Small positive sweeper
+        // skew is clamped at that boundary; materially future starts are rejected.
+        let row: Option<(Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "INSERT INTO storage_taxonomy_sweeps \
+             (started_at, completed_at, listed_objects, unknown_object_count, \
+              unknown_key_sample, object_cap) \
+             SELECT LEAST($1, db_now), db_now, $2, $3, $4, $5 \
+             FROM (SELECT clock_timestamp() AS db_now) clock \
+             WHERE $1 <= db_now + interval '5 minutes' \
+             RETURNING id, started_at, completed_at",
+        )
+        .bind(started_at)
+        .bind(listed)
+        .bind(unknown)
+        .bind(sqlx::types::Json(unknown_key_sample))
+        .bind(cap)
+        .fetch_optional(&self.pool)
+        .await?;
+        let (id, started_at, completed_at) = row.ok_or_else(|| {
+            DbError::DeletionSafety(
+                "taxonomy sweep start time is more than five minutes in the future".to_string(),
+            )
+        })?;
+        Ok(TaxonomySweep {
+            id,
+            started_at,
+            completed_at,
+            listed_objects: listed,
+            unknown_object_count: unknown,
+            unknown_key_sample: unknown_key_sample.to_vec(),
+            object_cap: cap,
+        })
+    }
+
+    /// Return the most recently completed taxonomy sweep, if any.
+    pub async fn latest_taxonomy_sweep(&self) -> Result<Option<TaxonomySweep>> {
+        let row: Option<TaxonomySweepRow> = sqlx::query_as(
+            "SELECT id, started_at, completed_at, listed_objects, unknown_object_count, \
+                    unknown_key_sample, object_cap \
+             FROM storage_taxonomy_sweeps ORDER BY completed_at DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(
+            |(id, started_at, completed_at, listed, unknown, sample, cap)| TaxonomySweep {
+                id,
+                started_at,
+                completed_at,
+                listed_objects: listed,
+                unknown_object_count: unknown,
+                unknown_key_sample: sample.0,
+                object_cap: cap,
+            },
+        ))
     }
 }
 
@@ -228,7 +318,8 @@ mod postgres_tests {
             .await
             .expect("replace snapshot");
         let stored = second
-            .load_storage_accounting_snapshot(Scope::Fleet)
+            .control_plane()
+            .load_storage_accounting_snapshot()
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
@@ -292,7 +383,8 @@ mod postgres_tests {
             .expect_err("worker that lost its lock session cannot publish");
 
         let stored = second
-            .load_storage_accounting_snapshot(Scope::Fleet)
+            .control_plane()
+            .load_storage_accounting_snapshot()
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
@@ -374,7 +466,8 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         assert_eq!(
-            db.load_storage_accounting_completed_at(Scope::Fleet)
+            db.control_plane()
+                .load_storage_accounting_completed_at()
                 .await
                 .expect("load absent completed_at"),
             None
@@ -389,12 +482,14 @@ mod postgres_tests {
             .await
             .expect("save snapshot");
         let stored = db
-            .load_storage_accounting_snapshot(Scope::Fleet)
+            .control_plane()
+            .load_storage_accounting_snapshot()
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
         assert_eq!(
-            db.load_storage_accounting_completed_at(Scope::Fleet)
+            db.control_plane()
+                .load_storage_accounting_completed_at()
                 .await
                 .expect("load completed_at"),
             Some(stored.completed_at)
@@ -424,12 +519,51 @@ mod postgres_tests {
             });
         }
         let mut communities = db
-            .storage_usage_communities(Scope::Fleet)
+            .control_plane()
+            .storage_usage_communities()
             .await
             .expect("list communities");
         communities.retain(|community| expected.iter().any(|e| e.id == community.id));
         communities.sort_by(|a, b| a.host.cmp(&b.host));
         expected.sort_by(|a, b| a.host.cmp(&b.host));
         assert_eq!(communities, expected);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn taxonomy_sweep_uses_database_completion_order() {
+        let (pool, _scratch) =
+            ScratchDb::migrated(&crate::test_support::database_url(), "storage_taxonomy").await;
+        let db = Db::from_pool(pool);
+        // The deletion tooling reaches the same table through its store.
+        let deletion_plane = db.deletion_store().control_plane();
+        assert!(db
+            .control_plane()
+            .latest_taxonomy_sweep()
+            .await
+            .expect("latest sweep on an empty table")
+            .is_none());
+
+        deletion_plane
+            .record_taxonomy_sweep(Utc::now() + chrono::Duration::minutes(1), 1, 0, &[], 100)
+            .await
+            .expect("record skewed clean sweep");
+        let dirty = db
+            .control_plane()
+            .record_taxonomy_sweep(Utc::now(), 1, 1, &["unknown".to_string()], 100)
+            .await
+            .expect("record later dirty sweep");
+        deletion_plane
+            .record_taxonomy_sweep(Utc::now() + chrono::Duration::minutes(10), 1, 0, &[], 100)
+            .await
+            .expect_err("a start time past the skew bound is rejected");
+
+        let latest = deletion_plane
+            .latest_taxonomy_sweep()
+            .await
+            .expect("latest sweep")
+            .expect("a sweep exists");
+        assert_eq!(latest.id, dirty.id);
+        assert_eq!(latest.unknown_key_sample, vec!["unknown".to_string()]);
     }
 }
