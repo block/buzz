@@ -232,6 +232,49 @@ async fn workflow_deletion_preserves_newer_definition_and_cleans_legacy_orphan()
     assert_absent(&db, &legacy, legacy_id).await;
 }
 
+/// All spellings of a UUID `d` tag name one executable workflow, so deleting
+/// one spelling retires the definitions stored under the others too, and a
+/// newer definition under any spelling still blocks an older deletion.
+/// Mutation: match only the exact `d_tag` in `delete_workflow_in_transaction`
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn workflow_deletion_covers_every_spelling_of_the_id() {
+    let (db, community) = setup().await;
+    let keys = Keys::generate();
+    let owner = keys.public_key().to_bytes();
+    let id = Uuid::new_v4();
+    let other_id = Uuid::new_v4();
+    let now = Timestamp::now().as_secs();
+    let upper = id.to_string().to_uppercase();
+    let canonical = seed(&db, community, &keys, id, &id.to_string(), now).await;
+    let uppercase = seed(&db, community, &keys, id, &upper, now + 5).await;
+    let other = seed(&db, community, &keys, other_id, &other_id.to_string(), now).await;
+
+    let simple = id.simple().to_string();
+    let stale = db
+        .delete_workflow_by_coordinate(Scope::Community(community), &owner, &simple, now as i64)
+        .await
+        .expect("stale deletion");
+    assert!(!stale.changed, "a newer spelling outlives the deletion");
+    assert_present(&db, &canonical, id).await;
+    assert_present(&db, &uppercase, id).await;
+
+    let deleted = db
+        .delete_workflow_by_coordinate(
+            Scope::Community(community),
+            &owner,
+            &simple,
+            (now + 5) as i64,
+        )
+        .await
+        .expect("deletion");
+    assert!(deleted.changed);
+    assert_absent(&db, &canonical, id).await;
+    assert_absent(&db, &uppercase, id).await;
+    assert_present(&db, &other, other_id).await;
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn workflow_deletion_rolls_back_both_representations_on_failure() {
