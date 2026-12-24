@@ -2637,9 +2637,11 @@ mod postgres_tests {
             (phone.generation, phone.skip_aware, phone.groups)
         };
         for (enabled, expected) in [(true, vec!["tablet"]), (false, vec!["phone", "tablet"])] {
-            Arc::make_mut(&mut Arc::get_mut(&mut state).unwrap().config)
-                .push_skip_agents_only_enabled = enabled;
-            let context = load_match_context(&state, &batch).await.unwrap();
+            // Dispatch for the ingested event can still hold `state`, so
+            // configure a copy instead of requiring sole ownership.
+            let mut configured = crate::state::AppState::clone(&state);
+            Arc::make_mut(&mut configured.config).push_skip_agents_only_enabled = enabled;
+            let context = load_match_context(&configured, &batch).await.unwrap();
             assert_eq!(phone_opt_in(&context), (1, true, true));
             let mut installs: Vec<_> = match_both(&batch.jobs[0], &context, &GroupMembers::new())
                 .unwrap()
