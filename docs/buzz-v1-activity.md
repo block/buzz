@@ -1075,11 +1075,13 @@ These are accepted. Each is rare, and the counters above watch the first two.
   one, so it moves its author's read position to it.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
-- At most 64 people tagged by one message, and 1,024 `(person, thread)` pairs
-  per channel per write interval (and at most 1,024 DM `(member, thread)` pairs
-  per write interval, ordered by thread root then member), are marked part of a
-  thread; excess pairs are dropped and truncation is counted in
-  `buzz_db_activity_people_writes_dropped_total`.
+- At most 64 people tagged by one message (extra tags are dropped silently),
+  and 1,024 `(person, thread)` pairs per channel per write interval (and at
+  most 1,024 DM `(member, thread)` pairs per channel per write interval,
+  ordered by thread root then member), are marked part of a thread;
+  `buzz_db_activity_people_writes_dropped_total` counts each staged pair
+  dropped above the channel cap and increments once per committed DM write
+  whose member expansion truncates.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
@@ -1141,8 +1143,9 @@ skips the rest.
    of mention rows, and makes people part of the threads they replied in, were
    replied to in, were tagged in, or whose DM they are a member of. It works in windows of at most one hour
    and 5,000 messages that each commit (grouping DM replies by thread root and
-   bounding DM `(member, thread)` pairs per window at 50,000, failing with an
-   error on overflow), respects community deletion, never
+   bounding DM `(member, thread)` pairs per window at 50,000 by default,
+   failing with an error on overflow; raise `buzz.backfill_max_dm_pairs` and
+   rerun if a legitimate window needs more), respects community deletion, never
    moves a read position or an engagement time backward, and ends with a
    validation query that returns `0|0`. Stop and rerun it freely until
    clients use the API, and never after: a rerun would undo a person's move

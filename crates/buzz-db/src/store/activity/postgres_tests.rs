@@ -6151,6 +6151,10 @@ async fn activity_dm_backfill_groups_by_root_and_errors_on_pair_overflow() {
         stderr.contains("exceeds 3 DM (member, thread) pairs"),
         "unexpected stderr: {stderr}"
     );
+    assert!(
+        stderr.contains("buzz.backfill_max_dm_pairs"),
+        "expected hint naming buzz.backfill_max_dm_pairs in stderr: {stderr}"
+    );
 
     // Raising the bound to 6 lets the rerun complete cleanly.
     let ok_six = run_backfill("6").await.expect("run backfill at limit 6");

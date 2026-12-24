@@ -1417,6 +1417,9 @@ async fn apply_people(
                     AND m.removed_at IS NULL AND m.role <> 'writer' \
                 ORDER BY m.pubkey LIMIT $10 + 1) m \
             WHERE chan.channel_type = 'dm' AND cardinality($9::bytea[]) > 0 \
+         ), \
+         dm_count AS MATERIALIZED ( \
+            SELECT count(*) AS cnt FROM dm_members HAVING count(*) > 0 \
          ) \
          SELECT DISTINCT ON (u.actor, u.root) u.actor, u.root, u.read_at, u.read_id \
          FROM ( \
@@ -1436,7 +1439,7 @@ async fn apply_people(
             SELECT CASE WHEN (d.ord - 1) * c.cnt + dm.rn <= $10 THEN dm.pubkey END AS actor, \
                 CASE WHEN (d.ord - 1) * c.cnt + dm.rn <= $10 THEN d.root END AS root, \
                 NULL::timestamptz AS read_at, NULL::bytea AS read_id \
-             FROM (SELECT count(*) AS cnt FROM dm_members HAVING count(*) > 0) c \
+             FROM dm_count c \
              CROSS JOIN unnest($9::bytea[]) WITH ORDINALITY AS d(root, ord) \
              CROSS JOIN dm_members dm \
              WHERE d.ord <= (($10 + 1) + c.cnt - 1) / c.cnt \
