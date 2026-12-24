@@ -3464,13 +3464,13 @@ async fn ingest_event_in_mode(
     let mut channel_id = if kind_u32 == KIND_REACTION {
         let relay_pubkey = state.relay_keypair.public_key();
         let reader = effective_message_author(&event, &relay_pubkey);
-        match derive_reaction_channel(
+        match Box::pin(derive_reaction_channel(
             tenant.community(),
             &state.db,
             &event,
             &reader,
             &relay_pubkey,
-        )
+        ))
         .await
         {
             ReactionChannelResult::Channel {
@@ -4287,6 +4287,81 @@ async fn ingest_event_in_mode(
             message: String::new(),
         });
     }
+
+    // Box the persistence and dispatch phase so its locals and DB futures stay
+    // off `ingest_event_in_mode`'s debug stack frame. Nested scheduled-send
+    // checks recurse into `ingest_event_in_mode` on a 2 MiB worker stack and
+    // return before persistence.
+    Box::pin(persist_ingested_event(PersistIngestedEventInput {
+        state,
+        tracer,
+        tenant,
+        event,
+        auth,
+        mode,
+        deferred,
+        event_id_hex,
+        kind_u32,
+        pin_command,
+        reaction_target_author,
+        channel_id,
+        channel_row,
+        threaded_visibility,
+        put_user,
+        channel_create,
+        group_refusal,
+        migration_media,
+        thread_meta,
+    }))
+    .await
+}
+
+struct PersistIngestedEventInput<'a> {
+    state: &'a Arc<AppState>,
+    tracer: &'a Arc<dyn buzz_conformance::Tracer>,
+    tenant: &'a TenantContext,
+    event: Event,
+    auth: IngestAuth,
+    mode: IngestMode<'a>,
+    deferred: Option<&'a DeferredActionAdmission>,
+    event_id_hex: String,
+    kind_u32: u32,
+    pin_command: bool,
+    reaction_target_author: Option<Vec<u8>>,
+    channel_id: Option<Uuid>,
+    channel_row: Option<buzz_db::channel::ChannelRecord>,
+    threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
+    put_user: Option<crate::handlers::side_effects::PutUserPlan>,
+    channel_create: Option<ChannelCreateRequest>,
+    group_refusal: Option<IngestError>,
+    migration_media: Option<Vec<String>>,
+    thread_meta: Option<ThreadMetadataOwned>,
+}
+
+async fn persist_ingested_event(
+    input: PersistIngestedEventInput<'_>,
+) -> Result<IngestResult, IngestError> {
+    let PersistIngestedEventInput {
+        state,
+        tracer,
+        tenant,
+        event,
+        auth,
+        mode,
+        deferred,
+        event_id_hex,
+        kind_u32,
+        pin_command,
+        reaction_target_author,
+        channel_id,
+        channel_row,
+        threaded_visibility,
+        put_user,
+        channel_create,
+        group_refusal,
+        migration_media,
+        thread_meta,
+    } = input;
 
     if let Some(hashes) = migration_media {
         // Confirm a committed retry even when the migration budget is paused.
