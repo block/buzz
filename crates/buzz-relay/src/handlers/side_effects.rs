@@ -579,6 +579,19 @@ pub async fn validate_standard_deletion_event(
         {
             return Err(anyhow::anyhow!(DELETION_TARGET_DENIED));
         }
+        // The coordinate of a channel's member list names the channel in its
+        // `d` tag. Whoever may delete the coordinate, a channel with a
+        // membership authority keeps its list.
+        if let Some(Ok(target_kind)) = parts.first().map(|kind| kind.parse::<u32>()) {
+            let channel = parts.get(2).and_then(|d| Uuid::parse_str(d).ok());
+            super::membership_authority::refuse_member_list_deletion(
+                state,
+                tenant.community(),
+                target_kind,
+                channel,
+            )
+            .await?;
+        }
         return Ok(());
     }
 
@@ -625,6 +638,13 @@ pub async fn validate_standard_deletion_event(
             anyhow::bail!("cannot delete a private deletion request");
         }
         check_deletion_privacy_k_tag(event, event_kind_u32(&target_event.event))?;
+        super::membership_authority::refuse_member_list_deletion(
+            state,
+            tenant.community(),
+            event_kind_u32(&target_event.event),
+            target_event.channel_id,
+        )
+        .await?;
     }
 
     Ok(())
@@ -832,6 +852,17 @@ pub async fn validate_admin_event(
             }
         }
         9002 => {
+            // A channel's membership authority is named at creation and never
+            // changes (NIP-MA). The tag is refused while the relay honors the
+            // NIP or the channel has an authority, whoever sends it.
+            if (state.config.membership_authority_enabled || channel.membership_authority.is_some())
+                && event.tags.iter().any(|t| {
+                    t.kind().to_string()
+                        == buzz_core::membership_authority::MEMBERSHIP_AUTHORITY_TAG
+                })
+            {
+                anyhow::bail!(super::membership_authority::AUTHORITY_IMMUTABLE);
+            }
             // EDIT_METADATA: require at least one recognized metadata tag.
             let has_recognized = event
                 .tags
@@ -1138,6 +1169,13 @@ pub async fn validate_admin_event(
             if event_kind_u32(&target_event.event) == buzz_core::kind::KIND_CHANNEL_PINS {
                 return Err(anyhow::anyhow!("the pin list cannot be deleted"));
             }
+            super::membership_authority::refuse_member_list_deletion(
+                state,
+                tenant.community(),
+                event_kind_u32(&target_event.event),
+                Some(channel_id),
+            )
+            .await?;
             Ok(())
         }
         9008 => {
@@ -1154,6 +1192,19 @@ pub async fn validate_admin_event(
                     // channel, even when the human is not a channel member —
                     // diverges from kind:9001 intentionally.
                     if actor_owns_any_owner_agent(state, tenant.community(), &members, &actor_bytes)
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    // A channel created with a membership authority has no
+                    // owner until the authority's first list, so until then
+                    // its creator may delete it (NIP-MA).
+                    if state
+                        .db
+                        .creator_may_delete_authority_channel(
+                            Scope::Channel(tenant.community(), channel_id),
+                            &actor_bytes,
+                        )
                         .await?
                     {
                         return Ok(());
@@ -1772,6 +1823,11 @@ async fn store_group_members_event(
     state: &Arc<AppState>,
     member_snapshot: &mut buzz_db::channel::LockedMemberSnapshot,
 ) -> anyhow::Result<Option<buzz_core::StoredEvent>> {
+    // The relay never publishes the member list of a channel with a
+    // membership authority: only the authority's own list is the roster.
+    if member_snapshot.membership_authority.is_some() {
+        return Ok(None);
+    }
     let group_id = member_snapshot.channel_id().to_string();
     let tags = group_members_tags(
         &group_id,
@@ -3033,8 +3089,18 @@ async fn handle_create_group(
                 // Channel not found — shouldn't happen (ingest_event pre-created it),
                 // but fall back to creation to stay resilient. This path
                 // cannot store `admin_adds`, and a channel created without it
-                // would admit people the creator meant to keep out.
-                if admin_adds {
+                // would admit people the creator meant to keep out. The same
+                // goes for a membership authority: such a channel must never
+                // exist without its authority recorded.
+                if admin_adds
+                    || super::membership_authority::create_authority(
+                        event,
+                        state.config.membership_authority_enabled,
+                        channel_type,
+                    )
+                    .map_err(|e| anyhow::anyhow!(e))?
+                    .is_some()
+                {
                     anyhow::bail!("channel not found");
                 }
                 let ch = state
@@ -3067,6 +3133,11 @@ async fn handle_create_group(
 
     // Creator becomes owner — evict any stale negative membership lookup.
     state.invalidate_membership(tenant, channel.id, &actor_bytes);
+    // The authority a channel names reads its kind:39000 without being a
+    // member (NIP-MA): drop what its cached metadata grants say.
+    if let Some(authority) = channel.membership_authority.as_deref() {
+        state.invalidate_metadata_grants(tenant, channel.id, authority);
+    }
     // Open channels appear in everyone's accessible set; a private channel only
     // affects its initial members, whose entries the invalidations here drop.
     if visibility == buzz_db::channel::ChannelVisibility::Open {
@@ -3089,17 +3160,22 @@ async fn handle_create_group(
         warn!(channel = %channel.id, error = %e, "NIP-29 group discovery emission failed");
     }
 
-    if let Err(e) = emit_membership_notification(
-        tenant,
-        state,
-        channel.id,
-        &actor_bytes,
-        &actor_bytes, // creator is both actor and target
-        KIND_MEMBER_ADDED_NOTIFICATION,
-    )
-    .await
-    {
-        warn!(channel = %channel.id, error = %e, "membership notification emission failed");
+    // A channel with a membership authority starts with no members, the
+    // creator included, so there is nobody to tell they were added.
+    let sealed = channel.membership_authority.is_some();
+    if !sealed {
+        if let Err(e) = emit_membership_notification(
+            tenant,
+            state,
+            channel.id,
+            &actor_bytes,
+            &actor_bytes, // creator is both actor and target
+            KIND_MEMBER_ADDED_NOTIFICATION,
+        )
+        .await
+        {
+            warn!(channel = %channel.id, error = %e, "membership notification emission failed");
+        }
     }
 
     // Ingest added these in the create's transaction; announce them as a

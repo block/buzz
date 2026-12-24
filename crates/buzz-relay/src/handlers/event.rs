@@ -618,11 +618,40 @@ async fn check_channel_fanout_access(
         .await;
     let mut allowed = Vec::with_capacity(recipients.len());
     let mut unverified = Vec::new();
+    let mut outsiders = Vec::new();
     for (found, pubkey) in recipients {
         if members.members.contains(&pubkey) {
             allowed.push(found);
         } else if members.unverified.contains(&pubkey) {
             unverified.push(found);
+        } else {
+            outsiders.push((found, pubkey));
+        }
+    }
+    // A private authority channel's metadata is also read by its authority,
+    // and by its creator until the authority's first list (NIP-MA), whom the
+    // membership check leaves out. No other kind of the channel is.
+    if !outsiders.is_empty() && kind == buzz_core::kind::KIND_NIP29_GROUP_METADATA {
+        let candidates: Vec<Vec<u8>> = outsiders.iter().map(|(_, pubkey)| pubkey.clone()).collect();
+        match state
+            .db
+            .group_metadata_readers(
+                buzz_db::Scope::Channel(community_id, channel_id),
+                &candidates,
+            )
+            .await
+        {
+            Ok(readers) => {
+                for (found, pubkey) in outsiders {
+                    if readers.contains(&pubkey) {
+                        allowed.push(found);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(%channel_id, error_kind = %e.kind(), "group metadata fan-out: reader lookup failed");
+                unverified.extend(outsiders.into_iter().map(|(found, _)| found));
+            }
         }
     }
     FanoutAccess {
@@ -852,7 +881,11 @@ pub(crate) async fn dispatch_persistent_event(
     let actor_pubkey_hex = actor_pubkey_hex.to_owned();
 
     metrics::counter!("buzz_post_commit_dispatch_scheduled_total").increment(1);
+    #[cfg(test)]
+    let in_flight = test_dispatch::InFlight::begin();
     tokio::spawn(async move {
+        #[cfg(test)]
+        let _in_flight = in_flight;
         let recipients = dispatch_persistent_event_inner(
             &tenant,
             &state,
@@ -871,6 +904,45 @@ pub(crate) async fn dispatch_persistent_event(
     });
 
     0
+}
+
+/// Test-only: how many post-commit fan-outs are still running, so a test that
+/// reads a live connection waits for the fan-out of the events it caused
+/// instead of guessing a delay.
+#[cfg(test)]
+pub(crate) mod test_dispatch {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+    /// One running fan-out: counted from its scheduling until it is dropped
+    /// at the end of the spawned task.
+    pub(crate) struct InFlight;
+
+    impl InFlight {
+        pub(crate) fn begin() -> Self {
+            RUNNING.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Wait until every scheduled fan-out has finished.
+    pub(crate) async fn settled() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while RUNNING.load(Ordering::SeqCst) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a post-commit fan-out did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
 }
 
 /// Run post-commit delivery/side effects for a stored event.

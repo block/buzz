@@ -13,6 +13,8 @@ pub mod artifact_sync;
 #[cfg(test)]
 mod artifact_sync_postgres_tests;
 pub mod auth;
+#[cfg(test)]
+mod authority_metadata_postgres_tests;
 /// Pure NIP-29 channel membership-authority decisions (kinds 9000/9001/9022).
 pub mod channel_authz;
 /// Subscription close (CLOSE) handler.
@@ -68,6 +70,11 @@ pub mod imeta;
 pub mod ingest;
 /// Local media publication authorization.
 pub mod media_access;
+pub(crate) mod membership_authority;
+#[cfg(test)]
+mod membership_authority_postgres_tests;
+#[cfg(test)]
+mod membership_authority_starter_postgres_tests;
 #[cfg(test)]
 mod membership_notice_postgres_tests;
 #[cfg(test)]
