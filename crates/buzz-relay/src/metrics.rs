@@ -210,6 +210,8 @@ const EVENT_PAYLOAD_BYTES_BUCKETS: [f64; 9] = [
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
 
+const AUDIT_LOG_BATCH_SIZE_BUCKETS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
+
 fn configured_prometheus_builder(
     gauge_idle_timeout_secs: u64,
 ) -> Result<PrometheusBuilder, BuildError> {
@@ -320,6 +322,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_event_payload_bytes".to_owned()),
             &EVENT_PAYLOAD_BYTES_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_audit_log_batch_size".to_owned()),
+            &AUDIT_LOG_BATCH_SIZE_BUCKETS,
         )?;
     Ok(builder)
 }
@@ -1301,6 +1307,32 @@ mod contract_tests {
         );
         assert!(
             scrape.contains("buzz_search_visibility_seconds_bucket{le=\"120\"} 1"),
+            "{scrape}"
+        );
+    }
+
+    #[test]
+    fn audit_log_batch_size_exports_explicit_histogram_buckets() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!("buzz_audit_log_batch_size").record(24.0);
+        });
+        let scrape = handle.render();
+        assert_eq!(
+            bucket_edges(&scrape, "buzz_audit_log_batch_size"),
+            ["1", "2", "4", "8", "16", "32", "64", "128", "+Inf"],
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_audit_log_batch_size_bucket{le=\"16\"} 0"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_audit_log_batch_size_bucket{le=\"32\"} 1"),
+            "{scrape}"
+        );
+        assert!(
+            !scrape.contains("buzz_audit_log_batch_size{quantile="),
             "{scrape}"
         );
     }

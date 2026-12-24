@@ -2113,43 +2113,15 @@ impl AppState {
         let search_arc = Arc::new(search);
 
         let audit_arc = audit.into().map(Arc::new);
-        let (audit_tx, mut audit_rx) = mpsc::channel::<buzz_audit::NewAuditEntry>(1000);
+        let (audit_tx, audit_rx) = mpsc::channel::<buzz_audit::NewAuditEntry>(1000);
         let audit_for_worker = audit_arc.clone();
         let audit_cancel = CancellationToken::new();
         let audit_cancel_worker = audit_cancel.clone();
-        let audit_worker_handle = tokio::spawn(async move {
-            let Some(audit_for_worker) = audit_for_worker else {
-                audit_cancel_worker.cancelled().await;
-                return;
-            };
-            // Normal operation: process entries as they arrive.
-            loop {
-                tokio::select! {
-                    entry = audit_rx.recv() => {
-                        match entry {
-                            Some(entry) => log_audit_entry(&audit_for_worker, entry).await,
-                            None => break, // channel closed
-                        }
-                    }
-                    _ = audit_cancel_worker.cancelled() => {
-                        // Close the receiver: rejects future sends and lets us
-                        // drain everything already buffered without a race.
-                        audit_rx.close();
-                        break;
-                    }
-                }
-            }
-            // Drain: recv() returns buffered entries, then None once empty.
-            let mut drained = 0u32;
-            while let Some(entry) = audit_rx.recv().await {
-                log_audit_entry(&audit_for_worker, entry).await;
-                drained += 1;
-            }
-            if drained > 0 {
-                tracing::info!(drained, "audit worker flushed remaining entries");
-            }
-            tracing::warn!("audit log worker exited (expected on shutdown)");
-        });
+        let audit_worker_handle = tokio::spawn(crate::audit_worker::run_audit_worker(
+            audit_for_worker,
+            audit_rx,
+            audit_cancel_worker,
+        ));
 
         let git_max_concurrent_ops = config.git_max_concurrent_ops;
         let media_max_concurrent_uploads = config.media_max_concurrent_uploads;
@@ -3758,57 +3730,6 @@ fn build_nip_fi_components(config: &crate::config::Config) -> NipFiComponents {
     (Some(verifier), Some(source))
 }
 
-/// Log a single audit entry with metrics. Extracted so the normal loop
-/// and the post-cancel drain share the same logic.
-async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::NewAuditEntry) {
-    let t = std::time::Instant::now();
-    let mut retry_delay_ms = 50u64;
-    let mut retries = 0u64;
-    loop {
-        match audit.log(entry.clone()).await {
-            Ok(_) => {
-                metrics::histogram!("buzz_audit_log_seconds").record(t.elapsed().as_secs_f64());
-                return;
-            }
-            Err(error) if is_retryable_append_failure(&error) => {
-                retries += 1;
-                metrics::counter!("buzz_audit_log_lock_retries_total").increment(1);
-                tracing::warn!(
-                    retries,
-                    retry_delay_ms,
-                    "Audit append timed out; preserving entry for retry: {error}"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
-                retry_delay_ms = (retry_delay_ms * 2).min(1_000);
-            }
-            Err(error) => {
-                metrics::counter!("buzz_audit_log_errors_total").increment(1);
-                tracing::error!("Audit log failed: {error}");
-                return;
-            }
-        }
-    }
-}
-
-/// Whether an audit append was rolled back by a timeout: `lock_timeout`
-/// (`55P03`) while waiting on the audit-chain lock or the community admission
-/// lock taken before it, or `statement_timeout` (`57014`) on any statement of
-/// the append transaction — a lock wait when the lock timeout is disabled or
-/// longer than the writer cap, or a slow head read or insert. The whole
-/// append is one transaction, so either code means nothing was written; the
-/// entry is kept and retried. `buzz_audit_log_lock_retries_total` keeps its
-/// name for dashboard continuity and counts both codes.
-/// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
-/// community refuses for good.
-fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    match error {
-        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
-            e.is_lock_timeout() || e.is_statement_cancelled()
-        }
-        _ => false,
-    }
-}
-
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppState")
@@ -4712,7 +4633,7 @@ pub(crate) mod tests {
         let audit = Arc::new(AuditService::new(buzz_db::AuditLog::from_pool(audit_pool)));
         let worker = tokio::spawn({
             let audit = Arc::clone(&audit);
-            async move { log_audit_entry(&audit, entry).await }
+            async move { crate::audit_worker::log_audit_entry(&audit, entry).await }
         });
 
         // Observe one timed-out advisory-lock attempt and then a second wait.
