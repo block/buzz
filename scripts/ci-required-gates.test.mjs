@@ -18,6 +18,7 @@ const gates = [
   "relay-e2e",
   "web",
   "security",
+  "schema-plan",
 ];
 test("ci-contracts: runs on every event with no condition or dependency", () => {
   const body = workflow.match(/^  ci-contracts:\n([\s\S]*?)(?=^  [\w-]+:)/m)[1];
@@ -52,7 +53,7 @@ for (const gate of gates) {
   }
   function check(selection, result) {
     assert.match(body, /SELECTION_RESULT: \$\{\{ needs.changes.result \}\}/);
-    assert.match(body, /RESULT: \$\{\{ needs\.[\w-]+\.outputs\.[\w_]+ \}\}/);
+    assert.match(body, /RESULT: \$\{\{ needs\.[\w-]+\.(?:outputs\.[\w_]+|result) \}\}/);
     return spawnSync("bash", ["-c", command], {
       env: { ...process.env, SELECTION_RESULT: selection, RESULT: result },
       timeout: 1000,
