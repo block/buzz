@@ -21,8 +21,7 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-#[path = "human_unread_postgres_tests.rs"]
-mod human_unread;
+mod human_unread_postgres_tests;
 
 struct Fixture {
     db: Db,
