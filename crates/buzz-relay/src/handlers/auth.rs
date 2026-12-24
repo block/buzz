@@ -305,6 +305,27 @@ pub(crate) fn ban_admission_denial(ban: BanOutcome) -> Option<AdmissionDenial> {
     })
 }
 
+/// Facts from a successful final writer check. A stored owner is not a credential.
+pub(crate) struct FinalAdmission {
+    can_delegate: bool,
+    pub(crate) owner_was_relay_member_at_admission: bool,
+}
+
+impl FinalAdmission {
+    pub(crate) fn owner_grant(
+        &self,
+        proven: Option<nostr::PublicKey>,
+        token: Option<nostr::PublicKey>,
+    ) -> crate::state::OwnerGrant {
+        use crate::state::OwnerGrant;
+        match (self.can_delegate, proven, token) {
+            (true, Some(owner), Some(token_owner)) if owner == token_owner => OwnerGrant::Token,
+            (true, Some(_), None) => OwnerGrant::Tag,
+            _ => OwnerGrant::None,
+        }
+    }
+}
+
 /// Final ban and relay-membership verdict for an authenticating socket.
 ///
 /// Callers bind the socket to `pubkey` first (the registry a ban's or
@@ -312,15 +333,17 @@ pub(crate) fn ban_admission_denial(ban: BanOutcome) -> Option<AdmissionDenial> {
 /// runs after the bind and cancels the socket, or it ran before, so its
 /// committed ban or removal is visible to these fresh reads. Checking before
 /// binding leaves a gap where both are missed. Callers must also refuse a
-/// socket whose cancellation token fired. Both reads fail closed.
-pub(crate) async fn final_admission_denial(
+/// socket whose cancellation token fired. Every writer read fails closed.
+pub(crate) async fn final_admission_check(
     state: &AppState,
     community: buzz_core::CommunityId,
     pubkey: nostr::PublicKey,
     auth_tag_json: Option<&str>,
     signed_auth_created_at: Option<u64>,
     token_owner: Option<nostr::PublicKey>,
-) -> Option<AdmissionDenial> {
+    admitted_owner: Option<[u8; 32]>,
+) -> Result<FinalAdmission, AdmissionDenial> {
+    use crate::api::relay_members::MembershipDecision;
     let ban = community_ban_verdict(
         state,
         community,
@@ -332,9 +355,9 @@ pub(crate) async fn final_admission_denial(
     )
     .await;
     if let Some(denial) = ban_verdict_denial(ban) {
-        return Some(denial);
+        return Err(denial);
     }
-    match crate::api::relay_members::check_relay_membership_authoritative(
+    let membership = crate::api::relay_members::check_relay_membership_authoritative(
         state,
         community,
         pubkey.as_bytes(),
@@ -342,27 +365,54 @@ pub(crate) async fn final_admission_denial(
         signed_auth_created_at,
         token_owner,
     )
-    .await
-    {
-        Ok(crate::api::relay_members::MembershipDecision::Denied) => Some(AdmissionDenial {
-            metric: "not_relay_member",
-            reason: "restricted: not a relay member",
-            outcome: AuthOutcome::NotRelayMember,
-            class: buzz_auth::DenialClass::AuthorizationDenied,
-            owner_reason: None,
-        }),
-        Ok(_) => None,
-        Err(e) => {
-            warn!(pubkey = %pubkey.to_hex(), error = %e, "relay membership recheck failed, denying (fail-closed)");
-            Some(AdmissionDenial {
-                metric: "relay_membership_check_error",
-                reason: "error: internal error checking relay membership",
-                outcome: AuthOutcome::RelayMembershipCheckError,
-                class: buzz_auth::DenialClass::AuthorizationUnavailable,
+    .await;
+    let unavailable = |metric| AdmissionDenial {
+        metric,
+        reason: "error: internal error checking relay membership",
+        outcome: AuthOutcome::RelayMembershipCheckError,
+        class: buzz_auth::DenialClass::AuthorizationUnavailable,
+        owner_reason: None,
+    };
+    let can_delegate = match membership.map_err(|error| {
+        warn!(%community, error, "relay membership recheck failed; denying");
+        unavailable("relay_membership_check_error")
+    })? {
+        MembershipDecision::Denied => {
+            return Err(AdmissionDenial {
+                metric: "not_relay_member",
+                reason: "restricted: not a relay member",
+                outcome: AuthOutcome::NotRelayMember,
+                class: buzz_auth::DenialClass::AuthorizationDenied,
                 owner_reason: None,
             })
         }
-    }
+        MembershipDecision::ViaOwner(owner) => {
+            if admitted_owner != Some(owner.to_bytes()) {
+                return Err(unavailable("owner_membership_check_error"));
+            }
+            // The final writer check already established this owner's membership.
+            return Ok(FinalAdmission {
+                can_delegate: true,
+                owner_was_relay_member_at_admission: true,
+            });
+        }
+        // If this community later closes, honor the credential the socket actually
+        // presented. A directly admitted member still relies on its own roster row.
+        MembershipDecision::OpenRelay => true,
+        MembershipDecision::Member => false,
+    };
+    let owner_was_relay_member_at_admission = match admitted_owner {
+        None => false,
+        Some(owner) => state.db.is_relay_member_writer(Scope::Home(community), &hex::encode(owner))
+            .await.map_err(|e| {
+                warn!(%community, error_class = e.authorization_failure_class(), "captured-owner membership check failed; denying");
+                unavailable("owner_membership_check_error")
+            })?,
+    };
+    Ok(FinalAdmission {
+        can_delegate,
+        owner_was_relay_member_at_admission,
+    })
 }
 
 /// Owner to record on an admitted socket: the proven NIP-OA owner, else the
@@ -932,7 +982,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             }
 
             // Bind, then take the final ban/membership decision (see
-            // `final_admission_denial`), then refuse if a disconnect already
+            // `final_admission_check`), then refuse if a disconnect already
             // cancelled this socket. No await separates the last check from
             // `authenticate`.
             // A proven owner is recorded before the pubkey, so this socket's
@@ -959,9 +1009,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     .as_ref()
                     .map(crate::nip_fi_core::NipFiSession::from_assertion),
             );
-            // An admitted owner (NIP-OA, a NIP-FI agent token, or a stored
-            // `agent_owner_pubkey`) makes this socket an agent's.
-            let owner =
+            let admitted_owner =
                 match admitted_owner(&state, conn.tenant.community(), pubkey, nip_oa_owner).await {
                     Ok(owner) => owner,
                     Err(denial) => {
@@ -969,10 +1017,10 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                         return;
                     }
                 };
-            if let Some(owner) = owner {
+            if let Some(owner) = admitted_owner {
                 state.conn_manager.set_admitted_owner(conn_id, owner);
             }
-            let admitted_agent = owner.is_some();
+            let admitted_agent = admitted_owner.is_some();
             // The virtual issuer's last checks, after the bind: a concurrent
             // owner link or grant removal is either seen here or closes the
             // bound socket.
@@ -981,7 +1029,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     &state,
                     conn.tenant.community(),
                     assertion,
-                    owner,
+                    admitted_owner,
                 )
                 .await
                 {
@@ -989,27 +1037,37 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     return;
                 }
             }
-            let denial = match final_admission_denial(
+            let final_check_started_at = tokio::time::Instant::now();
+            let final_check = match final_admission_check(
                 &state,
                 conn.tenant.community(),
                 pubkey,
                 auth_tag_json.as_deref(),
                 Some(signed_auth_created_at),
                 token_owner,
+                admitted_owner,
             )
             .await
             {
-                None if conn.cancel.is_cancelled() => Some(AdmissionDenial {
-                    metric: "revoked_during_auth",
-                    reason: "blocked: access revoked",
-                    outcome: AuthOutcome::Banned,
-                    class: buzz_auth::DenialClass::AuthorizationDenied,
-                    owner_reason: None,
-                }),
-                denial => denial,
+                Ok(admission) => admission,
+                Err(denial) => {
+                    deny_admission(&conn, &attempt, &event_id_hex, denial);
+                    return;
+                }
             };
-            if let Some(denial) = denial {
-                deny_admission(&conn, &attempt, &event_id_hex, denial);
+            if conn.cancel.is_cancelled() {
+                deny_admission(
+                    &conn,
+                    &attempt,
+                    &event_id_hex,
+                    AdmissionDenial {
+                        metric: "revoked_during_auth",
+                        reason: "blocked: access revoked",
+                        outcome: AuthOutcome::Banned,
+                        class: buzz_auth::DenialClass::AuthorizationDenied,
+                        owner_reason: None,
+                    },
+                );
                 return;
             }
 
@@ -1073,6 +1131,14 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             }
             // Only the frame that won `authenticate` reaches here, once.
             attempt.log(AuthResult::Success);
+            conn.community_control.mark_live_authorized(
+                pubkey.to_bytes(),
+                admitted_owner,
+                final_check.owner_was_relay_member_at_admission,
+                final_check.owner_grant(nip_oa_owner, token_owner),
+                crate::nip_fi_session::NipFiWsRoute::Root,
+                final_check_started_at,
+            );
             state.conn_manager.mark_admitted(conn_id);
             if let Some(session) = conn.community_control.nip_fi_enforce() {
                 session.admit(pubkey);
@@ -1143,7 +1209,7 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
 mod tests {
     use super::{
         ban_denial, classify_allowlist, classify_relay_membership, extract_auth_tag_json,
-        handle_auth, nip42_denial_class, BanOutcome, PolicyCheck,
+        handle_auth, nip42_denial_class, BanOutcome, FinalAdmission, PolicyCheck,
     };
     use crate::api::relay_members::MembershipDecision;
     use crate::connection::{tests::test_conn_with_auth, AuthState};
@@ -1353,7 +1419,7 @@ mod tests {
         // Fix 5: use Config::for_test() which holds NIP_FI_ENV_LOCK internally. [FI-TRACE-ENV-RACE]
         let mut config = crate::config::Config::for_test();
         config.require_relay_membership = false;
-        config.database_url = "postgres://buzz:buzz_dev@127.0.0.1:1/buzz".to_string(); // sadscan:disable np.postgres.1
+        config.database_url = "postgres://127.0.0.1:1/buzz".to_string();
         config.redis_url = "redis://127.0.0.1:1".to_string();
         // 100ms acquire timeout: a request that falls through to the stub
         // pool still waits, but for 100ms instead of sqlx's 30s default.
@@ -2832,7 +2898,7 @@ mod tests {
         /// after the bind. A user in another community, paused at the same
         /// point, is still admitted.
         ///
-        /// Mutation: remove the `final_admission_denial` call from
+        /// Mutation: remove the `final_admission_check` call from
         /// `handle_auth` → the banned socket is admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
@@ -2929,7 +2995,7 @@ mod tests {
         /// member: the final check reads membership from the writer. A user
         /// in another community, paused at the same point, is still admitted.
         ///
-        /// Mutation: make `final_admission_denial` call the replica-routed
+        /// Mutation: make `final_admission_check` call the replica-routed
         /// `check_relay_membership` → the removed socket is admitted → RED.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
@@ -3665,6 +3731,70 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// Binds the durable scan to real AUTH enrollment, with Redis unavailable.
+        #[tokio::test]
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        async fn durable_ban_revalidates_real_root_admission_without_delivery() {
+            use std::sync::Arc;
+            let state = auth_test_state_real_db_expect().await;
+            let community = seeded_community(&state).await;
+            let (member, owner, agent, bystander) = (
+                Keys::generate(),
+                Keys::generate(),
+                Keys::generate(),
+                Keys::generate(),
+            );
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&owner, &agent.public_key(), "")
+                .expect("owner proof");
+            let tag = serde_json::from_str(&tag).expect("owner tag JSON");
+            let mut connections = Vec::new();
+            let mut lifecycle_guards = Vec::new();
+            for (keys, tag, challenge) in [
+                (&member, None, "durable-member"),
+                (&agent, Some(tag), "durable-agent"),
+                (&bystander, None, "durable-bystander"),
+            ] {
+                let (conn, _control) = registered_pending_conn(&state, community, challenge);
+                lifecycle_guards.push(state.community_connections.register(
+                    conn.conn_id,
+                    community,
+                    conn.community_control.clone(),
+                ));
+                handle_auth(
+                    signed_auth(keys, challenge, tag),
+                    Arc::clone(&conn),
+                    Arc::clone(&state),
+                )
+                .await;
+                assert!(matches!(
+                    conn.auth_state_snapshot(),
+                    AuthState::Authenticated(_)
+                ));
+                connections.push(conn);
+            }
+            for key in [&member, &owner] {
+                state
+                    .db
+                    .ban_community_member(
+                        buzz_db::Scope::Home(community),
+                        key.public_key().as_bytes(),
+                        bystander.public_key().as_bytes(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect("commit ban only");
+            }
+            assert!(connections.iter().all(|conn| !conn.cancel.is_cancelled()));
+            assert_eq!(state.revalidate_live_authorizations().await, 2);
+            assert!(connections[0].cancel.is_cancelled(), "direct member closes");
+            assert!(
+                connections[1].cancel.is_cancelled(),
+                "owner-linked agent closes"
+            );
+            assert!(!connections[2].cancel.is_cancelled(), "bystander stays");
         }
 
         /// AUTH with NIP-OA records a previously ownerless agent's owner. That
@@ -5411,6 +5541,26 @@ mod tests {
             classify_relay_membership(Err("database unavailable".to_owned())),
             PolicyCheck::DependencyError
         );
+
+        use crate::state::OwnerGrant;
+        let open = FinalAdmission {
+            can_delegate: true,
+            owner_was_relay_member_at_admission: true,
+        };
+        assert_eq!(open.owner_grant(None, None), OwnerGrant::None);
+        assert_eq!(open.owner_grant(Some(owner), None), OwnerGrant::Tag);
+        assert_eq!(
+            open.owner_grant(Some(owner), Some(owner)),
+            OwnerGrant::Token
+        );
+        let direct = FinalAdmission {
+            can_delegate: false,
+            ..open
+        };
+        assert_eq!(
+            direct.owner_grant(Some(owner), Some(owner)),
+            OwnerGrant::None
+        );
     }
 
     /// The handler owns retry classification, so drive its real terminal-state
@@ -5502,7 +5652,7 @@ mod tests {
         let snapshotter = recorder.snapshotter();
         let _recorder_guard = metrics::set_default_local_recorder(&recorder);
         let state = crate::state::tests::test_state_with_unreachable_database_url(
-            "postgres://buzz:buzz_dev@127.0.0.1:1/buzz",
+            "postgres://127.0.0.1:1/buzz",
         )
         .await;
 

@@ -259,6 +259,50 @@ A `CancellationToken` coordinates shutdown across all three loops.
 
 Slow clients: `ConnectionState::send()` uses `try_send` — if the send buffer is full, a grace counter increments. After `SLOW_CLIENT_GRACE_LIMIT` (3) consecutive full-buffer events, the connection is cancelled. A successful send resets the counter.
 
+### Live Community Authorization Revalidation
+
+Removal and ban still close sockets locally and publish a disconnect to other pods.
+One worker on each pod independently rechecks **admitted root and huddle sockets**
+against the writer every 5 seconds for roster, owner, and ban changes. A separate
+lifecycle sweep checks community archive, NIP-FI policy, and the members-only
+roster. An operator's switch to members-only still checks local connections
+immediately.
+
+The writer snapshot decides access in the socket's community: a committed removal
+or ban applies; a re-add or unban committed before the snapshot is visible too.
+A stored owner link is not a membership credential. An open community becoming
+members-only honors the owner proof the socket actually presented. Direct roster
+admission still depends on the principal's own row. Admission also records whether
+its captured owner was a member, so later owner removal is distinguishable from
+ordinary open-community nonmembership. Bans apply to the principal, captured
+owner and current owner; a moderation timeout restricts writes, not the socket.
+
+With a healthy writer the worker starts a scan on a 5-second cadence. Scans
+process identical `(community, principal, captured owner)` targets oldest-check
+first. Batches of 500 share four query slots and a 5-second scan deadline. Each
+query has a 1-second deadline and a server-side statement cap of at most 900 ms.
+At the default 10,000-connection limit that is at most 20 batches, not 10,000
+timers.
+
+An incomplete batch or failed lookup (including a deadline) leaves existing
+root and huddle sockets connected and preserves their previous successful
+check time for retry priority. The next successful snapshot for that target
+applies the newest verdict. If immediate disconnect delivery also fails, a
+revocation can remain pending for the duration of a writer outage. Initial
+and final admission checks are unchanged.
+
+The process-scoped setting `buzz.relay.live-authorization.mode` is evaluated
+at the start of each scan. `off` skips scans, `log_only` reports would-be
+periodic denials without closing sockets, and `enforce` (default) closes on
+confirmed denial. Set `BUZZ_LIVE_AUTHORIZATION_MODE` for the environment
+fallback; LaunchDarkly serves integer values `0`, `1`, and `2`, respectively.
+In all three modes, the independent community lifecycle sweep enforces the
+members-only roster across pods. Even in `enforce`, this separate roster read
+can revoke a nonmember after a policy switch when the authorization worker
+cannot read `users`, as long as the community policy and roster are readable.
+Immediate ban/removal disconnects, archive checks, and NIP-FI lifecycle policy
+checks are unchanged. No database migration is needed.
+
 ### Step 5: Cleanup
 
 On disconnect (any cause):
