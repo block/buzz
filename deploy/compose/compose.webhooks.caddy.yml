@@ -1,0 +1,14 @@
+# Adds the webhook gateway's public hostname to Caddy. Used together with
+# compose.caddy.yml and compose.webhooks.yml; ./run.sh includes it
+# when BUZZ_COMPOSE_TLS=true and BUZZ_COMPOSE_WEBHOOKS=true.
+services:
+  caddy:
+    depends_on:
+      webhook-gateway:
+        condition: service_healthy
+    environment:
+      BUZZ_WEBHOOK_HOST: ${BUZZ_WEBHOOK_HOST:?set BUZZ_WEBHOOK_HOST}
+    volumes:
+      # Caddyfile.webhooks imports the relay's Caddyfile and adds the gateway host.
+      - ./Caddyfile:/etc/caddy/Caddyfile.relay:ro
+      - ./Caddyfile.webhooks:/etc/caddy/Caddyfile:ro
