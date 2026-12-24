@@ -1,0 +1,35 @@
+{
+  "name": "buzz",
+  "version": "0.1.0",
+  "description": "Agent skills for Buzz: the buzz CLI, local relay development, and YAML workflows.",
+  "author": {
+    "name": "Block, Inc.",
+    "url": "https://block.xyz"
+  },
+  "homepage": "https://github.com/block/buzz",
+  "repository": "https://github.com/block/buzz",
+  "license": "Apache-2.0",
+  "keywords": [
+    "buzz",
+    "nostr",
+    "relay",
+    "agents",
+    "cli",
+    "workflows"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Buzz",
+    "shortDescription": "Buzz CLI, local relay development, and YAML workflows",
+    "longDescription": "Installable skills for Buzz, the self-hostable workspace where humans and agents share the same rooms. Covers the agent-first buzz CLI (channels, messages, DMs, memory, repos, workflows), local relay development with Hermit/just, and YAML workflow authoring against a live relay.",
+    "developerName": "Block",
+    "category": "Coding",
+    "capabilities": [
+      "Write"
+    ],
+    "websiteURL": "https://github.com/block/buzz",
+    "brandColor": "#D7D72E",
+    "composerIcon": "./assets/composer-icon.png",
+    "logo": "./assets/logo.png"
+  }
+}
