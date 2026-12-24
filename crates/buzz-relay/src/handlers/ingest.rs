@@ -4205,8 +4205,10 @@ async fn ingest_event_in_mode(
     };
     validate_event_imeta(tenant, state, &event, &tenant_media_base).await?;
 
-    // A pin command's `e` tag names its target, not a thread parent.
+    // A pin command's `e` tag names its target, not a thread parent, and a
+    // metadata edit's names the notice a DM conversion carries.
     let thread_meta = if kind_u32 != KIND_SOLO_MEMBER_ROLE
+        && kind_u32 != KIND_NIP29_EDIT_METADATA
         && !pin_command
         && requires_h_channel_scope(kind_u32)
     {
