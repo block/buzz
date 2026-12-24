@@ -109,18 +109,47 @@ pub(crate) async fn enqueue_mentions_in_transaction(
     )?;
 
     let target_slices: Vec<&[u8]> = targets.iter().map(Vec::as_slice).collect();
+    // One outbox row per matching registration, each with its own id. A single
+    // `INSERT ... SELECT` cannot bind a different application id per selected
+    // row, so read the registrations first and insert them with `unnest`.
+    let registrations: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT listener_pubkey, target_pubkey FROM operator_listener_pubkeys \
+         WHERE target_pubkey = ANY($1)",
+    )
+    .bind(target_slices)
+    .fetch_all(tx.conn())
+    .await?;
+    if registrations.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<Uuid> = registrations
+        .iter()
+        .map(|_| buzz_core::new_row_id())
+        .collect();
+    let listeners: Vec<&[u8]> = registrations
+        .iter()
+        .map(|(listener, _)| listener.as_slice())
+        .collect();
+    let registered_targets: Vec<&[u8]> = registrations
+        .iter()
+        .map(|(_, target)| target.as_slice())
+        .collect();
     Ok(sqlx::query(
         "INSERT INTO operator_listener_outbox \
-         (listener_pubkey, target_pubkey, community_id, event_id, event_kind, event_created_at) \
-         SELECT r.listener_pubkey, r.target_pubkey, $1, $2, $3, $4 \
-         FROM operator_listener_pubkeys r WHERE r.target_pubkey = ANY($5) \
+         (id, listener_pubkey, target_pubkey, community_id, event_id, event_kind, \
+          event_created_at) \
+         SELECT r.id, r.listener_pubkey, r.target_pubkey, $1, $2, $3, $4 \
+         FROM unnest($5::uuid[], $6::bytea[], $7::bytea[]) \
+              AS r(id, listener_pubkey, target_pubkey) \
          ON CONFLICT DO NOTHING",
     )
     .bind(community_id.as_uuid())
     .bind(event.id.as_bytes().as_slice())
     .bind(kind as i32)
     .bind(event_created_at)
-    .bind(target_slices)
+    .bind(ids)
+    .bind(listeners)
+    .bind(registered_targets)
     .execute(tx.conn())
     .await?
     .rows_affected())

@@ -127,10 +127,11 @@ async fn save_approval(
     inventory_digest: &str,
 ) -> Result<()> {
     sqlx::query(
-        "INSERT INTO entity_deletion_approvals (request_id, inventory_digest, approved_by)
-         VALUES ($1, $2, $3)
+        "INSERT INTO entity_deletion_approvals (id, request_id, inventory_digest, approved_by)
+         VALUES ($1, $2, $3, $4)
          ON CONFLICT (request_id, inventory_digest, approved_by) DO NOTHING",
     )
+    .bind(buzz_core::new_row_id())
     .bind(request_id)
     .bind(inventory_digest)
     .bind(approved_by)

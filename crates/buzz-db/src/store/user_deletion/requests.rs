@@ -57,14 +57,16 @@ impl UserDeletionStore {
         let mut tx = self.pool.begin().await?;
         // Insert before discovery so media backfill, which takes a SHARE lock on
         // the request table, cannot interleave its import with intake.
-        let id: uuid::Uuid = sqlx::query_scalar(
-            "INSERT INTO entity_deletion_requests (target, requested_by, reason)
-             VALUES ($1, $2, $3) RETURNING id",
+        let id = buzz_core::new_row_id();
+        sqlx::query(
+            "INSERT INTO entity_deletion_requests (id, target, requested_by, reason)
+             VALUES ($1, $2, $3, $4)",
         )
+        .bind(id)
         .bind(&target)
         .bind(requested_by)
         .bind(reason)
-        .fetch_one(&mut *tx)
+        .execute(&mut *tx)
         .await?;
         let mut inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
         if skip_account {
@@ -91,7 +93,7 @@ impl UserDeletionStore {
 
     /// Start an independent preview from the original request's frozen inventory.
     pub async fn create_preview(&self, original_id: uuid::Uuid) -> Result<EntityRequest> {
-        let id = uuid::Uuid::new_v4();
+        let id = buzz_core::new_row_id();
         // Keep the original request and preview IDs in the existing preview target format.
         let mut tx = self.pool.begin().await?;
         // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
