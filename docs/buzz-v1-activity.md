@@ -451,13 +451,20 @@ again.
   it is top-level or a depth-1 reply broadcast to the channel, and a reply
   becomes its thread's preview; one tagged `["audience","agents"]` becomes
   neither. Either also makes that row unread, unless it is yours or the row is
-  muted; the preview changes regardless. A message of yours reads the row if
-  this client sent it, unless it is [relayed](#relayed-messages), which leaves
-  `unread` as it is. If it came from elsewhere, leave `unread` as it is: a
-  post from another device read the row, but one the relay sent at its
-  [scheduled](#scheduled-messages) time did not. Only the relay knows which, so
-  if the row is unread, read `since` about a second later. A message that tags
-  you is a mention only when it earns attention.
+  muted; the preview changes regardless. A message that tags you is a mention
+  only when it earns attention.
+  - For a [relayed message](#relayed-messages) of yours, leave `unread` as it
+    is on every device, including the one that sent it. If you already list
+    every row the message affects, skip the `since` check for this message.
+    If a broadcast reply reaches only one listed row and that row is unread,
+    still read `since` about a second later to discover the missing row.
+    An older relay may still advance your read position. The next normal
+    sync picks up that change.
+  - For other messages of yours, mark the row read if this client sent it.
+    Otherwise leave `unread` as it is. A live post from another device read
+    the row, but one the relay sent at its [scheduled](#scheduled-messages)
+    time did not. Only the relay knows which, so if the row is unread, read
+    `since` about a second later.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -751,6 +758,11 @@ position either, and otherwise acts the same way. It is a kind 9 signed by you
 with exactly one `["relayed-from", "<agent pubkey>"]` tag, the key in 64
 lowercase hex characters; further tag elements are ignored. The relay does not
 check whose agent it is, because the tag affects only its signer's own position.
+
+For example, someone posts a reply that [earns attention](#what-earns-attention)
+after your account starts. You have never read or joined the thread. An agent
+then posts your first reply through your account. The thread appears in your
+list as unread because of the earlier reply. Your agent's reply is the preview.
 
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
