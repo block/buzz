@@ -32,6 +32,59 @@ pub use crate::channel_members::{
     UserRecord,
 };
 
+/// Lightweight channel metadata and sender role needed by the event-ingest write gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelWriteMeta {
+    /// Channel type string (e.g. `"stream"`, `"forum"`, `"dm"`).
+    pub channel_type: String,
+    /// Visibility string (`"open"` or `"private"`).
+    pub visibility: String,
+    /// When the channel was archived, if applicable.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Active sender role, including write-only members.
+    pub sender_role: Option<String>,
+    /// Default role granted when joining the channel.
+    pub join_role: String,
+    /// Whether only admins may add members.
+    pub admin_adds: bool,
+}
+
+async fn get_channel_write_meta(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    pubkey: &[u8],
+) -> Result<ChannelWriteMeta> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    // scope-lint: roster: write authorization includes active write-only members.
+    let row = sqlx::query(
+        "SELECT c.channel_type::text AS channel_type, c.visibility::text AS visibility, \
+         c.archived_at, c.join_role::text AS join_role, c.admin_adds, cm.role::text AS sender_role \
+         FROM channels c \
+         LEFT JOIN channel_members cm ON cm.community_id = c.community_id \
+             AND cm.channel_id = c.id AND cm.pubkey = $3 AND cm.removed_at IS NULL \
+         WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(pubkey)
+    .fetch_optional(&mut *connection)
+    .await?;
+    let row = row.ok_or(DbError::ChannelNotFound(channel_id))?;
+    Ok(ChannelWriteMeta {
+        channel_type: row.try_get("channel_type")?,
+        visibility: row.try_get("visibility")?,
+        archived_at: row.try_get("archived_at")?,
+        sender_role: row.try_get("sender_role")?,
+        join_role: row.try_get("join_role")?,
+        admin_adds: row.try_get("admin_adds")?,
+    })
+}
+
 /// A channel row as returned from the database.
 #[derive(Debug, Clone)]
 pub struct ChannelRecord {
@@ -2574,6 +2627,19 @@ impl Db {
     pub async fn get_channel(&self, scope: Scope) -> Result<ChannelRecord> {
         let (community_id, channel_id) = scope.channel_key()?;
         get_channel(&self.pool, community_id, channel_id).await
+    }
+
+    /// Read channel metadata and the active sender role together on the writer.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "get_channel_write_meta", system = "postgresql")]
+    pub async fn get_channel_write_meta(
+        &self,
+        scope: Scope,
+        pubkey: &[u8],
+    ) -> Result<ChannelWriteMeta> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        get_channel_write_meta(&self.pool, community_id, channel_id, pubkey).await
     }
 
     /// Fetch a channel whose result directly gates an event mutation or

@@ -1061,95 +1061,55 @@ impl ChannelWrite {
 const NOT_A_CHANNEL_MEMBER: &str = "restricted: not a channel member";
 const MEMBERS_ONLY_POSTING: &str = "restricted: only members can post in this channel";
 
-/// The channel write gate: member OR open-visibility channel, plus, for
-/// [`ChannelWrite::Chat`] and [`ChannelWrite::Post`], the role-table write rule
-/// ([`may_post`]).
-///
-/// Read and write authority differ here. `is_member_cached` is **read**
-/// authority and is false for a writer; a writer's write authority comes from
-/// its role row ([`may_post`]). `ChannelWrite::Membership` accepts any active
-/// member, so a writer can leave.
-///
-/// `channel` is the request's already-fetched channel row, when the caller has
-/// one (E1 within-request threading; correctness ruling §4.8). Callers without
-/// a row pass `None` and the gate reads the DB directly when it needs the row.
-///
-/// Returns `Ok(())` if allowed, `Err(reason)` if denied.
 pub(crate) async fn check_channel_membership(
     community_id: CommunityId,
     state: &AppState,
     ch_id: Uuid,
     pubkey_bytes: &[u8],
-    channel: Option<&buzz_db::channel::ChannelRecord>,
+    channel: Option<&buzz_db::channel::ChannelWriteMeta>,
     write: ChannelWrite,
 ) -> Result<(), IngestError> {
-    let is_member = state
-        .is_member_cached(community_id, ch_id, pubkey_bytes)
-        .await
-        .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?;
-    if is_member && write == ChannelWrite::Membership {
-        return Ok(());
-    }
     let fetched;
     let channel = match channel {
-        Some(ch) => ch,
-        None => match state
-            .db
-            .get_channel_for_event_write(buzz_db::Scope::Channel(community_id, ch_id))
-            .await
-        {
-            Ok(ch) => {
-                fetched = ch;
-                &fetched
-            }
-            Err(_) if !is_member => {
-                return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()))
-            }
-            Err(buzz_db::DbError::ChannelNotFound(_)) => {
-                return Err(IngestError::Rejected(
-                    "invalid: channel not found".to_string(),
-                ));
-            }
-            Err(e) => return Err(IngestError::Internal(format!("error: database error: {e}"))),
-        },
+        Some(channel) => channel,
+        None => {
+            fetched = state
+                .db
+                .get_channel_write_meta(buzz_db::Scope::Channel(community_id, ch_id), pubkey_bytes)
+                .await
+                .map_err(|e| match e {
+                    buzz_db::DbError::ChannelNotFound(_) => {
+                        let key = (community_id, ch_id, pubkey_bytes.to_vec());
+                        let reason = if state.membership_cache.cached_member(&key) == Some(true) {
+                            "invalid: channel not found"
+                        } else {
+                            NOT_A_CHANNEL_MEMBER
+                        };
+                        IngestError::Rejected(reason.into())
+                    }
+                    _ => IngestError::Internal(format!("error: database error: {e}")),
+                })?;
+            &fetched
+        }
     };
-    if write == ChannelWrite::Membership {
-        // Not a reader. An active writer is still a member for leaving.
-        if !is_member
-            && channel.visibility != "open"
-            && !is_active_writer(state, community_id, ch_id, pubkey_bytes)
-                .await
-                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
-        {
-            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
-        }
-        return Ok(());
-    }
-    if !is_member && channel.visibility != "open" {
-        // A private channel admits a non-reader only as a writer, and only for
-        // what a writer may do.
-        if write != ChannelWrite::Chat
-            || !is_active_writer(state, community_id, ch_id, pubkey_bytes)
-                .await
-                .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
-        {
-            return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.to_string()));
-        }
-        return Ok(());
-    }
-    if !may_post(
-        state,
-        community_id,
-        ch_id,
-        pubkey_bytes,
-        channel,
-        is_member,
-        write,
-    )
-    .await
-    .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+    let role = channel.sender_role.as_deref();
+    let open = channel.visibility == "open";
+    if !open
+        && (role.is_none()
+            || (role == Some(buzz_db::channel::MemberRole::Writer.as_str())
+                && write == ChannelWrite::Post))
     {
-        return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.to_string()));
+        return Err(IngestError::Rejected(NOT_A_CHANNEL_MEMBER.into()));
+    }
+    if write == ChannelWrite::Membership {
+        return Ok(());
+    }
+    let allowed = match role {
+        Some(_) => role_may_post(role, write),
+        None => non_member_may_post(&channel.visibility, &channel.join_role, channel.admin_adds),
+    };
+    if !allowed {
+        return Err(IngestError::Rejected(MEMBERS_ONLY_POSTING.into()));
     }
     Ok(())
 }
@@ -1247,7 +1207,7 @@ pub(crate) async fn check_channel_write(
     ch_id: Uuid,
 ) -> Result<(), IngestError> {
     check_token_channel_access(auth, ch_id).map_err(IngestError::Rejected)?;
-    let channel = load_channel_for_write(tenant, state, ch_id).await?;
+    let channel = load_channel_for_write(tenant, state, ch_id, &auth.pubkey().to_bytes()).await?;
     check_channel_membership(
         tenant.community(),
         state,
@@ -1263,18 +1223,18 @@ pub(crate) async fn check_channel_write(
     Ok(())
 }
 
-/// Load the channel row for the write gates. A missing row is `Ok(None)`, and
-/// callers keep their missing-row behavior. Any other lookup error is returned
-/// as an internal error, so the write is denied instead of silently skipping
-/// the archive check.
 pub(crate) async fn load_channel_for_write(
     tenant: &TenantContext,
     state: &AppState,
     ch_id: Uuid,
-) -> Result<Option<buzz_db::channel::ChannelRecord>, IngestError> {
+    pubkey_bytes: &[u8],
+) -> Result<Option<buzz_db::channel::ChannelWriteMeta>, IngestError> {
     match state
         .db
-        .get_channel_for_event_write(buzz_db::Scope::Channel(tenant.community(), ch_id))
+        .get_channel_write_meta(
+            buzz_db::Scope::Channel(tenant.community(), ch_id),
+            pubkey_bytes,
+        )
         .await
     {
         Ok(channel) => Ok(Some(channel)),
@@ -3503,7 +3463,7 @@ async fn ingest_event_in_mode(
     // it later in this request); each gate keeps its existing missing-row
     // behavior.
     let mut channel_row = match channel_id {
-        Some(ch_id) => load_channel_for_write(tenant, state, ch_id).await?,
+        Some(ch_id) => load_channel_for_write(tenant, state, ch_id, &pubkey_bytes).await?,
         None => None,
     };
     // E1 phase-2 (§4.8 phase-2 addendum): resolve the fan-out visibility once,
@@ -3516,7 +3476,7 @@ async fn ingest_event_in_mode(
     // "assume open" (fence 1).
     let threaded_visibility = match (channel_id, &channel_row) {
         (Some(ch_id), Some(row)) => state
-            .channel_visibility_cached(tenant.community(), ch_id, Some(row))
+            .channel_visibility_cached(tenant.community(), ch_id, Some(row.visibility.as_str()))
             .await
             .ok()
             .map(|visibility| crate::state::ThreadedChannelVisibility {
@@ -3738,7 +3698,7 @@ async fn ingest_event_in_mode(
         // and initial members pass the membership gate then). Read it again
         // so the archived and group gates below see it.
         if channel_row.is_none() && kind_u32 != KIND_NIP29_CREATE_GROUP {
-            channel_row = load_channel_for_write(tenant, state, ch_id).await?;
+            channel_row = load_channel_for_write(tenant, state, ch_id, &pubkey_bytes).await?;
             // A kind that skipped the membership gate had no read of its
             // channel there. One still missing now would reach its
             // validator unchecked by the gates below, and a group created

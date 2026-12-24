@@ -118,7 +118,14 @@ pub(crate) async fn guard_event_created_at_floor(
     .bind(CREATED_AT_FLOOR_SECS as f64)
     .fetch_one(tx.conn())
     .await?;
-    if below_floor {
+    check_event_created_at_floor(channel_id, below_floor)
+}
+
+pub(crate) fn check_event_created_at_floor(
+    channel_id: Option<Uuid>,
+    below_floor: bool,
+) -> crate::Result<()> {
+    if channel_id.is_some() && below_floor {
         return Err(crate::DbError::CreatedAtFloorRejected);
     }
     Ok(())
