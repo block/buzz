@@ -1,9 +1,10 @@
 //! Postgres-backed tests for the membership notices sent by a channel delete,
-//! a moderation kick and a moderation DM: each notice reaches the member's
-//! live subscription, and a channel-list read made on receipt already shows
-//! the change. "On receipt" is enforced by `notice_barrier`, which parks the
-//! producer at the notice while the test reads. A new DM message resurfaces
-//! the DM for members who hid it, in the message's own commit.
+//! a moderation kick, a moderation DM and kind:9000 put-user: each notice
+//! reaches the member's live subscription, and a channel-list read made on
+//! receipt already shows the change. "On receipt" is enforced by
+//! `notice_barrier`, which parks the producer at the notice while the test
+//! reads. A new DM message resurfaces the DM for members who hid it, in the
+//! message's own commit.
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{create_channel, http_auth, test_conn};
+use super::put_user_postgres_tests::joined_notices;
 use super::side_effects::notice_barrier;
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -679,4 +681,190 @@ async fn dm_hide_racing_a_message_lands_after_it() {
     let filter = json!({"kinds": [KIND_DM_VISIBILITY], "#p": [reader.public_key().to_hex()]});
     let hidden = read_tags(&state, &tenant, &reader, filter, "h").await;
     assert_eq!(hidden, [dm], "the later hide is kept");
+}
+
+/// A kind:9000 put-user publishes the updated kind:39002 roster once per
+/// event before sending any kind:44100 notice, for both a single add and a
+/// batch that also re-adds an existing member.
+/// Mutations:
+/// - emit kind:44100 before `emit_group_discovery_events` -> RED (`listed`
+///   omits the channel on receipt);
+/// - publish discovery per person in the loop -> RED (batch publishes more
+///   than one kind:39002);
+/// - skip kind:44100 for an already-member -> RED (no reconnect notice).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn put_user_publishes_discovery_before_notifying_members() {
+    let (mut state, tenant) = fixture().await;
+    let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(100);
+    Arc::get_mut(&mut state).expect("fresh fixture").audit_tx = Some(audit_tx);
+    let owner = Keys::generate();
+    let solo = Keys::generate();
+    let first = Keys::generate();
+    let second = Keys::generate();
+    let channel = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let h = channel.to_string();
+
+    // Warm each recipient's cached channel set, as a live client's earlier REQ does.
+    for reader in [&solo, &first, &second] {
+        assert_eq!(
+            listed_channels(&state, &tenant, reader).await,
+            Vec::<String>::new()
+        );
+    }
+
+    let mut solo_rx = subscribe_notices(&state, &tenant, &solo);
+    let mut first_rx = subscribe_notices(&state, &tenant, &first);
+    let mut second_rx = subscribe_notices(&state, &tenant, &second);
+
+    // Audit is enqueued on the request path before detached delivery. Drain
+    // creation separately, then check each interval between notice barriers.
+    let mut roster_writes = || {
+        let mut count = 0;
+        while let Ok(entry) = audit_rx.try_recv() {
+            if entry.detail["channel_id"] == h && entry.detail["event_kind"] == 39002 {
+                count += 1;
+            }
+        }
+        count
+    };
+    assert_eq!(roster_writes(), 1, "initial roster");
+
+    // 1. Single add: on receipt of solo's 44100, their channel list already
+    // includes the channel, and one 39002 was published.
+    let solo_hex = solo.public_key().to_hex();
+    let mut solo_barrier = notice_barrier::install(&solo.public_key().to_bytes());
+    let single = tokio::spawn({
+        let (state, tenant, owner, h, solo_hex) = (
+            state.clone(),
+            tenant.clone(),
+            owner.clone(),
+            h.clone(),
+            solo_hex.clone(),
+        );
+        async move {
+            publish(
+                &state,
+                &tenant,
+                &owner,
+                9000,
+                &[&["h", &h], &["p", &solo_hex]],
+            )
+            .await;
+        }
+    });
+    let (noticed, listed) = at_receipt(&mut solo_barrier, async |_| {
+        assert_eq!(roster_writes(), 1, "single add before notice");
+        listed_channels(&state, &tenant, &solo).await
+    })
+    .await;
+    single.await.expect("single put-user task");
+    drop(solo_barrier);
+
+    assert_eq!(noticed, h);
+    assert!(
+        listed.contains(&h),
+        "single add: notice sent before kind:39002 included the new member"
+    );
+    assert_eq!(
+        notices(&mut solo_rx),
+        vec![(KIND_MEMBER_ADDED_NOTIFICATION as u64, h.clone())]
+    );
+    assert_eq!(roster_writes(), 0, "extra roster after single notice");
+
+    // 2. Batch add naming a new member, an existing member (solo), and a second
+    // new member: one 39002 is published with everyone before the first 44100
+    // is sent, and the existing member still receives its reconnect notice.
+    let first_hex = first.public_key().to_hex();
+    let second_hex = second.public_key().to_hex();
+    let mut first_barrier = notice_barrier::install(&first.public_key().to_bytes());
+    let mut solo_barrier = notice_barrier::install(&solo.public_key().to_bytes());
+    // Pin a distinct timestamp so a same-second re-add notice for solo does not
+    // share the single-add notice's event id and skip fan-out.
+    solo_barrier.pin_created_at(nostr::Timestamp::now().as_secs() + 1);
+    let mut second_barrier = notice_barrier::install(&second.public_key().to_bytes());
+
+    let batch = tokio::spawn({
+        let (state, tenant, owner, h, first_hex, solo_hex, second_hex) = (
+            state.clone(),
+            tenant.clone(),
+            owner.clone(),
+            h.clone(),
+            first_hex.clone(),
+            solo_hex.clone(),
+            second_hex.clone(),
+        );
+        async move {
+            publish(
+                &state,
+                &tenant,
+                &owner,
+                9000,
+                &[
+                    &["h", &h],
+                    &["p", &first_hex],
+                    &["p", &solo_hex],
+                    &["p", &second_hex],
+                ],
+            )
+            .await;
+        }
+    });
+
+    // At the very first notice of the batch, both newly added members already
+    // see the channel in their 39002 read.
+    let (noticed, (first_listed, second_listed)) = at_receipt(&mut first_barrier, async |_| {
+        assert_eq!(roster_writes(), 1, "batch before first notice");
+        assert_eq!(joined_notices(&state, &tenant, channel, &first).await, 1);
+        assert_eq!(
+            joined_notices(&state, &tenant, channel, &second).await,
+            0,
+            "first notice waited for a later join"
+        );
+        (
+            listed_channels(&state, &tenant, &first).await,
+            listed_channels(&state, &tenant, &second).await,
+        )
+    })
+    .await;
+    assert_eq!(noticed, h);
+    assert!(
+        first_listed.contains(&h),
+        "batch add: first member missing from kind:39002 when its notice was sent"
+    );
+    assert!(
+        second_listed.contains(&h),
+        "batch add: second member missing from kind:39002 when first notice was sent"
+    );
+
+    // The existing member still gets its 44100 reconnect notice.
+    let (noticed, ()) = at_receipt(&mut solo_barrier, async |_| ()).await;
+    assert_eq!(noticed, h);
+
+    // The second new member also sees the channel on receipt of its notice.
+    let (noticed, listed) = at_receipt(&mut second_barrier, async |_| {
+        assert_eq!(joined_notices(&state, &tenant, channel, &second).await, 1);
+        listed_channels(&state, &tenant, &second).await
+    })
+    .await;
+    assert_eq!(noticed, h);
+    assert!(
+        listed.contains(&h),
+        "batch add: second member missing from kind:39002 when its notice was sent"
+    );
+
+    batch.await.expect("batch put-user task");
+
+    assert_eq!(roster_writes(), 0, "extra roster after batch notice");
+    for (label, rx) in [
+        ("first", &mut first_rx),
+        ("existing", &mut solo_rx),
+        ("second", &mut second_rx),
+    ] {
+        assert_eq!(
+            notices(rx),
+            vec![(KIND_MEMBER_ADDED_NOTIFICATION as u64, h.clone())],
+            "batch add live 44100 for {label}"
+        );
+    }
 }

@@ -2334,8 +2334,7 @@ pub(crate) async fn persist_put_user(
         None
     };
 
-    // A group gets no "joined" notices. An unknown type skips them too.
-    let group = channel_type.as_deref().is_none_or(super::groups::is_group);
+    let mut accepted = Vec::with_capacity(allowed.len());
     for (target, result) in allowed.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
@@ -2363,57 +2362,60 @@ pub(crate) async fn persist_put_user(
         {
             disable_departed_member_workflows(tenant, state, channel_id, &target.pubkey).await;
         }
-        let target_hex = hex::encode(&target.pubkey);
-        match put.prior_role {
-            // A no-op re-add posts no second "joined" notice, but still sends
-            // the member-added notification, which re-signals an agent that
-            // missed the first one.
-            Some(prior) if prior == put.member.role => report.already_member.push(target_hex),
-            prior => {
-                if let Err(e) = emit_member_notice(
+        // Even an unchanged member gets a reconnect notice.
+        let (bucket, joined) = match put.prior_role {
+            Some(prior) if prior == put.member.role => (&mut report.already_member, false),
+            Some(_) => (&mut report.updated, true),
+            None => (&mut report.added, true),
+        };
+        bucket.push(hex::encode(&target.pubkey));
+        accepted.push((target.pubkey.as_slice(), joined));
+    }
+
+    if !accepted.is_empty() {
+        // Publish discovery (including kind:39002) once for the batch before
+        // sending any kind:44100 notice, so a client that re-reads its channel
+        // list on receipt already sees the updated roster.
+        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+        }
+        if let Some(channel_type) = &channel_type {
+            let group = super::groups::is_group(channel_type);
+            // Let each client retry as soon as its own joined message is done.
+            for (target_pubkey, joined) in accepted {
+                if joined {
+                    if let Err(e) = emit_member_notice(
+                        tenant,
+                        state,
+                        channel_id,
+                        group,
+                        serde_json::json!({
+                            "type": "member_joined",
+                            "actor": actor_hex,
+                            "target": hex::encode(target_pubkey),
+                        }),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(channel = %channel_id, error = %e, "member_joined system message failed");
+                    }
+                }
+                if let Err(e) = emit_typed_membership_notification(
                     tenant,
                     state,
                     channel_id,
-                    group,
-                    serde_json::json!({
-                        "type": "member_joined",
-                        "actor": actor_hex,
-                        "target": target_hex,
-                    }),
-                    chrono::Utc::now(),
+                    channel_type,
+                    target_pubkey,
+                    &actor_bytes,
+                    KIND_MEMBER_ADDED_NOTIFICATION,
+                    &[],
                 )
                 .await
                 {
-                    warn!(channel = %channel_id, error = %e, "member_joined system message failed");
-                }
-                match prior {
-                    Some(_) => report.updated.push(target_hex),
-                    None => report.added.push(target_hex),
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
                 }
             }
-        }
-
-        if let Some(channel_type) = &channel_type {
-            if let Err(e) = emit_typed_membership_notification(
-                tenant,
-                state,
-                channel_id,
-                channel_type,
-                &target.pubkey,
-                &actor_bytes,
-                KIND_MEMBER_ADDED_NOTIFICATION,
-                &[],
-            )
-            .await
-            {
-                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
-            }
-        }
-    }
-
-    if !report.added.is_empty() || !report.updated.is_empty() || !report.already_member.is_empty() {
-        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
-            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
         }
     }
 
