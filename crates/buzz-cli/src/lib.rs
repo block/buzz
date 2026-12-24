@@ -2818,8 +2818,11 @@ pub enum ModerationCmd {
         after_help = "Examples:\n  buzz moderation reports\n  buzz moderation reports --status open --limit 20"
     )]
     Reports {
-        /// Filter by status: open | resolved | dismissed | escalated (default: all)
-        #[arg(long)]
+        /// Filter by status: open | processing | resolved | dismissed | escalated (default: all)
+        #[arg(
+            long,
+            value_parser = ["open", "processing", "resolved", "dismissed", "escalated"]
+        )]
         status: Option<String>,
         /// Maximum number of reports to return
         #[arg(long, default_value_t = 50)]
@@ -3180,6 +3183,19 @@ mod tests {
         assert!(with(&[]).is_ok());
         assert!(with(&["--reply-to", "b"]).is_err());
         assert!(with(&["--broadcast"]).is_err());
+    }
+
+    #[test]
+    fn moderation_reports_rejects_unknown_status() {
+        for status in ["open", "processing", "resolved", "dismissed", "escalated"] {
+            assert!(
+                Cli::try_parse_from(["buzz", "moderation", "reports", "--status", status]).is_ok(),
+                "{status} should be accepted"
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["buzz", "moderation", "reports", "--status", "opne",]).is_err()
+        );
     }
 
     #[test]
