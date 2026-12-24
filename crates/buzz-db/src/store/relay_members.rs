@@ -66,6 +66,54 @@ pub(crate) async fn is_relay_member_on(
     Ok(row.is_some())
 }
 
+pub(crate) async fn lock_channel_add_candidates<'a>(
+    conn: &mut sqlx::PgConnection,
+    community: CommunityId,
+    pubkeys: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<std::collections::HashSet<String>> {
+    crate::relay_invite::lock_admission_shared(conn, community).await?;
+    let raw_keys: Vec<Vec<u8>> = pubkeys.into_iter().map(|k| k.to_vec()).collect();
+    if raw_keys.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let agent_owners: Vec<(Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT pubkey, agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND agent_owner_pubkey IS NOT NULL",
+    )
+    .bind(community.as_uuid())
+    .bind(&raw_keys)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut lock_keys: Vec<String> = raw_keys.iter().map(hex::encode).collect();
+    for (_, owner) in &agent_owners {
+        lock_keys.push(hex::encode(owner));
+    }
+    lock_keys.sort();
+    lock_keys.dedup();
+    let member_rows: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2) \
+         ORDER BY pubkey FOR KEY SHARE",
+    )
+    .bind(community.as_uuid())
+    .bind(&lock_keys)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .collect();
+    let mut admitted = std::collections::HashSet::new();
+    for key in raw_keys.iter().map(hex::encode) {
+        if member_rows.contains(&key) {
+            admitted.insert(key);
+        }
+    }
+    for (agent, owner) in &agent_owners {
+        if member_rows.contains(&hex::encode(owner)) {
+            admitted.insert(hex::encode(agent));
+        }
+    }
+    Ok(admitted)
+}
+
 /// `pubkey`'s role in `community`, read `FOR SHARE` on `conn` so a
 /// concurrent demotion, removal or ownership transfer either lands first or
 /// waits for the caller's commit. Callers take their community and admission
@@ -356,6 +404,31 @@ async fn begin_member_removal(pool: &PgPool, community: CommunityId) -> Result<c
     Ok(tx)
 }
 
+/// The roster and channel state committed by a relay member removal.
+#[derive(Debug)]
+#[must_use = "fan out committed snapshots to live subscribers"]
+pub struct MembershipRemoval {
+    /// Result of the removal attempt.
+    pub outcome: RemoveResult,
+    /// The new relay membership list, if a member was removed.
+    pub snapshot: Option<StoredEvent>,
+    /// Channel state replacements committed with the removal.
+    pub channel_snapshots: Vec<StoredEvent>,
+    /// Channel and pubkey pairs whose cached membership must be invalidated.
+    pub removed_memberships: Vec<(Uuid, Vec<u8>)>,
+}
+
+impl MembershipRemoval {
+    fn unchanged(outcome: RemoveResult) -> Self {
+        Self {
+            outcome,
+            snapshot: None,
+            channel_snapshots: Vec::new(),
+            removed_memberships: Vec::new(),
+        }
+    }
+}
+
 /// Deletes a membership and its join-policy acceptances inside the caller's
 /// admitted transaction.
 ///
@@ -371,7 +444,7 @@ async fn delete_member_with_acceptances(
     tx: &mut crate::CommunityTx,
     pubkey: &str,
     expected_role: Option<&str>,
-) -> Result<bool> {
+) -> Result<Vec<String>> {
     let community = tx.community();
     let locked = sqlx::query(
         "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 \
@@ -384,7 +457,7 @@ async fn delete_member_with_acceptances(
     .fetch_optional(tx.conn())
     .await?;
     if locked.is_none() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     // The removed key's agents go with it, whatever their role, except a
     // community-owner agent. Their rows are not covered by the target's lock.
@@ -411,7 +484,133 @@ async fn delete_member_with_acceptances(
         .execute(tx.conn())
         .await?;
     crate::relay_invite::revoke_former_admin_invites(tx.conn(), community, &removed).await?;
-    Ok(true)
+    Ok(removed)
+}
+
+async fn commit_member_removal(
+    mut tx: crate::CommunityTx,
+    removed: &[String],
+    relay_keypair: &nostr::Keys,
+) -> Result<MembershipRemoval> {
+    let community = tx.community();
+    let relay_pubkey = relay_keypair.public_key().to_bytes();
+    let mut pubkeys: Vec<Vec<u8>> = removed
+        .iter()
+        .map(|key| hex::decode(key).map_err(|e| DbError::InvalidData(e.to_string())))
+        .collect::<Result<_>>()?;
+    let owned_agents: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT u.pubkey FROM users u \
+         WHERE u.community_id = $1 AND u.agent_owner_pubkey = ANY($2) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM relay_members rm \
+               WHERE rm.community_id = u.community_id AND rm.pubkey = encode(u.pubkey, 'hex') \
+           )",
+    )
+    .bind(community.as_uuid())
+    .bind(&pubkeys)
+    .fetch_all(tx.conn())
+    .await?;
+    for agent in owned_agents {
+        if !pubkeys.contains(&agent) {
+            pubkeys.push(agent);
+        }
+    }
+    // scope-lint: roster: community departure cleans up every active membership, writers included
+    let channels: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT channel_id FROM channel_members \
+         WHERE community_id = $1 AND pubkey = ANY($2) AND removed_at IS NULL ORDER BY channel_id",
+    )
+    .bind(community.as_uuid())
+    .bind(&pubkeys)
+    .fetch_all(tx.conn())
+    .await?;
+    let mut write = MembershipRemoval::unchanged(RemoveResult::Removed);
+    for channel_id in channels {
+        for kind in [39000, 39001, 39002] {
+            replaceable::take_replacement_lock(&mut tx, kind, &relay_pubkey, Some(channel_id))
+                .await?;
+        }
+        crate::channel_members::acquire_channel_membership_lock(tx.conn(), community, channel_id)
+            .await?;
+        let channel = match crate::channel::select_channel(tx.conn(), community, channel_id).await {
+            Ok(channel) => Some(channel),
+            Err(DbError::ChannelNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let dm = channel
+            .as_ref()
+            .is_some_and(crate::channel::group_metadata_uses_members);
+        let mut changed = false;
+        for key in &pubkeys {
+            // scope-lint: roster: community departure soft-removes every active membership, writers included
+            let updated = sqlx::query(
+                "UPDATE channel_members SET removed_at = clock_timestamp(), \
+                 sync_modified_at = clock_timestamp(), removed_by = $4 \
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+                 AND removed_at IS NULL",
+            )
+            .bind(community.as_uuid())
+            .bind(channel_id)
+            .bind(key)
+            .bind(relay_pubkey.as_slice())
+            .execute(tx.conn())
+            .await?;
+            if updated.rows_affected() != 0 {
+                if dm {
+                    crate::dm::release_dm_identity(tx.conn(), community, channel_id, key).await?;
+                }
+                write.removed_memberships.push((channel_id, key.clone()));
+                changed = true;
+            }
+        }
+        let Some(channel) = channel.filter(|_| changed) else {
+            continue;
+        };
+        let members =
+            crate::channel_members::select_active_members(tx.conn(), community, channel_id).await?;
+        let group_id = channel_id.to_string();
+        let identity = channel.identity();
+        let mut snapshots = Vec::with_capacity(3);
+        if dm {
+            snapshots.push((
+                39000,
+                crate::channel::group_metadata_tags(&channel, &members)
+                    .into_iter()
+                    .map(nostr::Tag::parse)
+                    .collect::<std::result::Result<Vec<_>, _>>(),
+            ));
+        }
+        snapshots.extend([
+            (
+                39001,
+                crate::channel::group_admins_tags(&group_id, &identity, &members),
+            ),
+            (
+                39002,
+                crate::channel::group_members_tags(&group_id, Some(&identity), &members),
+            ),
+        ]);
+        for (kind, tags) in snapshots {
+            let tags = tags.map_err(|error| DbError::InvalidData(error.to_string()))?;
+            let (snapshot, inserted) = crate::channel::replace_signed_group_state_under_lock(
+                &mut tx,
+                channel_id,
+                kind,
+                tags,
+                relay_keypair,
+            )
+            .await?;
+            if !inserted {
+                return Err(DbError::InvalidData(
+                    "channel snapshot replacement failed".into(),
+                ));
+            }
+            write.channel_snapshots.push(snapshot);
+        }
+    }
+    write.snapshot = Some(write_nip43_membership_snapshot(&mut tx, relay_keypair).await?);
+    tx.commit().await?;
+    Ok(write)
 }
 
 /// Removes a relay member atomically, refusing to delete the owner.
@@ -423,10 +622,11 @@ pub async fn remove_relay_member(
     community: CommunityId,
     pubkey: &str,
     relay_keypair: &nostr::Keys,
-) -> Result<MembershipWrite<RemoveResult>> {
+) -> Result<MembershipRemoval> {
     let mut tx = begin_member_removal(pool, community).await?;
-    if delete_member_with_acceptances(&mut tx, pubkey, None).await? {
-        return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
+    let removed = delete_member_with_acceptances(&mut tx, pubkey, None).await?;
+    if !removed.is_empty() {
+        return commit_member_removal(tx, &removed, relay_keypair).await;
     }
 
     // Nothing was locked: either not found or is owner. One cheap read to
@@ -438,7 +638,7 @@ pub async fn remove_relay_member(
         .await?;
 
     tx.commit().await?;
-    Ok(MembershipWrite::unchanged(if exists.is_some() {
+    Ok(MembershipRemoval::unchanged(if exists.is_some() {
         RemoveResult::IsOwner
     } else {
         RemoveResult::NotFound
@@ -463,10 +663,11 @@ pub async fn remove_relay_member_if_role(
     pubkey: &str,
     expected_role: &str,
     relay_keypair: &nostr::Keys,
-) -> Result<MembershipWrite<RemoveResult>> {
+) -> Result<MembershipRemoval> {
     let mut tx = begin_member_removal(pool, community).await?;
-    if delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await? {
-        return commit_membership_write(tx, RemoveResult::Removed, true, relay_keypair).await;
+    let removed = delete_member_with_acceptances(&mut tx, pubkey, Some(expected_role)).await?;
+    if !removed.is_empty() {
+        return commit_member_removal(tx, &removed, relay_keypair).await;
     }
 
     // Nothing was locked: either not found or role changed. One cheap read to
@@ -492,7 +693,7 @@ pub async fn remove_relay_member_if_role(
             }
         }
     };
-    Ok(MembershipWrite::unchanged(outcome))
+    Ok(MembershipRemoval::unchanged(outcome))
 }
 
 /// Updates the role of an existing relay member in `community`. Returns `true`
@@ -1820,7 +2021,7 @@ impl Db {
         scope: Scope,
         pubkey: &str,
         relay_keypair: &nostr::Keys,
-    ) -> Result<MembershipWrite<RemoveResult>> {
+    ) -> Result<MembershipRemoval> {
         let community = scope.home_key()?;
         remove_relay_member(&self.pool, community, pubkey, relay_keypair).await
     }
@@ -1838,7 +2039,7 @@ impl Db {
         pubkey: &str,
         expected_role: &str,
         relay_keypair: &nostr::Keys,
-    ) -> Result<MembershipWrite<RemoveResult>> {
+    ) -> Result<MembershipRemoval> {
         let community = scope.home_key()?;
         remove_relay_member_if_role(&self.pool, community, pubkey, expected_role, relay_keypair)
             .await
@@ -2451,7 +2652,7 @@ mod postgres_tests {
         .expect("insert acceptance");
     }
 
-    fn snapshot_members(write: &MembershipWrite<RemoveResult>) -> Vec<String> {
+    fn snapshot_members(write: &MembershipRemoval) -> Vec<String> {
         let event = write.snapshot.as_ref().expect("roster snapshot");
         event
             .event
@@ -3632,9 +3833,10 @@ mod postgres_tests {
             .fetch_one(removal.conn())
             .await
             .expect("removal pid");
-        assert!(delete_member_with_acceptances(&mut removal, &member, None)
+        assert!(!delete_member_with_acceptances(&mut removal, &member, None)
             .await
-            .expect("delete member"));
+            .expect("delete member")
+            .is_empty());
 
         // The transfer locks the community row, then waits on the member row.
         let transfer = spawn_transfer(&pool, community, &member, &owner, &keys);
@@ -3735,9 +3937,10 @@ mod postgres_tests {
             })
         })
         .await;
-        assert!(delete_member_with_acceptances(&mut removal, &member, None)
+        assert!(!delete_member_with_acceptances(&mut removal, &member, None)
             .await
-            .expect("delete member"));
+            .expect("delete member")
+            .is_empty());
         removal.commit().await.expect("commit removal");
 
         match claim.await.expect("join claim") {
@@ -3786,9 +3989,10 @@ mod postgres_tests {
         )
         .await
         .expect("begin removal");
-        assert!(delete_member_with_acceptances(&mut removal, &member, None)
+        assert!(!delete_member_with_acceptances(&mut removal, &member, None)
             .await
-            .expect("delete member"));
+            .expect("delete member")
+            .is_empty());
         let claim = spawn_blocked(&pool, |claim_pool| {
             let member = member.clone();
             let second = second.clone();
@@ -3917,9 +4121,10 @@ mod postgres_tests {
         // The resumed claim conflicts on the live row and has to wait for the lock.
         release.notify_one();
         crate::test_support::wait_for_lock_wait(&pool, &name).await;
-        assert!(delete_member_with_acceptances(&mut removal, &member, None)
+        assert!(!delete_member_with_acceptances(&mut removal, &member, None)
             .await
-            .expect("delete member"));
+            .expect("delete member")
+            .is_empty());
         removal.commit().await.expect("commit removal");
 
         match claim.await.expect("join claim") {
