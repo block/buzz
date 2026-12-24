@@ -456,8 +456,8 @@ again.
   - For a [relayed message](#relayed-messages) of yours, leave `unread` as it
     is on every device, including the one that sent it. If you already list
     every row the message affects, skip the `since` check for this message.
-    If a broadcast reply reaches only one listed row and that row is unread,
-    still read `since` about a second later to discover the missing row.
+    If any of them is not listed, read `since` about a second later to find
+    it, unless the message is tagged `["audience","agents"]`.
     An older relay may still advance your read position. The next normal
     sync picks up that change.
   - For other messages of yours, mark the row read if this client sent it.
@@ -909,7 +909,8 @@ carryover is closed by the time the older device upgrades and sends it.
 When you post, your read position now moves to your message
 ([Writes](#writes)), so earlier unread messages in that channel timeline or
 thread are read. NIP-RS left them unread. A message the relay sends at its
-[scheduled](#scheduled-messages) time does not move it.
+[scheduled](#scheduled-messages) time does not move it, nor does a
+[relayed](#relayed-messages) one.
 
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
