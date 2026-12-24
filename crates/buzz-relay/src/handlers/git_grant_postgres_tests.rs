@@ -301,7 +301,7 @@ async fn only_the_recorded_owner_grants_within_its_role() {
             (GrantAction::Manage, manage),
         ] {
             let result = f
-                .submit(&f.grant_event(&f.owner, &f.agent, &scope, level.clone(), Some(600)))
+                .submit(&f.grant_event(&f.owner, &f.agent, &scope, level, Some(600)))
                 .await;
             assert_eq!(
                 result.is_ok(),
@@ -730,4 +730,234 @@ async fn live(f: &F, tx: &mut buzz_db::CommunityTx) -> usize {
     .await
     .unwrap()
     .len()
+}
+
+/// Floor per-label `max_grant` caps are enforced at repo-scoped admission,
+/// per repository at use for wildcard grants, and on `repo_admin` governance
+/// writes (`rules:<repo>`, `bind:<repo>`) while leaving direct admins unaffected.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() {
+    use buzz_core::governance::{command_builder, ExpectedHead};
+
+    let state = state().await;
+    let tenant = community(&state, "git-grants-cap").await;
+    let community_id = tenant.community();
+    let pool = state.db.pool();
+    let owner = Keys::generate();
+    let agent = Keys::generate();
+
+    // Make owner a relay admin so it can write Floor before any repository is
+    // announced (keeps this test Postgres-only without an S3 adoption sweep).
+    sqlx::query(
+        "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'admin') \
+         ON CONFLICT (community_id, pubkey) DO UPDATE SET role = 'admin'",
+    )
+    .bind(community_id.as_uuid())
+    .bind(owner.public_key().to_hex())
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let submit = |event: &nostr::Event| {
+        let auth = IngestAuth::Http {
+            pubkey: event.pubkey,
+            scopes: vec![Scope::ReposWrite],
+            auth_method: HttpAuthMethod::Nip98,
+            issuer: None,
+        };
+        let state = state.clone();
+        let tenant = tenant.clone();
+        let event = event.clone();
+        async move { ingest_event(&state, &tenant, event, auth).await.map(|_| ()) }
+    };
+    let govern = |by: &Keys, document: &str, expected: &ExpectedHead, body: &str| {
+        let event = command_builder(
+            *community_id.as_uuid(),
+            &document.parse().unwrap(),
+            expected,
+            body,
+        )
+        .unwrap()
+        .sign_with_keys(by)
+        .unwrap();
+        submit(&event)
+    };
+    let latest_head = |document: &str| {
+        let document = document.to_string();
+        async move {
+            let head: String = sqlx::query_scalar(
+                "SELECT detail->'state'->>'id' FROM audit_log WHERE community_id = $1 \
+                 AND action = 'governance_changed' AND detail->>'document' = $2 \
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(community_id.as_uuid())
+            .bind(document)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            head
+        }
+    };
+
+    // Floor: label `tier` with values prod/dev, default dev; prod capped at push, dev uncapped.
+    let floor_v1 = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["prod","dev"],"default":"dev","max_grant":{"prod":"push"}}},"max_grant_seconds":3600}}"#;
+    govern(&owner, "floor", &ExpectedHead::Absent, floor_v1)
+        .await
+        .expect("floor v1");
+    let floor_v1_head = latest_head("floor").await;
+
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let prod_repo = repo(&state, &tenant, &owner, channel).await;
+    let f = F {
+        state: state.clone(),
+        tenant: tenant.clone(),
+        owner,
+        agent,
+        channel,
+        repo: prod_repo,
+    };
+    f.link(&f.agent, Some(&f.owner)).await;
+    f.role(f.channel, &f.owner, Some("admin")).await;
+
+    // A second channel + repo so we can test wildcard per-repo capping and `bind:<repo>`.
+    let other_channel = create_channel(&f.state, &f.tenant, &f.owner, &[]).await;
+    f.role(other_channel, &f.owner, Some("admin")).await;
+    let other_repo = repo(&f.state, &f.tenant, &f.owner, other_channel).await;
+
+    // Label f.repo as tier=prod (capped at push); leave other_repo on default dev (uncapped).
+    let prod_labels = r#"{"version":1,"body":{"type":"labels","values":{"tier":"prod"}}}"#;
+    govern(
+        &f.owner,
+        &format!("labels:{}", f.repo),
+        &ExpectedHead::Absent,
+        prod_labels,
+    )
+    .await
+    .expect("prod labels");
+
+    // 1. Repo-scoped admission: manage above push ceiling on f.repo is refused; push succeeds.
+    denied(
+        f.submit(&f.grant_event(
+            &f.owner,
+            &f.agent,
+            &f.scope(),
+            GrantAction::Manage,
+            Some(600),
+        ))
+        .await,
+        "repo-scoped manage grant above push ceiling must be refused at admission",
+    );
+    f.grant(&f.owner, &f.scope(), GrantAction::Push).await;
+    f.grant(
+        &f.owner,
+        &GrantScope::Repo(other_repo.clone()),
+        GrantAction::Manage,
+    )
+    .await;
+
+    // 2. Wildcard '*' manage grant is admitted uncapped and capped per repo at use.
+    f.grant(&f.owner, &GrantScope::Community, GrantAction::Manage)
+        .await;
+    assert_eq!(
+        f.credited(f.channel, &f.repo).await,
+        Some(MemberRole::Member),
+        "wildcard manage grant is capped at push on prod repo"
+    );
+    assert_eq!(
+        f.credited(other_channel, &other_repo).await,
+        Some(MemberRole::Admin),
+        "wildcard manage grant stays admin on uncapped dev repo"
+    );
+
+    // 3. repo_admin governance writes: agent with manage grant capped at push is
+    // refused on both rules:<repo> and bind:<repo>, while uncapped repo and direct
+    // channel admin succeed.
+    let rules_body = r#"{"version":1,"body":{"type":"rules","rules":[]}}"#;
+    denied(
+        govern(
+            &f.agent,
+            &format!("rules:{}", f.repo),
+            &ExpectedHead::Absent,
+            rules_body,
+        )
+        .await,
+        "manage grant capped at push must be refused on rules:<repo>",
+    );
+    let bind_body = format!(
+        r#"{{"version":1,"body":{{"type":"bind","channel":"{}"}}}}"#,
+        other_channel
+    );
+    denied(
+        govern(
+            &f.agent,
+            &format!("bind:{}", f.repo),
+            &ExpectedHead::Absent,
+            &bind_body,
+        )
+        .await,
+        "manage grant capped at push must be refused on bind:<repo>",
+    );
+    govern(
+        &f.agent,
+        &format!("rules:{other_repo}"),
+        &ExpectedHead::Absent,
+        rules_body,
+    )
+    .await
+    .expect("uncapped manage grant can still write rules:<other_repo>");
+
+    // Direct channel admin (no grant) still succeeds on both rules:<repo> and bind:<repo>.
+    govern(
+        &f.owner,
+        &format!("rules:{}", f.repo),
+        &ExpectedHead::Absent,
+        rules_body,
+    )
+    .await
+    .expect("direct channel admin writes rules:<repo> under delegation cap");
+    govern(
+        &f.owner,
+        &format!("bind:{}", f.repo),
+        &ExpectedHead::Absent,
+        &bind_body,
+    )
+    .await
+    .expect("direct channel admin writes bind:<repo> under delegation cap");
+
+    // 4. Lowering the floor cap to push on `dev` immediately cuts down the existing
+    // repo-scoped manage grant on `other_repo` on its next governance write.
+    let floor_v2 = r#"{"version":1,"body":{"type":"floor","rules":[],"labels":{"tier":{"values":["prod","dev"],"default":"dev","max_grant":{"prod":"push","dev":"push"}}},"max_grant_seconds":3600}}"#;
+    govern(
+        &f.owner,
+        "floor",
+        &ExpectedHead::Event(floor_v1_head),
+        floor_v2,
+    )
+    .await
+    .expect("floor v2");
+    assert_eq!(
+        f.credited(other_channel, &other_repo).await,
+        Some(MemberRole::Member),
+        "existing manage grant on other_repo cut down to member after floor lowering"
+    );
+    let other_rules_head = latest_head(&format!("rules:{other_repo}")).await;
+    denied(
+        govern(
+            &f.agent,
+            &format!("rules:{other_repo}"),
+            &ExpectedHead::Event(other_rules_head.clone()),
+            rules_body,
+        )
+        .await,
+        "existing manage grant capped at push must be refused on subsequent rules write",
+    );
+    govern(
+        &f.owner,
+        &format!("rules:{other_repo}"),
+        &ExpectedHead::Event(other_rules_head),
+        rules_body,
+    )
+    .await
+    .expect("direct channel admin still writes rules:<other_repo> after cap lowering");
 }
