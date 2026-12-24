@@ -107,7 +107,7 @@ mod test_support;
 pub use runtime::{
     channel_from_db, migration, replica_fence, ColdStartError, CommunityTx, ControlPlane, Db,
     DbConfig, DbConnectionOutcome, DbConnectionStep, DbPoolRole, DbPoolStats, DbReadinessOutcome,
-    ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID,
+    ReadSession, Scope, SessionIdentity, WriteScope, HOME_CHANNEL_ID, MAX_STATEMENT_TIMEOUT_MS,
 };
 pub(crate) use runtime::{channel_less_sql, channel_to_db};
 

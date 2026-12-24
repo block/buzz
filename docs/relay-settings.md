@@ -233,6 +233,7 @@ Read once at startup.
 | `BUZZ_NIP_FI_PROVISION_BINDING` | `not set` | JSON provisioning binding policy; must not cover a BUZZ_NIP_FI_COMMUNITIES host. |
 | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | `not set` | Longest a federated connection lives. |
 | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | `not set` | Disconnect records kept per issuer, 1..=10,000,000. |
+| `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` | `not set` | Seconds between rereads of stored disconnects, 5..=86,400; not set: no rereads. |
 | `BUZZ_NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX` | `not set` | Cached host misses, 1..=1,000,000 (default 100,000). |
 | `BUZZ_NIP_FI_RESOLVER_MAX_INFLIGHT` | `not set` | Concurrent host lookups, kept below BUZZ_DB_POOL_SIZE (default 8). |
 | `BUZZ_NIP_FI_SNAPSHOT_MAX_ROWS` | `not set` | Community-issuer pairs in the resolver snapshot, at most 10,000,000. |

@@ -1509,6 +1509,12 @@ raw!(
     "Disconnect records kept per issuer, 1..=10,000,000."
 );
 raw!(
+    NIP_FI_DENY_REREAD_INTERVAL_SECS,
+    "BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS",
+    NIP_FI,
+    "Seconds between rereads of stored disconnects, 5..=86,400; not set: no rereads."
+);
+raw!(
     NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX,
     "BUZZ_NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX",
     NIP_FI,
@@ -1920,6 +1926,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &NIP_FI_PROVISION_BINDING,
     &NIP_FI_MAX_CONNECTION_LIFETIME_SECS,
     &NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+    &NIP_FI_DENY_REREAD_INTERVAL_SECS,
     &NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX,
     &NIP_FI_RESOLVER_MAX_INFLIGHT,
     &NIP_FI_SNAPSHOT_MAX_ROWS,
