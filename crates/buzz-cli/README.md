@@ -231,6 +231,8 @@ stored rules in `validation_error` so an owner can remove and repair them.
 its subcommands and their descriptions — so there is no need to run `--help`
 once per group to find a command. `buzz -h` keeps the short group-level
 summary, and `buzz <group> <subcommand> --help` has the flags and examples.
+`buzz` or `buzz <group>` with no subcommand exits 1; on a terminal it prints
+that short help as text, and a captured stderr gets the usual JSON error.
 The table below mirrors that tree for readers who are not at a terminal.
 
 | Group | Subcommand | Description |

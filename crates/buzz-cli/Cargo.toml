@@ -99,6 +99,10 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust", "vendored"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+# A pseudo-terminal for the bare-command help test
+nix = { version = "0.31", default-features = false, features = ["term"] }
+
 [dev-dependencies]
 # Scratch files for channel-templates.json fixtures in tests
 tempfile = "3"

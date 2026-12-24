@@ -14,9 +14,11 @@ mod help_tree;
 mod links;
 mod validate;
 
+use clap::error::ErrorKind;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use client::BuzzClient;
 use error::CliError;
+use std::io::IsTerminal;
 use uuid::Uuid;
 
 /// Run the Buzz CLI from raw arguments (including `argv[0]`).
@@ -46,9 +48,16 @@ where
     // returns Err and is harmless.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cli = match parse_args(args) {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match parse_args(args.clone()) {
         Ok(cli) => cli,
         Err(e) => {
+            if std::io::stderr().is_terminal() {
+                if let Some(help) = bare_command_help(&e, args) {
+                    eprint!("{help}");
+                    return 1;
+                }
+            }
             if e.use_stderr() {
                 error::print_error(&CliError::Usage(e.to_string()));
                 return 1;
@@ -66,6 +75,21 @@ where
             error::exit_code(&e)
         }
     }
+}
+
+/// The `-h` text for a bare `buzz` or `buzz <group>`. A captured stderr keeps
+/// the JSON error envelope instead. clap reports `MissingSubcommand`, without
+/// the help, once any argument is set, and `BUZZ_RELAY_URL` counts as one.
+fn bare_command_help(e: &clap::Error, mut args: Vec<std::ffi::OsString>) -> Option<String> {
+    if !matches!(
+        e.kind(),
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand | ErrorKind::MissingSubcommand
+    ) {
+        return None;
+    }
+    args.push("-h".into());
+    let help = build_command().try_get_matches_from(args).err()?;
+    (help.kind() == ErrorKind::DisplayHelp).then(|| help.to_string())
 }
 
 /// Root help layout. Identical to clap's default except that `{subcommands}`
