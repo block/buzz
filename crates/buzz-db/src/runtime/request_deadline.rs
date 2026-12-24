@@ -34,22 +34,29 @@ pub fn has_request_deadline() -> bool {
 
 pub(crate) async fn limit(tx: &mut PgConnection) -> crate::Result<()> {
     if let Some(deadline) = current_request_deadline() {
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .max(1);
-        // Preserve a stricter session setting. PostgreSQL treats zero as unlimited.
-        sqlx::query(
-            "SELECT set_config('statement_timeout', CASE
-                WHEN current_setting('statement_timeout')::interval = interval '0'
-                  OR current_setting('statement_timeout')::interval > $1::text::interval
-                THEN $1 ELSE current_setting('statement_timeout') END, true)",
-        )
-        .bind(format!("{remaining}ms"))
-        .execute(tx)
-        .await?;
+        limit_until(tx, deadline).await?;
     }
     Ok(())
+}
+
+/// Return the previous timeout so a shorter operation can restore it before
+/// handing its transaction to the rest of the request.
+pub(super) async fn limit_until(tx: &mut PgConnection, deadline: Instant) -> crate::Result<String> {
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1);
+    // Preserve a stricter session setting. PostgreSQL treats zero as unlimited.
+    let (previous, _): (String, String) = sqlx::query_as(
+        "WITH prior AS MATERIALIZED (SELECT current_setting('statement_timeout') AS setting)
+         SELECT setting, set_config('statement_timeout', CASE
+             WHEN setting::interval = interval '0' OR setting::interval > $1::text::interval
+             THEN $1 ELSE setting END, true) FROM prior",
+    )
+    .bind(format!("{remaining}ms"))
+    .fetch_one(tx)
+    .await?;
+    Ok(previous)
 }
 
 // Only reads use this wrapper. SQLx rolls back on drop, so SET LOCAL

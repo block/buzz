@@ -1839,6 +1839,7 @@ impl Db {
         // request until TCP gives up. An expired proof is simply dropped:
         // the reader pool's release check (`read_pool_options_with`) bounds how
         // long its connection holds a slot and closes it if `BEGIN` landed.
+        let proof_deadline = tokio::time::Instant::now() + Self::READER_PROOF_TIMEOUT;
         let proof = async move {
             let aurora = self.reader_aurora_capability_on(&mut conn).await;
             let mut tx = match sqlx::Transaction::begin(
@@ -1884,20 +1885,37 @@ impl Db {
             };
             // Dropping the proof future alone leaves a blocked heartbeat
             // running on the reader. Bound it before the first table read.
-            request_deadline::limit(&mut tx)
-                .await
-                .map_err(|_| "reader_validation_error")?;
+            let previous = match request_deadline::current_request_deadline() {
+                Some(end) => Some(
+                    request_deadline::limit_until(&mut tx, end.min(proof_deadline))
+                        .await
+                        .map_err(|_| "reader_validation_error")?,
+                ),
+                None => None,
+            };
             let obs = match replica_fence::observe_heartbeat(&mut tx, aurora).await {
                 Ok(Some(observation)) => observation,
                 Ok(None) => return Err("reader_validation_error"),
                 Err(e) => {
                     tracing::warn!(error = %e, "heartbeat observation failed");
+                    // The scoped SQL limit can fire before the proof timer.
+                    if previous.is_some() && DbError::from(e).is_statement_cancelled() {
+                        return Err("reader_proof_timeout");
+                    }
                     return Err("reader_validation_error");
                 }
             };
+            // The membership query gets its own remaining request budget.
+            if let Some(previous) = previous {
+                sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+                    .bind(previous)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| "reader_validation_error")?;
+            }
             Ok((tx, obs))
         };
-        let (tx, obs) = match tokio::time::timeout(Self::READER_PROOF_TIMEOUT, proof).await {
+        let (tx, obs) = match tokio::time::timeout_at(proof_deadline, proof).await {
             Ok(proved) => proved?,
             Err(_) => {
                 tracing::warn!("reader fence proof timed out");
