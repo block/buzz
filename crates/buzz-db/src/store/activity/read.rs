@@ -305,8 +305,9 @@ fn mentioned_since_sql() -> String {
 /// the person changed their own row; a thread, the last two. A post moves its
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
-/// arrived since the marker reports it too. Archiving or unarchiving a
-/// channel, or hiding a DM or bringing it back, changes what the totals count,
+/// arrived since the marker reports it too. A relayed or scheduled one moves
+/// neither, so joining a thread since the marker reports the thread. Archiving
+/// or unarchiving a channel, or hiding a DM or bringing it back, changes what the totals count,
 /// so each reports its conversation and the read recounts; a read of threads
 /// alone does not look for it. Only channels of the types the list shows, so a
 /// busy system channel doesn't make every member recount,
@@ -340,7 +341,7 @@ fn changed_sql() -> String {
         AND {legacy}
     LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     WHERE $7 AND f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
-        AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4)
+        AND (f.seq > $3 OR h.updated_at >= $4 OR f.through_timestamp >= $4 OR f.engaged_at >= $4)
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, ''::bytea AS root_id, false AS joined, false AS follow_changed

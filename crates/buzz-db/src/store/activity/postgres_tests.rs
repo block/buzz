@@ -339,7 +339,8 @@ impl Fixture {
         }
         sqlx::query(
             "UPDATE personal_read_frontiers SET \
-                through_timestamp = through_timestamp - interval '1 hour' \
+                through_timestamp = through_timestamp - interval '1 hour', \
+                engaged_at = engaged_at - interval '1 hour' \
              WHERE community_id = $1",
         )
         .bind(self.community.as_uuid())
@@ -5215,7 +5216,7 @@ async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
 /// nothing before it, in the channel or the thread, and is never unread for me.
 /// It still makes me part of its thread. My own posts move my position.
 ///
-/// Mutation: ignore `relayed` in `stage` → RED.
+/// Mutation: ignore `relayed` in `stage`, or `engaged_at` in `changed_sql` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_relayed_message_leaves_earlier_messages_unread() {
@@ -5256,6 +5257,24 @@ async fn activity_a_relayed_message_leaves_earlier_messages_unread() {
 
     let back = f.post(&f.me, "back", 100).await;
     assert_eq!(f.seen(&channel).await, ("back".into(), false, hex(&back)));
+
+    // One for agents only joins the thread and changes nothing else about it.
+    let old = f.post(&f.other, "an old topic", 110).await;
+    f.reply(&f.other, &old, "an answer", 120).await;
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    let tags =
+        [["relayed-from", &agent], ["audience", "agents"]].map(|tag| Tag::parse(tag).expect("tag"));
+    let aside = f.event(&f.me, 9, "aside", 130, tags.to_vec());
+    f.store(&aside, f.channel, Some((&old, false))).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let row = page.rows.iter().find(|row| row.id == old.id.to_hex());
+    assert!(row.expect("the joined thread").unread);
 }
 
 impl Fixture {
