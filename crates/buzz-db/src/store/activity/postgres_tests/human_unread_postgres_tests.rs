@@ -288,9 +288,8 @@ async fn human_unread_core_rules_for_conversations_threads_and_mentions() {
         Some(true)
     );
 
-    // Deleting `p_a` rebuilds; earlier `bcast` was already behind `me`'s channel? No, channel
-    // read_through is still `before_link` (bcast was read in thread, not channel), so mark_through
-    // `a_b` first, then test delete of a new person message with no unread person behind it.
+    // Advance channel read_through past `a_b`, then delete a newer person
+    // message behind an agent head to verify the rebuild clears `person_*`.
     assert_eq!(f.mark_through(None, &a_b).await, IntentOutcome::Applied);
     let temp_person = f.post(&f.other, "temp person", 21).await;
     let _after_temp = f.post(&agent, "agent after temp", 22).await;

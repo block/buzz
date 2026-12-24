@@ -25,7 +25,14 @@ pub const HORIZON_SECONDS: i64 = 30 * 24 * 60 * 60;
 pub const FILL_SCAN: i64 = 512;
 /// How long after its signed time an event may still arrive. Ingest refuses
 /// an event signed more than 900 s from the relay's clock
-/// (`MAX_TIMESTAMP_DRIFT_SECS` in `buzz-relay`'s ingest handler).
+/// (`MAX_TIMESTAMP_DRIFT_SECS` in `buzz-relay`'s ingest handler). Both the
+/// freshness probe and `person_known_from`'s bounded scan floor rely on this
+/// bound.
+///
+/// The one known exception is a moderation notice: the relay signs it with
+/// its outbox row's time, so a notice retried or delayed by an outage can
+/// arrive later than this. Repair can miss such a notice only when its
+/// hand-off to the writer was lost too.
 pub(super) const LATE_ARRIVAL: &str = "interval '900 seconds'";
 /// The person's newest mentions examined for the unread mention total, and
 /// the mentions one page of the mention feed scans.

@@ -147,26 +147,13 @@ impl Newest {
 
     fn merge(&mut self, newer: Newest) {
         self.overflowed |= newer.overflowed;
-        let mut seen_head = false;
-        let mut seen_other = false;
-        for message in newer.authors.into_values() {
-            if newer.head.as_ref().is_some_and(|h| h.id == message.id) {
-                seen_head = true;
-            }
-            if newer.other.as_ref().is_some_and(|o| o.id == message.id) {
-                seen_other = true;
-            }
+        for message in newer
+            .authors
+            .into_values()
+            .chain(newer.other)
+            .chain(newer.head)
+        {
             self.add(message);
-        }
-        if !seen_other {
-            if let Some(message) = newer.other {
-                self.add(message);
-            }
-        }
-        if !seen_head {
-            if let Some(message) = newer.head {
-                self.add(message);
-            }
         }
     }
 

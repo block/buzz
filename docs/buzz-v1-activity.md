@@ -1093,7 +1093,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
   before flush, thread overflow past 256 staged threads, or a failed distrust
   write) and agents post more than 512 messages or more than 900 seconds pass
   before anyone reads that conversation or thread, that lost person write is
-  outside the probe window until the row is next read or rebuilt.
+  outside the probe window: the row can keep returning
+  `unread_from_person: false` until a rebuild for another reason scans that
+  message or the viewer reads past it.
 
 Apply every migration this build ships (or the equivalent desired schema),
 including 20261209170110, 20261219191535, 20261219233015 and 20261223233913. They include
