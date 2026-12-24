@@ -72,8 +72,8 @@ pub fn is_side_effect_kind(kind: u32) -> bool {
 /// retry.
 ///
 /// **Fencing:** eviction and workflow-disable are gated behind a
-/// `membership_removal_fence` that acquires the same `pg_advisory_xact_lock` as
-/// `add_member` and holds it through both destructive effects. This prevents the
+/// `membership_removal_fence` that acquires a shared membership lock conflicting
+/// with `add_member` and holds it through both destructive effects. This prevents the
 /// window where a concurrent re-add could commit between the `removed_at` check
 /// and the effects: any `add_member` either serializes before the fence (the
 /// fence then observes `removed_at IS NULL` and skips effects) or waits until

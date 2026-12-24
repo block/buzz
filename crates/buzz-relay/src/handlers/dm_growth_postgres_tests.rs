@@ -2084,3 +2084,78 @@ async fn kicking_a_person_from_a_dm_keeps_their_agent() {
         set_of(&[&other, &agent])
     );
 }
+
+/// A removal fence must allow a DM message while still excluding re-adds.
+/// Using an exclusive fence makes the message time out; dropping the fence
+/// early lets the re-add finish before the destructive effects are complete.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn removal_fence_allows_dm_send_but_blocks_readd() {
+    use std::time::Duration;
+
+    let state = state().await;
+    let tenant = community(&state, "dm-removal-fence").await;
+    let [sender, other, removed] = std::array::from_fn(|_| Keys::generate());
+    let dm = open(&state, &tenant, &sender, &[&other, &removed])
+        .await
+        .expect("open DM");
+    let scope = Scope::Channel(tenant.community(), dm);
+    state
+        .db
+        .deploy_kick_member(
+            scope.clone(),
+            removed.public_key().as_bytes(),
+            sender.public_key().as_bytes(),
+        )
+        .await
+        .expect("remove member");
+    let fence = state
+        .db
+        .membership_removal_fence(scope.clone(), removed.public_key().as_bytes())
+        .await
+        .expect("acquire removal fence");
+    assert!(fence.still_removed);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        submit(
+            &state,
+            &tenant,
+            &sender,
+            9,
+            vec![vec!["h".into(), dm.to_string()]],
+        ),
+    )
+    .await
+    .expect("DM send must not wait for the removal fence")
+    .expect("send DM");
+    assert!(result.accepted, "{}", result.message);
+
+    let state2 = Arc::clone(&state);
+    let removed_key = removed.public_key().to_bytes();
+    let inviter_key = sender.public_key().to_bytes();
+    let mut add_task = tokio::spawn(async move {
+        state2
+            .db
+            .add_member(
+                scope,
+                &removed_key,
+                buzz_db::channel::MemberRole::Member,
+                Some(&inviter_key),
+            )
+            .await
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut add_task)
+            .await
+            .is_err(),
+        "re-add must wait while the fence is held"
+    );
+    drop(fence);
+    tokio::time::timeout(Duration::from_secs(5), add_task)
+        .await
+        .expect("re-add must proceed after fence release")
+        .expect("re-add task")
+        .expect("re-add member");
+    assert!(members(&state, &tenant, dm).await.contains(&hex(&removed)));
+}

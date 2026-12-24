@@ -79,9 +79,8 @@ pub(crate) async fn acquire_channel_membership_lock(
     take_channel_membership_lock(tx, community_id, channel_id, false).await
 }
 
-/// Take the per-channel membership lock in shared mode: a DM message holds it
-/// while it reads and clears hides, so it never overlaps a hide (which takes
-/// it exclusively) yet never waits on another message.
+/// Take the per-channel membership lock in shared mode. DM messages and
+/// removal fences can overlap each other, but exclude membership writes.
 pub(crate) async fn acquire_channel_membership_lock_shared(
     tx: &mut PgConnection,
     community_id: CommunityId,
@@ -1738,7 +1737,7 @@ pub async fn membership_removal_fence(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+    acquire_channel_membership_lock_shared(tx.conn(), community_id, channel_id).await?;
 
     let row = sqlx::query(
         "SELECT removed_at FROM channel_members \
