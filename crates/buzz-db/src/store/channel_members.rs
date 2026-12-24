@@ -79,9 +79,8 @@ pub(crate) async fn acquire_channel_membership_lock(
     take_channel_membership_lock(tx, community_id, channel_id, false).await
 }
 
-/// Take the per-channel membership lock in shared mode: a DM message holds it
-/// while it reads and clears hides, so it never overlaps a hide (which takes
-/// it exclusively) yet never waits on another message.
+/// Take the per-channel membership lock in shared mode. DM messages and
+/// removal fences can overlap each other, but exclude membership writes.
 pub(crate) async fn acquire_channel_membership_lock_shared(
     tx: &mut PgConnection,
     community_id: CommunityId,
@@ -1358,7 +1357,7 @@ async fn remove_member_on(
     pubkey: &[u8],
     actor_pubkey: &[u8],
     actor_may_remove_target: bool,
-) -> Result<()> {
+) -> Result<Vec<Vec<u8>>> {
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
     let target_role = get_active_role_tx(tx.conn(), community_id, channel_id, pubkey).await?;
@@ -1388,47 +1387,92 @@ async fn remove_member_on(
         }
     }
 
-    // Defense-in-depth: prevent removing the last owner regardless of caller.
-    // Callers (REST handlers, NIP-29 handlers) also check this, but the DB
-    // layer enforces it as the final safety net.
+    let agents = remove_member_and_agents(tx, channel_id, pubkey, actor_pubkey)
+        .await?
+        .ok_or(DbError::MemberNotFound(channel_id))?;
     if target_role.as_deref() == Some("owner") {
-        let row = sqlx::query(
-            "SELECT COUNT(*) as cnt FROM channel_members \
-             WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL",
+        let has_owner: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM channel_members WHERE community_id = $1 AND channel_id = $2 AND role = 'owner' AND removed_at IS NULL)",
         )
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .fetch_one(tx.conn())
         .await?;
-        let owner_count: i64 = row.try_get("cnt")?;
-        if owner_count <= 1 {
+        if !has_owner {
             return Err(DbError::AccessDenied(
                 "cannot remove the last owner — transfer ownership first".to_string(),
             ));
         }
     }
+    Ok(agents)
+}
 
+/// Called under the channel membership lock after authorization. A missing
+/// target is a no-op, including for agents invited after an earlier removal.
+async fn remove_member_and_agents(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    let community_id = tx.community();
     // scope-lint: roster: removal applies to any active member, writers included
-    let result = sqlx::query(
-        r#"
-        UPDATE channel_members
-        SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
-        WHERE community_id = $2 AND channel_id = $3 AND pubkey = $4 AND removed_at IS NULL
-        "#,
+    let removed = sqlx::query(
+        "UPDATE channel_members cm
+         SET removed_at = clock_timestamp(), sync_modified_at = clock_timestamp(), removed_by = $1
+         FROM channels c
+         WHERE cm.community_id = $2 AND cm.channel_id = $3 AND cm.pubkey = $4 AND cm.removed_at IS NULL
+           AND c.community_id = cm.community_id AND c.id = cm.channel_id
+         RETURNING cm.removed_at, c.visibility = 'private' AND c.channel_type <> 'dm' AS private_channel,
+                   c.ttl_seconds IS NOT NULL AS expiring, c.created_by",
     )
     .bind(actor_pubkey)
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(pubkey)
-    .execute(tx.conn())
+    .fetch_optional(tx.conn())
     .await?;
-
-    if result.rows_affected() == 0 {
-        return Err(DbError::MemberNotFound(channel_id));
-    }
+    let Some(removed) = removed else {
+        return Ok(None);
+    };
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
-    Ok(())
+    if !removed.try_get::<bool, _>("private_channel")? {
+        return Ok(Some(Vec::new()));
+    }
+    // A Huddle hang-up uses the same leave event as an ordinary channel.
+    if removed.try_get::<bool, _>("expiring")?
+        && crate::event::huddle_link_in_transaction(
+            tx,
+            None,
+            channel_id,
+            removed.try_get("created_by")?,
+        )
+        .await?
+    {
+        return Ok(Some(Vec::new()));
+    }
+    let removed_at: DateTime<Utc> = removed.try_get("removed_at")?;
+
+    // Ownership is distinct from delegated access. Only the recorded owner's
+    // departure removes an agent, and only in a private non-DM channel.
+    let agents = sqlx::query_scalar(
+        "UPDATE channel_members cm
+         SET removed_at = $5, sync_modified_at = clock_timestamp(), removed_by = $1
+         FROM users u
+         WHERE cm.community_id = $2 AND cm.channel_id = $3 AND cm.removed_at IS NULL
+           AND cm.role <> 'owner'
+           AND u.community_id = cm.community_id AND u.pubkey = cm.pubkey AND u.agent_owner_pubkey = $4
+         RETURNING cm.pubkey",
+    )
+    .bind(actor_pubkey)
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(pubkey)
+    .bind(removed_at)
+    .fetch_all(tx.conn())
+    .await?;
+    Ok(Some(agents))
 }
 
 /// Returns `true` if the given pubkey is an active member of the channel with
@@ -1693,7 +1737,7 @@ pub async fn membership_removal_fence(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
+    acquire_channel_membership_lock_shared(tx.conn(), community_id, channel_id).await?;
 
     let row = sqlx::query(
         "SELECT removed_at FROM channel_members \
@@ -3192,8 +3236,9 @@ impl Db {
         remove_member(&self.pool, community_id, channel_id, pubkey, actor_pubkey).await
     }
 
-    /// Store a kind:9001 command and its removal together. A locked refusal
+    /// Store a kind:9001 or kind:9022 command and its removal together. A locked refusal
     /// rolls back the event; a duplicate never removes a rejoined member.
+    /// The final value lists personal agents removed with the target.
     ///
     /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "remove_member_with_event", system = "postgresql")]
@@ -3203,7 +3248,7 @@ impl Db {
         pubkey: &[u8],
         event: &nostr::Event,
         thread_meta: Option<crate::event::ThreadMetadataParams<'_>>,
-    ) -> Result<(buzz_core::StoredEvent, bool)> {
+    ) -> Result<(buzz_core::StoredEvent, bool, Vec<Vec<u8>>)> {
         let (community_id, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
         // Immutable authorization lookups, before taking a pooled transaction.
@@ -3227,7 +3272,7 @@ impl Db {
         .await?;
         if !inserted {
             tx.rollback().await?;
-            return Ok((stored, false));
+            return Ok((stored, false, Vec::new()));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
         let actor_may_remove_target = actor_may_remove_target
@@ -3239,9 +3284,10 @@ impl Db {
                     self.nip_fi_community_policy,
                 )
                 .await?);
-        remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        let removed_agents =
+            remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
         tx.commit().await?;
-        Ok((stored, true))
+        Ok((stored, true, removed_agents))
     }
 
     /// Returns `true` if the pubkey is an active member.

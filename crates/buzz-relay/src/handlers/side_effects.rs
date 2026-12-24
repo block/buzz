@@ -72,8 +72,8 @@ pub fn is_side_effect_kind(kind: u32) -> bool {
 /// retry.
 ///
 /// **Fencing:** eviction and workflow-disable are gated behind a
-/// `membership_removal_fence` that acquires the same `pg_advisory_xact_lock` as
-/// `add_member` and holds it through both destructive effects. This prevents the
+/// `membership_removal_fence` that acquires a shared membership lock conflicting
+/// with `add_member` and holds it through both destructive effects. This prevents the
 /// window where a concurrent re-add could commit between the `removed_at` check
 /// and the effects: any `add_member` either serializes before the fence (the
 /// fence then observes `removed_at IS NULL` and skips effects) or waits until
@@ -93,77 +93,10 @@ pub(crate) async fn apply_kick_live_side_effects(
     channel_id: Uuid,
     target_pubkey: &[u8],
 ) -> Result<(), anyhow::Error> {
-    // Cache invalidation is unconditionally safe — drops a stale positive.
     state.invalidate_membership(tenant, channel_id, target_pubkey);
-
-    // Acquire the membership advisory lock and check that the member is still
-    // removed. The fence guard keeps the lock alive through eviction and
-    // workflow-disable so no concurrent add_member can commit in that window.
-    let fence = state
-        .db
-        .membership_removal_fence(
-            Scope::Channel(tenant.community(), channel_id),
-            target_pubkey,
-        )
-        .await
-        .map_err(|e| {
-            warn!(
-                channel = %channel_id,
-                target_pubkey = %hex::encode(target_pubkey),
-                error = %e,
-                "kick live effects: membership_removal_fence failed; \
-                 skipping eviction and workflow-disable"
-            );
-            e
-        })?;
-
-    if !fence.still_removed {
-        // Member was re-added before this driver acquired the fence.
-        // Skip eviction and workflow-disable so the re-add is not undone.
-        // This is successful convergence: the kick is enforced; membership was
-        // legitimately restored.
-        tracing::info!(
-            channel = %channel_id,
-            target_pubkey = %hex::encode(target_pubkey),
-            "kick live effects: member re-added before fence acquired; \
-             skipping eviction and workflow-disable"
-        );
+    if !cleanup_kicked_member(tenant, state, channel_id, target_pubkey).await? {
         return Ok(());
     }
-
-    // Still removed — fire effects while the lock is held.
-    // Eviction first (no DB write needed), then commit the fence with the
-    // workflow-disable UPDATE on the same connection so no second pool
-    // connection is needed (pool-exhaustion deadlock prevention — see module doc).
-    evict_live_channel_subscriptions(tenant, state, channel_id, target_pubkey).await;
-    match fence
-        .commit_disabling_workflows(tenant.community(), channel_id, target_pubkey)
-        .await
-    {
-        Ok(0) => {}
-        Ok(n) => {
-            tracing::info!(
-                channel = %channel_id,
-                owner = %hex::encode(target_pubkey),
-                disabled = n,
-                "Disabled departed member's workflows"
-            );
-            state
-                .workflow_engine
-                .invalidate_channel_workflows(tenant.community(), channel_id);
-        }
-        Err(e) => {
-            warn!(
-                channel = %channel_id,
-                owner = %hex::encode(target_pubkey),
-                error = %e,
-                "Failed to disable departed member's workflows; \
-                 kick live effects returning error so caller can retry"
-            );
-            return Err(e.into());
-        }
-    }
-
     // The removal is committed: refresh the channel's discovery roster, then
     // tell the kicked member, as a kind:9001 removal does. The notice tells a
     // client to re-read that roster, so a failed refresh returns before it and
@@ -200,6 +133,99 @@ pub(crate) async fn apply_kick_live_side_effects(
         warn!(channel = %channel_id, error = %e, "membership notification emission failed");
     }
     Ok(())
+}
+
+async fn cleanup_kicked_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    target_pubkey: &[u8],
+) -> anyhow::Result<bool> {
+    // Acquire the membership advisory lock and check that the member is still
+    // removed. The fence guard keeps the lock alive through eviction and
+    // workflow-disable so no concurrent add_member can commit in that window.
+    let fence = state
+        .db
+        .membership_removal_fence(
+            Scope::Channel(tenant.community(), channel_id),
+            target_pubkey,
+        )
+        .await
+        .map_err(|e| {
+            warn!(
+                channel = %channel_id,
+                target_pubkey = %hex::encode(target_pubkey),
+                error = %e,
+                "kick live effects: membership_removal_fence failed; \
+                 skipping eviction and workflow-disable"
+            );
+            e
+        })?;
+
+    if !fence.still_removed {
+        // Member was re-added before this driver acquired the fence.
+        // Skip eviction and workflow-disable so the re-add is not undone.
+        // This is successful convergence: the kick is enforced; membership was
+        // legitimately restored.
+        tracing::info!(
+            channel = %channel_id,
+            target_pubkey = %hex::encode(target_pubkey),
+            "kick live effects: member re-added before fence acquired; \
+             skipping eviction and workflow-disable"
+        );
+        return Ok(false);
+    }
+
+    // Still removed — fire effects while the lock is held.
+    // Eviction first (no DB write needed), then commit the fence with the
+    // workflow-disable UPDATE on the same connection so no second pool
+    // connection is needed (pool-exhaustion deadlock prevention — see module doc).
+    evict_live_channel_subscriptions(tenant, state, channel_id, target_pubkey).await;
+    match fence
+        .commit_disabling_workflows(tenant.community(), channel_id, target_pubkey)
+        .await
+    {
+        Ok(0) => {}
+        Ok(n) => {
+            tracing::info!(
+                channel = %channel_id,
+                owner = %hex::encode(target_pubkey),
+                disabled = n,
+                "Disabled departed member's workflows"
+            );
+            state
+                .workflow_engine
+                .invalidate_channel_workflows(tenant.community(), channel_id);
+        }
+        Err(e) => {
+            warn!(
+                channel = %channel_id,
+                owner = %hex::encode(target_pubkey),
+                error = %e,
+                "Failed to disable departed member's workflows; \
+                 kick live effects returning error so caller can retry"
+            );
+            return Err(e.into());
+        }
+    }
+
+    Ok(true)
+}
+
+pub(super) async fn cleanup_removed_members(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    removed: &[Vec<u8>],
+) {
+    for key in removed {
+        state.invalidate_membership(tenant, channel_id, key);
+    }
+    for key in removed {
+        if let Err(e) = cleanup_kicked_member(tenant, state, channel_id, key).await {
+            warn!(channel = %channel_id, error = %e, "removal live effects failed");
+        }
+    }
 }
 
 async fn evict_live_channel_subscriptions(
@@ -406,7 +432,7 @@ pub async fn handle_side_effects(
         // kind:9000 belongs to the atomic put-user path in ingest, which
         // reports each person's result.
         9000 => Err(anyhow::anyhow!("kind:9000 requires persist_put_user")),
-        9001 => Err(anyhow::anyhow!("kind:9001 requires persist_remove_user")),
+        9001 | 9022 => Err(anyhow::anyhow!("removals require persist_remove_user")),
         // kind:9002 belongs to the atomic persistence path in ingest.
         9002 => Err(anyhow::anyhow!("kind:9002 requires atomic persistence")),
         // kind:9005 belongs to the atomic deletion path in ingest.
@@ -421,7 +447,6 @@ pub async fn handle_side_effects(
             Ok(())
         }
         9021 => handle_join_request(tenant, event, state).await,
-        9022 => handle_leave_request(tenant, event, state).await,
         KIND_GIT_REPO_ANNOUNCEMENT => {
             let reservation = repo_reservation
                 .ok_or_else(|| anyhow::anyhow!("missing committed repo announcement"))?;
@@ -2455,7 +2480,7 @@ async fn has_agent_removal_authority(
             .await?)
 }
 
-/// Commit a kind:9001 and its removal before running live effects. A locked
+/// Commit a kind:9001 or 9022 and its removal before running live effects. A locked
 /// refusal stores nothing; a duplicate runs no removal or notifications.
 pub(crate) async fn persist_remove_user(
     tenant: &TenantContext,
@@ -2465,10 +2490,15 @@ pub(crate) async fn persist_remove_user(
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let target_pubkey = extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?;
     let actor_bytes = event.pubkey.to_bytes().to_vec();
+    let leave = event_kind_u32(event) == buzz_core::kind::KIND_NIP29_LEAVE_REQUEST;
+    let target_pubkey = if leave {
+        actor_bytes.clone()
+    } else {
+        extract_p_tag(event).ok_or_else(|| anyhow::anyhow!("missing p tag"))?
+    };
 
-    let (stored, inserted) = state
+    let (stored, inserted, mut removed) = state
         .db
         .remove_member_with_event(
             Scope::Channel(tenant.community(), channel_id),
@@ -2480,54 +2510,65 @@ pub(crate) async fn persist_remove_user(
     if !inserted {
         return Ok((stored, false));
     }
-    state.invalidate_membership(tenant, channel_id, &target_pubkey);
-    evict_live_channel_subscriptions(tenant, state, channel_id, &target_pubkey).await;
-    disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
-
     let actor_hex = hex::encode(&actor_bytes);
-    let target_hex = hex::encode(&target_pubkey);
-    let msg_type = if target_pubkey == actor_bytes {
-        "member_left"
+    let notice = if leave {
+        serde_json::json!({"type": "member_left", "actor": actor_hex})
     } else {
-        "member_removed"
+        let msg_type = if target_pubkey == actor_bytes {
+            "member_left"
+        } else {
+            "member_removed"
+        };
+        serde_json::json!({"type": msg_type, "actor": actor_hex, "target": hex::encode(&target_pubkey)})
     };
-    let group = channel_is_group(tenant, state, channel_id).await;
-    if let Err(e) = match group {
-        Ok(group) => {
-            emit_member_notice(
-                tenant,
-                state,
-                channel_id,
-                group,
-                serde_json::json!({
-                    "type": msg_type,
-                    "actor": actor_hex,
-                    "target": target_hex,
-                }),
-                chrono::Utc::now(),
-            )
-            .await
-        }
-        Err(e) => Err(e),
-    } {
-        warn!(channel = %channel_id, error = %e, "removal system message failed");
-    }
+    removed.push(target_pubkey);
+    cleanup_removed_members(tenant, state, channel_id, &removed).await;
 
+    let channel_type = match state
+        .db
+        .channel_type_of(Scope::Channel(tenant.community(), channel_id))
+        .await
+    {
+        Ok(channel_type) => channel_type,
+        Err(e) => {
+            warn!(channel = %channel_id, error = %e, "removal channel lookup failed");
+            None
+        }
+    };
+    if let Some(channel_type) = channel_type.as_deref() {
+        if let Err(e) = emit_member_notice(
+            tenant,
+            state,
+            channel_id,
+            super::groups::is_group(channel_type),
+            notice,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            warn!(channel = %channel_id, error = %e, "removal system message failed");
+        }
+    }
     if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
         warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
     }
-
-    if let Err(e) = emit_membership_notification(
-        tenant,
-        state,
-        channel_id,
-        &target_pubkey,
-        &actor_bytes,
-        KIND_MEMBER_REMOVED_NOTIFICATION,
-    )
-    .await
-    {
-        warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+    if let Some(channel_type) = channel_type.as_deref() {
+        for key in &removed {
+            if let Err(e) = emit_typed_membership_notification(
+                tenant,
+                state,
+                channel_id,
+                channel_type,
+                key,
+                &actor_bytes,
+                KIND_MEMBER_REMOVED_NOTIFICATION,
+                &[],
+            )
+            .await
+            {
+                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+            }
+        }
     }
 
     Ok((stored, true))
@@ -3603,72 +3644,6 @@ async fn handle_join_request(
             info!(channel = %channel_id, "kind:9021 join processed");
         }
     }
-    Ok(())
-}
-
-async fn handle_leave_request(
-    tenant: &TenantContext,
-    event: &Event,
-    state: &Arc<AppState>,
-) -> anyhow::Result<()> {
-    // Kind 9022: functionally identical to self-remove via kind 9001
-    let channel_id =
-        extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
-    let actor_bytes = event.pubkey.to_bytes().to_vec();
-
-    // Guard: prevent last-owner orphaning on leave.
-    let members = state
-        .db
-        .get_members_for_event_write(Scope::Channel(tenant.community(), channel_id))
-        .await?;
-    if channel_authz::is_sole_owner(&members, &actor_bytes) {
-        return Err(ChannelAuthzError::LastOwnerRemovalTransferFirst.into());
-    }
-
-    state
-        .db
-        .remove_member(
-            Scope::Channel(tenant.community(), channel_id),
-            &actor_bytes,
-            &actor_bytes,
-        )
-        .await?;
-    state.invalidate_membership(tenant, channel_id, &actor_bytes);
-    evict_live_channel_subscriptions(tenant, state, channel_id, &actor_bytes).await;
-    disable_departed_member_workflows(tenant, state, channel_id, &actor_bytes).await;
-
-    let actor_hex = hex::encode(&actor_bytes);
-    let group = channel_is_group(tenant, state, channel_id).await?;
-    emit_member_notice(
-        tenant,
-        state,
-        channel_id,
-        group,
-        serde_json::json!({
-            "type": "member_left",
-            "actor": actor_hex,
-        }),
-        chrono::Utc::now(),
-    )
-    .await?;
-
-    if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
-        warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
-    }
-
-    if let Err(e) = emit_membership_notification(
-        tenant,
-        state,
-        channel_id,
-        &actor_bytes,
-        &actor_bytes, // self-leave: actor == target
-        KIND_MEMBER_REMOVED_NOTIFICATION,
-    )
-    .await
-    {
-        warn!(channel = %channel_id, error = %e, "membership notification emission failed");
-    }
-
     Ok(())
 }
 

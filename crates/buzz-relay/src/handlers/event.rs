@@ -3431,6 +3431,56 @@ mod tests {
             StoredEvent::new(event, channel_id)
         }
 
+        /// Removal commands reach a named artifact sync on another node even
+        /// after its reader lost membership. Mutation: omit 9001 or 9022 from
+        /// the sync filter, or signal only after the access check -> RED.
+        #[tokio::test]
+        async fn removal_commands_resync_named_artifact_syncs_on_remote_nodes() {
+            let state = test_state().await;
+            let community = buzz_core::tenant::CommunityId::from_uuid(Uuid::nil());
+            let channel = Uuid::new_v4();
+            let other_channel = Uuid::new_v4();
+            let reader = vec![1; 32];
+            state
+                .channel_visibility_cache
+                .insert((community, channel), "private".to_owned());
+            state
+                .membership_cache
+                .seed_member((community, channel, reader.clone()), false);
+            for kind in [9001, 9022] {
+                let conn = register_conn(&state, Some(reader.clone()));
+                for (id, named) in [("affected", channel), ("other", other_channel)] {
+                    state.sub_registry.register_channels_scoped(
+                        community,
+                        conn,
+                        id.to_owned(),
+                        vec![crate::handlers::artifact_sync::live_filter(&[named])],
+                        vec![named],
+                    );
+                    state.artifact_syncs.insert_idle(conn, id);
+                }
+                let event = EventBuilder::new(Kind::Custom(kind), "")
+                    .tags([nostr::Tag::parse(["h", &channel.to_string()]).unwrap()])
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+                super::super::fan_out_pubsub_event(
+                    &state,
+                    buzz_pubsub::ChannelEvent {
+                        community_id: community,
+                        topic: buzz_pubsub::EventTopic::Channel(channel),
+                        channel_id: Some(channel),
+                        event,
+                    },
+                )
+                .await;
+                assert_eq!(
+                    state.artifact_syncs.pending_resync(conn, "affected"),
+                    Some("resync: channel access changed")
+                );
+                assert_eq!(state.artifact_syncs.pending_resync(conn, "other"), None);
+            }
+        }
+
         #[tokio::test]
         async fn channel_less_event_passes_through() {
             let state = test_state().await;
