@@ -34,6 +34,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 pub mod action_sink;
+mod cron_schedule;
 pub mod error;
 pub mod executor;
 pub mod schema;
@@ -886,17 +887,13 @@ fn cron_fire_instant(
     window_secs: i64,
     workflow_id: Uuid,
 ) -> Option<DateTime<Utc>> {
-    let normalized = schema::normalize_cron(expr);
-    match normalized.parse::<cron::Schedule>() {
+    match cron_schedule::CronSchedule::parse(expr) {
         Ok(sched) => {
             let window_start = now - chrono::Duration::seconds(window_secs);
-            sched.after(&window_start).next().filter(|t| *t <= now)
+            sched.next_after(window_start).filter(|t| *t <= now)
         }
         Err(e) => {
-            tracing::warn!(
-                workflow_id = %workflow_id,
-                "Cron tick: invalid cron expression '{expr}': {e}"
-            );
+            tracing::warn!(workflow_id = %workflow_id, "Cron tick: {e}");
             None
         }
     }
@@ -1267,6 +1264,22 @@ mod postgres_tests {
             cron_fire_instant("0 9 * * *", now, 60, wf_id).is_none(),
             "cron should not fire 61s after the scheduled time"
         );
+    }
+
+    #[test]
+    fn cron_fire_instant_reads_the_expression_in_its_time_zone() {
+        let fire = |now: &str| {
+            let now = now.parse().unwrap();
+            cron_fire_instant("CRON_TZ=America/New_York 30 1 * * *", now, 60, Uuid::nil())
+        };
+        // 01:30 happens twice in New York on 2026-11-01. Only the first fires.
+        assert_eq!(
+            fire("2026-11-01T05:30:45Z"),
+            Some("2026-11-01T05:30:00Z".parse().unwrap())
+        );
+        assert_eq!(fire("2026-11-01T06:30:45Z"), None);
+        // The same wall time in UTC is not a fire.
+        assert_eq!(fire("2026-11-01T01:30:45Z"), None);
     }
 
     #[test]
