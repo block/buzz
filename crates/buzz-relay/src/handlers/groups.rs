@@ -287,8 +287,8 @@ pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uu
 /// (unarchived, undeleted, `mentionable` on). Like a `p` mention, it does not
 /// depend on a channel-scoped token's channels. While the relay's
 /// `mentionable_groups` switch is off, `g` tags are left alone: they reach
-/// nobody, since push and reads ignore them too. Without `g` tags, and with
-/// the switch off, it reads nothing.
+/// nobody while it stays off, since push and reads ignore them too. Without
+/// `g` tags, and with the switch off, it reads nothing.
 pub(crate) async fn check_group_mentions(
     state: &AppState,
     community: CommunityId,

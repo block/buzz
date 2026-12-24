@@ -2222,37 +2222,34 @@ pub async fn listed_channels_among(
         .await?)
 }
 
-/// The rule for a group a `g` tag may mention, over `channels c`: a group
-/// with `mentionable` on that is neither archived nor deleted. Every read of
-/// mentionable groups below joins it, so eligibility and membership are read
-/// in one statement.
-macro_rules! mentionable_group {
-    () => {
-        "c.channel_type = 'group' AND c.mentionable \
-         AND c.archived_at IS NULL AND c.deleted_at IS NULL"
-    };
-}
+/// The groups a `g` tag may mention: `mentionable` on, neither archived nor
+/// deleted.
+const MENTIONABLE_GROUPS_AMONG_SQL: &str = "SELECT c.id FROM channels c \
+     WHERE c.community_id = $1 AND c.id = ANY($2) \
+       AND c.channel_type = 'group' AND c.mentionable \
+       AND c.archived_at IS NULL AND c.deleted_at IS NULL";
 
-// scope-lint: manual: channels c WHERE c.community_id = $1; mentionable_group!() reads only c
-const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
-    "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
-    mentionable_group!()
-);
-
-/// The most members [`mentionable_group_members_capped`] reads per group.
+/// The most members [`mentioned_group_members_capped`] reads per group.
 /// One more than any group lease's limit allows plus the sender, so reading
 /// this many proves the group overflows that limit.
-pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
+pub const MENTIONED_GROUP_READ_CAP: i64 = 22;
 
-/// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
+/// [`mentioned_group_members_capped`]'s statement: `$1` community, `$2`
 /// groups, `$3` per-group cap, `$4`/`$5` the parallel (group, received-at)
 /// pairs to read the members for. Public so a test can pin its plan.
 ///
 /// A member counts for a pair only if their current membership began at or
 /// before its received-at, and that applies before the cap: members who
 /// joined after the message never take one of the cap's slots.
-// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
-pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
+///
+/// As at delivery ([`member_of_any_at`]), a tagged channel counts only if it
+/// is a group that still exists: a relay with the switch off stores any
+/// channel id in a `g` tag, and a stream's members are not mentioned by one.
+/// Whether the group is mentionable now does not matter. Ingest checked that
+/// when it accepted the message, and turning it off, or archiving the group,
+/// does not take back a mention already received.
+// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id
+pub const MENTIONED_GROUP_MEMBERS_SQL: &str = concat!(
     "SELECT c.id AS channel_id, p.received_at, m.pubkey FROM channels c \
      JOIN UNNEST($4::uuid[], $5::timestamptz[]) AS p(channel_id, received_at) \
        ON p.channel_id = c.id \
@@ -2263,27 +2260,28 @@ pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
     member_start_sql!("cm"),
     " <= p.received_at \
        ORDER BY cm.pubkey LIMIT $3) m \
-     WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
-    mentionable_group!()
+     WHERE c.community_id = $1 AND c.id = ANY($2) \
+       AND c.channel_type = 'group' AND c.deleted_at IS NULL"
 );
 
 /// Up to `per_group` active members (writers excluded) of each group in
-/// `channel_ids` that may be mentioned now, read with that eligibility in
-/// one statement, once for each (group, received-at) pair in `received`: the
-/// members whose current membership began at or before that instant, the
-/// moment the relay received a message that mentions the group. Each group
+/// `channel_ids` that still exists, read in one statement, once for each
+/// (group, received-at) pair in `received`: the members whose current
+/// membership began at or before that instant, the moment the relay received
+/// a message that mentions the group. Each group
 /// is read from `idx_channel_members_active`, which holds only active
 /// non-writers, in key order and stops at the cap, so a group of any size or
 /// history costs at most `per_group` index rows per pair, plus any member
 /// who joined after the instant; a group that returns `per_group` members
-/// may have more. A group that may not be mentioned returns none. It does
-/// not read the relay's switch; the caller does.
+/// may have more. A channel that is not a group, or is deleted, returns
+/// none; whether the group is mentionable now is not read. Nor is the
+/// relay's switch: the caller reads it.
 ///
 /// The whole read, connection checkout included, fits in `budget`: the
 /// statement runs under a transaction-local `statement_timeout` of what is
 /// left, and a read cut off here closes its connection instead of returning
 /// it to the pool, so a slow read never holds a writer connection past it.
-pub async fn mentionable_group_members_capped(
+pub async fn mentioned_group_members_capped(
     pool: &PgPool,
     community_id: CommunityId,
     channel_ids: &[Uuid],
@@ -2312,7 +2310,7 @@ pub async fn mentionable_group_members_capped(
             .bind(format!("{left}ms"))
             .execute(&mut *tx)
             .await?;
-        let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
+        let rows = sqlx::query(MENTIONED_GROUP_MEMBERS_SQL)
             .bind(community_id.as_uuid())
             .bind(channel_ids)
             .bind(per_group)
@@ -3488,13 +3486,13 @@ impl Db {
         member_of_any_at(&self.pool, community_id, channel_ids, pubkey, at).await
     }
 
-    /// Up to `per_group` members of each mentionable group for each
-    /// (group, received-at) pair, read with its eligibility. See
-    /// [`mentionable_group_members_capped`].
+    /// Up to `per_group` members of each group that still exists, for each
+    /// (group, received-at) pair. See
+    /// [`mentioned_group_members_capped`].
     ///
     /// Scope: [`Scope::Channels`].
-    #[datastore_span(name = "mentionable_group_members_capped", system = "postgresql")]
-    pub async fn mentionable_group_members_capped(
+    #[datastore_span(name = "mentioned_group_members_capped", system = "postgresql")]
+    pub async fn mentioned_group_members_capped(
         &self,
         scope: Scope,
         received: &[(Uuid, DateTime<Utc>)],
@@ -3502,7 +3500,7 @@ impl Db {
         budget: std::time::Duration,
     ) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
-        mentionable_group_members_capped(
+        mentioned_group_members_capped(
             &self.pool,
             community_id,
             channel_ids,
@@ -7098,12 +7096,12 @@ mod postgres_tests {
         let at = |received_at: DateTime<Utc>| {
             let pool = pool.clone();
             async move {
-                let mut members: Vec<Vec<u8>> = mentionable_group_members_capped(
+                let mut members: Vec<Vec<u8>> = mentioned_group_members_capped(
                     &pool,
                     community,
                     &[channel_id],
                     &[(channel_id, received_at)],
-                    MENTIONABLE_GROUP_READ_CAP,
+                    MENTIONED_GROUP_READ_CAP,
                     std::time::Duration::from_secs(5),
                 )
                 .await
