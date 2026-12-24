@@ -1890,6 +1890,21 @@ mod tests {
                 ),
             )
             .route(
+                "/upload",
+                axum::routing::put(|body: AxumBytes| async move {
+                    if body.as_ref() != b"notes" {
+                        return Err(AxumStatusCode::BAD_REQUEST);
+                    }
+                    Ok(axum::Json(serde_json::json!({
+                        "url": "https://relay.example/notes.txt",
+                        "sha256": "ab".repeat(32),
+                        "size": body.len(),
+                        "type": "application/octet-stream",
+                        "uploaded": 0,
+                    })))
+                }),
+            )
+            .route(
                 "/events",
                 axum_post(
                     |AxumState((_, _, cap)): AxumState<S>,
@@ -1959,6 +1974,38 @@ mod tests {
         }
         assert_eq!(query_count.load(Ordering::Relaxed), 0);
         assert!(captured_event.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cmd_send_message_publishes_attachment_without_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, b"notes").unwrap();
+        let (url, _, captured_event) = fake_send_relay("[]".into()).await;
+        let client = BuzzClient::new(
+            url,
+            crate::credentials::Credentials::from_keys(Keys::generate()),
+        )
+        .unwrap();
+        let mut params = send_params("");
+        params.files.push(file.to_str().unwrap().to_owned());
+        cmd_send_message(&client, params).await.unwrap();
+
+        let captured = captured_event.lock().unwrap();
+        let event: nostr::Event = serde_json::from_str(&captured.as_ref().unwrap().body).unwrap();
+        event.verify().unwrap();
+        assert_eq!(
+            event.content.trim(),
+            "[notes.txt](<https://relay.example/notes.txt>)"
+        );
+        assert!(event.tags.iter().any(|tag| {
+            let fields = tag.as_slice();
+            fields[0] == "imeta"
+                && fields.iter().any(|field| field == "filename notes.txt")
+                && fields
+                    .iter()
+                    .any(|field| field == "url https://relay.example/notes.txt")
+        }));
     }
 
     #[tokio::test]
