@@ -390,6 +390,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linear_deliveries_are_verified_named_and_deduplicated_by_delivery_header() {
+        let fx = fixture(Provider::Linear, 100).await;
+        let body = serde_json::json!({
+            "action": "update",
+            "type": "Issue",
+            "data": {"id": "issue-1", "identifier": "ENG-142"},
+            "webhookTimestamp": Utc::now().timestamp_millis(),
+        })
+        .to_string();
+        let post = |secret: &[u8]| {
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header("linear-delivery", "5b1c4e0e-3c1a-4f0e-9d7a-2f6f1d2b9c10")
+                .header("linear-event", "Issue")
+                .header("linear-signature", hmac_hex(secret, body.as_bytes()))
+                .body(Body::from(body.clone()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        set_secret(&fx, 2, b"lin_wh_secret", 0).await;
+        for (secret, expected) in [
+            (&b"wrong"[..], StatusCode::UNAUTHORIZED),
+            (b"lin_wh_secret", StatusCode::ACCEPTED),
+            (b"lin_wh_secret", StatusCode::OK),
+        ] {
+            assert_eq!(post(secret).await.unwrap().status(), expected);
+        }
+        let stored = fx
+            .store
+            .delivery(fx.id, "5b1c4e0e-3c1a-4f0e-9d7a-2f6f1d2b9c10")
+            .unwrap();
+        assert_eq!(stored.delivery.event_type, "issue.update");
+        assert_eq!(stored.delivery.body, body.as_bytes());
+    }
+
+    #[tokio::test]
     async fn internal_deliveries_require_the_internal_signature_and_deduplicate_by_event_id() {
         let fx = fixture(Provider::Internal, 100).await;
         let body = br#"{"event_id":"build-42"}"#;
