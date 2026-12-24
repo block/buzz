@@ -129,6 +129,24 @@ not this API.
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
     is still unread and still counted: a mention gets through a mute.
+- **`unread_from_person`** is present on conversation and thread rows once the
+  operator sets `BUZZ_V1_HUMAN_UNREAD_SINCE`, and omitted on mention rows and
+  while that setting is unset. When `unread` is false (read or muted), it is
+  `false`. When `unread` is true, it is `true` if a message that
+  [earns attention](#what-earns-attention) from a person (an author with no
+  `users.agent_owner_pubkey`; workflow output and owner-relayed posts count as a
+  person) arrived after your read position, or if you manually marked the row
+  unread, or if the relay cannot prove otherwise (the row is unverified, your
+  read position predates `BUZZ_V1_HUMAN_UNREAD_SINCE`, or a bounded repair hit
+  its 512-event scan limit above your read position). Otherwise it is `false`.
+  Because it is strictly additive, clients that want to keep agent-only
+  conversations quiet should treat `unread_from_person === false` as the only
+  quiet signal and fail safe to bold when the field is absent or `true`.
+  Unchanged cached rows can continue to lack the field after rollout until
+  touched or refreshed, and edge cases where the server cannot prove an unread
+  row is agent-only (such as your own scheduled post behind an earlier unread
+  or a broadcast reply already read in its thread before reconciliation) can
+  keep a row bold.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
   you follow is `default`.
 - **`follow`** is `"followed"` on a thread you follow, and on a mention of you
@@ -454,7 +472,11 @@ again.
   this client sent it. If it came from elsewhere, leave `unread` as it is: a
   post from another device read the row, but one the relay sent at its
   [scheduled](#scheduled-messages) time did not. Only the relay knows which, so
-  if the row is unread, read `since` about a second later. A message that tags
+  if the row is unread, read `since` about a second later. When a live message
+  makes a row unread and its author is a person or unknown (not known to be a
+  verified agent), clear any cached `unread_from_person: false` on that row
+  (treat it as `true` or absent) so it turns bold immediately instead of staying
+  quiet until the next `since` read. A message that tags
   you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
@@ -1071,12 +1093,21 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
-  anchors and 500 unread mentions (about 0.22 MiB) on a `since` read. DB
-  statement and lock deadlines and an eight-second request deadline bound the
-  work.
+  anchors, `unread_from_person`, and 500 unread mentions (about 0.25 MiB) on a
+  `since` read. DB statement and lock deadlines and an eight-second request
+  deadline bound the work.
+- For `unread_from_person`, the freshness probe checks at most the newest 512
+  events within 900 seconds of `seen_at`, matching the existing head/other
+  probe. If a background write for a person's message is lost (e.g. relay crash
+  before flush, thread overflow past 256 staged threads, or a failed distrust
+  write) and agents post more than 512 messages or more than 900 seconds pass
+  before anyone reads that conversation or thread, that lost person write is
+  outside the probe window: the row can keep returning
+  `unread_from_person: false` until a rebuild for another reason scans that
+  message or the viewer reads past it.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110, 20261219191535 and 20261219233015. They include
+including 20261209170110, 20261219191535, 20261219233015 and 20261223233913. They include
 search's 0125 and 0126, described in [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
@@ -1102,7 +1133,12 @@ is null, a choice written by that relay remains open to a late `carry_state`.
 20261219233015 adds the nullable columns `other_id`, `other_created_at` and
 `other_received_at` to `channel_heads` and `thread_heads`, with no default, no
 CHECK and no index. A relay built before it never reads or writes them, and no
-existing row is filled in.
+existing row is filled in. 20261223233913 adds the nullable columns
+`person_id`, `person_created_at`, `person_received_at`, `person_known_from`
+and `person_checked_at` to `channel_heads` and `thread_heads`, with no default,
+no CHECK and no index.
+A relay built before it never reads or writes them, and no existing row is
+filled in.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.
@@ -1144,6 +1180,23 @@ Skipping either is safe: mentions and threads from before the API was on stay
 off the lists, and first reads rebuild the shared rows themselves, 2.5 seconds at a
 time.
 
+#### Enabling `unread_from_person`
+
+1. Apply migration `20261223233913` and deploy this build to **100% of relay
+   nodes** with `BUZZ_V1_HUMAN_UNREAD_SINCE` unset. Every new node populates
+   `person_*` on `channel_heads` and `thread_heads`, while responses omit
+   `unread_from_person`.
+2. After every older relay node has exited, set `BUZZ_V1_HUMAN_UNREAD_SINCE` to
+   a UTC RFC 3339 timestamp a few minutes after the last old node exited. No
+   `warm-activity` run is needed; conversations last read before that cutover
+   fail safe to `unread_from_person: true` until read once.
+3. **Rollback:** before rolling back to a build without `person_*` writes,
+   **unset `BUZZ_V1_HUMAN_UNREAD_SINCE` on every node first**. When
+   re-upgrading later, choose a **new** UTC cutover timestamp after all older
+   nodes have exited again; reusing an earlier timestamp would return a false
+   `unread_from_person: false` for person messages written while the older
+   build served.
+
 ## Compatibility
 
 Clients must ignore unknown response fields and unknown row kinds. Requests
@@ -1176,7 +1229,10 @@ the extension, wait until it returns. Retry only as `carry_state`. Retrying as
 `set_state` could undo an unmute made between the two requests.
 Rows carry `read_through` and `unread_from`
 from relays with migration 20261209170110; the version is unchanged, so a client looks
-for the keys, and a row without them leaves the line to the client.
+for the keys, and a row without them leaves the line to the client. Rows carry
+`unread_from_person` once migration 20261223233913 is deployed fleet-wide and
+`BUZZ_V1_HUMAN_UNREAD_SINCE` is set; the version is unchanged and no
+`supported_extensions` entry is needed.
 
 Not in this version: a window of rows around a given message, search cursors,
 reading NIP-RS on the relay, per-row mention counts, reply counts, and a

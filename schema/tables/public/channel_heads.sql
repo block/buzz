@@ -24,5 +24,18 @@ CREATE TABLE channel_heads (
     other_id BYTEA,
     other_created_at TIMESTAMPTZ,
     other_received_at TIMESTAMPTZ,
+    -- The newest attention-earning top-level message by a person (an author
+    -- with no users.agent_owner_pubkey): its id, author time and relay
+    -- arrival. `person_known_from` is the bounded scan floor when a repair
+    -- rebuild hit FILL_SCAN without reading full history; NULL means no gap
+    -- since BUZZ_V1_HUMAN_UNREAD_SINCE. `person_checked_at` is the fill-only
+    -- freshness watermark (capped at statement_timestamp() - COMMIT_SKEW_SECONDS)
+    -- so idle agent-topped channels do not repeat thread/tag lookups on older
+    -- non-timeline person replies. No CHECK, as in migration 20261223233913.
+    person_id BYTEA,
+    person_created_at TIMESTAMPTZ,
+    person_received_at TIMESTAMPTZ,
+    person_known_from TIMESTAMPTZ,
+    person_checked_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, channel_id)
 );

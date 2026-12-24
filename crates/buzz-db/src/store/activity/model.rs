@@ -23,6 +23,17 @@ pub const MAX_UNREAD_MENTIONS: usize = 500;
 pub const HORIZON_SECONDS: i64 = 30 * 24 * 60 * 60;
 /// Newest events per channel, or replies per thread, the fill examines.
 pub const FILL_SCAN: i64 = 512;
+/// How long after its signed time an event may still arrive. Ingest refuses
+/// an event signed more than 900 s from the relay's clock
+/// (`MAX_TIMESTAMP_DRIFT_SECS` in `buzz-relay`'s ingest handler). Both the
+/// freshness probe and `person_known_from`'s bounded scan floor rely on this
+/// bound.
+///
+/// The one known exception is a moderation notice: the relay signs it with
+/// its outbox row's time, so a notice retried or delayed by an outage can
+/// arrive later than this. Repair can miss such a notice only when its
+/// hand-off to the writer was lost too.
+pub(super) const LATE_ARRIVAL: &str = "interval '900 seconds'";
 /// The person's newest mentions examined for the unread mention total, and
 /// the mentions one page of the mention feed scans.
 pub const MENTION_SCAN: i64 = 2000;
@@ -153,6 +164,12 @@ pub struct Row {
     pub preview: Option<Preview>,
     /// Whether the row needs the person's attention.
     pub unread: bool,
+    /// Whether the row has an unread message from a person (or is manually
+    /// marked unread, or the relay cannot prove otherwise). Present on
+    /// conversation and thread rows once `BUZZ_V1_HUMAN_UNREAD_SINCE` is set;
+    /// omitted on mention rows and while the cutover is unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_from_person: Option<bool>,
     /// `default` or `muted`. A followed thread is `default`.
     pub state: &'static str,
     /// `followed` on a followed thread, and on a mention in one of its

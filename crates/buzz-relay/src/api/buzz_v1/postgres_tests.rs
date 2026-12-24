@@ -2940,3 +2940,166 @@ async fn eligible_pushes_bound_cold_issuer_lookup() {
     lock.rollback().await.unwrap();
     assert!(resolver.resolve(host).await.is_ok());
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn activity_emits_unread_from_person_only_when_cutover_is_set() {
+    let mut room = Accessory::new().await;
+    let agent = Keys::generate();
+    sqlx::query(
+        "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) \
+         VALUES ($1, $2, $3) ON CONFLICT (community_id, pubkey) DO UPDATE \
+         SET agent_owner_pubkey = EXCLUDED.agent_owner_pubkey",
+    )
+    .bind(room.community.as_uuid())
+    .bind(agent.public_key().to_bytes().as_slice())
+    .bind(room.other.public_key().to_bytes().as_slice())
+    .execute(room.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(room.community.as_uuid())
+    .bind(room.channel)
+    .bind(agent.public_key().to_bytes().as_slice())
+    .execute(room.state.db.pool())
+    .await
+    .unwrap();
+
+    let cutover = chrono::Utc::now() - chrono::Duration::seconds(5);
+    // Start `actor`'s account after `cutover`.
+    let path = "/buzz/v1/me/activity";
+    let auth = proof(&room.actor, &room.host, path, "GET", None);
+    let (status, _) = request(
+        room.state.clone(),
+        &room.host,
+        path,
+        "GET",
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Agent posts a message that also tags `actor` so we check `/me/mentions` too.
+    let agent_msg = EventBuilder::new(Kind::Custom(9), "agent update")
+        .tags(vec![
+            Tag::parse(["h", &room.channel.to_string()]).unwrap(),
+            Tag::parse(["p", &room.actor.public_key().to_hex()]).unwrap(),
+        ])
+        .custom_created_at(nostr::Timestamp::from(room.base + 10))
+        .sign_with_keys(&agent)
+        .unwrap();
+    room.state
+        .db
+        .insert_event_with_thread_metadata(
+            Scope::Channel(room.community, room.channel),
+            &agent_msg,
+            None,
+        )
+        .await
+        .unwrap();
+    room.state
+        .db
+        .insert_mentions(Scope::Channel(room.community, room.channel), &agent_msg)
+        .await
+        .unwrap();
+    assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+
+    // 1. Cutover unset -> `unread_from_person` is omitted from the wire JSON.
+    let auth = proof(&room.actor, &room.host, path, "GET", None);
+    let (status, body) = request(
+        room.state.clone(),
+        &room.host,
+        path,
+        "GET",
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ch_row = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room.channel.to_string())
+        .unwrap();
+    assert_eq!(ch_row["unread"], json!(true));
+    assert!(ch_row.get("unread_from_person").is_none());
+
+    // 2. Cutover set -> conversation row emits `false`, mention row omits it.
+    let mut state_with = (*room.state).clone();
+    Arc::make_mut(&mut state_with.config).buzz_v1_human_unread_since = Some(cutover);
+    room.state = Arc::new(state_with);
+
+    let auth = proof(&room.actor, &room.host, path, "GET", None);
+    let (status, body) = request(
+        room.state.clone(),
+        &room.host,
+        path,
+        "GET",
+        Some(&auth),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ch_row = body["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room.channel.to_string())
+        .unwrap();
+    assert_eq!(ch_row["unread"], json!(true));
+    assert_eq!(ch_row["unread_from_person"], json!(false));
+
+    let mpath = "/buzz/v1/me/mentions";
+    let mauth = proof(&room.actor, &room.host, mpath, "GET", None);
+    let (status, mbody) = request(
+        room.state.clone(),
+        &room.host,
+        mpath,
+        "GET",
+        Some(&mauth),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mrow = mbody["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == agent_msg.id.to_hex())
+        .unwrap();
+    assert!(mrow.get("unread_from_person").is_none());
+
+    // 3. `POST /me/read-state` echoes `unread_from_person` on refreshed rows.
+    let wpath = "/buzz/v1/me/read-state";
+    let wbody = serde_json::to_vec(&json!({
+        "intents": [{
+            "type": "mark_unread",
+            "target": { "channel_id": room.channel.to_string() }
+        }]
+    }))
+    .unwrap();
+    let wauth = proof(&room.actor, &room.host, wpath, "POST", Some(&wbody));
+    let (status, resp) = request(
+        room.state.clone(),
+        &room.host,
+        wpath,
+        "POST",
+        Some(&wauth),
+        &wbody,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let echoed = resp["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == room.channel.to_string())
+        .unwrap();
+    assert_eq!(echoed["unread"], json!(true));
+    assert_eq!(echoed["unread_from_person"], json!(true));
+}
