@@ -677,6 +677,11 @@ pub enum MessagesCmd {
         /// Thread root event ID: send this as a new top-level message tagged as sent from that thread (like desktop's "Send to channel")
         #[arg(long, conflicts_with_all = ["reply_to", "broadcast"])]
         from_thread: Option<String>,
+        /// Attach a sender-provided snapshot without fetching the link (repeat up to 8 times).
+        /// Use ["link-preview","snapshot","1",url,title,site,description,imageUrl,imageSha256,faviconUrl,faviconSha256].
+        /// Include the canonical HTTPS URL in the message. Use relay media URLs and matching hashes, or empty strings for absent fields.
+        #[arg(long = "link-preview", value_name = "JSON")]
+        link_previews: Vec<String>,
         /// Also publish to the Nostr network
         #[arg(long, default_value_t = false)]
         broadcast: bool,
