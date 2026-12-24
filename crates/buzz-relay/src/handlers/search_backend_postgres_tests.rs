@@ -677,7 +677,9 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         .iter()
         .find(|line| line["outcome"] == "pg_only")
         .expect("pg_only comparison log");
-    assert_eq!(pg_only_log["pg_only_ids"], pg_only_msg.id.to_hex());
+    assert_eq!(pg_only_log["pg_only_check"], "ok");
+    assert_eq!(pg_only_log["pg_unindexed_ids"], pg_only_msg.id.to_hex());
+    assert!(pg_only_log["pg_only_ids"].is_null());
     assert!(pg_only_log["min_pg_only_age_secs"].is_i64());
     assert_eq!(pg_only_log["recall_at_page"], 0.0);
     let both_hits_log = comparisons
@@ -685,6 +687,7 @@ async fn shadow_serves_postgres_and_records_both_backends() {
         .find(|line| line["outcome"] == "both_hits")
         .expect("both_hits comparison log");
     assert_eq!(both_hits_log["recall_at_page"], 1.0);
+    assert!(both_hits_log["pg_only_check"].is_null());
     assert!(both_hits_log["pg_only_ids"].is_null());
     for text in [&shared, &pg_only, &os_only, &missing] {
         assert!(!raw.contains(text.as_str()), "query text logged: {raw}");
