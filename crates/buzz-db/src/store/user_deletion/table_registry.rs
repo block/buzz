@@ -242,6 +242,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Deployment storage accounting."),
     t("storage_taxonomy_sweeps", NotUserData, &[],
         "Storage sweep state."),
+    t("thread_agent_reply_counts", Handled, &[PurgeContent],
+        "Content lowers agent-audience reply counts for the replies it deletes or erases."),
     t("thread_heads", Handled, &[PurgeContent],
         "Content clears thread activity previews that point at deleted messages."),
     t("thread_metadata", Handled, &[PurgeContent],
