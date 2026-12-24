@@ -21,8 +21,8 @@
 //!
 //! The same background write records what a message does to people's own
 //! rows: it moves the author's read position (not for a scheduled message the
-//! relay sent for them), and it marks the thread as one the parent's author and
-//! the people tagged are part of.
+//! relay sent for them), and it marks the thread as one the parent's author,
+//! the people tagged, and (in a DM) every current member are part of.
 //!
 //! Rows are display state. They never grant access: readers join current
 //! membership, and callers recheck it before release.

@@ -306,8 +306,9 @@ pub(crate) fn stage(
     for scope in scopes {
         staged.engage((author, scope), Some((received_at, id)));
     }
-    // Nor does it pull anyone else into its thread, by a tag or by answering
-    // them: that would list the thread for them, unread for earlier replies.
+    // Nor does it pull anyone else into its thread, by a tag, by answering
+    // them, or as a member of its DM: that would list the thread for them,
+    // unread for earlier replies.
     let Some(root) = root.filter(|_| earns) else {
         return;
     };
@@ -946,21 +947,26 @@ async fn write(
     )))
     .execute(tx.conn())
     .await?;
-    let failed = apply_staged(tx.conn(), community, channels).await?;
+    let (failed, dm_truncated) = apply_staged(tx.conn(), community, channels).await?;
     tx.commit().await?;
+    if dm_truncated > 0 {
+        metrics::counter!(PEOPLE_DROPPED).increment(dm_truncated);
+    }
     Ok(failed)
 }
 
 /// Write every staged channel in sorted order, so two writers touching the
 /// same channels cannot deadlock. Each runs in its own savepoint: a failure,
 /// a cancelled statement included, is rolled back and returned, and the
-/// others still land.
+/// others still land. Returns the failed channels and the number of committed
+/// channel writes whose DM member expansion hit [`MAX_STAGED_PEOPLE`].
 async fn apply_staged(
     conn: &mut PgConnection,
     community: CommunityId,
     staged: &[(&Uuid, &Staged)],
-) -> Result<Vec<(Uuid, bool)>> {
+) -> Result<(Vec<(Uuid, bool)>, u64)> {
     let mut failed = Vec::new();
+    let mut dm_truncated = 0u64;
     for &(&channel, staged) in staged {
         // People's own rows first and on their own: nothing rebuilds them,
         // so a shared row held by a reader's rebuild must not cost them.
@@ -972,15 +978,20 @@ async fn apply_staged(
             let applied = if people {
                 apply_people(conn, community, channel, staged).await
             } else {
-                apply_one(conn, community, channel, staged).await
+                apply_one(conn, community, channel, staged)
+                    .await
+                    .map(|()| false)
             };
-            if let Err(error) = &applied {
-                sqlx::query("ROLLBACK TO SAVEPOINT activity_rows")
-                    .execute(&mut *conn)
-                    .await?;
-                tracing::warn!(error_kind = %error.kind(), channel_id = %channel, people, "activity row update failed");
-                ok = false;
-                people_unwritten |= people;
+            match applied {
+                Ok(truncated) => dm_truncated += u64::from(truncated),
+                Err(error) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT activity_rows")
+                        .execute(&mut *conn)
+                        .await?;
+                    tracing::warn!(error_kind = %error.kind(), channel_id = %channel, people, "activity row update failed");
+                    ok = false;
+                    people_unwritten |= people;
+                }
             }
             sqlx::query("RELEASE SAVEPOINT activity_rows")
                 .execute(&mut *conn)
@@ -990,7 +1001,7 @@ async fn apply_staged(
             failed.push((channel, people_unwritten));
         }
     }
-    Ok(failed)
+    Ok((failed, dm_truncated))
 }
 
 /// Mark rows this process gave up writing as unverified, so the next read
@@ -1345,15 +1356,18 @@ async fn apply_one(
 
 /// Move authors' read positions and mark the people a reply pulls into its
 /// thread. Rows are made only for a channel that exists and, for anyone but
-/// the author, only for its current members.
+/// the author, only for its current members. In a DM, every current member
+/// becomes part of any thread that gets a reply earning attention, bounded to
+/// [`MAX_STAGED_PEOPLE`] `(member, thread)` pairs ordered by thread root then
+/// member pubkey. Returns whether the DM expansion truncated pairs at the cap.
 async fn apply_people(
     conn: &mut PgConnection,
     community: CommunityId,
     channel: Uuid,
     staged: &Staged,
-) -> Result<()> {
-    if staged.people.is_empty() && staged.parents.is_empty() {
-        return Ok(());
+) -> Result<bool> {
+    if !staged.has_people() {
+        return Ok(false);
     }
     let mut actors: Vec<Option<Vec<u8>>> = Vec::new();
     let mut parents: Vec<Option<Vec<u8>>> = Vec::new();
@@ -1377,22 +1391,61 @@ async fn apply_people(
         read_ats.push(None);
         read_ids.push(None);
     }
+    // `staged.threads` is a `BTreeMap`, so `dm_roots` is already sorted by root.
+    let dm_roots: Vec<Vec<u8>> = staged
+        .threads
+        .iter()
+        .filter(|(_, thread)| thread.newest.head.is_some())
+        .map(|(root, _)| root.to_vec())
+        .collect();
     // One row per (person, scope), the latest read position first. The
-    // parent's author is read from the stored parent.
+    // parent's author is read from the stored parent; in a DM, current
+    // non-writer members (bounded to MAX_STAGED_PEOPLE + 1 before crossing
+    // with `dm_roots`, so agent-heavy DMs never sort members x threads) join
+    // each thread that got a reply earning attention, up to MAX_STAGED_PEOPLE
+    // pairs. A (NULL, NULL) row flags that the DM expansion hit the cap.
     let rows = sqlx::query(
-        "SELECT DISTINCT ON (r.actor, t.root) r.actor, t.root, t.read_at, t.read_id \
-         FROM unnest($3::bytea[], $4::bytea[], $5::timestamptz[], $6::bytea[], \
-                $7::timestamptz[], $8::bytea[]) \
-            AS t(actor, parent, parent_at, root, read_at, read_id) \
-         CROSS JOIN LATERAL (SELECT COALESCE(t.actor, (SELECT e.pubkey FROM events e \
-            WHERE e.community_id = $1 AND e.created_at = t.parent_at AND e.id = t.parent \
-                AND e.channel_id = $2)) AS actor) r \
-         WHERE r.actor IS NOT NULL \
-            AND EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2) \
-            AND (t.read_at IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members m \
-                WHERE m.community_id = $1 AND m.channel_id = $2 AND m.pubkey = r.actor \
-                    AND m.removed_at IS NULL AND m.role::text <> 'writer')) \
-         ORDER BY r.actor, t.root, t.read_at DESC NULLS LAST",
+        "WITH chan AS ( \
+            SELECT id, channel_type FROM channels WHERE community_id = $1 AND id = $2 \
+         ), \
+         dm_members AS MATERIALIZED ( \
+            SELECT m.pubkey, m.rn \
+            FROM chan CROSS JOIN LATERAL (SELECT m.pubkey, \
+                    row_number() OVER (ORDER BY m.pubkey) AS rn \
+                FROM channel_members m \
+                WHERE m.community_id = $1 AND m.channel_id = chan.id \
+                    AND m.removed_at IS NULL AND m.role <> 'writer' \
+                ORDER BY m.pubkey LIMIT $10 + 1) m \
+            WHERE chan.channel_type = 'dm' AND cardinality($9::bytea[]) > 0 \
+         ), \
+         dm_count AS MATERIALIZED ( \
+            SELECT count(*) AS cnt FROM dm_members HAVING count(*) > 0 \
+         ) \
+         SELECT DISTINCT ON (u.actor, u.root) u.actor, u.root, u.read_at, u.read_id \
+         FROM ( \
+            (SELECT r.actor, t.root, t.read_at, t.read_id \
+             FROM unnest($3::bytea[], $4::bytea[], $5::timestamptz[], $6::bytea[], \
+                    $7::timestamptz[], $8::bytea[]) \
+                AS t(actor, parent, parent_at, root, read_at, read_id) \
+             CROSS JOIN LATERAL (SELECT COALESCE(t.actor, (SELECT e.pubkey FROM events e \
+                WHERE e.community_id = $1 AND e.created_at = t.parent_at AND e.id = t.parent \
+                    AND e.channel_id = $2)) AS actor) r \
+             WHERE r.actor IS NOT NULL \
+                AND EXISTS (SELECT 1 FROM chan) \
+                AND (t.read_at IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members m \
+                    WHERE m.community_id = $1 AND m.channel_id = $2 AND m.pubkey = r.actor \
+                        AND m.removed_at IS NULL AND m.role::text <> 'writer'))) \
+            UNION ALL \
+            SELECT CASE WHEN (d.ord - 1) * c.cnt + dm.rn <= $10 THEN dm.pubkey END AS actor, \
+                CASE WHEN (d.ord - 1) * c.cnt + dm.rn <= $10 THEN d.root END AS root, \
+                NULL::timestamptz AS read_at, NULL::bytea AS read_id \
+             FROM dm_count c \
+             CROSS JOIN unnest($9::bytea[]) WITH ORDINALITY AS d(root, ord) \
+             CROSS JOIN dm_members dm \
+             WHERE d.ord <= (($10 + 1) + c.cnt - 1) / c.cnt \
+                AND (d.ord - 1) * c.cnt + dm.rn <= $10 + 1 \
+         ) u \
+         ORDER BY u.actor, u.root, u.read_at DESC NULLS LAST",
     )
     .bind(community.as_uuid())
     .bind(channel)
@@ -1402,20 +1455,30 @@ async fn apply_people(
     .bind(&roots)
     .bind(&read_ats)
     .bind(&read_ids)
+    .bind(&dm_roots)
+    .bind(MAX_STAGED_PEOPLE as i64)
     .fetch_all(&mut *conn)
     .await?;
     if rows.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let mut actors: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
     let mut roots: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
     let mut read_ats: Vec<Option<DateTime<Utc>>> = Vec::with_capacity(rows.len());
     let mut read_ids: Vec<Option<Vec<u8>>> = Vec::with_capacity(rows.len());
+    let mut dm_truncated = false;
     for row in rows {
-        actors.push(row.try_get("actor")?);
+        let Some(actor): Option<Vec<u8>> = row.try_get("actor")? else {
+            dm_truncated = true;
+            continue;
+        };
+        actors.push(actor);
         roots.push(row.try_get("root")?);
         read_ats.push(row.try_get("read_at")?);
         read_ids.push(row.try_get("read_id")?);
+    }
+    if actors.is_empty() {
+        return Ok(dm_truncated);
     }
     // Accounts first, as a read intent takes them: account, then frontier.
     sqlx::query(
@@ -1455,7 +1518,41 @@ async fn apply_people(
     .bind(&read_ids)
     .execute(&mut *conn)
     .await?;
-    Ok(())
+    Ok(dm_truncated)
+}
+
+#[cfg(test)]
+pub(super) async fn apply_dm_roots_for_test(
+    pool: &sqlx::PgPool,
+    community: CommunityId,
+    channel: Uuid,
+    author: Id,
+    roots: &[Id],
+) -> Result<bool> {
+    let now = Utc::now();
+    let mut staged = Staged::default();
+    for (idx, &root) in roots.iter().enumerate() {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(idx as u64 + 1).to_be_bytes());
+        let msg = Message {
+            id,
+            created_at: now,
+            received_at: now,
+            pubkey: author,
+            text: String::new(),
+        };
+        staged.threads.entry(root).or_default().newest.add(msg);
+        staged.people.insert((author, Some(root)), Some((now, id)));
+    }
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    let truncated = apply_people(tx.conn(), community, channel, &staged).await?;
+    tx.commit().await?;
+    Ok(truncated)
 }
 
 #[cfg(test)]

@@ -4,8 +4,9 @@
 -- For messages created within the last 30 days it fills:
 --   * event_mentions.received_at and root_id, so the mention is in the feed;
 --   * personal_read_frontiers rows for the people a thread reply pulls into
---     its thread (its author, the author of the message it answers, and the
---     members it tags), so the thread is in their list.
+--     its thread (its author, the author of the message it answers, the
+--     members it tags, and in a DM every current member), so the thread is in
+--     their list.
 --
 -- Run in psql, outside a transaction, after every relay runs the release
 -- that writes these rows:
@@ -33,7 +34,14 @@ CREATE TEMP TABLE activity_backfill_people (
     root_id BYTEA NOT NULL,
     engaged_at TIMESTAMPTZ NOT NULL,
     read_at TIMESTAMPTZ,
-    read_id BYTEA
+    read_id BYTEA,
+    PRIMARY KEY (actor, channel_id, root_id)
+) ON COMMIT PRESERVE ROWS;
+CREATE TEMP TABLE activity_backfill_dm_threads (
+    channel_id UUID NOT NULL,
+    root_id BYTEA NOT NULL,
+    engaged_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (channel_id, root_id)
 ) ON COMMIT PRESERVE ROWS;
 
 DO $backfill$
@@ -42,6 +50,13 @@ DECLARE
     step CONSTANT interval := interval '1 hour';
     step_rows CONSTANT int := 5000;
     tagged_per_reply CONSTANT int := 64;
+    -- Bound DM (member, thread) pairs per window so an agent-heavy DM cannot
+    -- turn one window into an unbounded cross-product. Override with
+    -- `SET buzz.backfill_max_dm_pairs = '...'` if a legitimate window needs it.
+    dm_pairs_per_window CONSTANT int := COALESCE(
+        NULLIF(current_setting('buzz.backfill_max_dm_pairs', true), '')::int,
+        50000
+    );
     cut timestamptz;
     lower timestamptz;
     upper timestamptz;
@@ -50,7 +65,11 @@ DECLARE
     from_at timestamptz;
     to_at timestamptz;
     active boolean;
+    dm_pairs bigint;
 BEGIN
+    IF dm_pairs_per_window < 1 THEN
+        RAISE EXCEPTION 'buzz.backfill_max_dm_pairs must be >= 1, got %', dm_pairs_per_window;
+    END IF;
     SELECT b.lower, b.upper INTO lower, upper FROM activity_backfill_bounds b;
     SELECT COALESCE(array_agg(c.id ORDER BY c.id), '{}') INTO communities FROM communities c;
     COMMIT;
@@ -94,9 +113,11 @@ BEGIN
                 AND m.received_at IS NULL;
 
             -- One row per (person, thread) a reply in the window pulls in.
-            -- Only the author has read the reply.
+            -- Only the author has read the reply. DM replies that earn
+            -- attention are first grouped by (channel_id, root_id) so a busy
+            -- thread expands its DM members once per root, not once per reply.
             DELETE FROM activity_backfill_people;
-            INSERT INTO activity_backfill_people
+            DELETE FROM activity_backfill_dm_threads;
             WITH replies AS (
                 SELECT tm.channel_id, tm.root_event_id AS root_id, e.id, e.pubkey,
                     e.received_at, tm.parent_event_id, tm.parent_event_created_at,
@@ -114,6 +135,14 @@ BEGIN
                     AND tm.depth >= 1 AND octet_length(tm.root_event_id) = 32
                     AND tm.root_event_id <> tm.event_id
                     AND e.kind = ANY(eligible) AND e.deleted_at IS NULL
+            ), saved_dm_threads AS (
+                INSERT INTO activity_backfill_dm_threads (channel_id, root_id, engaged_at)
+                SELECT r.channel_id, r.root_id, max(r.received_at)
+                FROM replies r
+                JOIN channels c ON c.community_id = community AND c.id = r.channel_id
+                    AND c.channel_type = 'dm'
+                WHERE r.earns
+                GROUP BY r.channel_id, r.root_id
             ), people AS (
                 SELECT r.pubkey AS actor, r.channel_id, r.root_id,
                     r.received_at AS engaged_at, r.received_at AS read_at, r.id AS read_id
@@ -137,6 +166,7 @@ BEGIN
                     ORDER BY m.pubkey_hex LIMIT tagged_per_reply) m
                 WHERE r.earns
             )
+            INSERT INTO activity_backfill_people
             SELECT p.actor, p.channel_id, p.root_id, max(p.engaged_at), max(p.read_at),
                 (array_agg(p.read_id ORDER BY p.read_at DESC NULLS LAST))[1]
             FROM people p
@@ -146,6 +176,30 @@ BEGIN
             HAVING max(p.read_at) IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members cm
                 WHERE cm.community_id = community AND cm.channel_id = p.channel_id
                     AND cm.pubkey = p.actor AND cm.removed_at IS NULL);
+
+            -- In a DM, every current non-writer member becomes part of a thread
+            -- that gets a reply earning attention. Bound total DM (member,
+            -- thread) pairs per window in one statement so the check and insert
+            -- share a single Read Committed snapshot; fail fast on overflow.
+            IF EXISTS (SELECT 1 FROM activity_backfill_dm_threads) THEN
+                INSERT INTO activity_backfill_people (actor, channel_id, root_id, engaged_at)
+                SELECT cm.pubkey, d.channel_id, d.root_id, d.engaged_at
+                FROM activity_backfill_dm_threads d
+                JOIN channel_members cm ON cm.community_id = community
+                    AND cm.channel_id = d.channel_id
+                    AND cm.removed_at IS NULL AND cm.role <> 'writer'
+                WHERE octet_length(cm.pubkey) = 32
+                LIMIT dm_pairs_per_window::bigint + 1
+                ON CONFLICT (actor, channel_id, root_id) DO UPDATE SET
+                    engaged_at = GREATEST(activity_backfill_people.engaged_at, EXCLUDED.engaged_at);
+                GET DIAGNOSTICS dm_pairs = ROW_COUNT;
+                IF dm_pairs > dm_pairs_per_window THEN
+                    RAISE EXCEPTION
+                        'activity backfill window [%, %) in community % exceeds % DM (member, thread) pairs',
+                        from_at, to_at, community, dm_pairs_per_window
+                        USING HINT = 'raise buzz.backfill_max_dm_pairs and rerun';
+                END IF;
+            END IF;
 
             -- Keep only what would change a row, so a rerun writes nothing.
             DELETE FROM activity_backfill_people p USING personal_read_frontiers f

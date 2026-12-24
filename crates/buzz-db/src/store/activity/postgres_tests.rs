@@ -4832,8 +4832,8 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     );
 
     // The other member replies to their own message: no broadcast, no tag,
-    // so no mention, no thread row of mine and no new preview. The relay
-    // stores it and clears the hide in one transaction.
+    // so no mention and no new conversation preview. The relay stores it
+    // (pulling me into the DM thread) and clears the hide in one transaction.
     let reply = f.event(&f.other, 9, "and another thing", 20, vec![]);
     let at = |event: &Event| {
         DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
@@ -4877,13 +4877,15 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
 
     let resurfaced = f.read(&since(marker)).await;
     let ids: Vec<&str> = resurfaced.rows.iter().map(|row| row.id.as_str()).collect();
+    let thread_id = hello.id.to_hex();
+    let dm_id = dm.to_string();
     assert_eq!(
         ids,
-        [dm.to_string().as_str()],
-        "the resurfaced DM is reported"
+        [thread_id.as_str(), dm_id.as_str()],
+        "the resurfaced DM and its new thread are reported"
     );
     let totals = resurfaced.totals.expect("fresh totals");
-    assert_eq!((totals.dm, totals.channel), (1, 1));
+    assert_eq!((totals.dm, totals.channel, totals.thread), (1, 1, 1));
 
     // Hidden again, then re-opened without a message: reported too.
     let me = f.me.public_key().to_bytes();
@@ -4999,7 +5001,7 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     let totals = restored.totals.expect("fresh totals");
     assert_eq!(
         (totals.dm, totals.channel, totals.thread, totals.mention),
-        (2, 2, 1, 1)
+        (2, 2, 2, 1)
     );
 }
 
@@ -5799,4 +5801,369 @@ async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
         .await
         .expect("wanting threads");
     assert!(threads.is_empty());
+}
+
+/// In a DM, a reply that earns attention makes every current member part of
+/// its thread even when the sender replies on their own message without
+/// tagging anyone. The same reply in a regular channel, or an agents-only
+/// reply in a DM, leaves the other member off the thread.
+///
+/// Mutations: drop the DM branch in `apply_people` → RED (missing from `me`'s
+/// list and `since`); drop `chan.channel_type = 'dm'` → RED (channel reply
+/// leaks into `me`'s list); drop the `thread.newest.head.is_some()` filter →
+/// RED (agents-only DM reply engages `me`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() {
+    let mut f = fixture().await;
+    let channel = f.channel;
+    f = f.in_a_dm().await;
+    let dm = f.channel;
+    // Start both accounts before any message arrives.
+    let start = f.list().await.marker.expect("marker");
+    f.db.activity(
+        f.community,
+        &f.other.public_key(),
+        DEFAULT_RETENTION_SECONDS,
+        &all(),
+    )
+    .await
+    .expect("start sender account");
+
+    // 1. DM: sender replies on their own message without tagging `me`.
+    let dm_root = f.post(&f.other, "dm root", 10).await;
+    let dm_reply = f.reply(&f.other, &dm_root, "dm follow-up", 20).await;
+    let changed = f
+        .read(&Query {
+            select: Select::Since(start),
+            ..all()
+        })
+        .await;
+    let thread_row = changed
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread returned by since");
+    assert!(thread_row.unread);
+    assert_eq!(
+        thread_row.preview.as_ref().map(|p| p.id.as_str()),
+        Some(dm_reply.id.to_hex().as_str())
+    );
+    assert_eq!(changed.totals.expect("totals").thread, 1);
+    assert!(f.row(&dm_root.id.to_hex()).await.unread);
+
+    // Sender's own read position still advanced: the thread is read for them.
+    let sender_page =
+        f.db.activity(
+            f.community,
+            &f.other.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await
+        .expect("sender list");
+    let sender_thread = sender_page
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread listed for sender");
+    assert!(!sender_thread.unread);
+
+    // 2. Regular channel: the same self-reply does not list or unread for `me`.
+    let ch_root = f.event(&f.other, 9, "channel root", 30, vec![]);
+    f.store(&ch_root, channel, None).await;
+    let ch_reply = f.event(&f.other, 9, "channel follow-up", 40, vec![]);
+    f.store(&ch_reply, channel, Some((&ch_root, false))).await;
+    assert!(!f.listed(&ch_root).await);
+
+    // 3. DM, agents-only reply: stays silent and does not list for `me`.
+    let quiet_root = f.post(&f.other, "dm quiet root", 50).await;
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet_reply = f.event(&f.other, 9, "agents only", 60, vec![agents_tag]);
+    f.store(&quiet_reply, dm, Some((&quiet_root, false))).await;
+    assert!(!f.listed(&quiet_root).await);
+    assert_eq!(f.list().await.totals.expect("totals").thread, 1);
+
+    // 4. Backfill reproduces the same rule when thread frontiers are missing.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+    assert!(!f.listed(&dm_root).await);
+    // An agents-only reply in a thread with an earlier reply for everyone.
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet = f.event(&f.other, 9, "agents only again", 70, vec![agents_tag]);
+    f.store(&quiet, dm, Some((&dm_root, false))).await;
+    assert!(!f.listed(&dm_root).await);
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/maintenance/backfill-activity.sql");
+    let output = tokio::process::Command::new("psql")
+        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&script)
+        .arg("--dbname")
+        .arg(crate::test_support::database_url())
+        .output()
+        .await
+        .expect("run backfill");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0|0");
+    assert!(f.row(&dm_root.id.to_hex()).await.unread);
+    assert!(!f.listed(&ch_root).await);
+    assert!(!f.listed(&quiet_root).await);
+}
+
+/// Live DM member expansion caps `(member, thread)` pairs at `MAX_STAGED_PEOPLE`
+/// (1,024) in `(root, pubkey)` order and reports truncation, even when a DM has
+/// more than 1,024 members (agents do not count toward the 9-person DM limit).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_live_member_expansion_caps_pairs_and_reports_truncation() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let mut author = [0u8; 32];
+    author[31] = 1;
+    // Replace the fixture's DM members with deterministic pubkeys 1..=600,
+    // plus one writer-role member and one removed member.
+    sqlx::query("DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .expect("clear dm members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(1, 600) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed 600 members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) VALUES \
+         ($1, $2, decode(lpad(to_hex(9001), 64, '0'), 'hex'), 'writer', NULL), \
+         ($1, $2, decode(lpad(to_hex(9002), 64, '0'), 'hex'), 'member', clock_timestamp())",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed writer and removed");
+
+    let root_a = [0x10u8; 32];
+    let root_b = [0x20u8; 32];
+
+    // 600 members x 1 root = 600 <= 1,024: no truncation, writer/removed excluded.
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a])
+            .await
+            .expect("apply 1 root");
+    assert!(!truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    assert_eq!(count_a, 600);
+
+    // 600 members x 2 roots = 1,200 > 1,024: truncated; root_a gets all 600,
+    // root_b gets the lowest 424 pubkeys.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    assert_eq!((count_a, count_b), (600, 424));
+
+    // 1,025 members x 2 roots: root_a caps at 1,024 lowest pubkeys (1,025th
+    // excluded), root_b keeps only the explicit author row, and truncation fires.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(601, 1025) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed up to 1025 members");
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots on 1025-member dm");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    let has_1025: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3 \
+           AND actor = decode(lpad(to_hex(1025), 64, '0'), 'hex'))",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("check 1025th member");
+    assert_eq!((count_a, count_b, has_1025), (1024, 1, false));
+}
+
+/// The backfill groups DM replies by `(channel_id, root_id)` before expanding
+/// members, and fails with a clear error when a window's DM `(member, thread)`
+/// pairs exceed its bound.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_backfill_groups_by_root_and_errors_on_pair_overflow() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let third = Keys::generate();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(third.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("add third dm member");
+    let _ = f.list().await;
+
+    // 4 replies on one DM root across 3 members = 3 (member, thread) pairs
+    // once grouped by root (12 if expanded per reply).
+    let root_1 = f.post(&f.other, "dm root 1", 10).await;
+    for offset in [20, 30, 40, 50] {
+        f.reply(&f.other, &root_1, &format!("reply {offset}"), offset)
+            .await;
+    }
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/maintenance/backfill-activity.sql");
+    let run_backfill = |max_pairs: &str| {
+        let mut cmd = tokio::process::Command::new("psql");
+        cmd.env(
+            "PGOPTIONS",
+            format!("-c buzz.backfill_max_dm_pairs={max_pairs}"),
+        )
+        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&script)
+        .arg("--dbname")
+        .arg(crate::test_support::database_url());
+        cmd.output()
+    };
+
+    // Fits within a 3-pair limit because replies are grouped by root first.
+    let ok = run_backfill("3").await.expect("run backfill");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "0|0");
+    assert!(f.row(&root_1.id.to_hex()).await.unread);
+
+    // Adding a second DM root in the same window yields 6 pairs > 3: must
+    // fail fast with a clear overflow error.
+    let root_2 = f.post(&f.other, "dm root 2", 60).await;
+    f.reply(&f.other, &root_2, "reply on root 2", 70).await;
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+    let overflow = run_backfill("3").await.expect("run overflowing backfill");
+    assert!(!overflow.status.success(), "expected overflow error");
+    let stderr = String::from_utf8_lossy(&overflow.stderr);
+    assert!(
+        stderr.contains("exceeds 3 DM (member, thread) pairs"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("buzz.backfill_max_dm_pairs"),
+        "expected hint naming buzz.backfill_max_dm_pairs in stderr: {stderr}"
+    );
+
+    // Raising the bound to 6 lets the rerun complete cleanly.
+    let ok_six = run_backfill("6").await.expect("run backfill at limit 6");
+    assert!(
+        ok_six.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_six.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_six.stdout).trim(), "0|0");
+    assert!(f.row(&root_1.id.to_hex()).await.unread);
+    assert!(f.row(&root_2.id.to_hex()).await.unread);
 }
