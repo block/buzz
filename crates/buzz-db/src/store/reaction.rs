@@ -31,6 +31,10 @@ pub enum ReactionEventInsertOutcome {
         stored_event: Box<StoredEvent>,
         /// Whether the event row itself was newly inserted.
         was_inserted: bool,
+        /// Whether this write added the derived recipient's `event_mentions`
+        /// row; `false` when a literal `p` tag or an earlier write had already
+        /// indexed it, or the event row already existed.
+        derived_recipient_inserted: bool,
     },
 }
 
@@ -176,6 +180,11 @@ async fn add_reaction_tx(
 /// check `rows_affected`, lock the target `FOR KEY SHARE`, then insert the
 /// kind:7 event. Active duplicates return before event insertion so duplicate
 /// reactions never store a duplicate kind:7.
+///
+/// `derived_recipient` is the target's effective author. A newly stored
+/// reaction is indexed in `event_mentions` under it, in the same transaction,
+/// so `#p` reads find the reaction without a `p` tag. The returned event
+/// carries it in `derived_recipients`.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_reaction_event_with_thread_metadata(
     pool: &PgPool,
@@ -186,6 +195,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
     target_event_id: &[u8],
     actor_pubkey: &[u8],
     emoji: &str,
+    derived_recipient: &[u8],
 ) -> Result<ReactionEventInsertOutcome> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
@@ -201,6 +211,7 @@ pub async fn insert_reaction_event_with_thread_metadata(
         target_event_id,
         actor_pubkey,
         emoji,
+        derived_recipient,
     )
     .await?;
     match outcome {
@@ -231,6 +242,7 @@ pub(crate) async fn insert_reaction_event_in_transaction(
     target_event_id: &[u8],
     actor_pubkey: &[u8],
     emoji: &str,
+    derived_recipient: &[u8],
 ) -> Result<ReactionEventInsertOutcome> {
     let community_id = tx.community();
     let target_row = sqlx::query(
@@ -285,14 +297,73 @@ pub(crate) async fn insert_reaction_event_in_transaction(
     let (stored_event, was_inserted) =
         insert_event_with_thread_metadata_tx(tx, reaction_event, channel_id, thread_meta).await?;
 
+    let derived_recipient_hex = hex::encode(derived_recipient);
+    let mut derived_recipient_inserted = false;
     if was_inserted {
         crate::insert_mentions_in_transaction(tx, reaction_event, channel_id).await?;
+        derived_recipient_inserted = insert_derived_recipient_mention(
+            tx,
+            reaction_event,
+            channel_id,
+            &derived_recipient_hex,
+        )
+        .await?;
     }
 
     Ok(ReactionEventInsertOutcome::Inserted {
-        stored_event: Box::new(stored_event),
+        stored_event: Box::new(stored_event.with_derived_recipients(vec![derived_recipient_hex])),
         was_inserted,
+        derived_recipient_inserted,
     })
+}
+
+/// Index `reaction_event` under `recipient_hex` in `event_mentions`, with the
+/// arrival and thread root every mention row carries, and stage it for the
+/// per-user mentions index when newly added. Returns whether a row was added;
+/// a literal `p` tag naming the same pubkey already added it.
+async fn insert_derived_recipient_mention(
+    tx: &mut CommunityTx,
+    reaction_event: &Event,
+    channel_id: Option<Uuid>,
+    recipient_hex: &str,
+) -> Result<bool> {
+    let recipient = recipient_hex.to_ascii_lowercase();
+    let inserted = crate::runtime::insert_mention_rows_in_transaction(
+        tx,
+        reaction_event,
+        channel_id,
+        std::slice::from_ref(&recipient),
+    )
+    .await?;
+    if inserted != 0 {
+        crate::user_mentions::stage_add_recipients(tx, reaction_event, channel_id, [recipient])
+            .await?;
+    }
+    Ok(inserted != 0)
+}
+
+/// The pubkeys `event_mentions` indexes reaction `reaction_event_id` under:
+/// its `p` tags and its target's effective author, as `#p` reads match it.
+/// Read on the writer, so a reaction another relay node just stored is found.
+pub async fn get_reaction_recipients(
+    pool: &PgPool,
+    community: CommunityId,
+    reaction_event_id: &[u8],
+) -> Result<Vec<String>> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::SubscriptionHistory,
+    )
+    .await?;
+    let recipients = sqlx::query_scalar(
+        "SELECT pubkey_hex FROM event_mentions \
+         WHERE community_id = $1 AND event_id = $2 AND event_kind = 7",
+    )
+    .bind(community.as_uuid())
+    .bind(reaction_event_id)
+    .fetch_all(&mut *connection)
+    .await?;
+    Ok(recipients)
 }
 
 /// Soft-delete a reaction by setting `removed_at`.
@@ -653,6 +724,7 @@ impl Db {
         target_event_id: &[u8],
         actor_pubkey: &[u8],
         emoji: &str,
+        derived_recipient: &[u8],
     ) -> Result<ReactionEventInsertOutcome> {
         let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::reaction::insert_reaction_event_with_thread_metadata(
@@ -664,8 +736,19 @@ impl Db {
             target_event_id,
             actor_pubkey,
             emoji,
+            derived_recipient,
         )
         .await
+    }
+
+    /// The pubkeys reaction `reaction_event_id` is indexed under for `#p`.
+    #[datastore_span(name = "get_reaction_recipients", system = "postgresql")]
+    pub async fn get_reaction_recipients(
+        &self,
+        community: CommunityId,
+        reaction_event_id: &[u8],
+    ) -> Result<Vec<String>> {
+        crate::reaction::get_reaction_recipients(&self.pool, community, reaction_event_id).await
     }
 
     /// Soft-delete a reaction.
@@ -945,6 +1028,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor.public_key().to_bytes(),
             &emoji,
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("store wrapped 64-character shortcode");
@@ -984,6 +1068,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("first reaction insert");
@@ -1004,6 +1089,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("duplicate reaction insert");
@@ -1042,6 +1128,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("cross-community reaction attempt");
@@ -1102,6 +1189,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect_err("ephemeral event insert must fail after reaction upsert attempt");
@@ -1152,6 +1240,7 @@ mod postgres_tests {
                 target.id.as_bytes(),
                 &actor_pubkey,
                 "👍",
+                &target.pubkey.to_bytes(),
             )
             .await
             .expect("first reaction insert"),
@@ -1177,6 +1266,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("reactivate reaction");
@@ -1256,6 +1346,7 @@ mod postgres_tests {
                 target.id.as_bytes(),
                 &actor.public_key().to_bytes(),
                 "👍",
+                &target.pubkey.to_bytes(),
             )
             .await
             .expect_err("mention-indexing failure must fail reaction insert");
@@ -1349,6 +1440,7 @@ mod postgres_tests {
                 target.id.as_bytes(),
                 &actor_pubkey,
                 "👍",
+                &target.pubkey.to_bytes(),
             )
             .await
             .expect("insert reaction with thread metadata and mention");
@@ -1400,17 +1492,21 @@ mod postgres_tests {
             "thread metadata must commit with reaction event"
         );
 
-        let mention_count: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM event_mentions WHERE community_id = $1 AND event_id = $2",
+        let mut mentioned_pubkeys: Vec<String> = sqlx::query_scalar(
+            "SELECT pubkey_hex FROM event_mentions WHERE community_id = $1 AND event_id = $2",
         )
         .bind(community_uuid)
         .bind(reaction.id.as_bytes().as_slice())
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
-        .expect("count mention rows");
+        .expect("read mention rows");
+        mentioned_pubkeys.sort();
+        let mut expected = vec![mentioned.public_key().to_hex(), target.pubkey.to_hex()];
+        expected.sort();
         assert_eq!(
-            mention_count, 1,
-            "mention row must commit atomically with reaction, event, and thread metadata"
+            mentioned_pubkeys, expected,
+            "the p tag and the target author's mention rows must commit atomically with \
+             reaction, event, and thread metadata"
         );
     }
 
@@ -1661,6 +1757,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor_pubkey,
             emoji,
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect_err("fenced community must reject reaction inserts");
@@ -1826,6 +1923,7 @@ mod postgres_tests {
                 target.id.as_bytes(),
                 &actor_pubkey,
                 "👍",
+                &target.pubkey.to_bytes(),
             )
             .await
             .expect("insert reaction");
@@ -1895,6 +1993,7 @@ mod postgres_tests {
             target.id.as_bytes(),
             &actor.public_key().to_bytes(),
             "👍",
+            &target.pubkey.to_bytes(),
         )
         .await
         .expect("insert reaction")
@@ -2206,6 +2305,7 @@ mod scope_tests {
                 &event_id,
                 &[2u8; 32],
                 "+",
+                &[3u8; 32],
             )
             .await
             .expect_err("user scope is not a channel or home");

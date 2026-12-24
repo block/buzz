@@ -279,6 +279,7 @@ async fn reaction_waits_for_a_batch_erasing_its_target_then_refuses() {
                         target.id.as_bytes(),
                         bob.public_key().as_bytes(),
                         EMOJI,
+                        target.pubkey.as_bytes(),
                     )
                     .await
             }
@@ -334,6 +335,7 @@ async fn batch_waits_for_an_in_flight_reaction_then_sees_it() {
         target.id.as_bytes(),
         bob.public_key().as_bytes(),
         EMOJI,
+        target.pubkey.as_bytes(),
     )
     .await
     .unwrap();
@@ -386,6 +388,7 @@ async fn reaction_writer_holds_no_target_lock_while_it_waits_for_its_reaction_ro
             target.id.as_bytes(),
             alice.public_key().as_bytes(),
             EMOJI,
+            target.pubkey.as_bytes(),
         )
         .await
         .unwrap();
@@ -430,6 +433,7 @@ async fn reaction_writer_holds_no_target_lock_while_it_waits_for_its_reaction_ro
                     target.id.as_bytes(),
                     alice.public_key().as_bytes(),
                     EMOJI,
+                    target.pubkey.as_bytes(),
                 )
                 .await
         }

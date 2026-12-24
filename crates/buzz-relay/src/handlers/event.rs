@@ -724,9 +724,12 @@ pub(crate) async fn deliver_relay_event(
 
 /// Fan out one event received from Redis pub/sub to this relay's local subscribers.
 #[tracing::instrument(skip_all)]
-pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pubsub::ChannelEvent) {
+pub async fn fan_out_pubsub_event(
+    state: &Arc<AppState>,
+    channel_event: buzz_pubsub::ChannelEvent,
+) -> PubsubDelivery {
     if take_local_echo(state, &channel_event) {
-        return;
+        return PubsubDelivery::Complete;
     }
     let community_id = channel_event.community_id;
     let route = pubsub_route(&channel_event);
@@ -736,7 +739,18 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
         &pubsub_stored_event(channel_event),
         route,
     )
-    .await;
+    .await
+}
+
+/// How far one Redis event got through this relay's local subscribers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PubsubDelivery {
+    /// Matched against every local subscription.
+    Complete,
+    /// A reaction whose derived recipients could not be read: only the
+    /// subscriptions its own tags match were considered, so a `#p`
+    /// subscriber of the derived recipient missed it.
+    RecipientsUnread,
 }
 
 /// Report whether `channel_event` is the Redis echo of an event this relay
@@ -790,14 +804,50 @@ pub(crate) fn pubsub_route(
     }
 }
 
+/// The recipients a reaction from Redis is indexed under, so that `#p`
+/// subscriptions match it as they do on the node that accepted it. Redis
+/// carries only the event, so the derived recipient is read back from the
+/// database. `Ok(None)` for an event that is not a reaction.
+async fn pubsub_reaction_recipients(
+    state: &AppState,
+    community_id: CommunityId,
+    stored: &StoredEvent,
+) -> buzz_db::Result<Option<Vec<String>>> {
+    if stored.event.kind != nostr::Kind::Reaction {
+        return Ok(None);
+    }
+    state
+        .db
+        .get_reaction_recipients(community_id, stored.event.id.as_bytes())
+        .await
+        .map(Some)
+}
+
 /// Deliver one Redis event that is not a local echo to this relay's local
-/// subscribers, through the access gate.
+/// subscribers, through the access gate. A reaction whose derived recipients
+/// cannot be read still reaches the subscriptions its own tags match, and
+/// the caller is told the rest missed it.
 pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
     route: crate::subscription::FanoutRoute,
-) {
+) -> PubsubDelivery {
+    let with_recipients;
+    let (stored, delivery) = match pubsub_reaction_recipients(state, community_id, stored).await {
+        Ok(Some(recipients)) => {
+            with_recipients = stored.clone().with_derived_recipients(recipients);
+            (&with_recipients, PubsubDelivery::Complete)
+        }
+        Ok(None) => (stored, PubsubDelivery::Complete),
+        Err(error) => {
+            tracing::warn!(
+                event_id = %stored.event.id.to_hex(),
+                "multi-node fan-out: reaction recipient read failed: {error}"
+            );
+            (stored, PubsubDelivery::RecipientsUnread)
+        }
+    };
     let matches = state
         .sub_registry
         .fan_out_routed(community_id, stored, route);
@@ -816,6 +866,7 @@ pub(crate) async fn deliver_pubsub_event(
             tracing::error!("Failed to serialize event for multi-node fan-out: {e}");
         }
     }
+    delivery
 }
 
 /// Schedule post-commit delivery/side effects for a stored event.
