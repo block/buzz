@@ -30,7 +30,11 @@ impl EntityDeletionStore {
         validate_approved_inventory(&mut tx, &request).await?;
         let current = require_running_stage(&mut tx, lease, current_id).await?;
         if request.entity_type != "user"
-            || (current.id != owned_id && current.stage != "global_cleanup")
+            || (current.id != owned_id
+                && !matches!(
+                    current.stage.as_str(),
+                    "wait_for_completion" | "global_cleanup"
+                ))
         {
             return Err(invalid("unexpected owner of community observation"));
         }
@@ -62,6 +66,7 @@ impl EntityDeletionStore {
     /// On explicit rerun restore the final checkpoint, preserving all earlier work.
     pub async fn resume_delegated_review(&self, id: Uuid) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        // scope-lint: manual: entity_deletion_* are not tenant tables; {} is a column list
         let request: Option<EntityRequest> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {REQUEST_COLUMNS} FROM entity_deletion_requests
              WHERE id = $1 AND entity_type = 'user' AND status IN ('running','completed')

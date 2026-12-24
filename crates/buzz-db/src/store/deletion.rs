@@ -6,6 +6,8 @@
 
 mod media_uploads;
 pub use media_uploads::MediaUploadActivity;
+mod search_index;
+pub use search_index::SEARCH_INDEX_RESWEEP_UNIT;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -100,27 +102,34 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// [`DeletionStore::validate_catalog`], runs in CI against the fully migrated
 /// schema, so a migration that adds a tenant table must add it here and to
 /// [`PURGE_SCOPED_TABLES`], or to [`EXCLUDED_SCOPED_TABLES`], in the same PR.
-/// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] are accepted present
-/// or absent and are not listed here.
+/// [`PENDING_SCOPED_TABLES`] are accepted present or absent and are not listed
+/// here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "api_tokens",
     "archived_identities",
     "artifact_heads",
     "artifact_revisions",
     "audit_log",
+    "channel_heads",
+    "channel_import_event_map",
+    "channel_import_jobs",
     "channel_members",
     "channels",
     "community_bans",
     "community_nip_fi_issuers",
     "event_mentions",
+    "user_mentions",
     "events",
+    "git_grants",
     "git_repo_names",
     "join_policy_acceptances",
     "media_uploaders",
     "media_publications",
     "moderation_actions",
     "moderation_reports",
+    "outbox",
     "parameterized_event_watermarks",
     "personal_read_accounts",
     "personal_read_frontiers",
@@ -131,9 +140,13 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "reactions",
     "relay_invites",
     "relay_members",
+    "scheduled_sends",
+    "nip_fi_virtual_replays",
+    "nip_fi_virtual_grants",
     "scheduled_workflow_fires",
     "search_backfill",
     "search_outbox",
+    "thread_heads",
     "thread_metadata",
     "users",
     "workflow_approvals",
@@ -141,24 +154,18 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "workflows",
 ];
 
-/// Tenant tables a later contract migration drops.
+/// Tenant tables that migration 20261209173346 dropped, kept only for frozen approvals.
 ///
-/// Nothing reads or writes these tables any more, but they still exist until
-/// that migration runs. Like [`PENDING_SCOPED_TABLES`], the catalog accepts each
-/// one present or absent; when present, the purge deletes its rows and
-/// verification proves it empty. That keeps community deletion working before
-/// the drop, after it, in a mixed fleet, and for a request approved before the
-/// drop and executed after it: `validate_approved_schema` in `buzz-deletion`
-/// accepts a frozen table from this list that is no longer live, and no other.
-///
-/// The list is separate from [`PENDING_SCOPED_TABLES`] because the two
-/// lifecycles differ: a pending table is absent now and may appear after an
-/// approval, while a retiring table is live now and may vanish after one. They are purged ahead of [`PURGE_SCOPED_TABLES`],
-/// which satisfies the foreign key from `subscriptions` to `users`;
-/// `delivery_log` has no foreign key to another tenant table. Once the
-/// migration that drops a table has shipped everywhere and its approvals have
-/// drained, remove it from this list.
-pub const RETIRING_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
+/// No database has these tables at this version: deployments apply migrations
+/// before code, and auto-migration runs before the relay serves. A live table
+/// with one of these names is an unlisted tenant table: the exact
+/// [`DeletionStore::validate_catalog`] check reports it, and deletion skips it
+/// like any other unlisted table. The one use is `validate_approved_schema` in
+/// `buzz-deletion`: a deletion request approved before migration 20261209173346 froze an
+/// inventory that lists these tables, and its executor must still accept that
+/// they are gone. Remove this list once no approval from before migration 20261209173346
+/// can remain.
+pub const DROPPED_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 
 /// Tenant tables that a later release's expand migration adds.
 ///
@@ -172,11 +179,10 @@ pub const RETIRING_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
 /// and [`PURGE_SCOPED_TABLES`]. These tables have no foreign keys, so purge
 /// order does not matter.
 pub const PENDING_SCOPED_TABLES: &[&str] = &[
-    "channel_heads",
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
-    "thread_heads",
+    "thread_agent_reply_counts",
 ];
 
 /// Control-plane tables with community provenance that the tenant purge does
@@ -213,23 +219,33 @@ const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
 /// ([`EXPECTED_SCOPED_TABLES`] gates it).
 pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
+    "agent_grant_admissions",
     "personal_read_frontiers",
     "personal_read_accounts",
     "workflow_approvals",
     "scheduled_workflow_fires",
     "workflow_runs",
     "push_wake_outbox",
+    "outbox",
     "search_backfill",
     "search_outbox",
     "join_policy_acceptances",
+    "scheduled_sends",
+    "nip_fi_virtual_replays",
+    "nip_fi_virtual_grants",
     "media_uploaders",
     "media_publications",
+    "channel_heads",
+    "channel_import_event_map",
+    "channel_import_jobs",
+    "thread_heads",
     "moderation_reports",
     "api_tokens",
     "channel_members",
     "thread_metadata",
     "moderation_actions",
     "workflows",
+    "user_mentions",
     "event_mentions",
     "reactions",
     "push_match_queue",
@@ -239,6 +255,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "artifact_revisions",
     "events",
     "parameterized_event_watermarks",
+    "git_grants",
     "git_repo_names",
     "archived_identities",
     "audit_log",
@@ -911,6 +928,11 @@ impl Db {
 }
 
 impl DeletionStore {
+    /// The pool this store's admissions run on.
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
     /// Construct from the writer pool used by [`crate::Db`].
     pub(crate) fn new(pool: PgPool) -> Self {
         Self { pool }
@@ -934,6 +956,22 @@ impl DeletionStore {
     /// this database.
     pub async fn search_index_maintained(&self) -> Result<bool> {
         crate::search_outbox::is_index_maintained(&self.pool).await
+    }
+
+    /// Every search index generation whose index may still exist; see
+    /// [`crate::search_index::live`]. Empty before a relay records one, or
+    /// before the migration that records them has run.
+    pub async fn search_index_generations(
+        &self,
+    ) -> Result<Vec<crate::search_index::IndexGeneration>> {
+        let recorded: bool =
+            sqlx::query_scalar("SELECT to_regclass('public.search_index_generations') IS NOT NULL")
+                .fetch_one(&self.pool)
+                .await?;
+        if !recorded {
+            return Ok(Vec::new());
+        }
+        crate::search_index::live(&self.pool).await
     }
 
     /// Take the next monotonic external version for OpenSearch document
@@ -1390,6 +1428,7 @@ impl DeletionStore {
         community: CommunityId,
         request: Option<Uuid>,
     ) -> Result<SchemaManifest> {
+        // scope-lint: manual: every count binds community_id = $1 (or the relay-admin predicate on $1)
         let live_tables = {
             let mut conn = self.pool.acquire().await?;
             deletion_catalog_on(&mut conn, "inventory", request, community)
@@ -1423,6 +1462,7 @@ impl DeletionStore {
     /// as its count finishes, as autocommit counts did, instead of holding
     /// every table until the last count.
     async fn count_tenant_rows(&self, sql: String, community: CommunityId) -> Result<i64> {
+        // scope-lint: manual: callers pass counts on community_id = $1 or a relay-admin predicate
         let mut tx = self.pool.begin().await?;
         lift_statement_timeout(&mut tx).await?;
         let count = sqlx::query_scalar(AssertSqlSafe(sql))
@@ -1916,7 +1956,8 @@ impl DeletionStore {
         Ok(())
     }
 
-    /// Renew an owned claim and persist executor liveness.
+    /// Renew an owned claim, or a search-index re-sweep lease on a
+    /// `retention_pending` request, and persist executor liveness.
     pub async fn heartbeat(
         &self,
         token: &LeaseToken,
@@ -1933,7 +1974,8 @@ impl DeletionStore {
                AND request.lease_generation = $3 AND request.lease_until >= now() \
                AND request.blocked_at IS NULL \
                AND request.stage IN ('approved', 'fenced', 'drained', 'bindings_removed', \
-                                      'postgres_purged', 'cache_purged', 'logically_verified') \
+                                      'postgres_purged', 'cache_purged', 'logically_verified', \
+                                      'retention_pending') \
                AND EXISTS (SELECT 1 FROM community_deletion_approvals approval \
                    WHERE approval.request_id = request.id \
                      AND approval.community_id = request.community_id \
@@ -2463,7 +2505,6 @@ impl DeletionStore {
                 action: PurgeAction::ClearProvenance { clear },
                 table,
                 predicate: format!("{column} = $1"),
-                optional: false,
                 // Feedback is written without the fence.
                 lock_rows: true,
                 checkpoint: format!("clear_provenance:{table}"),
@@ -2472,11 +2513,11 @@ impl DeletionStore {
                 .await?;
         }
 
-        let optional = {
+        let pending = {
             let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
-            let optional = live_optional_tables_on(&mut tx).await?;
+            let pending = live_pending_tables_on(&mut tx).await?;
             tx.commit().await?;
-            optional
+            pending
         };
         // Staff enforcement rows are operator-global, so the scoped loop never
         // sees them. They go before moderation_reports (child before parent),
@@ -2488,26 +2529,22 @@ impl DeletionStore {
         // all other writes to the scoped tables, so their batches do not lock.
         let units = RELAY_ADMIN_TABLES
             .iter()
-            .map(|(table, predicate)| (*table, *predicate, false, true))
+            .map(|(table, predicate)| (*table, *predicate, true))
             .chain(
-                optional
+                pending
                     .iter()
-                    .map(|table| (*table, "community_id = $1", true, false)),
+                    .map(|table| (*table, "community_id = $1", false)),
             )
-            .chain(PURGE_SCOPED_TABLES.iter().map(|table| {
-                (
-                    *table,
-                    "community_id = $1",
-                    false,
-                    *table == "search_backfill",
-                )
-            }));
-        for (table, predicate, optional, lock_rows) in units {
+            .chain(
+                PURGE_SCOPED_TABLES
+                    .iter()
+                    .map(|table| (*table, "community_id = $1", *table == "search_backfill")),
+            );
+        for (table, predicate, lock_rows) in units {
             let unit = PurgeUnit {
                 action: PurgeAction::Delete,
                 table,
                 predicate: predicate.to_owned(),
-                optional,
                 lock_rows,
                 checkpoint: format!("purge:{table}"),
             };
@@ -2525,6 +2562,7 @@ impl DeletionStore {
         // locks it later commits after the tombstone; this check cannot see
         // that one.
         for (table, column, _) in PROVENANCE_TABLES {
+            // scope-lint: manual: provenance tables are not tenant tables; WHERE community_id = $1
             let linked: bool = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {table} WHERE {column} = $1)"
             )))
@@ -2616,8 +2654,7 @@ impl DeletionStore {
     /// batch adds its rows to the unit's checkpoint. A batch that changed
     /// rows clears the request's retry streak and marks the attempt as one
     /// that made progress (see `record_retry`). The unit is done, and its
-    /// checkpoint completed, when the sweep finishes or an optional table is
-    /// gone.
+    /// checkpoint completed, when the sweep finishes.
     async fn purge_in_batches(
         &self,
         token: &LeaseToken,
@@ -2626,11 +2663,11 @@ impl DeletionStore {
         unit: &PurgeUnit<'_>,
         batch_rows: i64,
     ) -> Result<()> {
+        // scope-lint: manual: every pick uses community_id = $1 or a relay-admin predicate on $1
         let PurgeUnit {
             action,
             table,
             predicate,
-            optional,
             lock_rows,
             checkpoint,
         } = unit;
@@ -2648,55 +2685,54 @@ impl DeletionStore {
         loop {
             let started = std::time::Instant::now();
             let mut tx = self.begin_purge_batch(token, generation, skipped).await?;
-            // A contract migration may drop a retiring table between batches.
-            let present = !optional
-                || sqlx::query_scalar::<_, bool>("SELECT to_regclass($1) IS NOT NULL")
-                    .bind(format!("public.{table}"))
-                    .fetch_one(&mut *tx)
-                    .await?;
-            let mut picked = 0_usize;
             let mut changed = 0_u64;
             let mut last_key = None;
-            if present {
-                let (sql, cursor) = match (&walking, &walk) {
-                    (Some(None), Some((first, _))) => (first, None),
-                    (Some(Some(cursor)), Some((_, next))) => (next, Some(cursor)),
-                    _ => (&sweep, None),
-                };
-                let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
-                    AssertSqlSafe(sql.clone()),
+            let (sql, cursor) = match (&walking, &walk) {
+                (Some(None), Some((first, _))) => (first, None),
+                (Some(Some(cursor)), Some((_, next))) => (next, Some(cursor)),
+                _ => (&sweep, None),
+            };
+            let mut query = sqlx::query_as::<_, (String, String, Option<serde_json::Value>)>(
+                AssertSqlSafe(sql.clone()),
+            )
+            .bind(token.community_id.as_uuid())
+            .bind(batch_rows);
+            if let Some(cursor) = cursor {
+                query = query.bind(cursor);
+            }
+            let rows = query.fetch_all(&mut *tx).await?;
+            let picked = rows.len();
+            let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (relation, ctid, key) in rows {
+                by_relation.entry(relation).or_default().push(ctid);
+                last_key = key;
+            }
+            for (relation, ctids) in by_relation {
+                changed += change_picked_rows(
+                    &mut tx,
+                    *action,
+                    &relation,
+                    predicate,
+                    token.community_id.as_uuid(),
+                    ctids,
                 )
-                .bind(token.community_id.as_uuid())
-                .bind(batch_rows);
-                if let Some(cursor) = cursor {
-                    query = query.bind(cursor);
-                }
-                let rows = query.fetch_all(&mut *tx).await?;
-                picked = rows.len();
-                let mut by_relation: BTreeMap<String, Vec<String>> = BTreeMap::new();
-                for (relation, ctid, key) in rows {
-                    by_relation.entry(relation).or_default().push(ctid);
-                    last_key = key;
-                }
-                for (relation, ctids) in by_relation {
-                    changed += change_picked_rows(
-                        &mut tx,
-                        *action,
-                        &relation,
-                        predicate,
-                        token.community_id.as_uuid(),
-                        ctids,
-                    )
-                    .await?;
-                }
+                .await?;
             }
             let full = picked >= limit;
-            let done = !present || (walking.is_none() && !full);
+            let done = walking.is_none() && !full;
             lock_lease_for_commit(&mut tx, token, generation).await?;
             if changed > 0 {
                 reset_retry_streak_tx(&mut tx, token).await?;
             }
-            checkpoint_purge_progress_tx(&mut tx, token, checkpoint, changed, done).await?;
+            checkpoint_purge_progress_tx(
+                &mut tx,
+                token,
+                DeletionStage::BindingsRemoved,
+                checkpoint,
+                changed,
+                done,
+            )
+            .await?;
             tx.commit().await?;
             tracing::info!(
                 request_id = %token.request_id,
@@ -2773,12 +2809,13 @@ impl DeletionStore {
                 token.community_id
             )));
         }
-        let optional = live_optional_tables_on(&mut tx).await?;
+        let pending = live_pending_tables_on(&mut tx).await?;
         let scoped = EXPECTED_SCOPED_TABLES
             .iter()
-            .chain(&optional)
+            .chain(&pending)
             .map(|table| (*table, "community_id = $1"));
         for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
+            // scope-lint: manual: every table uses community_id = $1 or a relay-admin predicate
             let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {predicate} LIMIT 1)");
             let remains: bool = sqlx::query_scalar(AssertSqlSafe(sql))
                 .bind(token.community_id.as_uuid())
@@ -3864,22 +3901,47 @@ pub(crate) async fn guard_community_write(
     tx: &mut Transaction<'_, Postgres>,
     community: CommunityId,
 ) -> Result<()> {
+    match community_write_admission(tx, community).await? {
+        CommunityAdmission::Active => Ok(()),
+        CommunityAdmission::Fenced(state) => Err(DbError::AccessDenied(format!(
+            "community {community} is write-fenced ({state})"
+        ))),
+        CommunityAdmission::Gone => Err(DbError::AccessDenied(format!(
+            "community {community} is missing or tombstoned"
+        ))),
+    }
+}
+
+/// Whether a community admits writes, read under the shared deletion lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommunityAdmission {
+    /// `active` and not tombstoned.
+    Active,
+    /// Write-fenced by a deletion that may still be aborted.
+    Fenced(String),
+    /// Missing or tombstoned. Final.
+    Gone,
+}
+
+/// Take the shared community deletion lock and read whether `community`
+/// admits writes. The lock is held until the transaction ends.
+pub(crate) async fn community_write_admission(
+    tx: &mut Transaction<'_, Postgres>,
+    community: CommunityId,
+) -> Result<CommunityAdmission> {
     lock_community_deletion_shared(tx, community).await?;
+    crate::runtime::request_deadline::limit(tx).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(community.as_uuid())
     .fetch_optional(&mut **tx)
     .await?;
-    match state.as_deref() {
-        Some("active") => Ok(()),
-        Some(other) => Err(DbError::AccessDenied(format!(
-            "community {community} is write-fenced ({other})"
-        ))),
-        None => Err(DbError::AccessDenied(format!(
-            "community {community} is missing or tombstoned"
-        ))),
-    }
+    Ok(match state {
+        Some(state) if state == "active" => CommunityAdmission::Active,
+        Some(state) => CommunityAdmission::Fenced(state),
+        None => CommunityAdmission::Gone,
+    })
 }
 
 /// Take the shared community deletion lock before an admission read.
@@ -3935,7 +3997,7 @@ async fn lock_schema_destruction_shared(conn: &mut PgConnection) -> Result<()> {
 /// Live scoped tables compared with this binary's catalog.
 struct CatalogDrift {
     /// Live tables this binary purges: [`EXPECTED_SCOPED_TABLES`] plus the
-    /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
+    /// [`PENDING_SCOPED_TABLES`] that exist.
     known: BTreeSet<String>,
     /// [`EXPECTED_SCOPED_TABLES`] that do not exist.
     missing: Vec<String>,
@@ -3967,7 +4029,6 @@ async fn catalog_drift_on(conn: &mut PgConnection) -> Result<CatalogDrift> {
             EXPECTED_SCOPED_TABLES
                 .iter()
                 .chain(PENDING_SCOPED_TABLES)
-                .chain(RETIRING_SCOPED_TABLES)
                 .any(|listed| listed == table)
         });
     Ok(CatalogDrift {
@@ -4046,14 +4107,12 @@ async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result
     }
 }
 
-/// The [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
-/// Call under the shared schema/destruction lock so the answer holds until the
-/// transaction ends.
-async fn live_optional_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
+/// The [`PENDING_SCOPED_TABLES`] that exist. Call under the shared
+/// schema/destruction lock so the answer holds until the transaction ends.
+async fn live_pending_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
     let live = live_scoped_tables_on(conn).await?;
     Ok(PENDING_SCOPED_TABLES
         .iter()
-        .chain(RETIRING_SCOPED_TABLES)
         .copied()
         .filter(|table| live.contains(*table))
         .collect())
@@ -4330,6 +4389,7 @@ async fn lock_lease_for_commit(
 /// identifier and a quoted literal, or `None` when the table is gone or its
 /// primary key does not start with `community_id`.
 async fn purge_key_columns(pool: &PgPool, table: &str) -> Result<Option<Vec<(String, String)>>> {
+    // scope-lint: manual: reads only pg_catalog, no tenant table
     let columns: Vec<(String, String)> = sqlx::query_as(
         "SELECT quote_ident(a.attname), quote_literal(a.attname) \
          FROM pg_index i \
@@ -4357,6 +4417,7 @@ fn purge_pick_sql(
     after_cursor: bool,
     lock_rows: bool,
 ) -> String {
+    // scope-lint: manual: {predicate} is community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let lock = if lock_rows { " FOR UPDATE" } else { "" };
     let Some(keys) = keys else {
         return format!(
@@ -4404,6 +4465,7 @@ async fn change_picked_rows(
     community: &Uuid,
     ctids: Vec<String>,
 ) -> Result<u64> {
+    // scope-lint: manual: adds AND {predicate}: community_id = $1, or a RELAY_ADMIN_TABLES predicate on report_community_id = $1
     let (change, set) = match action {
         PurgeAction::Delete => ("DELETE FROM", ""),
         PurgeAction::ClearProvenance { clear } => ("UPDATE", clear),
@@ -4443,13 +4505,14 @@ async fn reset_retry_streak_tx(
     Ok(())
 }
 
-/// Add `rows` to a purge unit's checkpoint. The checkpoint stays `started`
-/// until `done`. A batch that changed rows also records the lease generation
-/// as `progress_generation`, so [`DeletionStore::record_retry`] does not count
-/// that attempt's failure toward the retry block.
+/// Add `rows` to a `stage` purge unit's checkpoint. The checkpoint stays
+/// `started` until `done`. A batch that changed rows also records the lease
+/// generation as `progress_generation`, so [`DeletionStore::record_retry`]
+/// does not count that attempt's failure toward the retry block.
 async fn checkpoint_purge_progress_tx(
     tx: &mut Transaction<'_, Postgres>,
     token: &LeaseToken,
+    stage: DeletionStage,
     unit_key: &str,
     rows: u64,
     done: bool,
@@ -4475,7 +4538,7 @@ async fn checkpoint_purge_progress_tx(
         "#,
     )
     .bind(token.request_id)
-    .bind(DeletionStage::BindingsRemoved.to_string())
+    .bind(stage.to_string())
     .bind(unit_key)
     .bind(token.generation)
     .bind(i64::try_from(rows).unwrap_or(i64::MAX))
@@ -4501,8 +4564,6 @@ struct PurgeUnit<'a> {
     table: &'a str,
     /// SQL condition on `table` that binds the community as `$1`.
     predicate: String,
-    /// A pending or retiring table, which a migration may drop mid-purge.
-    optional: bool,
     /// Lock picked rows, for a table that someone writes without the fence.
     lock_rows: bool,
     checkpoint: String,
@@ -4719,6 +4780,57 @@ fn bound_text(input: &str, max: usize) -> String {
     input[..end].to_owned()
 }
 
+/// Test fixture: take the existing community `host` to `quiescing` through the
+/// store, as an executor does, with an empty frozen inventory. The request is
+/// left at the stage `abort` accepts.
+#[cfg(test)]
+pub(crate) async fn quiesce_community_for_test(db: &Db, host: &str) -> DeletionRequest {
+    let store = db.deletion_store();
+    let submitted = store
+        .submit(Some(host), "test-operator", Some("test deletion"), None)
+        .await
+        .expect("submit");
+    let empty = |prefix: String| PrefixManifest {
+        prefix,
+        object_count: 0,
+        total_bytes: 0,
+        keys_digest: KeyStreamDigest::new().finish().0,
+    };
+    let community = submitted.community_id;
+    let inventory = FrozenInventory {
+        schema: store
+            .inventory_schema(community)
+            .await
+            .expect("schema inventory"),
+        storage: StorageManifest {
+            version: 4,
+            prefixes: vec![
+                empty(format!("_meta/{community}/")),
+                empty(format!("_uploads/{community}/")),
+                empty(format!("repos/{community}/")),
+            ],
+        },
+    };
+    let request = store
+        .freeze_inventory(submitted.id, &inventory)
+        .await
+        .expect("freeze inventory");
+    store
+        .approve(request.id, "test-approver", None)
+        .await
+        .expect("approve");
+    let claim = store
+        .claim_specific(request.id, "test-executor", DEFAULT_LEASE_DURATION)
+        .await
+        .expect("claim")
+        .expect("won claim");
+    store
+        .begin_quiescing(&claim.lease)
+        .await
+        .expect("begin quiescing");
+    claim.request
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4791,18 +4903,6 @@ mod tests {
             Vec::<&&&str>::new(),
             "in EXPECTED_SCOPED_TABLES but not in PURGE_SCOPED_TABLES"
         );
-    }
-
-    /// A retiring table is optional everywhere: never required by the catalog
-    /// or the fixed purge list, never also pending, and never added after an
-    /// approval.
-    #[test]
-    fn retiring_scoped_tables_are_only_optional() {
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!EXPECTED_SCOPED_TABLES.contains(table), "{table}");
-            assert!(!PURGE_SCOPED_TABLES.contains(table), "{table}");
-            assert!(!PENDING_SCOPED_TABLES.contains(table), "{table}");
-        }
     }
 
     fn empty_prefix(prefix: &str) -> PrefixManifest {
@@ -5249,6 +5349,7 @@ pub(crate) mod owner_provenance_contract {
 pub(crate) mod postgres_tests {
     use super::*;
     use crate::test_support::ScratchDb;
+    use crate::Scope;
     use crate::{
         relay_members::{ProvisionOwnerResult, TransferResult},
         CreateCommunityWithOwnerResult, Db, DbConfig, UnarchiveCommunityResult,
@@ -5449,11 +5550,6 @@ pub(crate) mod postgres_tests {
             .chain(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES.iter())
             .map(|table| (*table).to_owned())
             .collect::<BTreeSet<_>>();
-        // Retiring tables are accepted present or absent.
-        let live = live
-            .into_iter()
-            .filter(|table| !RETIRING_SCOPED_TABLES.contains(&table.as_str()))
-            .collect::<BTreeSet<_>>();
         let unlisted = live.difference(&accounted).collect::<Vec<_>>();
         assert!(
             unlisted.is_empty(),
@@ -5524,9 +5620,10 @@ pub(crate) mod postgres_tests {
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
             .expect("current catalog prerequisites");
+        crate::test_support::stand_in_later_expected_tables(&db.pool).await;
         let store = db.deletion_store();
         let community = db
-            .ensure_configured_community("optional-fences.example")
+            .ensure_configured_community(Scope::Fleet, "optional-fences.example")
             .await
             .expect("community")
             .id;
@@ -5544,7 +5641,6 @@ DROP TRIGGER IF EXISTS community_write_fence_channel_members ON channel_members;
 DROP TRIGGER IF EXISTS community_write_fence_channels ON channels;
 DROP TRIGGER IF EXISTS community_write_fence_community_bans ON community_bans;
 DROP TRIGGER IF EXISTS community_write_fence_community_nip_fi_issuers ON community_nip_fi_issuers;
-DROP TRIGGER IF EXISTS community_write_fence_delivery_log ON delivery_log;
 DROP TRIGGER IF EXISTS community_write_fence_event_mentions ON event_mentions;
 DROP TRIGGER IF EXISTS community_write_fence_events ON events;
 DROP TRIGGER IF EXISTS community_write_fence_git_repo_names ON git_repo_names;
@@ -5562,7 +5658,6 @@ DROP TRIGGER IF EXISTS community_write_fence_reactions ON reactions;
 DROP TRIGGER IF EXISTS community_write_fence_relay_invites ON relay_invites;
 DROP TRIGGER IF EXISTS community_write_fence_relay_members ON relay_members;
 DROP TRIGGER IF EXISTS community_write_fence_scheduled_workflow_fires ON scheduled_workflow_fires;
-DROP TRIGGER IF EXISTS community_write_fence_subscriptions ON subscriptions;
 DROP TRIGGER IF EXISTS community_write_fence_thread_metadata ON thread_metadata;
 DROP TRIGGER IF EXISTS community_write_fence_users ON users;
 DROP TRIGGER IF EXISTS community_write_fence_workflow_approvals ON workflow_approvals;
@@ -5592,12 +5687,7 @@ DROP FUNCTION community_deletion_lock_key(UUID);
             .expect("readiness");
             store.validate_catalog().await.expect("deletion catalog");
             let inventory = store.inventory_schema(community).await.expect("inventory");
-            let required = inventory
-                .scoped_tables
-                .iter()
-                .filter(|table| !RETIRING_SCOPED_TABLES.contains(&table.as_str()))
-                .count();
-            assert_eq!(required, EXPECTED_SCOPED_TABLES.len());
+            assert_eq!(inventory.scoped_tables.len(), EXPECTED_SCOPED_TABLES.len());
             assert!(inventory.fenced_tables.is_empty());
             let lease = store
                 .acquire_serving_write_lease(
@@ -5612,9 +5702,13 @@ DROP FUNCTION community_deletion_lock_key(UUID);
                 .release_serving_write_lease(&lease)
                 .await
                 .expect("release lease");
-            db.bind_nip_fi_issuers_to_active(&[community], &["https://issuer.example".to_string()])
-                .await
-                .expect("bulk bind takes the shared deletion locks");
+            db.bind_nip_fi_issuers_to_active(
+                Scope::Fleet,
+                &[community],
+                &["https://issuer.example".to_string()],
+            )
+            .await
+            .expect("bulk bind takes the shared deletion locks");
             let mut deletion = db.pool.begin().await.expect("begin deletion");
             lock_community_deletion(&mut deletion, community)
                 .await
@@ -5672,8 +5766,9 @@ DROP FUNCTION community_deletion_lock_key(UUID);
         crate::migration::add_catalog_schema_after_fence_retirement(&db.pool)
             .await
             .expect("current catalog prerequisites");
+        crate::test_support::stand_in_later_expected_tables(&db.pool).await;
         let community = db
-            .ensure_configured_community("optional-guards.example")
+            .ensure_configured_community(Scope::Fleet, "optional-guards.example")
             .await
             .expect("active community")
             .id;
@@ -5843,7 +5938,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     ) -> (DeletionRequest, FrozenInventory) {
         let host = format!("deletion-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create community");
         let submitted = store
@@ -5869,14 +5964,14 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let host = format!("owner-delete-{}.example", Uuid::new_v4().simple());
         let owner = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create owned community")
         else {
             panic!("expected a fresh community")
         };
-        db.archive_community_owned_by(&host, &owner, "protected.example")
+        db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive community")
             .expect("owned community");
@@ -5888,16 +5983,22 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn single_table_guard_channels_remain_tenant_bound() {
         let (db, _) = store().await;
         let first = db
-            .ensure_configured_community(&format!("channel-a-{}.example", Uuid::new_v4()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("channel-a-{}.example", Uuid::new_v4()),
+            )
             .await
             .expect("first community");
         let second = db
-            .ensure_configured_community(&format!("channel-b-{}.example", Uuid::new_v4()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("channel-b-{}.example", Uuid::new_v4()),
+            )
             .await
             .expect("second community");
         let channel = db
             .create_channel(
-                first.id,
+                Scope::Home(first.id),
                 "original",
                 crate::channel::ChannelType::Stream,
                 crate::channel::ChannelVisibility::Open,
@@ -5909,20 +6010,18 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("create first-community channel");
         assert!(matches!(
             db.update_channel(
-                second.id,
-                channel.id,
+                Scope::Channel(second.id, channel.id),
                 crate::channel::ChannelUpdate {
                     name: Some("wrong-community".to_string()),
                     ..Default::default()
                 },
-                &[1; 32],
+                &[1; 32]
             )
             .await,
             Err(DbError::ChannelNotFound(_))
         ));
         db.update_channel(
-            first.id,
-            channel.id,
+            Scope::Channel(first.id, channel.id),
             crate::channel::ChannelUpdate {
                 name: Some("same-community".to_string()),
                 ..Default::default()
@@ -5948,7 +6047,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .approve(request.id, "approver", None)
             .await
             .expect("approve");
-        db.set_community_icon(request.community_id, Some("active-icon"))
+        db.set_community_icon(Scope::Home(request.community_id), Some("active-icon"))
             .await
             .expect("active community icon update");
         let claim = store
@@ -5958,7 +6057,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
         assert!(matches!(
-            db.set_community_icon(request.community_id, Some("quiescing-icon"))
+            db.set_community_icon(Scope::Home(request.community_id), Some("quiescing-icon"))
                 .await,
             Err(DbError::AccessDenied(_))
         ));
@@ -6085,7 +6184,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (db, store) = store().await;
         let host = format!("request-{}.example", Uuid::new_v4());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community");
         let request = store
@@ -6667,7 +6766,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let replacement = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let outsider = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
         let CreateCommunityWithOwnerResult::Created(created) = db
-            .create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            .create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
             .await
             .map(|write| write.outcome)
             .expect("create community")
@@ -6683,7 +6782,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("non-archived admission result"),
             OwnerDeletionAdmission::NotArchived
         );
-        db.archive_community_owned_by(&host, &owner, "protected.example")
+        db.archive_community_owned_by(Scope::Fleet, &host, &owner, "protected.example")
             .await
             .expect("archive")
             .expect("owned community");
@@ -6695,10 +6794,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             OwnerDeletionAdmission::NotFoundOrNotOwner
         );
         assert_eq!(
-            db.transfer_ownership(created.id, &replacement, &owner, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("reject archived owner rotation"),
+            db.transfer_ownership(
+                Scope::Home(created.id),
+                &replacement,
+                &owner,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("reject archived owner rotation"),
             TransferResult::LifecycleConflict
         );
         assert!(matches!(
@@ -6775,10 +6879,14 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         ));
 
         assert_eq!(
-            db.provision_owner(community, &replacement, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("legacy convergence result"),
+            db.provision_owner(
+                Scope::Home(community),
+                &replacement,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("legacy convergence result"),
             ProvisionOwnerResult::DeletionPending
         );
         assert_eq!(membership_roles(&db, community).await, before);
@@ -6827,7 +6935,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 let owner = owner.clone();
                 async move {
                     convergence_db
-                        .provision_owner(community, &owner, &nostr::Keys::generate())
+                        .provision_owner(Scope::Home(community), &owner, &nostr::Keys::generate())
                         .await
                         .map(|write| write.outcome)
                 }
@@ -6914,7 +7022,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             let replacement = replacement.clone();
             async move {
                 contender
-                    .transfer_ownership(community, &replacement, &owner, &nostr::Keys::generate())
+                    .transfer_ownership(
+                        Scope::Home(community),
+                        &replacement,
+                        &owner,
+                        &nostr::Keys::generate(),
+                    )
                     .await
                     .map(|write| write.outcome)
             }
@@ -6966,7 +7079,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let unarchive = tokio::spawn({
             let host = host.clone();
             let owner = owner.clone();
-            async move { contender.unarchive_community_owned_by(&host, &owner).await }
+            async move {
+                contender
+                    .unarchive_community_owned_by(Scope::Fleet, &host, &owner)
+                    .await
+            }
         });
         wait_for_contender_lock(&db, &application_name).await;
         release_admission_insert_gate(&mut gate).await;
@@ -7017,7 +7134,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             let replacement = replacement.clone();
             async move {
                 contender
-                    .provision_owner(community, &replacement, &nostr::Keys::generate())
+                    .provision_owner(
+                        Scope::Home(community),
+                        &replacement,
+                        &nostr::Keys::generate(),
+                    )
                     .await
                     .map(|write| write.outcome)
             }
@@ -7132,20 +7253,25 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         };
 
         assert_eq!(
-            db.unarchive_community_owned_by(&host, &owner)
+            db.unarchive_community_owned_by(Scope::Fleet, &host, &owner)
                 .await
                 .expect("unarchive result"),
             UnarchiveCommunityResult::DeletionPending
         );
         assert_eq!(
-            db.transfer_ownership(community, &new_owner, &owner, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("transfer result"),
+            db.transfer_ownership(
+                Scope::Home(community),
+                &new_owner,
+                &owner,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("transfer result"),
             TransferResult::DeletionPending
         );
         assert!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("owner list")
                 .communities
@@ -7189,10 +7315,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         };
         assert_eq!(request.stage, DeletionStage::Submitted);
         assert_eq!(
-            db.transfer_ownership(community, &new_owner, &owner, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("fenced transfer"),
+            db.transfer_ownership(
+                Scope::Home(community),
+                &new_owner,
+                &owner,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("fenced transfer"),
             TransferResult::DeletionPending
         );
 
@@ -7207,7 +7338,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(aborted.stage, DeletionStage::Aborted);
         assert_eq!(aborted.aborted_by.as_deref(), Some("recovery-operator"));
         assert_eq!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("quota after abort")
                 .quota_used,
@@ -7229,7 +7360,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         assert!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("owner list after abort")
                 .communities
@@ -7238,7 +7369,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "aborting the request must restore the owner's actionable archived row"
         );
         let UnarchiveCommunityResult::Unarchived(restored) = db
-            .unarchive_community_owned_by(&host, &owner)
+            .unarchive_community_owned_by(Scope::Fleet, &host, &owner)
             .await
             .expect("unarchive after abort")
         else {
@@ -7246,10 +7377,15 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         };
         assert_eq!(restored.id, community);
         assert_eq!(
-            db.transfer_ownership(community, &new_owner, &owner, &nostr::Keys::generate())
-                .await
-                .map(|write| write.outcome)
-                .expect("transfer after abort"),
+            db.transfer_ownership(
+                Scope::Home(community),
+                &new_owner,
+                &owner,
+                &nostr::Keys::generate()
+            )
+            .await
+            .map(|write| write.outcome)
+            .expect("transfer after abort"),
             TransferResult::Transferred {
                 previous_owner: Some(owner.clone()),
             }
@@ -7387,7 +7523,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             panic!("expected accepted owner request")
         };
         let operator_host = format!("operator-delete-{}.example", Uuid::new_v4().simple());
-        db.ensure_configured_community(&operator_host)
+        db.ensure_configured_community(Scope::Fleet, &operator_host)
             .await
             .expect("create operator community");
         let operator_request = store
@@ -7549,7 +7685,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (db, store) = store().await;
         let (host, owner, community) = archived_owned_community(&db).await;
         assert_eq!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("initial owner quota")
                 .quota_used,
@@ -7562,7 +7698,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("admit owner request");
         let pending_quota = db
-            .list_communities_owned_by(&owner)
+            .list_communities_owned_by(Scope::Fleet, &owner)
             .await
             .expect("pending owner quota");
         assert!(pending_quota.communities.is_empty());
@@ -7652,7 +7788,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("bindings");
         store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("quota after membership purge")
                 .quota_used,
@@ -7672,7 +7808,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("mark verified");
         assert_eq!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("quota before logical completion")
                 .quota_used,
@@ -7683,7 +7819,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("production terminal transition");
         assert_eq!(
-            db.list_communities_owned_by(&owner)
+            db.list_communities_owned_by(Scope::Fleet, &owner)
                 .await
                 .expect("quota after logical completion")
                 .quota_used,
@@ -7691,12 +7827,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             "the production logical-completion transition releases the slot"
         );
         assert!(db
-            .lookup_community_by_host_for_management(&host)
+            .lookup_community_by_host_for_management(Scope::Fleet, &host)
             .await
             .expect("permanent tombstone lookup")
             .is_some());
         assert_eq!(
-            db.create_community_with_owner(&host, &owner, &nostr::Keys::generate())
+            db.create_community_with_owner(Scope::Fleet, &host, &owner, &nostr::Keys::generate())
                 .await
                 .map(|write| write.outcome)
                 .expect("recreate tombstoned host"),
@@ -8149,9 +8285,14 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         // Row counts are frozen observational evidence. Ordinary serving
         // churn after inventory does not invalidate approval: execution fences,
         // purges, and verifies the live tenant state independently.
-        db.add_to_allowlist(request.community_id, &[7_u8; 32], &[8_u8; 32], None)
-            .await
-            .expect("post-inventory serving write");
+        db.add_to_allowlist(
+            Scope::Home(request.community_id),
+            &[7_u8; 32],
+            &[8_u8; 32],
+            None,
+        )
+        .await
+        .expect("post-inventory serving write");
         let current_schema = store
             .inventory_schema(request.community_id)
             .await
@@ -8731,10 +8872,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
         let mut wrong_community = claim.lease.clone();
         wrong_community.community_id = db
-            .ensure_configured_community(&format!(
-                "wrong-lease-community-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("wrong-lease-community-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create unrelated community")
             .id;
@@ -8758,16 +8899,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn compliant_writer_shared_xact_lock_blocks_deletion_exclusive_xact_lock() {
         let (db, _) = store().await;
         let community = db
-            .ensure_configured_community(&format!(
-                "community-lock-contract-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!(
+                    "community-lock-contract-{}.example",
+                    Uuid::new_v4().simple()
+                ),
+            )
             .await
             .expect("create community")
             .id;
 
         let writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("open writer transaction with community lock");
 
@@ -8827,7 +8971,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         store.fence(&claim.lease).await.expect("fence");
 
         let error = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect_err("fenced community must reject fresh write admission");
         assert!(
@@ -8859,14 +9003,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let pubkey = [7_u8; 32];
         let added_by = [8_u8; 32];
         assert!(
-            db.add_to_allowlist(request.community_id, &pubkey, &added_by, Some("before"))
-                .await
-                .expect("seed allowlist row"),
+            db.add_to_allowlist(
+                Scope::Home(request.community_id),
+                &pubkey,
+                &added_by,
+                Some("before")
+            )
+            .await
+            .expect("seed allowlist row"),
             "seeded allowlist row must insert"
         );
 
         let mut admitted_writer = db
-            .begin_event_write_transaction(request.community_id)
+            .begin_event_write_transaction(crate::WriteScope::Community(request.community_id))
             .await
             .expect("open admitted writer");
         let updated = sqlx::query(
@@ -8906,10 +9055,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn deletion_lock_admission_rejects_pinned_snapshot_isolation() {
         let (db, store) = store().await;
         let community = db
-            .ensure_configured_community(&format!(
-                "isolation-guard-{}.example",
-                Uuid::new_v4().simple()
-            ))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("isolation-guard-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create community")
             .id;
@@ -9144,7 +9293,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
         let host = format!("deletion-cap-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("create community");
         let submitted = store
@@ -9272,7 +9421,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("connect isolated test DB");
         let community = db
-            .ensure_configured_community("lease-fence-lock.example")
+            .ensure_configured_community(Scope::Fleet, "lease-fence-lock.example")
             .await
             .expect("active community")
             .id;
@@ -9436,7 +9585,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (db, store) = store().await;
         let host = format!("lease-reaper-{}.example", Uuid::new_v4().simple());
         let community = db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .expect("community")
             .id;
@@ -9468,17 +9617,26 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn serving_lease_reaper_remains_global_across_tombstoned_tenant() {
         let (db, store) = store().await;
         let active_a = db
-            .ensure_configured_community(&format!("lease-a-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("lease-a-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("active A")
             .id;
         let target = db
-            .ensure_configured_community(&format!("lease-t-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("lease-t-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("target T")
             .id;
         let active_x = db
-            .ensure_configured_community(&format!("lease-x-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("lease-x-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("active X")
             .id;
@@ -9558,12 +9716,37 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("insert guarded NIP-RS row");
         let media_hash = "a".repeat(64);
-        db.record_media_upload(request.community_id, &media_hash, &[7; 32])
+        db.record_media_upload(Scope::Home(request.community_id), &media_hash, &[7; 32])
             .await
             .expect("upload proof");
-        db.record_media_publications(request.community_id, vec![media_hash.clone()])
+        db.record_media_publications(Scope::Home(request.community_id), vec![media_hash.clone()])
             .await
             .expect("publication boundary");
+        // A stored channel message leaves an activity row behind.
+        crate::store::activity::set_writer_enabled(true);
+        let head_channel = Uuid::new_v4();
+        let message = |text: &str| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign message")
+        };
+        db.insert_event(
+            crate::Scope::Channel(request.community_id, head_channel),
+            &message("before"),
+        )
+        .await
+        .expect("store channel message");
+        crate::store::activity::flush().await;
+        sqlx::query(
+            "INSERT INTO thread_heads (community_id, root_id, channel_id, updated_at) \
+             VALUES ($1, $2, $3, clock_timestamp())",
+        )
+        .bind(request.community_id.as_uuid())
+        .bind(vec![4_u8; 32])
+        .bind(head_channel)
+        .execute(&db.pool)
+        .await
+        .expect("insert thread activity row");
         store
             .approve(request.id, "approver", None)
             .await
@@ -9574,12 +9757,21 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        // Activity rows are written only by admitted writers, refused from
+        // here.
         assert!(db
-            .record_media_upload(request.community_id, &media_hash, &[8; 32])
+            .insert_event(
+                crate::Scope::Channel(request.community_id, head_channel),
+                &message("after")
+            )
             .await
             .is_err());
         assert!(db
-            .record_media_publications(request.community_id, vec!["b".repeat(64)])
+            .record_media_upload(Scope::Home(request.community_id), &media_hash, &[8; 32])
+            .await
+            .is_err());
+        assert!(db
+            .record_media_publications(Scope::Home(request.community_id), vec!["b".repeat(64)])
             .await
             .is_err());
         let generation = store.fence(&claim.lease).await.expect("fence");
@@ -9617,16 +9809,18 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let first = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(first["media_uploaders"], 1);
         assert_eq!(first["media_publications"], 1);
-        let optional = {
+        assert_eq!(first["channel_heads"], 1);
+        assert_eq!(first["thread_heads"], 1);
+        let pending = {
             let mut conn = db.pool.acquire().await.expect("acquire connection");
-            live_optional_tables_on(&mut conn)
+            live_pending_tables_on(&mut conn)
                 .await
-                .expect("live optional tables")
+                .expect("live pending tables")
         };
         let expected_tables: BTreeSet<&str> = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(RELAY_ADMIN_TABLES.iter().map(|(table, _)| table))
-            .chain(&optional)
+            .chain(&pending)
             .copied()
             .collect();
         assert_eq!(
@@ -9658,6 +9852,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(terminal.stage, DeletionStage::RetentionPending);
         let recreated = db
             .create_community_with_owner(
+                Scope::Fleet,
                 &host,
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                 &nostr::Keys::generate(),
@@ -9667,12 +9862,12 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("recreate attempt");
         assert_eq!(recreated, CreateCommunityWithOwnerResult::HostExists);
         assert!(db
-            .lookup_community_by_host_for_management(&host)
+            .lookup_community_by_host_for_management(Scope::Fleet, &host)
             .await
             .expect("tombstone lookup")
             .is_some());
         assert!(db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .expect("serving lookup")
             .is_none());
@@ -9897,7 +10092,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("claim")
             .expect("won claim");
         let mut writer = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("admit child seed");
         sqlx::query(
@@ -10246,8 +10441,8 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn seed_relay_admin_rows(db: &Db, community: Uuid) -> [Uuid; 2] {
         let report_id: Uuid = sqlx::query_scalar(
             "INSERT INTO moderation_reports \
-             (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type) \
-             VALUES ($1, $2, $3, 'pubkey', $4, 'spam') RETURNING id",
+             (community_id, report_event_id, reporter_pubkey, target_kind, target_pubkey, report_type, channel_id) \
+             VALUES ($1, $2, $3, 'pubkey', $4, 'spam', '00000000-0000-0000-0000-000000000000'::uuid) RETURNING id",
         )
         .bind(community)
         .bind(Uuid::new_v4().as_bytes().repeat(2))
@@ -10321,7 +10516,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -10443,7 +10641,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn claim_logs_a_request_it_blocks() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_claim_log").await;
+        let (db, store, _scratch) = scratch_store("deletion_claim_log").await;
         let (request, _) = inventoried_request(&db, &store).await;
         store
             .approve(request.id, "approver", None)
@@ -10511,9 +10709,48 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(fields["blocked_reason"], reason.as_str());
     }
 
-    /// Scratch desired-state database and a store on it.
-    async fn scratch_retiring_store(prefix: &str) -> (Db, DeletionStore, ScratchDb) {
-        let (_, scratch) = scratch_desired_state_database(prefix).await;
+    /// A schedule cannot be stored once its community is fenced for deletion,
+    /// and the purge removes the schedules of that community and no others.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn scheduled_sends_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::scheduled_send::{ActiveSchedule, InstructionOutcome, ScheduleInstruction};
+
+        async fn schedule(db: &Db, community: CommunityId) -> Result<InstructionOutcome> {
+            let schedule_id = Uuid::new_v4().simple().to_string();
+            let event = nostr::EventBuilder::new(
+                nostr::Kind::Custom(buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as u16),
+                "ciphertext",
+            )
+            .tags([nostr::Tag::parse(["d", &schedule_id]).expect("tag")])
+            .sign_with_keys(&nostr::Keys::generate())
+            .expect("signed instruction");
+            let instruction = ScheduleInstruction {
+                event: &event,
+                schedule_id: &schedule_id,
+                generation: 1,
+                active: Some(ActiveSchedule {
+                    not_before: 1_900_000_000,
+                    channel_id: Uuid::nil(),
+                    owner: None,
+                    owner_provenance: crate::scheduled_send::OwnerProvenance::None,
+                }),
+                nip_fi: None,
+                disconnect_modes: &[crate::NipFiDisconnectMode::Enforce],
+                max_pending: 100,
+            };
+            db.store_schedule_instruction(community, &instruction, 0)
+                .await
+        }
+        async fn schedules(db: &Db, community: CommunityId) -> i64 {
+            sqlx::query_scalar("SELECT count(*) FROM scheduled_sends WHERE community_id = $1")
+                .bind(community.as_uuid())
+                .fetch_one(&db.pool)
+                .await
+                .expect("count schedules")
+        }
+
+        let (_, scratch) = scratch_desired_state_database("deletion_schedules").await;
         let db = Db::new(&DbConfig {
             database_url: scratch.url().to_owned(),
             max_connections: 5,
@@ -10523,7 +10760,398 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         .await
         .expect("connect scratch database");
         let store = db.deletion_store();
-        (db, store, scratch)
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                crate::Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        for owner in [community, bystander] {
+            assert_eq!(
+                schedule(&db, owner).await.expect("schedule"),
+                InstructionOutcome::Stored
+            );
+        }
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        schedule(&db, community)
+            .await
+            .expect_err("a fenced community admits no schedule");
+        assert_eq!(schedules(&db, community).await, 1);
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("scheduled_sends"), Some(&1));
+        assert_eq!(schedules(&db, community).await, 0);
+        assert_eq!(schedules(&db, bystander).await, 1);
+    }
+
+    /// A fenced community cannot edit its virtual allowlist, and the purge
+    /// removes its granted keys and command replay receipts.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn virtual_allowlist_refuses_writes_after_the_fence_and_is_purged() {
+        let (_, scratch) = scratch_desired_state_database("deletion_virtual_grants").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            max_connections: 5,
+            min_connections: 0,
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let scope = Scope::Home(community);
+        let owner = nostr::Keys::generate().public_key();
+        let relay_keys = nostr::Keys::generate();
+        assert!(
+            db.add_relay_member(scope.clone(), &owner.to_hex(), "owner", None, &relay_keys)
+                .await
+                .expect("add roster owner")
+                .outcome
+        );
+        db.set_nip_fi_allowlist_enabled(scope.clone(), &request.community_host, true)
+            .await
+            .expect("enable grants")
+            .expect("active community");
+        let now = chrono::Utc::now().timestamp() as u64;
+        db.mutate_nip_fi_allowlist(
+            scope.clone(),
+            owner.as_bytes(),
+            owner.as_bytes(),
+            &[1; 32],
+            now,
+            true,
+        )
+        .await
+        .expect("seed virtual grant");
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        assert!(
+            db.mutate_nip_fi_allowlist(
+                scope,
+                owner.as_bytes(),
+                owner.as_bytes(),
+                &[2; 32],
+                now,
+                false,
+            )
+            .await
+            .is_err(),
+            "a fenced community accepts no new command"
+        );
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("nip_fi_virtual_grants"), Some(&1));
+        assert_eq!(deleted.get("nip_fi_virtual_replays"), Some(&1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_grant_admissions_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::agent_grant::{GrantRole, GrantWrite, RoleGrant};
+        use crate::scheduled_send::{NipFiAdmissionContext, NipFiAdmissionTime};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_grant_admissions").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let (owner, agent, group) = grant_deletion_subjects(&db, community).await;
+        let grant = RoleGrant {
+            agent_pubkey: &agent,
+            role: GrantRole::Admin,
+            group_channel_id: group,
+            retires: None,
+            nip_fi: Some(NipFiAdmissionContext {
+                issuer: "https://issuer.example.org",
+                iat_secs: 1,
+                iat_nanos: 0,
+                admission: NipFiAdmissionTime::Exact(1, 0),
+                admission_owner: None,
+                grant_generation: None,
+                authority_deadline: None,
+            }),
+        };
+        let event = |created_at| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(30181), "")
+                .tags([nostr::Tag::parse(["d", &grant.address()]).expect("d")])
+                .custom_created_at(nostr::Timestamp::from(created_at))
+                .sign_with_keys(&owner)
+                .expect("sign grant")
+        };
+        let scope = crate::Scope::Home(community);
+        let written = db
+            .store_agent_role_grant(scope.clone(), &event(1_000), grant)
+            .await
+            .expect("store grant");
+        assert!(matches!(written, GrantWrite::Stored(_)), "{written:?}");
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.store_agent_role_grant(scope, &event(1_001), grant)
+            .await
+            .expect_err("a fenced community admits no grant");
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("agent_grant_admissions"), Some(&1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn channel_import_tables_refuse_writes_after_the_fence_and_are_purged() {
+        use crate::channel_import::{
+            ChannelImportAuth, PreparedImportBatch, PreparedImportItem, StartImportSessionParams,
+        };
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let (_, scratch) = scratch_desired_state_database("deletion_channel_import").await;
+        let db = Db::new(&DbConfig {
+            database_url: scratch.url().to_owned(),
+            ..DbConfig::default()
+        })
+        .await
+        .expect("connect scratch database");
+        let store = db.deletion_store();
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let owner = nostr::Keys::generate();
+        let owner_key = owner.public_key().to_bytes();
+        crate::user::ensure_user(db.pool(), community, &owner_key)
+            .await
+            .expect("owner");
+        let channel_id = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            channel_id,
+            "import-purge",
+            ChannelType::Stream,
+            ChannelVisibility::Open,
+            None,
+            &owner_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("channel");
+        let auth = ChannelImportAuth {
+            requester_pubkey: &owner_key,
+            allow_operator_override: false,
+            nip_fi: None,
+            nip_fi_modes: &[],
+        };
+        let session = db
+            .start_or_resume_channel_import_session(
+                crate::Scope::Channel(community, channel_id),
+                &auth,
+                StartImportSessionParams {
+                    channel_id,
+                    resume_job_id: None,
+                    source_namespace: "slack".into(),
+                    source_channel_id: "C1".into(),
+                    source_channel_name: "general".into(),
+                    total_messages: 1,
+                    require_private_target: false,
+                },
+            )
+            .await
+            .expect("start import session");
+        sqlx::query(
+            "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .bind(session.id)
+        .execute(db.pool())
+        .await
+        .expect("fast-forward warmup");
+        let ev = nostr::EventBuilder::new(nostr::Kind::Custom(9), "hello")
+            .tags([nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h")])
+            .custom_created_at(nostr::Timestamp::from(1_700_000_000))
+            .sign_with_keys(&owner)
+            .expect("sign");
+        let outcome = db
+            .commit_channel_import_batch(
+                crate::Scope::Channel(community, channel_id),
+                session.id,
+                &auth,
+                1,
+                [7u8; 32],
+                PreparedImportBatch {
+                    items: vec![PreparedImportItem {
+                        source_message_id: "1700000000.000100".into(),
+                        event: ev,
+                        thread_meta: None,
+                    }],
+                    media_publication_hashes: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit batch");
+        assert!(matches!(
+            outcome,
+            crate::channel_import::BatchCommitOutcome::Committed { .. }
+        ));
+
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store.begin_quiescing(&claim.lease).await.expect("quiesce");
+        let generation = store.fence(&claim.lease).await.expect("fence");
+        db.start_or_resume_channel_import_session(
+            crate::Scope::Channel(community, channel_id),
+            &auth,
+            StartImportSessionParams {
+                channel_id,
+                resume_job_id: Some(session.id),
+                source_namespace: "slack".into(),
+                source_channel_id: "C1".into(),
+                source_channel_name: "general".into(),
+                total_messages: 1,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect_err("a fenced community admits no channel import session writes");
+
+        let token = LeaseToken {
+            fence_generation: Some(generation),
+            ..claim.lease
+        };
+        store
+            .freeze_destructive_storage_manifest(&token, &inventory.storage)
+            .await
+            .expect("freeze destructive storage");
+        store.mark_drained(&token).await.expect("drain");
+        store
+            .mark_bindings_removed(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("bindings");
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("channel_import_jobs"), Some(&1));
+        assert_eq!(deleted.get("channel_import_event_map"), Some(&1));
+    }
+
+    async fn grant_deletion_subjects(
+        db: &Db,
+        community: CommunityId,
+    ) -> (nostr::Keys, [u8; 32], Uuid) {
+        use buzz_core::channel::{ChannelType, ChannelVisibility};
+
+        let owner = nostr::Keys::generate();
+        let owner_key = owner.public_key().to_bytes();
+        let agent = nostr::Keys::generate().public_key().to_bytes();
+        crate::user::ensure_user(db.pool(), community, &owner_key)
+            .await
+            .expect("owner");
+        crate::user::ensure_user(db.pool(), community, &agent)
+            .await
+            .expect("agent");
+        crate::user::set_agent_owner(db.pool(), community, &agent, &owner_key)
+            .await
+            .expect("record owner");
+        let group = Uuid::new_v4();
+        crate::channel::create_channel_with_id(
+            db.pool(),
+            community,
+            group,
+            "grants",
+            ChannelType::Group,
+            ChannelVisibility::Private,
+            None,
+            &owner_key,
+            None,
+            &[],
+        )
+        .await
+        .expect("create group");
+        (owner, agent, group)
     }
 
     /// Once a community is fenced for deletion, admission refuses its writes
@@ -10541,7 +11169,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = request.community_id;
         let bystander = db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id;
@@ -10552,7 +11183,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("sign")
         };
         for owner in [community, bystander] {
-            db.insert_event(owner, &message("queued"), None)
+            db.insert_event(Scope::Home(owner), &message("queued"))
                 .await
                 .expect("insert");
         }
@@ -10590,32 +11221,58 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .into_iter()
                 .map(CommunityId::from_uuid)
                 .collect();
-        let step = crate::search_backfill::step(&db.pool, 1, &others)
-            .await
-            .expect("backfill step")
-            .expect("the community's backfill");
+        crate::search_index::register_first(
+            &db.pool,
+            crate::search_index::GenerationNames {
+                index_name: "test-messages-v1-g1".into(),
+                write_alias: "test-messages-write".into(),
+            },
+            1,
+            true,
+        )
+        .await
+        .expect("register first generation");
+        let step = crate::search_backfill::step(
+            &db.pool,
+            1,
+            &others,
+            crate::search_index::FIRST_GENERATION,
+        )
+        .await
+        .expect("backfill step")
+        .expect("the community's backfill");
         assert_eq!((step.community, step.queued), (community, 1));
         assert_eq!(queued(community).await, 2);
 
         let token = fence_and_drain(&store, &request, &inventory).await;
-        db.insert_event(community, &message("after fence"), None)
+        db.insert_event(Scope::Home(community), &message("after fence"))
             .await
             .expect_err("a fenced community admits no writes");
         assert_eq!(queued(community).await, 2);
         let mut skip = others.clone();
         skip.retain(|other| *other != bystander);
-        let step = crate::search_backfill::step(&db.pool, 10, &skip)
-            .await
-            .expect("backfill step")
-            .expect("the bystander's backfill");
+        let step = crate::search_backfill::step(
+            &db.pool,
+            10,
+            &skip,
+            crate::search_index::FIRST_GENERATION,
+        )
+        .await
+        .expect("backfill step")
+        .expect("the bystander's backfill");
         assert_eq!(
             step.community, bystander,
             "backfill skips a fenced community"
         );
         assert_eq!(
-            crate::search_backfill::step(&db.pool, 10, &skip)
-                .await
-                .expect("backfill step"),
+            crate::search_backfill::step(
+                &db.pool,
+                10,
+                &skip,
+                crate::search_index::FIRST_GENERATION
+            )
+            .await
+            .expect("backfill step"),
             None
         );
         assert_eq!(backfill(community).await, 1);
@@ -10642,6 +11299,296 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(community).await, 0);
         assert_eq!(backfill(community).await, 0);
         assert_eq!(backfill(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, its outbox admits no new item, a
+    /// claim made before the fence can no longer finish, a claim of a scope
+    /// the scan found before the fence takes nothing, prune leaves its done
+    /// records, and the purge removes all its rows and no one else's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn outbox_is_fenced_and_purged() {
+        use crate::outbox::{self, Finish, Finished, NewOutboxItem};
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let payload = serde_json::json!({});
+        let item = NewOutboxItem {
+            channel_id: None,
+            kind: "test.fence",
+            dedup_key: None,
+            payload: &payload,
+            max_attempts: 3,
+            run_after: Duration::ZERO,
+            expires_after: None,
+        };
+        let enqueue = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            let item = item.clone();
+            async move {
+                let mut tx = crate::begin_community_write_transaction(
+                    &pool,
+                    owner,
+                    crate::observability::WriterOperation::EventWrite,
+                )
+                .await?;
+                outbox::enqueue_in_transaction(&mut tx, &item).await?;
+                tx.commit().await
+            }
+        };
+        let queued = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE community_id = $1")
+                    .bind(owner.as_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .expect("count outbox rows")
+            }
+        };
+        let lease = Duration::from_secs(300);
+        let claim = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                outbox::claim_due(&pool, owner, None, &["test.fence"], 10, lease)
+                    .await
+                    .expect("claim")
+                    .items
+            }
+        };
+
+        // A done record old enough to prune, a held claim, and a due item.
+        enqueue(community).await.expect("enqueue the done item");
+        let done = claim(community).await;
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            outbox::finish(&db.pool, &done[0], Finish::Done { keep: true })
+                .await
+                .expect("finish before fence"),
+            Finished::Done
+        );
+        enqueue(community).await.expect("enqueue the held item");
+        let claimed = claim(community).await;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].community, community);
+        enqueue(community).await.expect("enqueue the due item");
+        enqueue(bystander).await.expect("enqueue bystander");
+        let found = outbox::due_scopes(&db.pool, &["test.fence"], &[], 10)
+            .await
+            .expect("scan before fence");
+        assert!(found.contains(&Scope::Home(community)), "{found:?}");
+
+        // The fence lands between the scan and the claim.
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(matches!(
+            enqueue(community).await,
+            Err(crate::DbError::AccessDenied(_))
+        ));
+        assert_eq!(queued(community).await, 3);
+        let fenced = outbox::claim_due(&db.pool, community, None, &["test.fence"], 10, lease)
+            .await
+            .expect("claim after fence");
+        assert_eq!(
+            fenced,
+            outbox::Claim {
+                refused: true,
+                ..outbox::Claim::default()
+            },
+            "a claim of a scope the scan found before the fence is refused"
+        );
+        assert_eq!(
+            outbox::finish(&db.pool, &claimed[0], Finish::Done { keep: false })
+                .await
+                .expect("finish after fence"),
+            Finished::Lost
+        );
+        let bystander_items = claim(bystander).await;
+        assert_eq!(bystander_items.len(), 1);
+        assert_eq!(bystander_items[0].community, bystander);
+        assert_eq!(
+            outbox::prune(
+                &db.pool,
+                community,
+                None,
+                "test.fence",
+                Duration::ZERO,
+                Duration::ZERO,
+                10
+            )
+            .await
+            .expect("prune"),
+            0,
+            "a fenced community keeps its done record until the purge"
+        );
+        assert_eq!(queued(community).await, 3);
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("outbox"), Some(&3));
+        assert_eq!(queued(community).await, 0);
+        assert_eq!(queued(bystander).await, 1);
+    }
+
+    /// Once a community's deletion starts, the per-user mentions index takes
+    /// no new row from its worker, and the purge removes the community's rows
+    /// and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn user_mentions_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        crate::user_mentions::activate(&db.pool)
+            .await
+            .expect("activate the index");
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let user = nostr::Keys::generate().public_key();
+        // The row is written the way production writes it: an event that
+        // mentions the user, its queued item, and the worker applying it.
+        let post = |owner: CommunityId, text: &'static str| {
+            let db = db.clone();
+            async move {
+                let event = nostr::EventBuilder::new(nostr::Kind::Custom(1), text)
+                    .tags([nostr::Tag::parse(["p", user.to_hex().as_str()]).expect("p tag")])
+                    .sign_with_keys(&nostr::Keys::generate())
+                    .expect("event");
+                let mut tx = crate::begin_community_event_write_transaction(
+                    &db.pool,
+                    crate::WriteScope::Home(owner),
+                    crate::observability::WriterOperation::EventWrite,
+                )
+                .await
+                .expect("admit");
+                crate::event::insert_event_in_transaction(&mut tx, &event, None)
+                    .await
+                    .expect("insert event");
+                crate::insert_mentions_in_transaction(&mut tx, &event, None)
+                    .await
+                    .expect("index mentions");
+                tx.commit().await.expect("commit");
+                db.outbox_store()
+                    .claim_due(
+                        &Scope::Home(owner),
+                        &[crate::user_mentions::OUTBOX_KIND],
+                        10,
+                        std::time::Duration::from_secs(300),
+                    )
+                    .await
+                    .expect("claim")
+                    .items
+            }
+        };
+        let rows = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM user_mentions WHERE community_id = $1",
+                )
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count user mentions")
+            }
+        };
+        let indexer = db.user_mention_indexer();
+        for owner in [community, bystander] {
+            for item in post(owner, "first").await {
+                indexer.apply(&item).await.expect("index");
+            }
+        }
+        let late = post(community, "second").await;
+        assert_eq!(late.len(), 1);
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let refused = indexer
+            .apply(&late[0])
+            .await
+            .expect_err("the user's transaction is not admitted");
+        assert!(
+            matches!(refused, crate::DbError::AccessDenied(_)),
+            "{refused:?}"
+        );
+        assert_eq!(rows(community).await, 1, "a refused write changes nothing");
+        assert_eq!(rows(bystander).await, 1);
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("user_mentions"), Some(&1));
+        assert_eq!(rows(community).await, 0);
+        assert_eq!(rows(bystander).await, 1);
+    }
+
+    /// Once a community is fenced for deletion it takes no new grant, and
+    /// the purge removes its grants and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn git_grants_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
+            .await
+            .expect("bystander community")
+            .id;
+        let grant = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO git_grants (community_id, grant_event_id, owner_pubkey, \
+                     agent_pubkey, level, created_at) VALUES ($1, $2, $3, $4, 'push', now())",
+                )
+                .bind(owner.as_uuid())
+                .bind(Uuid::new_v4().simple().to_string())
+                .bind([1u8; 32].as_slice())
+                .bind([2u8; 32].as_slice())
+                .execute(&pool)
+                .await
+                .expect("grant")
+            }
+        };
+        let grants = |owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM git_grants WHERE community_id = $1",
+                )
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count grants")
+            }
+        };
+        for owner in [community, bystander] {
+            grant(owner).await;
+        }
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(
+            db.begin_event_write_transaction(crate::WriteScope::Community(community))
+                .await
+                .is_err(),
+            "a fenced community admits no grant command"
+        );
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("git_grants"), Some(&1));
+        assert_eq!(grants(community).await, 0);
+        assert_eq!(grants(bystander).await, 1);
     }
 
     /// Approve, claim, fence, drain and remove bindings, leaving the request
@@ -10709,7 +11656,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -10790,7 +11740,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             action: PurgeAction::Delete,
             table: "events",
             predicate: "community_id = $1".to_owned(),
-            optional: false,
             lock_rows: false,
             checkpoint: "purge:events".to_owned(),
         };
@@ -10903,7 +11852,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             action: PurgeAction::Delete,
             table: "search_backfill",
             predicate: "community_id = $1".to_owned(),
-            optional: false,
             lock_rows: true,
             checkpoint: "purge:search_backfill".to_owned(),
         };
@@ -10998,13 +11946,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn purge_key_walk_visits_each_tenant_row_once() {
         let (db, _store) = store().await;
         let community = *db
-            .ensure_configured_community(&format!("walk-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("walk-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("community")
             .id
             .as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -11078,13 +12032,19 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     async fn change_picked_rows_fails_when_a_picked_row_does_not_match() {
         let (db, _store) = store().await;
         let community = *db
-            .ensure_configured_community(&format!("change-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("change-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("community")
             .id
             .as_uuid();
         let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id
@@ -11339,75 +12299,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(tombstone["events"], 7);
     }
 
-    /// A contract migration may drop a retiring table between purge
-    /// batches, and the same attempt still finishes. Park the purge in its
-    /// `relay_admin_actions` batch, after it listed the retiring tables,
-    /// drop `delivery_log` under the migration lock, then let it go.
-    /// Mutation oracle: skip the per-batch presence check → the purge
-    /// queries the dropped table and fails → RED.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn purge_finishes_when_a_retiring_table_is_dropped_mid_purge() {
-        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_dropped").await;
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        let community = *request.community_id.as_uuid();
-        seed_retiring_tables(&db, &[community]).await;
-        seed_relay_admin_rows(&db, community).await;
-        let token = fence_and_drain(&store, &request, &inventory).await;
-
-        let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT id FROM relay_admin_actions WHERE report_community_id = $1 FOR UPDATE")
-            .bind(community)
-            .execute(&mut *blocker)
-            .await
-            .expect("park the purge before the retiring tables");
-        let purge_name = format!("retiring-drop-purge-{}", Uuid::new_v4().simple());
-        let purge_store =
-            Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
-                .deletion_store();
-        let purge_token = token.clone();
-        let purge = tokio::spawn(async move { purge_store.purge_postgres(&purge_token).await });
-        crate::test_support::wait_for_lock_wait(&db.pool, &purge_name).await;
-
-        let migration_name = format!("retiring-drop-migration-{}", Uuid::new_v4().simple());
-        let migration_pool =
-            crate::test_support::named_pool_on(scratch.url(), &migration_name).await;
-        let migration = tokio::spawn(async move {
-            let mut conn = migration_pool
-                .acquire()
-                .await
-                .expect("migration connection");
-            for statement in [
-                "SELECT pg_advisory_lock($1)",
-                "DROP TABLE delivery_log",
-                "SELECT pg_advisory_unlock($1)",
-            ] {
-                sqlx::query(statement)
-                    .bind(SCHEMA_DESTRUCTION_LOCK_KEY)
-                    .execute(&mut *conn)
-                    .await
-                    .expect("contract migration");
-            }
-        });
-        crate::test_support::wait_for_lock_wait(&db.pool, &migration_name).await;
-        blocker.rollback().await.expect("resume purge");
-        tokio::time::timeout(Duration::from_secs(5), migration)
-            .await
-            .expect("the migration runs between batches")
-            .expect("join migration");
-        let deleted = tokio::time::timeout(Duration::from_secs(15), purge)
-            .await
-            .expect("purge finishes")
-            .expect("join purge")
-            .expect("the same attempt finishes without the dropped table");
-        assert_eq!(deleted["delivery_log"], 0, "dropped before its batch");
-        assert_eq!(deleted["subscriptions"], 1);
-        assert_eq!(
-            store.get(request.id).await.expect("request").stage,
-            DeletionStage::PostgresPurged
-        );
-    }
-
     /// The final provenance check runs after the community lifecycle lock,
     /// so it sees a feedback row whose writer locked the community first.
     /// The writer here does what `product_feedback::insert` does: it writes
@@ -11523,27 +12414,43 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
     }
 
     /// The tombstone summary keeps the rows an earlier attempt deleted from
-    /// a retiring table that a migration dropped before the next attempt.
-    /// The first attempt purges both retiring tables, then parks on `users`
-    /// and loses its lease. A migration drops `delivery_log`, and the
-    /// successor finishes. Mutation oracle: build the summary from this
-    /// attempt's units → `delivery_log` is missing → RED.
+    /// a table that is gone before the next attempt. The summary comes from
+    /// the checkpoints, not from this attempt's units. A live pending table
+    /// is the one the purge lists only when present, so dropping it between
+    /// attempts makes the two differ. The first attempt purges it, then parks
+    /// on `users` and loses its lease. The table is dropped, and the successor
+    /// finishes. Mutation oracle: build the summary from this attempt's units
+    /// → the pending table is missing → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn tombstone_summary_keeps_a_dropped_tables_earlier_rows() {
-        let (db, store, scratch) = scratch_retiring_store("deletion_retiring_summary").await;
+        let (db, store, scratch) = scratch_store("deletion_dropped_summary").await;
         let (request, inventory) = inventoried_request(&db, &store).await;
         let community = *request.community_id.as_uuid();
-        seed_retiring_tables(&db, &[community]).await;
+        let pending = PENDING_SCOPED_TABLES[0];
+        for statement in [
+            "INSERT INTO users (community_id, pubkey) VALUES ($1, decode(repeat('51', 32), 'hex'))"
+                .to_owned(),
+            format!("CREATE TABLE {pending} (community_id UUID NOT NULL)"),
+            format!("INSERT INTO {pending} (community_id) VALUES ($1)"),
+        ] {
+            sqlx::query(AssertSqlSafe(statement))
+                .bind(community)
+                .execute(&db.pool)
+                .await
+                .expect("seed pending table");
+        }
         let token = fence_and_drain(&store, &request, &inventory).await;
 
         let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT 1 FROM users WHERE community_id = $1 FOR UPDATE")
+        let locked = sqlx::query("SELECT 1 FROM users WHERE community_id = $1 FOR UPDATE")
             .bind(community)
             .execute(&mut *blocker)
             .await
-            .expect("park the purge after the retiring tables");
-        let purge_name = format!("retiring-summary-purge-{}", Uuid::new_v4().simple());
+            .expect("park the purge after the pending table")
+            .rows_affected();
+        assert_eq!(locked, 1, "the purge parks on the target's user row");
+        let purge_name = format!("dropped-summary-purge-{}", Uuid::new_v4().simple());
         let purge_store =
             Db::from_pool(crate::test_support::named_pool_on(scratch.url(), &purge_name).await)
                 .deletion_store();
@@ -11562,10 +12469,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect_err("the stale attempt stops");
         assert!(matches!(error, DbError::AccessDenied(_)), "{error:?}");
 
-        sqlx::query("DROP TABLE delivery_log")
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {pending}")))
             .execute(&db.pool)
             .await
-            .expect("contract migration");
+            .expect("drop the pending table");
         let successor = store
             .claim_specific(request.id, "successor", DEFAULT_LEASE_DURATION)
             .await
@@ -11579,16 +12486,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .purge_postgres(&successor)
             .await
             .expect("successor purge");
-        assert_eq!(
-            deleted.get("delivery_log"),
-            Some(&1),
-            "the first attempt's row"
-        );
-        assert_eq!(deleted.get("subscriptions"), Some(&1));
+        assert_eq!(deleted.get(pending), Some(&1), "the first attempt's row");
         let tombstone = tombstone_detail(&db, request.id)
             .await
             .expect("tombstone checkpoint");
-        assert_eq!(tombstone["delivery_log"], 1);
+        assert_eq!(tombstone[pending], 1);
     }
 
     /// The `postgres_tombstone_committed` checkpoint's detail, if written.
@@ -11643,7 +12545,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
 
         let bystander = db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("bystander community")
             .id;
@@ -11866,182 +12771,34 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         );
     }
 
-    /// One `subscriptions` row and one `delivery_log` row per community.
-    async fn seed_retiring_tables(db: &Db, communities: &[Uuid]) {
-        for community in communities {
-            for statement in [
-                "INSERT INTO users (community_id, pubkey) VALUES ($1, decode(repeat('51', 32), 'hex'))",
-                "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
-                 VALUES ($1, 'retiring', decode(repeat('51', 32), 'hex'))",
-                "INSERT INTO delivery_log (community_id, subscription_id) VALUES ($1, 'retiring')",
-            ] {
-                sqlx::query(statement)
-                    .bind(community)
-                    .execute(&db.pool)
-                    .await
-                    .expect("seed retiring table");
-            }
-        }
-    }
-
-    /// While the retiring tables still exist, the catalog accepts them, the
-    /// purge deletes the target community's rows and no one else's, and
-    /// verification proves them empty.
+    /// Migration 20261209173346 dropped `delivery_log` and `subscriptions`, so deletion
+    /// no longer lists them as tenant tables. A live table with either name is
+    /// an unlisted tenant table: the exact catalog check reports it.
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn retiring_scoped_tables_are_purged_and_verified_while_present() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_retiring_present").await;
+    async fn dropped_scoped_tables_are_unlisted_when_live() {
+        let (db, store, _scratch) = scratch_store("deletion_dropped").await;
         store
             .validate_catalog()
             .await
-            .expect("retiring tables present");
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(
-                inventory
-                    .schema
-                    .scoped_tables
-                    .iter()
-                    .any(|frozen| frozen == table),
-                "{table} is inventoried while it exists"
-            );
-        }
-        let community = *request.community_id.as_uuid();
-        let bystander = *db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
-            .await
-            .expect("bystander community")
-            .id
-            .as_uuid();
-        seed_retiring_tables(&db, &[community, bystander]).await;
-
-        let token = fence_and_drain(&store, &request, &inventory).await;
-        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
-        for table in RETIRING_SCOPED_TABLES {
-            assert_eq!(deleted.get(*table), Some(&1), "{table}");
-        }
-        store
-            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
-            .await
-            .expect("cache");
-
-        // Verification covers the retiring tables: a straggler fails it.
-        for (table, insert) in [
-            (
-                "subscriptions",
-                "INSERT INTO subscriptions (community_id, id, owner_pubkey) \
-                 VALUES ($1, 'straggler', decode(repeat('51', 32), 'hex'))",
-            ),
-            (
-                "delivery_log",
-                "INSERT INTO delivery_log (community_id, subscription_id) VALUES ($1, 'straggler')",
-            ),
-        ] {
-            sqlx::query(insert)
-                .bind(community)
-                .execute(&db.pool)
-                .await
-                .expect("seed straggler");
-            let error = store
-                .verify_postgres_logically_deleted(&token)
-                .await
-                .expect_err("a straggler in a retiring table fails verification");
-            assert!(error.to_string().contains(table), "{error}");
+            .expect("migrated catalog has no delivery tables");
+        for table in DROPPED_SCOPED_TABLES {
             sqlx::query(AssertSqlSafe(format!(
-                "DELETE FROM {table} WHERE community_id = $1"
+                "CREATE TABLE {table} (community_id UUID NOT NULL)"
             )))
-            .bind(community)
             .execute(&db.pool)
             .await
-            .expect("remove straggler");
+            .expect("recreate dropped table");
         }
-        store
-            .verify_postgres_logically_deleted(&token)
-            .await
-            .expect("verify");
-        for table in RETIRING_SCOPED_TABLES {
-            let kept: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT count(*) FROM {table} WHERE community_id = $1"
-            )))
-            .bind(bystander)
-            .fetch_one(&db.pool)
-            .await
-            .expect("count bystander rows");
-            assert_eq!(kept, 1, "{table} keeps the bystander's row");
-        }
-    }
-
-    /// A deletion inventoried while the retiring tables existed and executed
-    /// after a later migration dropped them: the catalog still validates, the
-    /// purge and verification skip the missing tables, and another unknown
-    /// tenant table still fails closed.
-    #[tokio::test]
-    #[ignore = "requires Postgres"]
-    async fn retiring_scoped_tables_may_be_dropped_before_purge() {
-        let (db, store, _scratch) = scratch_retiring_store("deletion_retiring_dropped").await;
-        let (request, inventory) = inventoried_request(&db, &store).await;
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(
-                inventory
-                    .schema
-                    .scoped_tables
-                    .iter()
-                    .any(|frozen| frozen == table),
-                "{table} is frozen while it exists"
-            );
-        }
-
-        // The contract migration lands after the request was inventoried.
-        for table in RETIRING_SCOPED_TABLES {
-            sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
-                .execute(&db.pool)
-                .await
-                .expect("drop retiring table");
-        }
-        store
+        let drift = store
             .validate_catalog()
             .await
-            .expect("catalog accepts the retiring tables absent");
-        let live = store
-            .inventory_schema(request.community_id)
-            .await
-            .expect("inventory after drop");
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!live.scoped_tables.iter().any(|live| live == table));
-        }
-
-        sqlx::query("CREATE TABLE deletion_unknown_scoped (community_id UUID NOT NULL)")
-            .execute(&db.pool)
-            .await
-            .expect("create unknown table");
-        let error = store
-            .validate_catalog()
-            .await
-            .expect_err("an unknown tenant table still fails closed");
+            .expect_err("the exact check reports the dropped tables")
+            .to_string();
         assert!(
-            error
-                .to_string()
-                .contains("(missing=, unknown=deletion_unknown_scoped)"),
-            "{error}"
+            drift.contains("(missing=, unknown=delivery_log,subscriptions)"),
+            "{drift}"
         );
-        sqlx::query("DROP TABLE deletion_unknown_scoped")
-            .execute(&db.pool)
-            .await
-            .expect("drop unknown table");
-
-        let token = fence_and_drain(&store, &request, &inventory).await;
-        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
-        for table in RETIRING_SCOPED_TABLES {
-            assert!(!deleted.contains_key(*table), "{table}");
-        }
-        store
-            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
-            .await
-            .expect("cache");
-        store
-            .verify_postgres_logically_deleted(&token)
-            .await
-            .expect("verify");
     }
 
     /// Report-backed staff actions FK `moderation_reports`, and outbox rows FK
@@ -12055,7 +12812,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let community = *request.community_id.as_uuid();
         seed_relay_admin_rows(&db, community).await;
         let bystander = db
-            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("bystander-{}.example", Uuid::new_v4().simple()),
+            )
             .await
             .expect("create bystander community")
             .id
@@ -12146,7 +12906,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
 
         let upgrade = db
-            .community_auth_policy_status(upgrade_id, "operator")
+            .community_auth_policy_status(Scope::Fleet, upgrade_id, "operator")
             .await
             .unwrap()
             .expect("receipt survives purge");

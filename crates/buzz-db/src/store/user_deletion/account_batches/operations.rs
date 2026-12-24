@@ -8,6 +8,9 @@ pub(super) struct Operation {
     pub identity: &'static str,
     // Complete literal UPDATE prefixes keep the table and SET list auditable.
     pub update: Option<&'static str>,
+    /// Whether profile cleanup waits until no row matches. False only for rows
+    /// other people can keep creating after account cleanup has run.
+    pub recheck: bool,
 }
 
 impl Operation {
@@ -25,6 +28,7 @@ impl Operation {
             "pubkey_allowlist" | "relay_operators" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
+            "agent_grant_admissions" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
             // The only remaining operations have a text pubkey primary key.
             _ => ("pubkey", "pubkey>$3->>'pubkey'"),
         }
@@ -37,6 +41,10 @@ const BYTE_KEY: &str = "jsonb_build_object('pubkey',encode(pubkey,'hex'))";
 const BYTE_MATCH: &str = "pubkey=decode($3->>'pubkey','hex')";
 const TEXT_KEY: &str = "jsonb_build_object('pubkey',pubkey)";
 const TEXT_MATCH: &str = "pubkey=$3->>'pubkey'";
+const MENTION_KEY: &str =
+    "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))";
+const MENTION_MATCH: &str =
+    "pubkey_hex=$3->>'pubkey_hex' AND event_id=decode($3->>'event_id','hex')";
 const MEMBER_KEY: &str =
     "jsonb_build_object('channel_id',channel_id,'pubkey',encode(pubkey,'hex'))";
 const MEMBER_MATCH: &str =
@@ -55,6 +63,20 @@ const fn delete(
         key,
         identity,
         update: None,
+        recheck: true,
+    }
+}
+
+/// A delete that profile cleanup does not wait on. See [`Operation::recheck`].
+const fn delete_unchecked(
+    table: &'static str,
+    selector: &'static str,
+    key: &'static str,
+    identity: &'static str,
+) -> Operation {
+    Operation {
+        recheck: false,
+        ..delete(table, selector, key, identity)
     }
 }
 
@@ -73,15 +95,15 @@ const fn clear(
         key,
         identity,
         update: Some(update),
+        recheck: true,
     }
 }
 
 // Only directly authored personal-state kinds. Shared emoji sets/entries,
 // profile events, DM commands and relay-signed membership snapshots are not
 // personal settings. Include soft-deleted revisions: they still hold payloads.
-macro_rules! personal_events {
-    () => { "pubkey=decode($2,'hex') AND kind IN (3,10000,10001,10002,10003,10030,30000,30003,30315,30078)" };
-}
+// The selector itself lives in `event_kinds` (`personal_events!`) so profile
+// cleanup can rerun exactly the same text.
 macro_rules! personal_event_copy {
     () => {
         concat!(
@@ -94,9 +116,15 @@ macro_rules! personal_event_copy {
 
 // Children before parents. Memberships include removed rows; credentials include
 // expired/revoked rows. Nullable provenance updates never remove another owner.
+// scope-lint: manual: fragments; OPERATIONS always run with scope_sql() = community_id=$1
 pub(super) const OPERATIONS: &[Operation] = &[
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
     delete("api_tokens", "owner_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
+    // Identity-provider receipts for the user's agent role grants (kind 30181).
+    // Content cleanup already deleted those grant events; the receipts are only
+    // read joined to a live grant.
+    delete("agent_grant_admissions", "owner=decode($2,'hex')",
+        "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("relay_invites", "created_by=$2", ID_KEY, ID_MATCH),
     delete("channel_members", "pubkey=decode($2,'hex')", MEMBER_KEY, MEMBER_MATCH),
     delete("join_policy_acceptances", "pubkey=$2",
@@ -118,10 +146,12 @@ pub(super) const OPERATIONS: &[Operation] = &[
         "UPDATE relay_members SET added_by=NULL,updated_at=clock_timestamp()"),
     clear("pubkey_allowlist", "clear_added_by", "added_by=decode($2,'hex') AND pubkey<>decode($2,'hex')", BYTE_KEY, BYTE_MATCH, "UPDATE pubkey_allowlist SET added_by=NULL"),
     clear("archived_identities", "clear_replaced_by", "replaced_by=$2", TEXT_KEY, TEXT_MATCH, "UPDATE archived_identities SET replaced_by=NULL"),
+    // The user's mention inbox: mentions of them in anyone's events, with their
+    // read state. Others can still mention a deleted key, so profile cleanup
+    // must not wait for this to stay empty.
+    delete_unchecked("event_mentions", "pubkey_hex=$2", MENTION_KEY, MENTION_MATCH),
     // Copies before their source, so interruption never loses attribution.
-    delete("event_mentions", personal_event_copy!(),
-        "jsonb_build_object('pubkey_hex',pubkey_hex,'event_id',encode(event_id,'hex'))",
-        "pubkey_hex=$3->>'pubkey_hex' AND event_id=decode($3->>'event_id','hex')"),
+    delete("event_mentions", personal_event_copy!(), MENTION_KEY, MENTION_MATCH),
     delete("push_match_queue", personal_event_copy!(),
         "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("push_wake_outbox", personal_event_copy!(), ID_KEY, ID_MATCH),
@@ -131,6 +161,43 @@ pub(super) const OPERATIONS: &[Operation] = &[
         "created_at=($3->>'created_at')::timestamptz AND id=decode($3->>'id','hex')"),
 ];
 
+/// Whether any community row account cleanup changes remains for any of
+/// `targets` (hex keys). Profile cleanup runs this before removing a user.
+/// It reuses every rechecked [`OPERATIONS`] selector, binding all keys in one query
+/// instead of one query per key and operation.
+pub(in crate::store::user_deletion) async fn remains(
+    conn: &mut sqlx::PgConnection,
+    community: uuid::Uuid,
+    targets: &[String],
+) -> crate::Result<bool> {
+    // scope-lint: manual: every EXISTS filters its table by community_id = $1
+    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(remaining_sql()))
+        .bind(community)
+        .bind(targets)
+        .fetch_one(conn)
+        .await?)
+}
+
+/// One `EXISTS` per operation, with the selector's single key `$2` replaced
+/// by each element of the `$2` key array.
+fn remaining_sql() -> String {
+    let checks: Vec<String> = OPERATIONS
+        .iter()
+        .filter(|op| op.recheck)
+        .map(|op| {
+            format!(
+                "EXISTS(SELECT 1 FROM {} CROSS JOIN unnest($2::text[]) AS deletion_targets(target_key) \
+                 WHERE {}.community_id=$1 AND ({}))",
+                op.table,
+                op.table,
+                op.selector.replace("$2", "deletion_targets.target_key")
+            )
+        })
+        .collect();
+    // scope-lint: manual: each joined EXISTS filters its table by community_id = $1
+    format!("SELECT {}", checks.join(" OR "))
+}
+
 // No community invocation ever executes these deployment-global selectors.
 pub(super) const GLOBAL_OPERATIONS: &[Operation] = &[
     delete("relay_operators", "pubkey=decode($2,'hex')", BYTE_KEY, BYTE_MATCH),
@@ -139,3 +206,18 @@ pub(super) const GLOBAL_OPERATIONS: &[Operation] = &[
         "listener_pubkey=decode($3->>'listener_pubkey','hex') AND target_pubkey=decode($3->>'target_pubkey','hex')"),
     delete("product_feedback", "submitter_pubkey=decode($2,'hex')", ID_KEY, ID_MATCH),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn remaining_sql_binds_only_community_and_keys() {
+        let sql = super::remaining_sql();
+        for placeholder in ["$3", "$4", "$5"] {
+            assert!(!sql.contains(placeholder), "{placeholder} in {sql}");
+        }
+        assert_eq!(
+            sql.matches("EXISTS(SELECT 1 FROM ").count(),
+            super::OPERATIONS.iter().filter(|op| op.recheck).count()
+        );
+    }
+}

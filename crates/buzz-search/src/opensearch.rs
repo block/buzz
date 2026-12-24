@@ -1,17 +1,48 @@
 //! The OpenSearch message index: layout, writes and searches.
 //!
-//! One alias, `{prefix}messages`, points at the index of the mapping version
-//! this code writes, `{prefix}messages-v{MAPPING_VERSION}`; text analysis
-//! and ranking are in [`relevance`]. A document is one message, with
+//! The index is a numbered generation recorded in Postgres (see
+//! [`buzz_db::search_index`]): physical index
+//! `{prefix}messages-v{version}-g{generation}`, written through its own
+//! alias `{index}-write`, searched by name. Neither name ever means another
+//! index, so a cluster resolving names from a stale view after an index is
+//! replaced cannot send a write or a search to the wrong one, and every bulk
+//! item is checked against the index it landed in. The first generation may
+//! be the index from before generations, such as
+//! `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`, behind the alias
+//! `{prefix}messages`, adopted as it is. Every index the
+//! relay creates also carries `{prefix}messages`, which the relay never
+//! reads, so a relay from before generations refuses it instead of creating
+//! an index of its own.
+//!
+//! Each generation keeps the mapping version it was built at, and
+//! [`mapping`] holds the document shape of every version this build
+//! supports, so a relay writes and searches each generation in its own
+//! shape.
+//!
+//! Text analysis and ranking are in [`relevance`]. A document is one message, with
 //! id `community:event_id`. Documents are routed by id, so messages spread
 //! evenly over shards, and every search filters on the community first: that
 //! filter, not routing, is the multi-tenant fence.
 //!
-//! Message text is indexed but not kept in the stored document source. The
-//! relay re-reads every hit from Postgres, so the index holds only what search
-//! needs.
+//! From mapping version 5, a document's stored source (`_source`) keeps the
+//! message text, so an index can be copied or updated from its own documents;
+//! earlier versions index the text without storing it. Searches ask only for
+//! the fields a hit needs, never the text, and the relay re-reads every hit
+//! from Postgres.
 
+mod config;
+mod errors;
+mod index;
+mod mapping;
 mod relevance;
+
+pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
+pub use index::WriteAlias;
+pub(crate) use mapping::supported_versions_text;
+use mapping::Mapping;
+#[cfg(feature = "test-support")]
+pub use mapping::TEST_MAPPING_VERSION;
+pub use mapping::{supports_mapping_version, SUPPORTED_MAPPING_VERSIONS};
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -20,42 +51,52 @@ use std::time::Duration;
 use aws_config::Region;
 use aws_credential_types::provider::SharedCredentialsProvider;
 use buzz_core::CommunityId;
+use buzz_db::search_index::{GenerationNames, IndexGeneration};
 use buzz_db::search_outbox::SearchDocument;
 use opensearch::auth::Credentials;
-use opensearch::http::response::Response;
 use opensearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use opensearch::http::Url;
-use opensearch::indices::{
-    IndicesCreateParts, IndicesDeleteParts, IndicesExistsParts, IndicesGetAliasParts,
-    IndicesGetSettingsParts, IndicesRefreshParts,
-};
 use opensearch::params::VersionType;
 use opensearch::{BulkOperation, BulkParts, OpenSearch, SearchParts};
 use serde_json::{json, Value};
 
+use errors::{checked, classify_opensearch_error_type, rejects, transport_error};
+use index::stable_alias;
+
 use crate::aws_credentials::{default_chain, CachedCredentials};
-use crate::{
-    AuthorKind, ChannelScope, ScoreParts, ScoredHit, ScoredResult, SearchError, SearchHit,
-    SearchQuery, SearchResult, SearchSort,
-};
+use crate::{ScoreParts, ScoredHit, ScoredResult, SearchError, SearchQuery, SearchResult};
 use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 
-/// Mapping version this code writes and searches. Bump it, with a reindex,
-/// whenever the mapping or analysis changes. Until reindexing exists, a
-/// relay refuses an alias that points at an older version's index, and the
-/// operator deletes that index; the relay then creates this version's and
-/// backfills it (see `docs/opensearch-search-deployment.md`).
+/// The newest mapping version, the one new generations are built at. Bump
+/// it, adding the new shape to [`mapping`], whenever the mapping or analysis
+/// changes, and keep the previous version supported for one release so a
+/// blue/green rebuild can move to the new one while the old one serves (see
+/// [`SUPPORTED_MAPPING_VERSIONS`] and `docs/opensearch-search-deployment.md`).
+/// A relay refuses to search or write documents to a recorded generation of
+/// any other version.
 ///
 /// 2: word parts, accent folding, stems, prefixes and recency.
 /// 3: the agent owner of each message's author (`author_owner`).
-pub const MAPPING_VERSION: u32 = 3;
+/// 4: drop the `content.prefix` edge n-gram subfield.
+/// 5: keep the message text (`content`) in `_source`.
+/// 6: content and attachment facets (`has`).
+pub const MAPPING_VERSION: u32 = 6;
+
+/// The mapping version of the index from before generations, which
+/// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
+/// before generations built at version 4 (an older one's index has a
+/// version no release supports any more either way). Unlike
+/// [`MAPPING_VERSION`] it never changes, so across a mapping change a relay
+/// keeps searching that index until the indexer records it as generation 1,
+/// and community deletion keeps purging it.
+pub const PRE_GENERATIONS_MAPPING_VERSION: u32 = 4;
 
 /// Index names used when the configuration sets no prefix.
 pub const DEFAULT_INDEX_PREFIX: &str = "buzz-";
 
 /// Bound on every request, so a stalled cluster cannot hold an indexer batch
 /// (and its admitted transaction) or a search open.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bound on a search that serves results, sent to OpenSearch too so it
 /// stops a search the relay gave up on. Below the Postgres search's 20
 /// second statement timeout and the desktop's 30 second request timeout, so
@@ -101,6 +142,9 @@ pub struct BulkOutcome {
     /// be parked. A later request refused as a whole (HTTP 400) is reported
     /// in `failed` instead so its rows are retried.
     pub rejected: Vec<[u8; 32]>,
+    /// How many of `failed` the cluster acknowledged in an index other than
+    /// the one written: their rows stay queued.
+    pub misrouted: usize,
     /// How many of `failed` the index already held at this version or a newer
     /// one (HTTP 409). A request applied after its batch ended has no one
     /// reading its response, and a live batch holds its events' partitions,
@@ -120,188 +164,43 @@ pub struct BulkOutcome {
 /// rejected, so pages past it are empty.
 const MAX_RESULT_WINDOW: i64 = 10_000;
 
-/// How to reach an OpenSearch cluster.
-#[derive(Clone)]
-pub struct OpenSearchConfig {
-    /// Cluster address, for example `http://localhost:9200`.
-    pub url: String,
-    /// HTTP basic credentials, if the cluster needs them.
-    pub basic_auth: Option<(String, String)>,
-    /// Sign requests with AWS SigV4, if the cluster needs it. Not combined
-    /// with basic credentials.
-    pub aws_sigv4: Option<AwsSigV4>,
-    /// Prefix of the alias and index names. The relay always uses
-    /// [`DEFAULT_INDEX_PREFIX`]; tests set their own to share a cluster.
-    pub index_prefix: String,
-}
-
-impl std::fmt::Debug for OpenSearchConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OpenSearchConfig")
-            .field("url", &self.url)
-            .field(
-                "basic_auth",
-                &self.basic_auth.as_ref().map(|(user, _)| user),
-            )
-            .field("aws_sigv4", &self.aws_sigv4)
-            .field("index_prefix", &self.index_prefix)
-            .finish()
-    }
-}
-
-/// AWS SigV4 request signing, for Amazon OpenSearch Service. Credentials come
-/// from the AWS default chain (environment, shared profile, web identity
-/// token, container role, instance role) and are reloaded before they expire.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AwsSigV4 {
-    /// Signing service name: `es` for a managed domain, `aoss` for a
-    /// Serverless collection.
-    pub service: String,
-    /// AWS region of the cluster, for example `us-east-1`.
-    pub region: String,
-}
-
-impl OpenSearchConfig {
-    /// Parse the OpenSearch URL and optional basic credentials: an HTTP(S) URL
-    /// without credentials, query, or fragment, and basic credentials given
-    /// both or neither. Empty values count as unset.
-    pub fn parse_parts(
-        url: Option<String>,
-        username: Option<String>,
-        password: Option<String>,
-    ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
-        let (username, password) = (set(username), set(password));
-        let Some(raw) = set(url) else {
-            if username.is_some() || password.is_some() {
-                return Err(
-                    "BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD need BUZZ_OPENSEARCH_URL"
-                        .into(),
-                );
-            }
-            return Ok(None);
-        };
-        let parsed = Url::parse(raw.trim())
-            .map_err(|e| format!("BUZZ_OPENSEARCH_URL is not a valid URL: {e}"))?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err("BUZZ_OPENSEARCH_URL must be an HTTP(S) URL without credentials, query, or fragment; set BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD for basic auth".into());
-        }
-        let basic_auth = match (username, password) {
-            (Some(username), Some(password)) => Some((username, password)),
-            (None, None) => None,
-            _ => {
-                return Err(
-                    "set both BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, or neither"
-                        .into(),
-                );
-            }
-        };
-        Ok(Some(Self {
-            url: parsed.to_string(),
-            basic_auth,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.to_string(),
-        }))
-    }
-
-    /// Add AWS SigV4 request signing to the OpenSearch settings.
-    /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` turns it on and names the signing
-    /// service: `es` for a managed domain, `aoss` for a Serverless collection.
-    /// The region is `BUZZ_OPENSEARCH_AWS_REGION`, or else the AWS
-    /// environment's own (`aws_region`). Empty values count as unset.
-    ///
-    /// Signing replaces basic auth, so the two together are refused, as is
-    /// signing without a region.
-    pub fn with_aws_sigv4(
-        opensearch: Option<Self>,
-        service: Option<String>,
-        region: Option<String>,
-        aws_region: Option<String>,
-    ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| {
-            value
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
-        let (service, region) = (set(service), set(region));
-        let Some(service) = service else {
-            if region.is_some() {
-                return Err(
-                    "BUZZ_OPENSEARCH_AWS_REGION needs BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE".into(),
-                );
-            }
-            return Ok(opensearch);
-        };
-        let Some(mut opensearch) = opensearch else {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs BUZZ_OPENSEARCH_URL".into());
-        };
-        if !matches!(service.as_str(), "es" | "aoss") {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es (a managed domain) or aoss (a Serverless collection)".into());
-        }
-        if opensearch.basic_auth.is_some() {
-            return Err("set BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE or BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, not both".into());
-        }
-        let Some(region) = region.or(set(aws_region)) else {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs a region: set BUZZ_OPENSEARCH_AWS_REGION or AWS_REGION".into());
-        };
-        opensearch.aws_sigv4 = Some(AwsSigV4 { service, region });
-        Ok(Some(opensearch))
-    }
-
-    /// Parse OpenSearch connection settings from process environment variables.
-    ///
-    /// Reads `BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
-    /// `BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, and
-    /// `BUZZ_OPENSEARCH_AWS_REGION` (falling back to `AWS_REGION`, then
-    /// `AWS_DEFAULT_REGION`). Returns `Ok(None)` when `BUZZ_OPENSEARCH_URL` is
-    /// unset or empty.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        let env = |name: &str| std::env::var(name).ok();
-        let opensearch = Self::parse_parts(
-            env("BUZZ_OPENSEARCH_URL"),
-            env("BUZZ_OPENSEARCH_USERNAME"),
-            env("BUZZ_OPENSEARCH_PASSWORD"),
-        )?;
-        let aws_region = match env("AWS_REGION") {
-            Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env("AWS_DEFAULT_REGION"),
-        };
-        Self::with_aws_sigv4(
-            opensearch,
-            env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
-            env("BUZZ_OPENSEARCH_AWS_REGION"),
-            aws_region,
-        )
-    }
-}
-
-/// The message index on one OpenSearch cluster.
+/// One physical message index on an OpenSearch cluster, and the alias it is
+/// written through.
 #[derive(Clone)]
 pub struct SearchIndex {
     client: OpenSearch,
-    alias: String,
+    prefix: String,
+    write_alias: String,
     index: String,
     is_serverless: bool,
+    /// Found on the cluster rather than recorded: see
+    /// [`SearchIndex::at_index`].
+    unrecorded: bool,
+    /// The mapping version of the index, when known: creating it, writing
+    /// documents to it and searching it need a version this build supports.
+    /// Every other request works on an index of any version (see
+    /// [`mapping`]).
+    mapping_version: Option<i32>,
+    /// Settings of the index when this client creates it.
+    index_settings: IndexSettings,
 }
 
 impl std::fmt::Debug for SearchIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SearchIndex")
-            .field("alias", &self.alias)
+            .field("write_alias", &self.write_alias)
             .field("index", &self.index)
             .field("is_serverless", &self.is_serverless)
+            .field("mapping_version", &self.mapping_version)
             .finish_non_exhaustive()
     }
 }
 
 impl SearchIndex {
-    /// A client for the index described by `config`. Makes no request.
+    /// A client for the index from before generations described by
+    /// `config`: `{prefix}messages-v{PRE_GENERATIONS_MAPPING_VERSION}`,
+    /// written through `{prefix}messages`. The indexer and the relay's searches move to the
+    /// recorded generation with [`SearchIndex::at`]. Makes no request.
     pub fn new(config: &OpenSearchConfig) -> Result<Self, SearchError> {
         let url = Url::parse(&config.url)
             .map_err(|_| SearchError::Engine("invalid OpenSearch URL".into()))?;
@@ -334,10 +233,82 @@ impl SearchIndex {
             .map_err(|_| SearchError::Engine("OpenSearch client setup failed".into()))?;
         Ok(Self {
             client: OpenSearch::new(transport),
-            alias: format!("{}messages", config.index_prefix),
-            index: format!("{}messages-v{MAPPING_VERSION}", config.index_prefix),
+            prefix: config.index_prefix.clone(),
+            write_alias: stable_alias(&config.index_prefix),
+            index: format!(
+                "{}messages-v{PRE_GENERATIONS_MAPPING_VERSION}",
+                config.index_prefix
+            ),
             is_serverless,
+            unrecorded: false,
+            mapping_version: Some(PRE_GENERATIONS_MAPPING_VERSION as i32),
+            index_settings: config.index_settings.clone(),
         })
+    }
+
+    /// This client, aimed at `generation`'s index and write alias, in the
+    /// shape of its mapping version. Never fails: a version this build does
+    /// not support fails only the requests that need the shape (creating the
+    /// index, writing documents and searching), so community purge, deleting
+    /// by id, `count_documents`, `retire` and `abort` still work on it.
+    pub fn at(&self, generation: &IndexGeneration) -> Self {
+        Self {
+            write_alias: generation.write_alias.clone(),
+            index: generation.index_name.clone(),
+            unrecorded: false,
+            mapping_version: Some(generation.mapping_version),
+            ..self.clone()
+        }
+    }
+
+    /// This client, aimed at the index and write alias `names`, of mapping
+    /// `version`.
+    pub(crate) fn at_names(&self, names: &GenerationNames, version: i32) -> Self {
+        Self {
+            write_alias: names.write_alias.clone(),
+            index: names.index_name.clone(),
+            unrecorded: false,
+            mapping_version: Some(version),
+            ..self.clone()
+        }
+    }
+
+    /// The shape of this client's index, if this build supports its version.
+    fn mapping(&self) -> Result<Mapping, SearchError> {
+        let version = self.mapping_version.ok_or_else(|| {
+            SearchError::Engine(format!(
+                "search index {} has no recorded mapping version",
+                self.index
+            ))
+        })?;
+        Mapping::of(version).ok_or_else(|| {
+            SearchError::Engine(format!(
+                "search index {} has mapping version {version}, this build supports {}",
+                self.index,
+                supported_versions_text()
+            ))
+        })
+    }
+
+    /// The physical index this client writes and searches.
+    pub fn index_name(&self) -> &str {
+        &self.index
+    }
+
+    /// This client, aimed at `index_name`, an index found on the cluster
+    /// rather than recorded, as by [`SearchIndex::message_indexes`], for
+    /// community deletion to purge. It writes through `{index_name}-purge`,
+    /// an alias nothing else uses, which [`SearchIndex::prepare_purge`]
+    /// attaches: never a generation's write alias, so the indexer never
+    /// takes the index for a recorded one.
+    pub fn at_index(&self, index_name: &str) -> Self {
+        Self {
+            write_alias: format!("{index_name}-purge"),
+            index: index_name.to_string(),
+            unrecorded: true,
+            mapping_version: None,
+            ..self.clone()
+        }
     }
 
     /// Whether this client targets an Amazon OpenSearch Serverless (`aoss`)
@@ -346,165 +317,10 @@ impl SearchIndex {
         self.is_serverless
     }
 
-    /// Verify the cluster is reachable and accepts our credentials before a
-    /// destructive community deletion fences the tenant. Both 200 (alias
-    /// exists) and 404 (not yet created) pass; auth and transport errors fail.
-    pub async fn preflight(&self) -> Result<(), SearchError> {
-        let _ = self.missing().await?;
-        Ok(())
-    }
-
-    /// Create the versioned index behind the alias unless the alias exists.
-    /// Returns whether this call created it. For tests and tools: the
-    /// indexer clears the backfill progress between `missing` and `create`.
-    /// An alias pointing anywhere but this mapping version's index is an
-    /// error, so the indexer never writes documents of one mapping into an
-    /// index of another.
-    pub async fn ensure(&self) -> Result<bool, SearchError> {
-        if !self.missing().await? {
-            return Ok(false);
-        }
-        self.create().await
-    }
-
-    /// Whether the cluster answers that neither the alias nor the versioned
-    /// index exists. Any other answer is an error, so a cluster that fails
-    /// or throttles a lookup is never taken for one that lost the index.
-    pub async fn missing(&self) -> Result<bool, SearchError> {
-        if self.alias_checked().await? {
-            return Ok(false);
-        }
-        if self.exists(&self.index).await? {
-            return Err(SearchError::Engine("index exists without its alias".into()));
-        }
-        Ok(true)
-    }
-
-    /// Create the versioned index with its alias. Returns whether this call
-    /// created it: false when another relay created it first.
-    pub(crate) async fn create(&self) -> Result<bool, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .create(IndicesCreateParts::Index(&self.index))
-            .body(index_definition(&self.alias))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        // Another relay may have created it, with its alias, first.
-        if response.status_code().as_u16() == 400 {
-            let body: Value = response.json().await.map_err(transport_error)?;
-            if body["error"]["type"] == "resource_already_exists_exception" {
-                if self.alias_checked().await? {
-                    return Ok(false);
-                }
-                return Err(SearchError::Engine("index exists without its alias".into()));
-            }
-            return Err(SearchError::Engine("index creation rejected".into()));
-        }
-        checked(response).await.map(|_| true)
-    }
-
-    /// Whether `name`, an index or alias, exists: true on 200, false on 404,
-    /// an error on any other status.
-    async fn exists(&self, name: &str) -> Result<bool, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .exists(IndicesExistsParts::Index(&[name]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        match response.status_code().as_u16() {
-            200 => Ok(true),
-            404 => Ok(false),
-            status => Err(SearchError::Engine(format!("HTTP {status}"))),
-        }
-    }
-
-    /// Whether the alias exists, failing if it points at anything but this
-    /// version's index.
-    async fn alias_checked(&self) -> Result<bool, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .get_alias(IndicesGetAliasParts::Name(&[&self.alias]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == 404 {
-            return Ok(false);
-        }
-        let body = checked(response).await?;
-        let targets: Vec<&String> = body
-            .as_object()
-            .into_iter()
-            .flat_map(|m| m.keys())
-            .collect();
-        if targets != [&self.index] {
-            return Err(SearchError::Engine(format!(
-                "alias {} points at {targets:?}, not {}: delete that index to rebuild \
-                 it at this version",
-                self.alias, self.index
-            )));
-        }
-        Ok(true)
-    }
-
-    /// How long ago the versioned index was created, by the cluster's
-    /// creation time and this host's clock; zero if that time is ahead.
-    pub(crate) async fn age(&self) -> Result<Duration, SearchError> {
-        let response = self
-            .client
-            .indices()
-            .get_settings(IndicesGetSettingsParts::IndexName(
-                &[&self.index],
-                &["index.creation_date"],
-            ))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        let body = checked(response).await?;
-        let created = body[self.index.as_str()]["settings"]["index"]["creation_date"]
-            .as_str()
-            .and_then(|millis| millis.parse().ok())
-            .ok_or_else(|| SearchError::Engine("index creation date missing".into()))?;
-        let created = std::time::UNIX_EPOCH + Duration::from_millis(created);
-        Ok(std::time::SystemTime::now()
-            .duration_since(created)
-            .unwrap_or_default())
-    }
-
-    /// Delete the versioned index. For tests and tools.
-    pub async fn delete(&self) -> Result<(), SearchError> {
-        let response = self
-            .client
-            .indices()
-            .delete(IndicesDeleteParts::Index(&[&self.index]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        if response.status_code().as_u16() == 404 {
-            return Ok(());
-        }
-        checked(response).await.map(drop)
-    }
-
-    /// Make every write so far visible to search, instead of waiting for the
-    /// refresh interval. For tests and tools.
-    pub async fn refresh(&self) -> Result<(), SearchError> {
-        let response = self
-            .client
-            .indices()
-            .refresh(IndicesRefreshParts::Index(&[&self.alias]))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        checked(response).await.map(drop)
-    }
-
     /// Upsert `documents` and delete `removed` for one community through the
-    /// alias, and report each item's result. A batch of more than
+    /// write alias, and report each item's result. An item counts as done
+    /// only when the cluster names this index as the one it landed in:
+    /// anything else, success or not, counts as failed (`misrouted`). A batch of more than
     /// [`MAX_BULK_BYTES`] goes out as several bulk requests, one after the
     /// other; a multi-item request that still gets HTTP 413 is split in half
     /// and retried, so only a document too large on its own is reported as
@@ -516,6 +332,10 @@ impl SearchIndex {
     /// Deleting a document that is not there succeeds. The request requires
     /// the alias, so a missing index fails the write instead of being created
     /// with a dynamic mapping.
+    ///
+    /// Documents go out in the shape of the index's mapping version, so a
+    /// batch with documents fails for a version this build does not support;
+    /// deletes alone work on an index of any version.
     ///
     /// Every item carries `version` as an external version, so the cluster
     /// keeps the newest state of each document: a request it applies after
@@ -547,9 +367,21 @@ impl SearchIndex {
         budget: Duration,
     ) -> Result<BulkOutcome, SearchError> {
         let deadline = std::time::Instant::now() + budget;
-        let sizes = documents
-            .iter()
-            .map(|document| document_bytes(community, document))
+        // Deletes need no document shape, so only documents need a supported
+        // mapping. Each source is built to measure it, then dropped: requests
+        // build their own, so the batch is never held as JSON.
+        let mapping = if documents.is_empty() {
+            None
+        } else {
+            Some(self.mapping()?)
+        };
+        let sizes = mapping
+            .into_iter()
+            .flat_map(|mapping| {
+                documents.iter().map(move |document| {
+                    source_bytes(&mapping.document_source(community, document))
+                })
+            })
             .chain(removed.iter().map(|_| BULK_ITEM_OVERHEAD));
         let mut pending: VecDeque<Range<usize>> =
             request_ranges(sizes, MAX_BULK_BYTES).into_iter().collect();
@@ -575,7 +407,7 @@ impl SearchIndex {
                 continue;
             }
             let part = match self
-                .write_request(community, documents, removed, version, left)
+                .write_request(community, mapping, documents, removed, version, left)
                 .await
             {
                 Ok(RequestResult::Outcome(part)) => {
@@ -622,6 +454,7 @@ impl SearchIndex {
             };
             outcome.failed.extend(part.failed);
             outcome.rejected.extend(part.rejected);
+            outcome.misrouted += part.misrouted;
             outcome.conflicts += part.conflicts;
             outcome.throttled |= part.throttled;
             if outcome.reason.is_none() {
@@ -634,10 +467,12 @@ impl SearchIndex {
         Ok(outcome)
     }
 
-    /// One bulk request of [`SearchIndex::write`].
+    /// One bulk request of [`SearchIndex::write`]: `sources[i]` is the source
+    /// of `documents[i]`.
     async fn write_request(
         &self,
         community: CommunityId,
+        mapping: Option<Mapping>,
         documents: &[SearchDocument],
         removed: &[[u8; 32]],
         version: i64,
@@ -646,18 +481,21 @@ impl SearchIndex {
         if documents.is_empty() && removed.is_empty() {
             return Ok(RequestResult::Outcome(BulkOutcome::default()));
         }
-        let index = &self.alias;
+        let index = &self.write_alias;
         let mut operations: Vec<BulkOperation<Value>> =
             Vec::with_capacity(documents.len() + removed.len());
-        for document in documents {
-            operations.push(
-                BulkOperation::index(document_source(community, document))
-                    .id(document_id(community, &document.event_id))
-                    .index(index)
-                    .version(version)
-                    .version_type(VersionType::External)
-                    .into(),
-            );
+        if !documents.is_empty() {
+            let mapping = mapping.map_or_else(|| self.mapping(), Ok)?;
+            for document in documents {
+                operations.push(
+                    BulkOperation::index(mapping.document_source(community, document))
+                        .id(document_id(community, &document.event_id))
+                        .index(index)
+                        .version(version)
+                        .version_type(VersionType::External)
+                        .into(),
+                );
+            }
         }
         for event_id in removed {
             operations.push(
@@ -697,7 +535,7 @@ impl SearchIndex {
             if status == PAYLOAD_TOO_LARGE {
                 return Ok(BulkResponse::PayloadTooLarge);
             }
-            checked(response).await.map(BulkResponse::Body)
+            checked("bulk", response).await.map(BulkResponse::Body)
         };
         // The request timeout starts only once the request is signed, and
         // SigV4 signing can first wait on a credential refresh: bound the
@@ -709,19 +547,16 @@ impl SearchIndex {
             BulkResponse::Throttled => {
                 return Ok(RequestResult::Outcome(BulkOutcome {
                     failed: events,
-                    rejected: Vec::new(),
-                    conflicts: 0,
                     throttled: true,
                     reason: Some(format!("HTTP {THROTTLED}")),
-                    rejected_reason: None,
+                    ..BulkOutcome::default()
                 }));
             }
             BulkResponse::PayloadTooLarge => return Ok(RequestResult::PayloadTooLarge),
             BulkResponse::Body(body) => body,
         };
-        if body["errors"] != true {
-            return Ok(RequestResult::Outcome(BulkOutcome::default()));
-        }
+        // Every item is read, not only when `errors` is set: a success
+        // counts only in this index.
         let items = body["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         if items.len() != events.len() {
             return Err(SearchError::Engine(
@@ -733,7 +568,25 @@ impl SearchIndex {
             let Some(result) = item.as_object().and_then(|item| item.values().next()) else {
                 return Err(SearchError::Engine("malformed bulk response item".into()));
             };
-            if result.get("error").is_none() {
+            let errored = result.get("error").is_some();
+            // A success counts only when it names this index. An error
+            // another index answered, such as a mapping rejection from one
+            // deleted under a name the cluster still resolves from a stale
+            // view, says nothing about this one; an error naming no index is
+            // this one's.
+            let elsewhere = result["_index"]
+                .as_str()
+                .map_or(!errored, |index| index != self.index);
+            if elsewhere {
+                // Keep the row: the retry carries a later version.
+                outcome.misrouted += 1;
+                outcome
+                    .reason
+                    .get_or_insert_with(|| "acknowledged by another index".into());
+                outcome.failed.push(event);
+                continue;
+            }
+            if !errored {
                 continue;
             }
             let status = result["status"].as_u64().unwrap_or(0);
@@ -770,6 +623,11 @@ impl SearchIndex {
         self.search_scored(query, timeout).await.map(Into::into)
     }
 
+    /// Whether this index's mapping supports `search_has` queries.
+    pub(crate) fn supports_has(&self) -> bool {
+        self.mapping().is_ok_and(Mapping::supports_has)
+    }
+
     /// [`Self::search`], keeping each hit's score parts.
     pub(crate) async fn search_scored(
         &self,
@@ -787,27 +645,26 @@ impl SearchIndex {
                 page,
             })
         };
-        let Some(text) = normalized_search_text(&query.q).and_then(|text| {
-            relevance::text_query(&text, query.mode, query.sort == SearchSort::Relevance)
-        }) else {
+        let mapping = self.mapping()?;
+        if !query.has.is_empty() && !mapping.supports_has() {
+            return Err(SearchError::Unsupported(
+                "search_has requires mapping version 6 or newer",
+            ));
+        }
+        let text = normalized_search_text(&query.q);
+        if text.is_none() && query.has.is_empty() {
             return empty();
-        };
+        }
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
-        let rescored = query.sort == SearchSort::Relevance;
-        // Relevance results end at the rescore window: hits past it keep Q
-        // without the age factor, so a page reaching past it would mix them
-        // with the window's and repeat or skip hits of other pages.
-        let size = if rescored {
-            (relevance::RESCORE_WINDOW - offset).min(i64::from(per_page))
-        } else {
-            i64::from(per_page)
-        };
-        let Ok(size @ 1..) = u32::try_from(size) else {
+        let now = chrono::Utc::now().timestamp();
+        let Some(request) =
+            mapping.search_request(query, text.as_deref(), offset, per_page, now, timeout)
+        else {
             return empty();
         };
-        let now = chrono::Utc::now().timestamp();
+        let age_at = request.age_at;
         let response = self
             .client
             // This version's index, not the alias: if the alias still points
@@ -815,11 +672,11 @@ impl SearchIndex {
             // instead of quietly matching less.
             .search(SearchParts::Index(&[&self.index]))
             .request_timeout(timeout)
-            .body(search_body(query, text, offset, size, now, timeout))
+            .body(request.body)
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("search", response).await?;
         // A partly failed search is an error, not fewer hits. Serverless
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
@@ -834,10 +691,10 @@ impl SearchIndex {
             .into_iter()
             .flatten()
             .map(|hit| {
-                let hit = parse_hit(hit)?;
-                // Every relevance hit is in the rescore window, so its rank
-                // carries the age factor; a hit sorted by time has none.
-                let parts = if rescored {
+                let hit = mapping.parse_hit(hit)?;
+                // Only undated relevance hits carry the age factor; date-filtered
+                // queries and newest sort omit the age rescore.
+                let parts = if let Some(now) = age_at {
                     let age = relevance::age_factor(hit.created_at, now);
                     ScoreParts {
                         query_match: (f64::from(hit.rank) / age) as f32,
@@ -879,12 +736,12 @@ impl SearchIndex {
         }
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            .search(SearchParts::Index(&[&self.index]))
             .body(body)
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_scan", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine("community purge scan timed out".into()));
         }
@@ -906,8 +763,38 @@ impl SearchIndex {
             .collect()
     }
 
+    /// Count all indexed documents in this index. Used by the blue/green
+    /// `promote` document-count parity guard. Uses `_search` with `size: 0`
+    /// and `track_total_hits: true` so it works identically on Managed
+    /// OpenSearch and OpenSearch Serverless.
+    pub async fn count_documents(&self) -> Result<u64, SearchError> {
+        let response = self
+            .client
+            .search(SearchParts::Index(&[&self.index]))
+            .body(json!({
+                "size": 0,
+                "track_total_hits": true,
+                "query": { "match_all": {} }
+            }))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let body = checked("count", response).await?;
+        if body["timed_out"] == true {
+            return Err(SearchError::Engine("index document count timed out".into()));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "index document count shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
+    }
+
     /// Count indexed documents remaining for `community`. Returns `0` when
-    /// neither the alias nor the versioned index exists.
+    /// neither the write alias nor the index exists.
     pub async fn count_community_documents(
         &self,
         community: CommunityId,
@@ -917,7 +804,7 @@ impl SearchIndex {
         }
         let response = self
             .client
-            .search(SearchParts::Index(&[&self.alias]))
+            .search(SearchParts::Index(&[&self.index]))
             .body(json!({
                 "size": 0,
                 "track_total_hits": true,
@@ -926,7 +813,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_count", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine(
                 "community purge count timed out".into(),
@@ -941,45 +828,79 @@ impl SearchIndex {
             .as_u64()
             .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
     }
-}
 
-/// Settings, mapping and alias of a new index.
-fn index_definition(alias: &str) -> Value {
-    json!({
-        "settings": {
-            "index": { "refresh_interval": "30s" },
-            "analysis": relevance::analysis()
-        },
-        "mappings": {
-            "dynamic": "strict",
-            "_source": { "excludes": ["content"] },
-            "properties": {
-                "community": { "type": "keyword" },
-                "event_id": { "type": "keyword" },
-                "kind": { "type": "integer" },
-                "author": { "type": "keyword" },
-                "channel": { "type": "keyword" },
-                "channel_type": { "type": "keyword" },
-                "author_is_agent": { "type": "boolean" },
-                "author_owner": { "type": "keyword" },
-                "thread_root": { "type": "keyword" },
-                "mentions": { "type": "keyword" },
-                "created_at": { "type": "date", "format": "epoch_second" },
-                "content": relevance::content_mapping()
+    /// Whether a search of this index returns `community`'s `event`: one
+    /// `_count`-sized `_search` (`size: 0`) filtering on the community and
+    /// the document id, bounded by `timeout`. It is not real time, so it
+    /// sees the document only once the index has refreshed since the write,
+    /// as a user's search would. `None` when the index does not exist (HTTP
+    /// 404). A search that timed out or failed on any shard is an error, not
+    /// an answer.
+    ///
+    /// Documents are routed by their id (bulk writes set no routing), so
+    /// outside Serverless, which has no shards to pick, the search is routed
+    /// by the id too and reaches only the one shard that can hold it.
+    pub(crate) async fn searchable(
+        &self,
+        community: CommunityId,
+        event: &[u8; 32],
+        timeout: Duration,
+    ) -> Result<Option<bool>, SearchError> {
+        let id = document_id(community, event);
+        let body = json!({
+            "size": 0,
+            "track_total_hits": true,
+            "query": { "bool": { "filter": [
+                { "term": { "community": community.as_uuid().to_string() } },
+                { "ids": { "values": [&id] } },
+            ] } }
+        });
+        let indexes = [self.index.as_str()];
+        let routing = [id.as_str()];
+        let exchange = async {
+            let mut search = self
+                .client
+                .search(SearchParts::Index(&indexes))
+                .request_timeout(timeout);
+            if !self.is_serverless {
+                search = search.routing(&routing);
             }
-        },
-        "aliases": { alias: {} }
-    })
+            let response = search.body(body).send().await.map_err(transport_error)?;
+            if response.status_code().as_u16() == 404 {
+                return Ok(None);
+            }
+            checked("visibility_search", response).await.map(Some)
+        };
+        let Some(body) = tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| SearchError::Timeout("visibility search timed out"))??
+        else {
+            return Ok(None);
+        };
+        // Serverless reports `_shards` as all zeros, so there only
+        // `timed_out` can catch a partial answer.
+        if body["timed_out"] == true {
+            return Err(SearchError::Timeout("visibility search timed out"));
+        }
+        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+            return Err(SearchError::Engine(
+                "visibility search shards failed".into(),
+            ));
+        }
+        body["hits"]["total"]["value"]
+            .as_u64()
+            .map(|hits| Some(hits > 0))
+            .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
+    }
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
     format!("{}:{}", community.as_uuid(), hex::encode(event_id))
 }
 
-/// The bytes `document` takes in a bulk request.
-fn document_bytes(community: CommunityId, document: &SearchDocument) -> usize {
-    BULK_ITEM_OVERHEAD
-        + serde_json::to_vec(&document_source(community, document)).map_or(0, |source| source.len())
+/// The bytes a document of stored `source` takes in a bulk request.
+fn source_bytes(source: &Value) -> usize {
+    BULK_ITEM_OVERHEAD + serde_json::to_vec(source).map_or(0, |source| source.len())
 }
 
 /// Split items of the given sizes, in order, into runs of at most `limit`
@@ -1014,352 +935,6 @@ fn split_items<'a>(
     )
 }
 
-fn document_source(community: CommunityId, document: &SearchDocument) -> Value {
-    json!({
-        "community": community.as_uuid().to_string(),
-        "event_id": hex::encode(document.event_id),
-        "kind": document.kind,
-        "author": hex::encode(document.pubkey),
-        "channel": document.channel_id.map(|id| id.to_string()),
-        "channel_type": document.channel_type,
-        "author_is_agent": document.author_owner.is_some(),
-        "author_owner": document.author_owner.map(hex::encode),
-        "thread_root": document.thread_root.map(hex::encode),
-        "mentions": document.mentions,
-        "created_at": document.created_at.timestamp(),
-        "content": document.content,
-    })
-}
-
-/// The request body of a search: filters on the community first, then on
-/// scope, kinds, authors and time; `text` decides what matches and its Q.
-/// Relevance order is Q times the age factor at `now`; newest order is by
-/// time alone. `timeout` bounds the search on the cluster.
-fn search_body(
-    query: &SearchQuery,
-    text: relevance::TextQuery,
-    offset: i64,
-    per_page: u32,
-    now: i64,
-    timeout: Duration,
-) -> Value {
-    let mut filter =
-        vec![json!({ "term": { "community": query.community.as_uuid().to_string() } })];
-    let channels = |ids: &[uuid::Uuid]| json!({ "terms": { "channel": ids.iter().map(|id| id.to_string()).collect::<Vec<_>>() } });
-    let channel_less = json!({ "bool": { "must_not": { "exists": { "field": "channel" } } } });
-    match &query.channel_scope {
-        ChannelScope::Any => {}
-        ChannelScope::ChannelLessOnly => filter.push(channel_less),
-        ChannelScope::Channels(ids) => filter.push(channels(ids)),
-        ChannelScope::ChannelsOrChannelLess(ids) => filter.push(json!({
-            "bool": { "should": [channels(ids), channel_less], "minimum_should_match": 1 }
-        })),
-    }
-    if let Some(kinds) = query.kinds.as_ref().filter(|kinds| !kinds.is_empty()) {
-        filter.push(json!({ "terms": { "kind": kinds } }));
-    }
-    if let Some(authors) = query.authors.as_ref().filter(|authors| !authors.is_empty()) {
-        let authors: Vec<String> = authors.iter().map(hex::encode).collect();
-        filter.push(json!({ "terms": { "author": authors } }));
-    }
-    if let Some(from) = query.from {
-        let agent = [
-            json!({ "term": { "author_is_agent": true } }),
-            json!({ "term": { "author": hex::encode(from.relay) } }),
-        ];
-        filter.push(match from.kind {
-            AuthorKind::Person => json!({ "bool": { "must_not": agent } }),
-            AuthorKind::Agent => json!({ "bool": { "should": agent, "minimum_should_match": 1 } }),
-        });
-    }
-    let mut range = serde_json::Map::new();
-    if let Some(since) = query.since {
-        range.insert("gte".into(), since.into());
-    }
-    if let Some(until) = query.until {
-        range.insert("lte".into(), until.into());
-    }
-    if !range.is_empty() {
-        filter.push(json!({ "range": { "created_at": range } }));
-    }
-    let mut body = json!({
-        "from": offset,
-        "size": per_page,
-        // No hit count: counting would visit every match.
-        "track_total_hits": false,
-        "timeout": format!("{}ms", timeout.as_millis()),
-        "_source": ["event_id", "kind", "author", "channel", "created_at"],
-        "query": { "bool": { "filter": filter, "must": [text.matched.clone()] } },
-    });
-    match query.sort {
-        // A rescore cannot follow a sort, so ties keep the engine's order;
-        // the age factor already puts the newer of two equal matches first.
-        SearchSort::Relevance => body["rescore"] = relevance::rescore(&text, now),
-        // No scores: computing them made a common word's search six times
-        // slower on a million messages, and time alone orders the hits.
-        SearchSort::Newest => {
-            body["sort"] = json!([{ "created_at": "desc" }, { "event_id": "asc" }]);
-        }
-    }
-    body
-}
-
-fn parse_hit(hit: &Value) -> Result<SearchHit, SearchError> {
-    let invalid = || SearchError::Engine("unexpected search hit shape".into());
-    let source = &hit["_source"];
-    let bytes32 = |value: &Value| -> Result<[u8; 32], SearchError> {
-        let bytes = hex::decode(value.as_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
-        bytes.try_into().map_err(|_| invalid())
-    };
-    let channel_id = match source["channel"].as_str() {
-        Some(id) => Some(id.parse().map_err(|_| invalid())?),
-        None => None,
-    };
-    Ok(SearchHit {
-        event_id: bytes32(&source["event_id"])?,
-        kind: source["kind"]
-            .as_i64()
-            .and_then(|kind| i32::try_from(kind).ok())
-            .ok_or_else(invalid)?,
-        pubkey: bytes32(&source["author"])?,
-        channel_id,
-        created_at: source["created_at"].as_i64().ok_or_else(invalid)?,
-        rank: hit["_score"].as_f64().unwrap_or(0.0) as f32,
-    })
-}
-
-/// Whether an HTTP status means OpenSearch refused the request itself: a
-/// malformed or too large request. Auth failures, a missing index (404),
-/// throttling (429) and server errors are the cluster's state, not the
-/// request's.
-fn rejects(status: u64) -> bool {
-    matches!(status, 400 | 413)
-}
-
-/// Map recognized OpenSearch `error.type` values to fixed static strings so
-/// arbitrary upstream text — even short identifier-shaped strings — can never
-/// pass through into `SearchError` or logs.
-fn classify_opensearch_error_type(raw: &str) -> &'static str {
-    match raw {
-        "index_not_found_exception" => "index_not_found_exception",
-        "resource_already_exists_exception" => "resource_already_exists_exception",
-        "search_phase_execution_exception" => "search_phase_execution_exception",
-        "query_shard_exception" => "query_shard_exception",
-        "parsing_exception" => "parsing_exception",
-        "illegal_argument_exception" => "illegal_argument_exception",
-        "mapper_parsing_exception" => "mapper_parsing_exception",
-        "strict_dynamic_mapping_exception" => "strict_dynamic_mapping_exception",
-        "document_parsing_exception" => "document_parsing_exception",
-        "version_conflict_engine_exception" => "version_conflict_engine_exception",
-        "too_many_clauses" => "too_many_clauses",
-        "es_rejected_execution_exception" => "es_rejected_execution_exception",
-        "circuit_breaking_exception" => "circuit_breaking_exception",
-        "cluster_block_exception" => "cluster_block_exception",
-        "unavailable_shards_exception" => "unavailable_shards_exception",
-        "no_shard_available_action_exception" => "no_shard_available_action_exception",
-        "timeout_exception" => "timeout_exception",
-        "security_exception" => "security_exception",
-        "authorization_exception" => "authorization_exception",
-        "authentication_exception" => "authentication_exception",
-        "status_exception" => "status_exception",
-        "content_too_long_exception" => "content_too_long_exception",
-        _ => "unknown",
-    }
-}
-
-/// Extract a recognized OpenSearch `error.type` (or first `root_cause` type)
-/// as a fixed static string. Unrecognized values map to `"unknown"` so no
-/// upstream-supplied text can pass through into `SearchError` or logs.
-fn extract_error_type(body: &Value) -> Option<&'static str> {
-    let top = body["error"]["type"].as_str();
-    let root = body["error"]["root_cause"][0]["type"].as_str();
-    if let Some(raw) = top {
-        let classified = classify_opensearch_error_type(raw);
-        if classified != "unknown" {
-            return Some(classified);
-        }
-    }
-    if let Some(raw) = root {
-        let classified = classify_opensearch_error_type(raw);
-        if classified != "unknown" {
-            return Some(classified);
-        }
-    }
-    if top.is_some() || root.is_some() {
-        Some("unknown")
-    } else {
-        None
-    }
-}
-
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_millis(200);
-const MAX_ERROR_BODY_BYTES: u64 = 16 * 1024;
-
-/// Extract an optional safe OpenSearch error type from a non-2xx response
-/// without letting a stalled or oversized error body block the caller.
-async fn read_error_type(response: Response) -> Option<&'static str> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_ERROR_BODY_BYTES)
-    {
-        return None;
-    }
-    if let Some(content_type) = response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-    {
-        if !content_type.to_ascii_lowercase().contains("json") {
-            return None;
-        }
-    }
-    let bytes = tokio::time::timeout(ERROR_BODY_TIMEOUT, response.bytes())
-        .await
-        .ok()?
-        .ok()?;
-    if bytes.len() as u64 > MAX_ERROR_BODY_BYTES {
-        return None;
-    }
-    let body: Value = serde_json::from_slice(&bytes).ok()?;
-    extract_error_type(&body)
-}
-
-/// The response body, or an error naming the status and safe OpenSearch error type.
-async fn checked(response: Response) -> Result<Value, SearchError> {
-    let status = response.status_code();
-    if !status.is_success() {
-        let code = status.as_u16();
-        let error_type = read_error_type(response).await;
-        let description = match error_type {
-            Some(kind) => format!("HTTP {code}: {kind}"),
-            None => format!("HTTP {code}"),
-        };
-        return Err(if rejects(u64::from(code)) {
-            SearchError::Rejected(description)
-        } else {
-            SearchError::Engine(description)
-        });
-    }
-    response.json().await.map_err(transport_error)
-}
-
-fn transport_error(error: opensearch::Error) -> SearchError {
-    if error.is_timeout() {
-        return SearchError::Timeout("request timed out");
-    }
-    if error.is_json() {
-        return SearchError::Engine("invalid JSON response".into());
-    }
-    if let Some(status) = error.status_code() {
-        return SearchError::Engine(format!("HTTP {}", status.as_u16()));
-    }
-    match classify_transport_error(&error) {
-        TransportCategory::Timeout => SearchError::Timeout("request timed out"),
-        TransportCategory::Engine(category) => SearchError::Engine(category.into()),
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TransportCategory {
-    Timeout,
-    Engine(&'static str),
-}
-
-/// Classify a transport error by walking its `std::error::Error::source()`
-/// chain and inspecting typed `std::io::Error` causes rather than matching
-/// against the outer `reqwest::Error` display text (which includes the URL
-/// and hostname).
-fn classify_transport_error(error: &opensearch::Error) -> TransportCategory {
-    use std::error::Error as _;
-
-    // `opensearch::Error::Kind::Lib` has no `source()` and carries fixed
-    // library messages such as AWS SigV4 signing errors.
-    let Some(first_source) = error.source() else {
-        let msg = error.to_string();
-        if msg.starts_with("AWSV4 Signing Failed")
-            || msg.contains("credentials_provider")
-            || msg.starts_with("SdkConfig ")
-        {
-            return TransportCategory::Engine("signing failed");
-        }
-        return TransportCategory::Engine("request failed");
-    };
-
-    // Walk the source chain. Skip text inspection on `first_source` itself
-    // (which is typically `reqwest::Error` and embeds the request URL/host)
-    // unless it downcasts directly to `std::io::Error`.
-    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(first_source);
-    let mut depth = 0usize;
-    let mut fallback_category: Option<&'static str> = None;
-    while let Some(cause) = current {
-        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
-            match io_err.kind() {
-                std::io::ErrorKind::TimedOut => return TransportCategory::Timeout,
-                std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::ConnectionAborted
-                | std::io::ErrorKind::NotConnected
-                | std::io::ErrorKind::AddrNotAvailable
-                | std::io::ErrorKind::NetworkUnreachable
-                | std::io::ErrorKind::HostUnreachable
-                | std::io::ErrorKind::BrokenPipe => {
-                    return TransportCategory::Engine("connect failed");
-                }
-                _ => {
-                    if let Some(cat) = classify_cause_message(&io_err.to_string()) {
-                        return TransportCategory::Engine(cat);
-                    }
-                }
-            }
-        } else if depth > 0 {
-            if let Some(cat) = classify_cause_message(&cause.to_string()) {
-                // Keep walking in case a deeper typed `std::io::Error` is
-                // more specific (e.g., DNS vs connect).
-                fallback_category.get_or_insert(cat);
-            }
-        }
-        current = cause.source();
-        depth += 1;
-    }
-
-    TransportCategory::Engine(fallback_category.unwrap_or("request failed"))
-}
-
-/// Map an inner (non-URL-bearing) cause display string to a fixed static
-/// category.
-fn classify_cause_message(message: &str) -> Option<&'static str> {
-    let lower = message.to_ascii_lowercase();
-    if lower.contains("dns")
-        || lower.contains("failed to lookup")
-        || lower.contains("nodename")
-        || lower.contains("name or service not known")
-    {
-        Some("dns lookup failed")
-    } else if lower.contains("tls")
-        || lower.contains("ssl")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
-        || lower.contains("rustls")
-    {
-        Some("tls error")
-    } else if lower.contains("tcp connect")
-        || lower.contains("connect error")
-        || lower.contains("connection refused")
-        || lower.contains("connection reset")
-        || lower.contains("channel closed")
-    {
-        Some("connect failed")
-    } else if lower.contains("error reading a body")
-        || lower.contains("error decoding")
-        || lower.contains("unexpected eof")
-        || lower.contains("incomplete message")
-    {
-        Some("response decode failed")
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1378,6 +953,7 @@ mod tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
         }
     }
 
@@ -1394,7 +970,13 @@ mod tests {
                     match requests.fetch_add(1, Ordering::SeqCst) {
                         0 => (
                             axum::http::StatusCode::OK,
-                            json!({ "errors": false, "items": [] }).to_string(),
+                            json!({ "errors": false, "items": [
+                                { "index": {
+                                    "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                                    "status": 201
+                                } }
+                            ] })
+                            .to_string(),
                         ),
                         _ => (
                             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1414,6 +996,7 @@ mod tests {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
         })
         .expect("client");
         let documents = [large_document(1), large_document(2), large_document(3)];
@@ -1452,6 +1035,212 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2, "nothing is sent");
     }
 
+    /// Writes `documents` and `removed` to a cluster that refuses every bulk
+    /// request of more than one item with HTTP 413 and applies single-item
+    /// ones, so the batch is halved down to one item per request. Returns the
+    /// outcome and each applied item's operation and document id, in order.
+    async fn write_split_by_413(
+        documents: &[SearchDocument],
+        removed: &[[u8; 32]],
+    ) -> (BulkOutcome, Vec<(String, String)>) {
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = axum::Router::new().fallback({
+            let applied = Arc::clone(&applied);
+            move |body: String| async move {
+                let actions: Vec<(String, String)> = body
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                    .filter_map(|line| {
+                        ["index", "delete"].into_iter().find_map(|op| {
+                            let id = line.get(op)?.get("_id")?.as_str()?;
+                            Some((op.to_string(), id.to_string()))
+                        })
+                    })
+                    .collect();
+                if actions.len() > 1 {
+                    return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, String::new());
+                }
+                let items: Vec<Value> = actions
+                    .iter()
+                    .map(|(op, _)| {
+                        json!({ op.as_str(): {
+                            "_index": format!("buzz-messages-v{PRE_GENERATIONS_MAPPING_VERSION}"),
+                            "status": 200
+                        } })
+                    })
+                    .collect();
+                applied.lock().expect("applied").extend(actions);
+                (
+                    axum::http::StatusCode::OK,
+                    json!({ "errors": false, "items": items }).to_string(),
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let index = SearchIndex::new(&OpenSearchConfig {
+            url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                documents,
+                removed,
+                1,
+            )
+            .await
+            .expect("bulk");
+        server.abort();
+        let applied = applied.lock().expect("applied").clone();
+        (outcome, applied)
+    }
+
+    fn split_test_id(byte: u8) -> String {
+        document_id(CommunityId::from_uuid(uuid::Uuid::nil()), &[byte; 32])
+    }
+
+    /// A delete-only batch halved after a 413 sends each delete once, in
+    /// order.
+    #[tokio::test]
+    async fn a_413_split_of_a_delete_only_batch_sends_every_delete() {
+        let id = split_test_id;
+        // Ranges 0..2 → 0..1, 1..2. Mutation: slice a request's deletes
+        // twice → panics on `1..2`.
+        let (outcome, applied) = write_split_by_413(&[], &[[1; 32], [2; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [("delete".into(), id(1)), ("delete".into(), id(2))]
+        );
+    }
+
+    /// A mixed batch halved after a 413, with a request starting after the
+    /// first delete, sends each item once, in order.
+    #[tokio::test]
+    async fn a_413_split_after_the_first_delete_sends_every_item() {
+        let id = split_test_id;
+        let mut document = large_document(3);
+        document.content = "small".into();
+        // Ranges 0..3 → 0..1, 1..3 → 1..2, 2..3: the last starts after the
+        // first delete. Mutation: slice the deletes twice → panics on `2..3`.
+        let (outcome, applied) = write_split_by_413(&[document], &[[4; 32], [5; 32]]).await;
+        assert_eq!(outcome, BulkOutcome::default());
+        assert_eq!(
+            applied,
+            [
+                ("index".into(), id(3)),
+                ("delete".into(), id(4)),
+                ("delete".into(), id(5)),
+            ]
+        );
+    }
+
+    /// A bulk item counts as written only in the index the client targets:
+    /// a success acknowledged by another index, as Serverless does for a
+    /// while after an index is replaced, or one naming no index, leaves its
+    /// row queued, even when the response reports no errors. So does an
+    /// error from another index, rather than parking the row; an error
+    /// naming no index is classified as usual.
+    #[tokio::test]
+    async fn an_item_acknowledged_by_another_index_stays_queued() {
+        let outcome = write_answered_with(json!({ "errors": true, "items": [
+            { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g1", "status": 200 } },
+            { "index": { "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g1", "status": 400,
+                         "error": { "type": "mapper_parsing_exception" } } },
+            { "index": { "status": 400, "error": { "type": "mapper_parsing_exception" } } },
+            { "delete": { "_index": "buzz-messages-v3-g2", "status": 404, "result": "not_found" } },
+            { "delete": { "_index": "buzz-messages-v3-g1", "status": 200 } }
+        ] }))
+        .await;
+        // Mutation: skip the `_index` check, on successes or errors → RED.
+        assert_eq!(outcome.failed, [[2; 32], [3; 32], [6; 32], [5; 32]]);
+        assert_eq!(outcome.misrouted, 4);
+        assert_eq!(outcome.rejected, [[7; 32]]);
+        assert_eq!(outcome.conflicts, 0);
+
+        // The Serverless case: every item succeeded, so `errors` is false,
+        // yet one landed in another index.
+        let outcome = write_answered_with(json!({ "errors": false, "items": [
+            { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g1", "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+            { "index": { "_index": "buzz-messages-v3-g2", "status": 201 } },
+            { "delete": { "_index": "buzz-messages-v3-g2", "status": 200 } },
+            { "delete": { "_index": "buzz-messages-v3-g2", "status": 200 } }
+        ] }))
+        .await;
+        // Mutation: read items only when `errors` is set → RED.
+        assert_eq!(outcome.failed, [[2; 32]]);
+        assert_eq!(outcome.misrouted, 1);
+        assert!(outcome.rejected.is_empty());
+    }
+
+    /// Write five documents and two deletes into generation 2 against a
+    /// cluster that answers every bulk with `response`.
+    async fn write_answered_with(response: serde_json::Value) -> BulkOutcome {
+        let body = response.to_string();
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move { body }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = SearchIndex::new(&OpenSearchConfig {
+            url,
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: DEFAULT_INDEX_PREFIX.into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+        // The name the canned response acknowledges.
+        let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
+        let index = client.at(&IndexGeneration {
+            generation: 2,
+            index_name: names.index_name,
+            write_alias: names.write_alias,
+            mapping_version: MAPPING_VERSION as i32,
+            state: buzz_db::search_index::IndexState::Active,
+            created_age: None,
+            promoted_age: None,
+        });
+        let mut documents = [
+            large_document(1),
+            large_document(2),
+            large_document(3),
+            large_document(6),
+            large_document(7),
+        ];
+        for document in &mut documents {
+            document.content = "small".into();
+        }
+        let outcome = index
+            .write(
+                CommunityId::from_uuid(uuid::Uuid::nil()),
+                &documents,
+                &[[4; 32], [5; 32]],
+                1,
+            )
+            .await
+            .expect("bulk");
+        server.abort();
+        outcome
+    }
+
     #[test]
     fn a_batch_over_the_request_limit_is_split_in_order() {
         // Mutation: never start a new run → RED.
@@ -1461,55 +1250,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn extract_error_type_maps_only_recognized_types_to_static_strings() {
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "too_many_clauses" } })),
-            Some("too_many_clauses")
-        );
-        assert_eq!(
-            extract_error_type(&json!({
-                "error": { "root_cause": [{ "type": "index_not_found_exception" }] }
-            })),
-            Some("index_not_found_exception")
-        );
-        // Short, identifier-shaped upstream sentinels must never pass through.
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "tenant_secret_token_42" } })),
-            Some("unknown")
-        );
-        assert_eq!(
-            extract_error_type(&json!({ "error": { "type": "bad query: secret text" } })),
-            Some("unknown")
-        );
-        assert_eq!(extract_error_type(&json!({})), None);
-    }
-
-    #[tokio::test]
-    async fn closed_loopback_port_classifies_as_connect_failed() {
-        // Bind an ephemeral loopback port and immediately drop the listener so
-        // TCP connect is refused.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        drop(listener);
-
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
-        let err = index.preflight().await.expect_err("connection refused");
-        assert_eq!(err.kind(), "opensearch: connect failed", "{err:?}");
-    }
-
     #[tokio::test]
     async fn unknown_upstream_error_type_sentinel_never_reaches_error_or_bulk_reason() {
         let sentinel = "upstream_sentinel_xyz";
+        // The bulk handler reads the whole request body, as OpenSearch does:
+        // a server that answers without reading it closes the connection
+        // while the client is still sending, and the reset fails the write.
         let app = axum::Router::new()
             .route(
                 "/_bulk",
-                axum::routing::post(move || async move {
+                axum::routing::post(move |_body: axum::body::Bytes| async move {
                     axum::Json(json!({
                         "errors": true,
                         "items": [{
@@ -1528,7 +1278,8 @@ mod tests {
                         "error": { "type": sentinel, "reason": "secret query text" }
                     })),
                 )
-            });
+            })
+            .layer(axum::extract::DefaultBodyLimit::disable());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1544,7 +1295,10 @@ mod tests {
 
         // HTTP error path: sentinel is replaced with fixed "unknown".
         let err = index.preflight().await.expect_err("400");
-        assert_eq!(err.kind(), "opensearch rejected: HTTP 400: unknown");
+        assert_eq!(
+            err.kind(),
+            "opensearch rejected: alias_get: HTTP 400: unknown"
+        );
         assert!(!err.kind().contains(sentinel));
 
         // Bulk item error path: sentinel is replaced with fixed "unknown".
@@ -1560,43 +1314,6 @@ mod tests {
         server.abort();
         assert_eq!(outcome.reason.as_deref(), Some("unknown"));
         assert!(!outcome.reason.unwrap_or_default().contains(sentinel));
-    }
-
-    #[tokio::test]
-    async fn stalled_error_body_falls_back_to_status_without_timing_out_request() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.expect("accept");
-            let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
-            let _ = socket
-                .write_all(
-                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n",
-                )
-                .await;
-            // Hold the connection open so the body stalls.
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        });
-
-        let config = OpenSearchConfig::parse_parts(Some(format!("http://{addr}")), None, None)
-            .expect("config")
-            .expect("configured");
-        let index = SearchIndex::new(&config).expect("index");
-
-        let started = std::time::Instant::now();
-        let err = index.preflight().await.expect_err("503");
-        server.abort();
-        assert_eq!(err.kind(), "opensearch: HTTP 503");
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "stalled error body should not block until request timeout (took {:?})",
-            started.elapsed()
-        );
     }
 
     #[tokio::test]

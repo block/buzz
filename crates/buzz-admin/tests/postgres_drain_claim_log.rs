@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use buzz_db::deletion::{FrozenInventory, KeyStreamDigest, PrefixManifest, StorageManifest};
-use buzz_db::{Db, DbConfig};
+use buzz_db::{Db, DbConfig, Scope};
 use serde_json::Value;
 use sqlx::postgres::PgPoolOptions;
 use tokio::process::Command;
@@ -39,7 +39,7 @@ async fn drain_reports_a_request_it_blocks_at_claim_on_stderr() {
     let store = db.deletion_store();
     let host = format!("deletion-{}.example", Uuid::new_v4().simple());
     let community = db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("create community");
     let submitted = store

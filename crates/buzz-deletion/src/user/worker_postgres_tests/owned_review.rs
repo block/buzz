@@ -55,7 +55,7 @@ async fn final_review_rechecks_only_outstanding_communities() {
         let final_stage = saved
             .stage_history
             .iter()
-            .find(|s| s.stage == "global_cleanup")
+            .find(|s| s.stage == "wait_for_completion")
             .unwrap();
         assert_eq!(final_stage.is_current, pending != 0);
         let key = if pending == 0 { "result" } else { "waiting" };
@@ -128,6 +128,9 @@ async fn old_premature_completion_reopens_at_final_review() {
     let f = media_fixture::fixture_with_roles(&["owner", "owner"]).await;
     let options = f.options();
     let shutdown = CancellationToken::new();
+    // This request began on the old release with a placeholder gate.
+    sqlx::query("UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{result}', '{\"execution_mode\":\"delete\",\"implemented\":false}') WHERE request_id = $1 AND stage = 'gate_user'")
+        .bind(f.id).execute(&f.pool).await.unwrap();
     run(&f.store, f.id, "submit", &options, &shutdown)
         .await
         .unwrap();

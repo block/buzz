@@ -31,7 +31,7 @@ Use a different container name and port if those are occupied. A full workflow a
 
 ## Inspect the saved inventory
 
-Use the [operator runbook](operator-user-deletion.md) to run read-only, inspect the saved inventory and verify the selection. A read-only run copies the original request's saved inventory and prints the new preview ID. Inspect that ID for preview results. Approve the original request's digest to run deletion. Matching resubmissions reuse the original inventory and progress.
+Use the [operator runbook](operator-user-deletion.md) to run read-only, inspect the saved inventory and verify the selection. A read-only run copies the original request's saved inventory and prints the new preview ID. Inspect that ID for preview results. Approve the original request's digest to run deletion. Submitting again saves a fresh inventory under a new ID.
 
 ## Optional: local membership fixture for your key
 
@@ -58,8 +58,7 @@ SQL
 USER_PUBKEY="$HEX_KEY"
 ```
 
-Now follow the operator runbook. Create the fixture before submitting; a saved request's
-inventory is not regenerated on resubmission.
+Now follow the operator runbook. Submit after creating the fixture to capture the new membership.
 
 ## Discovery and limits
 

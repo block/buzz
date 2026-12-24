@@ -44,7 +44,7 @@ fn attestation_rejections_log_operation_reason_and_failed_check() {
             .with_writer(move || writer.clone())
             .finish();
         let result = tracing::subscriber::with_default(subscriber, || {
-            verifier.verify_attestation(attestation, &key_id, b"client-data")
+            verifier.verify_attestation(attestation, &key_id, b"client-data", 0)
         });
         assert!(result.is_err());
         let bytes = capture.0.lock().unwrap().clone();

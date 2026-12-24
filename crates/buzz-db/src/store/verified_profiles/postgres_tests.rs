@@ -85,7 +85,7 @@ async fn lifecycle() {
     let (db, community, keys, key) = fixture().await;
     let start = Utc::now() - Duration::hours(3);
     let iat = start - Duration::seconds(10);
-    let publish = |input| db.publish_verified_profile(input, &keys);
+    let publish = |input| db.publish_verified_profile(Scope::Home(community), input, &keys);
 
     let first = publish(input(community, &key, iat, start, Some("Alice Example")))
         .await
@@ -299,7 +299,7 @@ async fn eligibility() {
         ..input(community, &key, iat, iat + Duration::seconds(n), None)
     };
     assert!(
-        db.publish_verified_profile(at(1, true), &keys)
+        db.publish_verified_profile(Scope::Home(community), at(1, true), &keys)
             .await
             .unwrap()
             .is_none(),
@@ -307,7 +307,7 @@ async fn eligibility() {
     );
     assert!(current(&db, community, &key).await.is_none());
     assert!(
-        db.publish_verified_profile(at(2, false), &keys)
+        db.publish_verified_profile(Scope::Home(community), at(2, false), &keys)
             .await
             .unwrap()
             .is_some(),
@@ -325,6 +325,7 @@ async fn eligibility() {
     for membership_required in [true, false] {
         assert!(
             db.publish_verified_profile(
+                Scope::Home(community),
                 ProfileAdmission {
                     display_name: "Banned Alice",
                     ..at(3, membership_required)
@@ -346,6 +347,7 @@ async fn eligibility() {
         .unwrap();
     assert!(db
         .publish_verified_profile(
+            Scope::Home(community),
             ProfileAdmission {
                 display_name: "Restored Alice",
                 ..at(4, true)
@@ -367,6 +369,7 @@ async fn eligibility() {
     .unwrap();
     assert!(
         db.publish_verified_profile(
+            Scope::Home(community),
             ProfileAdmission {
                 display_name: "Expired-ban Alice",
                 ..at(5, true)

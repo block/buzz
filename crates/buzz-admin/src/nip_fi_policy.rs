@@ -109,7 +109,7 @@ impl Request {
     }
 }
 
-fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .with_context(|| format!("cannot open {}", path.display()))?
@@ -120,7 +120,7 @@ fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn endpoint(origin: &str) -> Result<Url> {
+pub(crate) fn endpoint(origin: &str, path: &str) -> Result<Url> {
     let base = Url::parse(origin).context("invalid operator origin")?;
     ensure!(
         matches!(base.scheme(), "http" | "https")
@@ -132,7 +132,7 @@ fn endpoint(origin: &str) -> Result<Url> {
             && base.fragment().is_none(),
         "operator origin must be an HTTP(S) origin without credentials, path, query or fragment"
     );
-    Ok(base.join(PATH)?)
+    Ok(base.join(path)?)
 }
 
 fn authorization(keys: &Keys, method: &Method, url: &Url, body: Option<&[u8]>) -> Result<String> {
@@ -151,38 +151,8 @@ fn authorization(keys: &Keys, method: &Method, url: &Url, body: Option<&[u8]>) -
 }
 
 /// Bounded, signed single call shared by the operator policy commands.
-async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Value> {
-    let method = if body.is_some() {
-        Method::POST
-    } else {
-        Method::GET
-    };
-    let auth = authorization(keys, &method, &url, body.as_deref())?;
-    let client = buzz_core::http::client_builder()
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(30))
-        .build()?;
-    let mut call = client.request(method, url).header("Authorization", auth);
-    if let Some(body) = body {
-        call = call.header("Content-Type", "application/json").body(body);
-    }
-    let mut response = call
-        .send()
-        .await
-        .context("unconfirmed: request failed; recover the same operation_id")?;
-    let status = response.status();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("unconfirmed: response interrupted; recover the same operation_id")?
-    {
-        ensure!(
-            bytes.len() + chunk.len() <= MAX_BYTES,
-            "unconfirmed: response exceeds size limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
+pub(crate) async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Value> {
+    let (status, bytes) = signed_exchange(keys, url, body, "operation_id", MAX_BYTES).await?;
     if !status.is_success() {
         // Preserve known machine-readable codes, without echoing arbitrary response bodies.
         let error = serde_json::from_slice::<Value>(&bytes).ok();
@@ -200,6 +170,8 @@ async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Val
                 | "lifecycle_conflict"
                 | "issuer_conflict"
                 | "upgrades_disabled"
+                | "owner_required"
+                | "relay_key_required"
                 | "authorization_unavailable"),
             ) => code,
             _ if error.is_none() => "non-JSON error response",
@@ -215,6 +187,48 @@ async fn signed_call(keys: &Keys, url: Url, body: Option<Vec<u8>>) -> Result<Val
         )
     })?;
     Ok(receipt)
+}
+
+/// Send one signed request and return its status and a body of at most
+/// `limit` bytes. A transport failure is `unconfirmed`: retry with the same
+/// `correlation`.
+pub(crate) async fn signed_exchange(
+    keys: &Keys,
+    url: Url,
+    body: Option<Vec<u8>>,
+    correlation: &str,
+    limit: usize,
+) -> Result<(reqwest::StatusCode, Vec<u8>)> {
+    let method = if body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let auth = authorization(keys, &method, &url, body.as_deref())?;
+    let client = buzz_core::http::client_builder()
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let mut call = client.request(method, url).header("Authorization", auth);
+    if let Some(body) = body {
+        call = call.header("Content-Type", "application/json").body(body);
+    }
+    let mut response = call
+        .send()
+        .await
+        .with_context(|| format!("unconfirmed: request failed; recover the same {correlation}"))?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.with_context(|| {
+        format!("unconfirmed: response interrupted; recover the same {correlation}")
+    })? {
+        ensure!(
+            bytes.len() + chunk.len() <= limit,
+            "unconfirmed: response exceeds size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((status, bytes))
 }
 
 fn receipt_exit_code(
@@ -264,7 +278,7 @@ pub async fn run(args: Args) -> Result<i32> {
         }
         Command::Status { .. } => None,
     };
-    let mut url = endpoint(&args.origin)?;
+    let mut url = endpoint(&args.origin, PATH)?;
     if let Command::Status {
         operation_id,
         community_id,
@@ -659,7 +673,7 @@ mod tests {
             "https://example.org/#fragment",
             "file:///tmp/key",
         ] {
-            assert!(endpoint(origin).is_err(), "accepted {origin}");
+            assert!(endpoint(origin, PATH).is_err(), "accepted {origin}");
         }
     }
 }

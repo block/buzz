@@ -1,5 +1,6 @@
 //! A removal's receipt, membership write and publication must agree.
 
+use buzz_db::Scope;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,8 +42,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &admin_key,
             MemberRole::Admin,
             Some(&owner_key),
@@ -120,7 +120,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     assert_eq!(
         state
             .db
-            .get_member_role(community, channel, &target_key)
+            .get_member_role(Scope::Channel(community, channel), &target_key)
             .await
             .unwrap()
             .as_deref(),
@@ -128,7 +128,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     );
     assert!(state
         .db
-        .get_event_by_id(community, &removal.id.to_bytes())
+        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_none());
@@ -142,8 +142,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &target_key,
             MemberRole::Member,
             Some(&owner_key),
@@ -156,13 +155,13 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     assert!(accepted.accepted);
     assert!(state
         .db
-        .get_member_role(community, channel, &target_key)
+        .get_member_role(Scope::Channel(community, channel), &target_key)
         .await
         .unwrap()
         .is_none());
     assert!(state
         .db
-        .get_event_by_id(community, &removal.id.to_bytes())
+        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
         .await
         .unwrap()
         .is_some());
@@ -176,8 +175,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     state
         .db
         .add_member(
-            community,
-            channel,
+            Scope::Channel(community, channel),
             &target_key,
             MemberRole::Member,
             Some(&owner_key),
@@ -192,7 +190,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     assert_eq!(
         state
             .db
-            .get_member_role(community, channel, &target_key)
+            .get_member_role(Scope::Channel(community, channel), &target_key)
             .await
             .unwrap()
             .as_deref(),

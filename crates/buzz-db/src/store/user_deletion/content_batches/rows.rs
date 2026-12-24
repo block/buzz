@@ -15,6 +15,7 @@ pub(super) async fn rows(
     reason: &Value,
     action: &str,
 ) -> Result<()> {
+    // scope-lint: manual: callers pass selects with community_id=$1 first; community is bound as $1
     let query = format!(
         "SELECT row_key,warning FROM ({select}) selected
         WHERE ($3::jsonb IS NULL OR row_key>$3) ORDER BY row_key LIMIT {PAGE_SIZE}"
@@ -67,6 +68,7 @@ pub(super) async fn event_rows(
             "CASE WHEN lease_until>transaction_timestamp() THEN 'delivery worker is active' END",
         ),
     ] {
+        // scope-lint: manual: {table} selects WHERE community_id=$1 for each table in the list
         rows(
             conn,
             output,
@@ -89,6 +91,7 @@ pub(super) async fn authored_reactions(
     targets: &[Vec<u8>],
     output: &mut Output<'_, impl Write>,
 ) -> Result<()> {
+    // scope-lint: manual: reactions selected WHERE community_id=$1
     rows(
         conn,
         output,

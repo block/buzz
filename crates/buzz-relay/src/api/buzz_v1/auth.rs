@@ -9,6 +9,7 @@ use axum::{
 };
 use buzz_auth::DenialClass;
 use buzz_core::TenantContext;
+use buzz_db::Scope;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -79,8 +80,8 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
 pub(super) struct Principal {
     pub(super) tenant: TenantContext,
     pub(super) actor: nostr::PublicKey,
-    signed_at: Option<u64>,
-    token_owner: Option<nostr::PublicKey>,
+    pub(super) signed_at: Option<u64>,
+    pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
 
 pub(super) async fn authorize(
@@ -91,9 +92,18 @@ pub(super) async fn authorize(
     method: &'static str,
     body: Option<&[u8]>,
 ) -> Result<Principal, Error> {
-    let tenant = crate::nip_fi_shadow::bind_tenant(state, headers)
-        .await
-        .ok_or_else(|| Error::new(StatusCode::NOT_FOUND, "not_found"))?;
+    let tenant = match crate::nip_fi_shadow::bind_tenant_result(state, headers).await {
+        Ok(Some(tenant)) => tenant,
+        Err(error)
+            if buzz_db::has_request_deadline()
+                && (error.is_statement_cancelled()
+                    || error.is_lock_timeout()
+                    || error.is_connection_unavailable()) =>
+        {
+            return Err(Error::unavailable())
+        }
+        _ => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+    };
     let path = uri
         .path_and_query()
         .map(|p| p.as_str())
@@ -175,6 +185,10 @@ async fn admission_checks(
     .map_err(|refusal| {
         let result = refusal.auth_result();
         let error = match refusal {
+            relay_members::MembershipRefusal::Api(
+                crate::access::AuthReason::MembershipUnavailable,
+                _,
+            ) if buzz_db::has_request_deadline() => Error::unavailable(),
             relay_members::MembershipRefusal::Api(_, refusal) => bridge_error(refusal),
             // Preserve the shared NIP-FI wire contract, as admission does.
             refusal => Error::Admission(Box::new(refusal.into_response())),
@@ -194,7 +208,10 @@ async fn admission_checks(
     crate::nip_fi_test_hooks::before_http_ban_recheck(principal.tenant.community()).await;
     let restrictions = state
         .db
-        .moderation_restriction_state(principal.tenant.community(), &principal.actor.to_bytes())
+        .moderation_restriction_state(
+            Scope::Home(principal.tenant.community()),
+            &principal.actor.to_bytes(),
+        )
         .await
         .map_err(|_| {
             crate::nip_fi_http::owner_refused(
@@ -221,12 +238,20 @@ async fn admission_checks(
     Ok(())
 }
 
-/// Largest serialized API response; a larger one is a 503.
+/// Largest serialized API response, except a `since` read; a larger one is
+/// a 503.
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
-    let bytes = serde_json::to_vec(&value).map_err(|_| Error::unavailable())?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
+    json_response(
+        serde_json::to_vec(&value).map_err(|_| Error::unavailable())?,
+        MAX_RESPONSE_BYTES,
+    )
+}
+
+/// A response of JSON already serialized; a 503 when longer than `limit`.
+pub(super) fn json_response(bytes: Vec<u8>, limit: usize) -> Result<Response, Error> {
+    if bytes.len() > limit {
         return Err(Error::unavailable());
     }
     Ok((

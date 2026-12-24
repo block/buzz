@@ -6,6 +6,7 @@
 //! the worker. Failed reads retain the last good totals with load health and
 //! the original snapshot age, never a fabricated fresh measurement.
 
+use buzz_db::Scope;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -23,17 +24,10 @@ pub enum StorageMetricsMode {
     Disabled,
 }
 
-impl StorageMetricsMode {
-    /// Read `BUZZ_STORAGE_METRICS`. Unset enables the database reader.
-    /// Legacy `inline`/`on` values also select the reader so existing charts
-    /// need no coordinated mode change. `off` and unknown values disable it.
-    pub fn from_env() -> Self {
-        let value = std::env::var("BUZZ_STORAGE_METRICS").ok();
-        parse_storage_metrics_mode(value.as_deref())
-    }
-}
-
-fn parse_storage_metrics_mode(value: Option<&str>) -> StorageMetricsMode {
+/// Parse `BUZZ_STORAGE_METRICS`. Unset enables the database reader.
+/// Legacy `inline`/`on` values also select the reader so existing charts
+/// need no coordinated mode change. `off` and unknown values disable it.
+pub(crate) fn parse_storage_metrics_mode(value: Option<&str>) -> StorageMetricsMode {
     match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("off") => StorageMetricsMode::Disabled,
         Some("inline") => {
@@ -97,8 +91,11 @@ async fn refresh_persisted_snapshot(
     db: &Db,
     state: &Mutex<StorageSweepState>,
 ) -> anyhow::Result<()> {
-    let stored = tokio::time::timeout(SNAPSHOT_READ_TIMEOUT, db.load_storage_accounting_snapshot())
-        .await??;
+    let stored = tokio::time::timeout(
+        SNAPSHOT_READ_TIMEOUT,
+        db.load_storage_accounting_snapshot(Scope::Fleet),
+    )
+    .await??;
     let Some(stored) = stored else {
         // A removed row also stops refreshing old metric series. They expire
         // through the exporter's idle timeout; absence never means zero bytes.

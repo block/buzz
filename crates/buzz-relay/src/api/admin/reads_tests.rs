@@ -3,6 +3,7 @@
 //! and validation checks reject or answer before any database access; the rest
 //! are `#[ignore]`d and run in the PostgreSQL lane.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use axum::{
@@ -243,7 +244,7 @@ async fn event_preview_answers_a_malformed_id_as_not_found() {
 
 async fn community(pool: &sqlx::PgPool, host: &str) -> CommunityId {
     buzz_db::Db::from_pool(pool.clone())
-        .ensure_configured_community(host)
+        .ensure_configured_community(Scope::Fleet, host)
         .await
         .expect("create community")
         .id
@@ -297,6 +298,7 @@ async fn community_reads_serve_operators_and_moderators_and_refuse_non_staff() {
     community(&pool, &host).await;
     let moderator = nostr::Keys::generate();
     buzz_db::Db::from_pool(pool.clone())
+        .control_plane()
         .upsert_relay_operator(
             &moderator.public_key().to_bytes(),
             "moderator",
@@ -575,6 +577,7 @@ async fn member_lookup_reports_staff_only_to_a_signed_caller() {
     community(&pool, &host).await;
     let moderator = nostr::Keys::generate();
     buzz_db::Db::from_pool(pool.clone())
+        .control_plane()
         .upsert_relay_operator(
             &moderator.public_key().to_bytes(),
             "moderator",
@@ -768,9 +771,15 @@ async fn admin_queries_reject_unknown_fields() {
     let c = community(&pool, &host).await;
     let target = [0x91u8; 32];
     let db = buzz_db::Db::from_pool(pool.clone());
-    db.ban_community_member(c, &target, &keys.public_key().to_bytes(), None, None)
-        .await
-        .expect("seed ban");
+    db.ban_community_member(
+        Scope::Home(c),
+        &target,
+        &keys.public_key().to_bytes(),
+        None,
+        None,
+    )
+    .await
+    .expect("seed ban");
 
     for uri in [
         "/communities?bogus=1".to_owned(),
@@ -795,7 +804,7 @@ async fn admin_queries_reject_unknown_fields() {
         "{uri}"
     );
     let restriction = db
-        .moderation_restriction_state(c, &target)
+        .moderation_restriction_state(Scope::Home(c), &target)
         .await
         .expect("read ban");
     assert!(
@@ -896,6 +905,13 @@ fn every_route() -> Vec<(&'static str, String, Check)> {
         ("GET", "/operators".into(), Operator),
         ("PUT", format!("/operators/{PK}"), Operator),
         ("DELETE", format!("/operators/{PK}"), Operator),
+        ("GET", "/migration-write-limit".into(), Operator),
+        ("PUT", "/migration-write-limit".into(), Operator),
+        ("GET", format!("/agents/{PK}/rate-tier"), Operator),
+        ("PUT", format!("/agents/{PK}/rate-tier"), Operator),
+        ("GET", "/backfills".into(), Operator),
+        ("GET", "/backfills/example.backfill".into(), Operator),
+        ("POST", "/backfills/example.backfill/pause".into(), Operator),
         ("GET", "/communities".into(), View),
         ("GET", format!("/members/search?{host}&q=a"), View),
         ("GET", format!("/members/{PK}?{host}"), View),

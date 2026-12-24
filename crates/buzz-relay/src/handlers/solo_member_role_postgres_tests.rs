@@ -7,7 +7,7 @@ use buzz_core::{
     },
     TenantContext,
 };
-use buzz_db::{channel::MemberRole, event::EventQuery};
+use buzz_db::{channel::MemberRole, event::EventQuery, Scope};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
 use uuid::Uuid;
 
@@ -35,13 +35,13 @@ async fn record_agent_owner(state: &AppState, tenant: &TenantContext, agent: &Ke
     for pubkey in [&agent, &owner] {
         state
             .db
-            .ensure_user(tenant.community(), pubkey)
+            .ensure_user(Scope::Home(tenant.community()), pubkey)
             .await
             .expect("user");
     }
     assert!(state
         .db
-        .set_agent_owner(tenant.community(), &agent, &owner)
+        .set_agent_owner(Scope::Home(tenant.community()), &agent, &owner)
         .await
         .expect("owner link"));
 }
@@ -49,14 +49,17 @@ async fn record_agent_owner(state: &AppState, tenant: &TenantContext, agent: &Ke
 async fn notice_count(state: &AppState, tenant: &TenantContext, channel_id: Uuid) -> usize {
     state
         .db
-        .query_events(&EventQuery {
-            kinds: Some(vec![
-                KIND_SYSTEM_MESSAGE as i32,
-                KIND_MEMBER_ADDED_NOTIFICATION as i32,
-            ]),
-            custom_tag: Some(("h".into(), channel_id.to_string())),
-            ..EventQuery::for_community(tenant.community())
-        })
+        .query_events(
+            Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![
+                    KIND_SYSTEM_MESSAGE as i32,
+                    KIND_MEMBER_ADDED_NOTIFICATION as i32,
+                ]),
+                custom_tag: Some(("h".into(), channel_id.to_string())),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
         .await
         .expect("membership notices")
         .len()
@@ -87,8 +90,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         state
             .db
             .add_member(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 &admin.public_key().to_bytes(),
                 MemberRole::Admin,
                 Some(&owner.public_key().to_bytes()),
@@ -99,7 +101,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
     state
         .db
         .set_channel_add_policy(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &other_agent.public_key().to_bytes(),
             "nobody",
         )
@@ -132,15 +134,14 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         assert!(result.accepted, "{}", result.message);
         assert!(state
             .db
-            .get_event_by_id(tenant.community(), command_id.as_bytes())
+            .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
             .await
             .expect("stored command")
             .is_some());
         let active_role = state
             .db
             .get_member_role(
-                tenant.community(),
-                channel_id,
+                Scope::Channel(tenant.community(), channel_id),
                 &target.public_key().to_bytes(),
             )
             .await
@@ -186,7 +187,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         );
         assert!(state
             .db
-            .get_event_by_id(tenant.community(), command.id.as_bytes())
+            .get_event_by_id(Scope::Community(tenant.community()), command.id.as_bytes())
             .await
             .expect("query declined command")
             .is_none());
@@ -240,7 +241,7 @@ async fn solo_owner_edits_active_members_and_publishes_the_new_roster() {
         .any(|tag| tag[0] == "p" && tag[1] == removed_key));
     assert!(state
         .db
-        .get_event_by_id(tenant.community(), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query declined command")
         .is_none());
@@ -276,15 +277,14 @@ async fn solo_role_change_is_refused_on_an_open_channel() {
     );
     assert!(state
         .db
-        .get_event_by_id(tenant.community(), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query declined command")
         .is_none());
     let active_role = state
         .db
         .get_member_role(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &own_agent.public_key().to_bytes(),
         )
         .await
@@ -339,15 +339,14 @@ async fn solo_role_change_rolls_back_if_signed_roster_write_fails() {
     );
     assert!(state
         .db
-        .get_event_by_id(tenant.community(), command_id.as_bytes())
+        .get_event_by_id(Scope::Community(tenant.community()), command_id.as_bytes())
         .await
         .expect("query failed command")
         .is_none());
     let active_role = state
         .db
         .get_member_role(
-            tenant.community(),
-            channel_id,
+            Scope::Channel(tenant.community(), channel_id),
             &agent.public_key().to_bytes(),
         )
         .await

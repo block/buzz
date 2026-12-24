@@ -66,7 +66,7 @@ On creation or when changed from the previous accepted revision, `root` MUST ide
 
 Channel read permission governs every artifact read, including lookups, history, search, previews, counts, and live updates. Threads inherit their channel's audience. Membership and visibility changes take effect on subsequent reads and deliveries.
 
-Write permission means permission to post a kind-9 message in the channel, including authentication, token restrictions, moderation, and archive checks. Relays apply these checks the same way, and at the same point, as for a kind-9 message. This includes agents and, where channel policy permits, nonmembers of open channels. Artifact writes use `messages:write`, the scope that admits kind-9 posting.
+Write permission means permission to post a kind-9 message in the channel, including authentication, token restrictions, moderation, and archive checks. Relays apply these checks the same way, and at the same point, as for a kind-9 message. This includes agents and, where channel policy permits, nonmembers of open channels. Artifact writes use `messages:write`, the scope that admits kind-9 posting. A member with the write-only `writer` role may post a kind-9 message but holds no artifact permission: it cannot read the channel's artifacts and cannot create, update, delete, restore or move one, in a private or an open channel. Artifact writes need a role that may write the whole channel, which a guest or a writer lacks.
 
 | Operation | Required permission |
 | --- | --- |
@@ -93,7 +93,7 @@ Relays MUST reject kind-5 deletion requests targeting artifact revisions with an
 
 ## Current state and queries
 
-An artifact's current state is its latest accepted revision, as determined by the `prev` rules above. Current-state queries MUST return only that revision and omit deleted artifacts. For example, a task whose current revision belongs to Project B no longer appears in Project A's list, even if an earlier revision belonged there. Revision history is queried separately. This NIP does not define a public acceptance order or history pagination. Relays record the order in which they accept revisions; clients observe the resulting current state through sync (see Sync), not through timestamps or `prev` chains.
+An artifact's current state is its latest accepted revision, as determined by the `prev` rules above. Current-state queries MUST return only that revision and omit deleted artifacts. For example, a task whose current revision belongs to Project B no longer appears in Project A's list, even if an earlier revision belonged there. Revision history is queried separately. [Summary reads](#summary-reads) define cursor pagination for revision summaries. Relays record acceptance order internally, and clients observe the resulting current state through [Sync](#sync).
 
 Relays MUST support querying current artifacts across channels the reader can access using exact tag-name/value matches, including multi-character tag names. Conditions on different tag names are combined with AND; requested values for one name are combined with OR. A match compares the tag name and its first value in the same tag. Access checks and tag matching apply before pagination and any counts. Older revisions do not contribute matches.
 
@@ -233,9 +233,36 @@ Relays advertise `sync` and `head` only when every backend that can serve the co
 
 ## Client behavior
 
-Clients validate content before interpreting it as a known type. Unknown types or malformed content render a safe fallback using the title, type, and home link. Editors MUST preserve unfamiliar fields and annotation tags or decline the edit. References may be unavailable or cyclic; clients must handle them safely without assuming relay validation.
+Clients validate content before interpreting it as a known type. Unknown types or malformed content render a safe fallback using the title, type, and home link. Editors MUST preserve unfamiliar fields and annotation tags or decline the edit. The `preview` annotation follows the content update rule in [Summary reads](#summary-reads). References may be unavailable or cyclic; clients must handle them safely without assuming relay validation.
 
 Artifact text is untrusted. A type name, relationship tag, or payload cannot authorize a privileged action. Moving, deleting, or revoking access cannot erase copies already downloaded.
+
+Clients can use the `bodyContains` field in [Summary reads](#summary-reads) to search within a bounded collection they have already loaded.
+
+## Summary reads
+
+Relays advertise this optional signed HTTP read as `"artifacts": {"summary": {"version": 1}}` in NIP-11. Send one filter to `POST /query`:
+
+```json
+[{"artifact":"summary","query":{"artifact":"current","#type":["buzz.task"],"limit":100}}]
+```
+
+The wrapped filter has the ordinary current, head, or history query's predicates, access rules and ordering, with a maximum limit of 100. A head query still requires `#d`. History summaries require one canonical channel UUID in `#h` and one canonical artifact UUID in `#d`. `/count` does not accept summary mode.
+
+The response is `{"summaries":[...]}`. Each row has `artifactId`, `channelId`, `artifactType`, `revision` (event ID), `editor` (event pubkey), `createdAt` (event Unix seconds), `deleted`, `title`, `preview` and `previousRevision`. The last three fields are nullable. A row is a relay-asserted view of a revision. Fetch the original event through an ordinary read scoped to its channel and revision ID.
+
+Only history queries accept `cursor` and only history rows include it. After a full page, pass the last row's opaque `cursor` string as the outer filter's `cursor` field with the same query. The cursor continues from that position even if the original row is removed. History summaries return `"preview": null` and do not accept a nonzero `offset` or `bodyContains`. The relay checks access again on each page.
+
+An artifact writer may include one `["preview", "<plain text>", "<prev>"]` annotation
+with 1 to 512 UTF-8 bytes of text. The third element MUST match this revision's
+`prev` tag value, or be the empty string on creation. When a writer changes
+`content`, it MUST supply a preview for the new content or omit the annotation,
+even when it preserves other unfamiliar annotations. A missing, empty,
+ambiguous, oversized, malformed or mismatched annotation produces a null preview.
+A deletion has null title and preview. The relay uses the same permission checks
+for summaries as for full bodies.
+
+Current and head summary queries accept a `bodyContains` field in the outer filter to match a case-insensitive literal substring in current bodies. The wrapped filter requires `#h` and 1 to 100 values in `#d`. The literal must be nonempty, contain no NUL bytes and take at most 32 KiB of UTF-8. Deleted heads never match. Results still contain summary rows.
 
 ## Incremental reads
 
@@ -258,8 +285,8 @@ Known-ID reads do not bypass this rule.
 The initial read pages through current identities. A later read supplies the
 last completed `checkpoint`. A continuation supplies only `cursor`, with
 the same `query`. The server signs these opaque strings. They bind the
-community, reader, exact query, access-policy boundary, and database start
-time. Tokens contain a fixed-size digest of the query. The cursor also binds
+community, reader, exact query, community access-policy stamp, and database
+start time. Tokens contain a fixed-size digest of the query. The cursor also binds
 the last page position. Relay instances use the
 same configured signing identity, so another instance can serve a continuation.
 No server-side manifest or Redis allocation is required.
@@ -282,20 +309,22 @@ No server-side manifest or Redis allocation is required.
 `event` is the complete signed current revision. `remove` has one meaning:
 the requested artifact is unavailable for this query. It does not distinguish
 a missing identity, deletion, redaction, query exit, or denied access.
-`removeChannel` names a removed membership retained for this exact reader.
+`removeChannel` names a channel that left the reader's query scope after
+membership loss, deletion, or a channel settings change.
 It applies only to local rows whose current saved home is that channel.
 An earlier move upsert to another home therefore survives a later source
 channel removal.
 
 Each pass fixes `startedAt` from the database clock. A later pass reads from
 the previous completed start time minus 120 seconds through its own start
-time, inclusive. New head writes, move-source records, and membership changes
-use database `clock_timestamp()`. The protocol assumes the delay from this
+time, inclusive. New head writes, move-source records, membership changes,
+channel deletions, and channel access changes use database `clock_timestamp()`. The protocol assumes the delay from this
 stamp to commit visibility stays within the accepted 120-second overlap.
 That overlap is an operating assumption. It is not a measured upper bound.
 
 Pages order by `(change timestamp, source, stable identity)`. The source
-separates membership removals, head changes, grants, and move-source records.
+separates membership removals, head changes, grants, move-source records,
+channel deletions, channel access gains, and channel access losses.
 The identity breaks equal timestamp ties. It does not encode creation time.
 The time window and page position are stable. The current contents can change
 between requests. Replays must be idempotent. A later pass repairs changes
@@ -304,8 +333,13 @@ that move beyond the current window.
 Only the final page returns a checkpoint. The client saves it after every
 page and local commit succeeds. A failed read keeps the prior checkpoint.
 Neither an initial read nor delta completion establishes absence. The client
-must not remove unseen rows. A fresh access grant replays older current
-heads from that channel. A move retains its source channel in the existing
+must not remove unseen rows. A fresh membership grant replays older current
+heads from that channel. So does a channel change that can give readers
+access: opening the channel, listing it, or clearing its TTL. The change
+timestamp stays inside later windows for the 120-second overlap, so every
+pass that completes in that time replays the channel's current heads, with
+deleted heads as `remove`, to every current reader of the channel. Other
+channel edits, such as a rename, replay nothing. A move retains its source channel in the existing
 revision ledger, so a reader who cannot read the destination receives a
 current revalidation result without destination metadata.
 
@@ -330,12 +364,40 @@ or remove. An empty delta does not confirm an accepted edit.
 
 ### Access recovery and bounds
 
-Relevant channel access changes atomically advance one community policy
-stamp, including transitions on empty channels. Ordinary artifact writes do
-not update this stamp. A different stamp
-returns HTTP 409 `incremental_reset` with `reason: "policy_changed"`, without naming
-private channels. A checkpoint older than 30 days returns the same code with
-`reason: "checkpoint_expired"`.
+Channel access changes do not reset incremental sync. A deleted channel
+arrives as `removeChannel` for each reader that its last settings and roster
+let read it, and for nobody else. A channel that gains readers replays its
+current heads, as above. A settings change sends `removeChannel` only if it
+ended an eligible route into the query and the reader still lacks access.
+Making a listed open channel unlisted ends its availability in broad reads
+for non-members. A query that explicitly names it can still read it while it
+is open. Making an open channel private ends the public route, including for
+queries that name the channel. Adding a TTL excludes the channel immediately,
+including from member reads. The TTL deadline does not create another loss.
+
+The relay keeps a timestamp for each of these prior access routes. The same
+tenant and named-channel bounds apply to a removal as to an upsert. For a
+channel that was already private when it became temporary, the relay sends a
+settings loss to current readers whose membership row predates the TTL change.
+Membership removals still use their own retained records. The
+120-second overlap replays settings losses like other changes.
+
+A checkpoint older than 30 days returns HTTP 409 `incremental_reset` with
+`reason: "checkpoint_expired"`. A checkpoint whose community access-policy
+stamp differs from the current one returns the same code with
+`reason: "policy_changed"`, without naming channels. Current relays never
+move that stamp. Older relays move it on each channel access change and
+record nothing else, so the check stays until no such relay writes channel
+settings. Clients treat every reason alike.
+
+Relay versions share the checkpoint and change formats, but they can record
+and read different sets of changes. During a mixed-version rollout an older
+relay can advance a checkpoint past a settings change it does not understand.
+Route all affected writes and incremental reads to the new version at cutover.
+If versions served mixed traffic, or if the preceding version accepted losses
+without recording them, advance the access-policy stamp once per affected
+community after cutover. This starts a recovery for saved rows that missed
+their removal. Pick affected communities in batches to limit recovery load.
 
 Recovery runs a new initial read to discover current readable records and
 bounded current-ID reads for the IDs already saved locally. These reads
@@ -343,9 +405,9 @@ revalidate known IDs without a channel roster or an absence scan. Save new
 progress only after discovery, revalidation, and local commits succeed.
 Preserve preferences when a record becomes unavailable.
 
-The server retains task heads, membership removal rows, and move-source
-ledger records. Removing this recovery history requires an explicit policy
-reset before a client can resume. Whole-community deletion closes admission
+The server retains task heads, membership removal rows, channel access and
+deletion records, and move-source ledger records. Removing this history within
+the checkpoint lifetime loses changes for clients that resume. Whole-community deletion closes admission
 and purges these rows through the existing deletion path.
 
 NIP-11 advertises:

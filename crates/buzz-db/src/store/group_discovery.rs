@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{observability, Db, Result};
+use crate::{observability, Db, Result, Scope};
 
 /// The relay-signed kinds every live channel has one live event of.
 pub const GROUP_DISCOVERY_KINDS: [i32; 3] = [39000, 39001, 39002];
@@ -40,6 +40,7 @@ pub struct ChannelMissingDiscovery {
 //
 // Expands to the probe as a string literal, with the kinds array and relay
 // pubkey as the given bind parameters, so each query stays static SQL.
+// scope-lint: manual: probe reads events with e.community_id = ch.community_id (outer row is filtered)
 macro_rules! missing_kind_probe {
     ($kinds:literal, $relay:literal, $also:literal) => {
         concat!(
@@ -64,6 +65,7 @@ macro_rules! missing_kind_probe {
     };
 }
 
+// scope-lint: manual: channels ch.community_id = $1; probe joins events on ch.community_id
 const CHANNEL_MISSING_DISCOVERY_SQL: &str = concat!(
     "SELECT EXISTS (
         SELECT 1 FROM channels ch
@@ -73,6 +75,7 @@ const CHANNEL_MISSING_DISCOVERY_SQL: &str = concat!(
     "))"
 );
 
+// scope-lint: fleet: relay maintenance scan over channels of every active community
 const LIST_CHANNELS_MISSING_DISCOVERY_SQL: &str = concat!(
     "SELECT ch.community_id, community.host, ch.id, ch.created_at
      FROM channels ch
@@ -161,27 +164,33 @@ pub async fn list_channels_missing_discovery(
 impl Db {
     /// Whether a live channel lacks any of its relay-signed discovery events.
     /// See [`channel_missing_discovery`].
+    ///
+    /// Scope: [`Scope::Channel`].
     #[datastore_span(name = "channel_missing_discovery", system = "postgresql")]
     pub async fn channel_missing_discovery(
         &self,
-        community_id: CommunityId,
-        channel_id: Uuid,
+        scope: Scope,
         relay_pubkey: &[u8],
     ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
         channel_missing_discovery(&self.pool, community_id, channel_id, relay_pubkey).await
     }
 
     /// One page of channels lacking relay-signed discovery events. See
     /// [`list_channels_missing_discovery`].
+    ///
+    /// Scope: [`Scope::Fleet`]; the page spans every community.
     #[datastore_span(name = "list_channels_missing_discovery", system = "postgresql")]
     pub async fn list_channels_missing_discovery(
         &self,
+        scope: Scope,
         relay_pubkey: &[u8],
         created_since: DateTime<Utc>,
         created_before: DateTime<Utc>,
         after: Option<(DateTime<Utc>, Uuid)>,
         limit: i64,
     ) -> Result<Vec<ChannelMissingDiscovery>> {
+        scope.fleet_key()?;
         list_channels_missing_discovery(
             &self.pool,
             relay_pubkey,

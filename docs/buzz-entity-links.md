@@ -1,16 +1,18 @@
 # Buzz Entity Links
 
-Status: **partially implemented**. Done on this branch:
+Status: **partially implemented**. The desktop slices below were built in the
+legacy desktop app, which has been removed from this repository; the desktop
+app now lives in [block/buzz-app](https://github.com/block/buzz-app). Done:
 
 - Slice 0 — HTTPS relay git clone URLs (`{relay-origin}/git/<pubkey>/<repo>`)
   render as Buzz repository preview cards in chat
-  (`desktop/src/shared/lib/linkPreview.ts`).
+  (`linkPreview.ts`).
 - Slice 1 — `buzz://pr|issue|repo|project` deep links: `entityLink.ts`
   builders/parser, preview cards with relay title enrichment (repo and
   project titles resolve from their announcement events), in-timeline click
   navigation to `/projects/$projectId`.
 - Slice 2 — OS-level deep links: the `repo`/`project`/`pr`/`issue` hosts in
-  `desktop/src-tauri/src/deep_link.rs` emit `deep-link-entity`, and
+  `deep_link.rs` emit `deep-link-entity`, and
   `useEntityDeepLinks` routes them through the same handler as in-timeline
   clicks.
 - Slice 3 (create-command part) — `crates/buzz-cli/src/links.rs`, `link`
@@ -21,28 +23,28 @@ Status: **partially implemented**. Done on this branch:
   issue, and pull request row menus and as a copy button in the project,
   issue, and pull request detail headers.
 
-Still unimplemented: `link` on get commands and the follow-ups in slice 4.
+Still unimplemented: `link` on get commands, [`relay=`](#community-relay) and
+the follow-ups in slice 4.
 
 ## Problem
 
 When a message contains a GitHub URL, the desktop client renders a rich
 preview card ("GitHub · PR block/buzz #4020") below the message. Those cards
 are produced entirely client-side by URL parsing in
-`desktop/src/shared/lib/linkPreview.ts` and rendered by
-`desktop/src/shared/ui/link-preview-attachment.tsx`.
+`linkPreview.ts` and rendered by
+`link-preview-attachment.tsx`.
 
 Buzz-hosted entities have no equivalent. There is **no link format at all**
 for a Buzz repository, project, pull request, or issue:
 
 - The only rich deep link today is `buzz://message?channel=…&id=…`
-  (`desktop/src/features/messages/lib/messageLink.ts`), rendered as an inline
+  (`messageLink.ts`), rendered as an inline
   pill via `remarkMessageLinks.ts` + `MessageLinkPill.tsx`.
-- OS-level deep links (`desktop/src-tauri/src/deep_link.rs`,
-  `desktop/src/shared/deep-link.ts`) support `connect`, `join`,
+- OS-level deep links (`deep_link.rs`,
+  `deep-link.ts`) support `connect`, `join`,
   `add-community`, `message`, and `nostr-bind` — no git entities.
 - `buzz pr open` / `buzz issues create` return raw event ids; there is no URL
-  in their output and no guidance in the agent base prompt
-  (`crates/buzz-acp/src/base_prompt.md`) for referencing Buzz work items in
+  in their output and no guidance in the agent base prompt for referencing Buzz work items in
   chat. Agents can only say "PR up" with a hex id.
 - The relay-served web client only has `/repos/$repoId`; no PR/issue pages.
 
@@ -65,9 +67,8 @@ free.
 
 - Web (browser) pages for PRs/issues — the web client has no such views yet,
   so links are app-only, same as `buzz://message` today.
-- Cross-community links. Like `buzz://message`, links are interpreted against
-  the community the message was received in. A `relay=` query parameter is
-  reserved for a future cross-community version but not emitted or consumed.
+- Cross-community links. v1 links are interpreted against the community the
+  message was received in. [`relay=`](#community-relay) adds the community.
 - Generic OpenGraph unfurling for arbitrary URLs — that is the separate
   `proto/rich-link-previews` prototype and stays orthogonal.
 - Mobile rendering. Mobile should degrade gracefully (plain link) in v1;
@@ -108,6 +109,26 @@ Validation rules match the existing codebase: `owner` and `id` are
 `/^[a-f0-9]{64}$/`; `d` follows addressable d-tag rules already enforced in
 `projectModels.ts` / `buzz-sdk`.
 
+### Community (`relay=`)
+
+Status: **specified, not yet implemented**.
+
+Any navigation link can name the community it belongs to:
+
+```
+buzz://message?channel=<uuid>&id=<event>&relay=wss%3A%2F%2Frelay.example
+```
+
+The value is the community's `wss://` origin, percent-encoded, as in
+`buzz://join?relay=…`. HTTPS `/open/` links don't need it: their host names the
+community.
+
+- The link opens only in that community, and only if the viewer has joined it.
+  It never makes a client connect to or join a community.
+- Without `relay=`, the link opens in the community the message was received in
+  or, from outside the app, the selected one.
+- A repeated or malformed `relay` makes the link invalid.
+
 ### HTTPS URLs
 
 Agents naturally paste HTTPS clone URLs
@@ -120,12 +141,33 @@ not a browsable page), so clone-URL cards and inline clone-URL anchors get
 the same in-app click navigation as explicit entity links, and both
 spellings of the same repository dedupe to one card.
 
-PRs, issues, and projects have no HTTPS page to link to (the web client has
-no such routes), which is why they use the `buzz://` scheme above: it is
+PRs, issues, and projects have no HTTPS page of their own (the web client has
+no such views), which is why they use the `buzz://` scheme above: it is
 community-relative by construction, matches the established `buzz://message`
 precedent, and requires no new relay surface. If web views land later, the
 desktop can additionally recognize those `{relay-origin}/…` URLs with the
 same card treatment.
+
+Places that drop custom schemes (GitHub and Slack markdown, terminals) can
+use the relay's HTTPS front instead: `{relay-origin}/open/<rest>` is a
+public page that opens `buzz://<rest>`, keeping the path and query byte for
+byte, and offers an **Open in Buzz** button and a download link if the app
+doesn't open. Desktop browsers open the app on load; phones and tablets wait
+for a tap on the button, since their browsers show an error for a scheme no
+app handles. It forwards only the navigation forms `message`, `channel`,
+`repo`, `pr` and `issue`, and `dm/new?to=<pubkey>` with a lowercase
+64-character hex `to`, which opens a New message draft addressed to that
+person and sends nothing until they press send. Invite, authorization and
+install links get "This link doesn't work", and so do links missing a
+required field, such as a `message` link without its `id`. On a phone the button appears only for
+links Buzz mobile opens: `buzz://channel/<uuid>` with no query, and `message`
+links with no path, only the keys `channel`, `id` and `thread` (each once),
+a UUID `channel` and 64-character hex `id` and `thread`. Other links,
+`dm/new` included, ask the visitor to open the link on a computer. For example,
+`https://relay.example/open/message?channel=<uuid>&id=<event>` opens
+`buzz://message?channel=<uuid>&id=<event>`. Like any `buzz://` navigation
+link, it opens in the community selected in the app. The page doesn't pass on
+which relay served it until clients read [`relay=`](#community-relay).
 
 ## Rendering in chat (desktop)
 
@@ -164,7 +206,7 @@ a nice-to-have and explicitly deferred to a follow-up.
 
 ### New module
 
-`desktop/src/shared/lib/entityLink.ts` (placed in `shared/lib` rather than
+`entityLink.ts` (placed in `shared/lib` rather than
 the projects feature so `linkPreview.ts` — also `shared/lib` — can import
 it without a feature→shared boundary violation):
 
@@ -203,7 +245,7 @@ If resolution fails (entity not visible in this community), show the same
 kind of toast fallback used for unresolvable message links.
 
 **OS-level** *(implemented)*: the `repo` / `project` / `pr` / `issue` hosts
-in `desktop/src-tauri/src/deep_link.rs` validate the link's canonical form
+in `deep_link.rs` validate the link's canonical form
 (so a malformed link does not raise and focus the window for a navigation
 that would then be declined), then emit `deep-link-entity` with the URL
 verbatim. `useEntityDeepLinks` — sibling to `useMessageDeepLinks.ts`, mounted
@@ -232,7 +274,7 @@ just created.
 
 ## Agent guidance
 
-One addition to `crates/buzz-acp/src/base_prompt.md`, next to the existing
+One addition to the agent base prompt, next to the existing
 `--channel` rule for PR opens:
 
 > When you announce a pull request, issue, repository, or project in a
@@ -271,7 +313,7 @@ No persona changes needed — the base prompt applies to all managed agents.
    golden-format test. Still open: `link` on the get commands.
 4. **Follow-ups (separate)** — status chips on PR/issue cards, mobile
    pill/card rendering, web PR/issue routes + HTTPS link recognition,
-   cross-community `relay=` parameter.
+   cross-community [`relay=`](#community-relay) parameter.
 
 ## Security considerations
 

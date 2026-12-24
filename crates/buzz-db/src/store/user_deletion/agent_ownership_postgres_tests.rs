@@ -4,6 +4,7 @@ use crate::user_deletion::{
     account_batches::AccountBatchOptions, content_batches::ContentBatchOptions,
     profile_batches::ProfileBatchOptions, ExecutionMode,
 };
+use crate::Scope;
 use nostr::ToBech32;
 use serde_json::Value;
 
@@ -53,7 +54,11 @@ impl Fixture {
 
     async fn assert_handlers(&self, owned: Option<Uuid>) {
         let store = self.db.user_deletion_store();
-        let media = self.db.user_media_targets(&self.human).await.unwrap();
+        let media = self
+            .db
+            .user_media_targets(Scope::Fleet, &self.human)
+            .await
+            .unwrap();
         assert_eq!(
             media.agents,
             owned
@@ -213,7 +218,10 @@ async fn discovery_preserves_each_callers_original_limit_without_truncating_comm
     sqlx::query("INSERT INTO users(community_id,pubkey,agent_owner_pubkey) SELECT c,decode(lpad(to_hex(n),64,'0'),'hex'),decode($3,'hex') FROM unnest(ARRAY[$1::uuid,$2::uuid]) c CROSS JOIN generate_series(1,5000) n")
         .bind(f.communities[0]).bind(f.communities[1]).bind(&f.human)
         .execute(f.db.pool()).await.unwrap();
-    let media = f.db.user_media_targets(&f.human).await.unwrap();
+    let media =
+        f.db.user_media_targets(Scope::Fleet, &f.human)
+            .await
+            .unwrap();
     assert_eq!(media.agents.len(), 10001);
     assert_eq!(media.pubkeys().len(), 5002);
     assert!(media
@@ -222,7 +230,7 @@ async fn discovery_preserves_each_callers_original_limit_without_truncating_comm
     sqlx::query("INSERT INTO users(community_id,pubkey,agent_owner_pubkey) SELECT $1,decode(lpad(to_hex(n),64,'0'),'hex'),decode($2,'hex') FROM generate_series(5001,9998) n")
         .bind(f.communities[0]).bind(&f.human).execute(f.db.pool()).await.unwrap();
     assert_eq!(
-        f.db.user_media_targets(&f.human)
+        f.db.user_media_targets(Scope::Fleet, &f.human)
             .await
             .unwrap()
             .pubkeys()

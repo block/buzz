@@ -4,7 +4,7 @@
 
 Anyone who can prompt an agent can try to steer it, so someone who can't read a private channel can ask an agent that can. We're not trying to solve prompt injection. We want to control agents' ability to expose private information to an audience that isn't intended to have it.
 
-Buzz already knows who can read every channel, so we build on that rather than a second access-control system like the [broker design](docs/practical-information-flow-for-buzz-agents.md). Where membership isn't enough, we add **classifications** on channels and **clearances** on people and agents.
+Buzz already knows who can read every channel, so we build on that rather than a second access-control system. Where membership isn't enough, we add **classifications** on channels and **clearances** on people and agents.
 
 *This is directional and not yet implemented. See [Status](#status).*
 
@@ -29,7 +29,7 @@ Two rules, on every policy:
 
 So a cleared agent reads down and writes up, and everyone who can read what it writes is cleared for every channel it read while that channel was classified, no matter who added it where. An agent with no clearance works the way it does today. To keep one out of a channel, classify the channel.
 
-Only private channels carry classifications. DMs and open channels are always at *none* – this means they're all readable to any agent that's given access, but an agent with any clearance at all won't be able to write into them. Similarly, the global event space – i.e., all events posted without a channel – is also effectively treated as *none* and unwritable by agents with a clearance. (The exceptions to this rule are a DM whose only members are the agent and its owner, kinds only the agent and its owner can read, and the agent's profile, which the owner has to sign.)
+Only private channels carry classifications. DMs and open channels are always at *none* – this means they're all readable to any agent that's given access, but an agent with any clearance at all won't be able to write into them. Similarly, the global event space – i.e., all events posted without a channel – is also effectively treated as *none* and unwritable by agents with a clearance. (The exceptions are a DM whose only person is the owner of an agent in it, and kinds only an agent and its owner can read. These count as classified, and stay so, at the highest clearance the owner's agents in them have held on each policy, so the rules above apply: the owner can read them only while cleared that high, and so can any agent later added to that DM. The last exception is an agent's profile, which its owner has to sign, and can do so only while cleared that high.)
 
 To keep two audiences apart, give each a set of channels with its own policy. An agent cleared on both can then only write where both are classified.
 
@@ -71,7 +71,7 @@ Clients show which agents are in a channel and where they can post, and may have
 
 ## Status
 
-Guests are read-only today, and the relay won't make a private channel open unless only the sender and their own agents were ever in it. Everything else is still to build. Channels stay unclassified until rule 1 covers every read path: events, audio, media, search and Git. Agents stay uncleared until rule 2 and profile approval cover every write path: events, audio, Git and the actions workflows take. Every rule only refuses, and if enforcement is turned off, classified channels fail closed: nobody reads them, and cleared agents can't write. Wire formats belong in the NIPs that own agent identity.
+Guests are read-only today, and writers (a write-only role for integrations that post into a private channel) are the opposite: they post chat, replies and reactions but read nothing, so a leaked integration key cannot read what the channel holds. The relay won't make a private channel open unless only the sender and their own agents were ever in it. Everything else is still to build. Channels stay unclassified until rule 1 covers every read path: events, audio, media, search and Git. Agents stay uncleared until rule 2 and profile approval cover every write path: events, audio, Git and the actions workflows take. Every rule only refuses, and if enforcement is turned off, classified channels fail closed: nobody reads them, and cleared agents can't write. Wire formats belong in the NIPs that own agent identity.
 
 ---
 

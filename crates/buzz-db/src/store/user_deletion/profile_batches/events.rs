@@ -8,13 +8,16 @@ use std::sync::Arc;
 pub(super) struct Snapshot {
     signer: String,
     time: u64,
-    survivors: Arc<Vec<String>>,
+    /// Each surviving archived pubkey and its replacement, if any.
+    survivors: Arc<Vec<(String, Option<String>)>>,
 }
 pub(super) struct Selected {
     pub id: Vec<u8>,
     pub key: Value,
     pub fingerprint: String,
     pub snapshot: Option<Snapshot>,
+    /// Selected only because its agent has no user row here.
+    pub conditional: bool,
 }
 
 fn subject(tags: &Value, name: &str) -> Result<String> {
@@ -40,23 +43,85 @@ fn subject(tags: &Value, name: &str) -> Result<String> {
     normalize_user_deletion_pubkey(value)
 }
 
+/// Agent definitions reported in detail; any beyond this set `truncated`.
+pub(super) const SKIPPED_DETAILS: usize = 100;
+
+/// An agent definition left in place because this community cannot confirm it
+/// is the target's to delete.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub struct SkippedDefinition {
+    /// Event id, hex.
+    pub event: String,
+    /// Event kind, 30177 or 30179.
+    pub kind: i32,
+    /// Signer, hex.
+    pub signer: String,
+    /// Agent named in the `d` tag, hex.
+    pub agent: String,
+    /// Why it was left in place.
+    pub reason: String,
+}
+
+/// Skipped definitions, deduplicated by event id across plans and retries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Skipped {
+    /// Up to [`SKIPPED_DETAILS`] skipped definitions.
+    pub definitions: Vec<SkippedDefinition>,
+    /// More definitions were skipped than are listed.
+    pub truncated: bool,
+}
+
+impl Skipped {
+    pub(super) fn is_empty(&self) -> bool {
+        self.definitions.is_empty() && !self.truncated
+    }
+    /// Adds one definition, keeping the first report of each event.
+    pub(super) fn add(&mut self, definition: SkippedDefinition) {
+        if self.definitions.iter().any(|d| d.event == definition.event) {
+            return;
+        }
+        if self.definitions.len() < SKIPPED_DETAILS {
+            self.definitions.push(definition);
+        } else {
+            self.truncated = true;
+        }
+    }
+    pub(super) fn merge(&mut self, other: Skipped) {
+        self.truncated |= other.truncated;
+        for definition in other.definitions {
+            self.add(definition);
+        }
+    }
+}
+
+/// Selects the target's profile events. Agent definitions whose ownership this
+/// community cannot confirm are left in place and added to `skipped` instead
+/// of stopping the cleanup. The account's own definitions selected only
+/// because their agent has no user row here add that agent to `absent`.
 pub(super) async fn select(
     conn: &mut PgConnection,
     scope: &Scope,
     max: u32,
+    skipped: &mut Skipped,
+    absent: &mut Vec<String>,
 ) -> Result<Vec<Selected>> {
     // Scope before payload inspection. Case-insensitive subject comparison covers historical hex.
     // Historical replacement references survive unarchive removing the canonical row.
+    // A snapshot can name a target only as a survivor's replacement (`p[2]`); it
+    // still needs a rebuild once the account phase clears that replacement.
     // The statement budget bounds the fallback tag scan; no new schema is required.
-    let candidate_sql="SELECT id,created_at,kind,encode(pubkey,'hex') AS author,channel_id,
+    // scope-lint: manual: filters events by community_id = $1; profile_kinds! is a literal list
+    let candidate_sql=concat!("SELECT id,created_at,kind,encode(pubkey,'hex') AS author,channel_id,
         CASE WHEN pg_column_size(tags)<=65536 THEN tags END AS tags,
         jsonb_build_object('id',id,'created_at',created_at) AS key,encode(sha256(convert_to(to_jsonb(e)::text,'UTF8')),'hex') AS fingerprint
-        FROM events e WHERE community_id=$1 AND kind IN (0,10100,30177,30179,30382,9035,9036,8002,8003,13535)
+        FROM events e WHERE community_id=$1 AND kind IN (", profile_kinds!(), ")
         AND (pubkey=ANY($2::bytea[]) OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
           WHERE (tag->>0 IN ('p','d') AND lower(tag->>1)=ANY($3::text[])) OR (tag->>0='consent' AND lower(tag->>2)=ANY($3::text[]))
-          OR (kind IN (9035,9036,8002,8003) AND tag->>0='replaced-by' AND lower(tag->>1)=ANY($3::text[]))))
-        ORDER BY created_at,id LIMIT $4";
+          OR (kind IN (9035,9036,8002,8003) AND tag->>0='replaced-by' AND lower(tag->>1)=ANY($3::text[]))
+          OR (kind=13535 AND tag->>0='p' AND lower(tag->>2)=ANY($3::text[]))))
+        ORDER BY created_at,id LIMIT $4");
     // Bound payload memory before materializing candidate tags. The query remains read-only.
+    // scope-lint: manual: budget wraps candidate_sql, which filters events by community_id = $1
     let budget_sql = format!("SELECT count(*) AS count, COALESCE(sum(pg_column_size(tags)),0)::bigint AS bytes FROM ({candidate_sql}) candidates");
     let budget = sqlx::query(sqlx::AssertSqlSafe(budget_sql))
         .bind(scope.community)
@@ -72,6 +137,7 @@ pub(super) async fn select(
             "profile candidates exceed item or 32 MiB payload budget",
         ));
     }
+    // scope-lint: manual: candidate_sql filters events by community_id = $1
     let candidates = sqlx::query(candidate_sql)
         .bind(scope.community)
         .bind(&scope.bytes)
@@ -84,13 +150,26 @@ pub(super) async fn select(
             "profile candidates exceed max-items; no deletion performed",
         ));
     }
-    let survivors:Vec<String>=sqlx::query_scalar("SELECT pubkey FROM archived_identities WHERE community_id=$1 AND NOT(pubkey=ANY($2::text[])) ORDER BY pubkey LIMIT 10001")
+    let survivors:Vec<(String,Option<String>)>=sqlx::query_as("SELECT pubkey,replaced_by FROM archived_identities WHERE community_id=$1 AND NOT(pubkey=ANY($2::text[])) ORDER BY pubkey LIMIT 10001")
         .bind(scope.community).bind(&scope.targets).fetch_all(&mut *conn).await?;
+    // The rebuilt snapshot lists each survivor's replacement, so it must not
+    // name a deleted identity.
+    if survivors.iter().any(|(_, replacement)| {
+        replacement.as_deref().is_some_and(|replacement| {
+            scope
+                .targets
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(replacement))
+        })
+    }) {
+        return Err(invalid("archive replacement on a surviving identity names a target; shared-history disposition required"));
+    }
     let survivors = Arc::new(survivors);
     let mut out: Vec<Selected> = Vec::new();
     // Every replacement is strictly newer than every current snapshot from that signer.
     let mut next_time: HashMap<String, u64> = HashMap::new();
     let mut snapshot_index: HashMap<String, usize> = HashMap::new();
+    let mut has_local_row: HashMap<String, bool> = HashMap::new();
     for row in candidates {
         let kind: i32 = row.try_get("kind")?;
         let author: String = row.try_get("author")?;
@@ -99,19 +178,52 @@ pub(super) async fn select(
             .ok_or_else(|| invalid("profile tags exceed 64 KiB"))?;
         let authored = scope.targets.contains(&author);
         let mut snapshot = None;
+        let mut conditional = false;
         let selected = match kind {
             0 | 10100 => authored,
             30177 | 30179 => {
                 let agent = subject(&tags, "d")?;
-                if authored && !scope.targets.contains(&agent) {
-                    return Err(invalid(
-                        "managed definition names an agent not currently owned in this community",
-                    ));
+                // The d tag is only the signer's claim: it removes the
+                // signer's own definition, never adds the agent to the targets.
+                let reason = if scope.targets.contains(&agent) {
+                    (author != scope.human).then_some("is signed by another key")
+                } else if !authored {
+                    None
+                } else if author != scope.human {
+                    Some("is signed by a target agent and names an agent this account does not own here")
+                } else {
+                    let exists = match has_local_row.get(&agent) {
+                        Some(exists) => *exists,
+                        None => {
+                            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=decode($2,'hex'))")
+                                .bind(scope.community).bind(&agent).fetch_one(&mut *conn).await?;
+                            has_local_row.insert(agent.clone(), exists);
+                            exists
+                        }
+                    };
+                    // With no local row the agent has nothing here to protect;
+                    // each write rechecks that no row has appeared since.
+                    if !exists {
+                        conditional = true;
+                        if !absent.contains(&agent) {
+                            absent.push(agent.clone());
+                        }
+                    }
+                    exists.then_some(
+                        "names an agent whose user row here is not owned by this account",
+                    )
+                };
+                if let Some(reason) = reason {
+                    let id: Vec<u8> = row.try_get("id")?;
+                    skipped.add(SkippedDefinition {
+                        event: hex::encode(id),
+                        kind,
+                        signer: author.clone(),
+                        agent,
+                        reason: reason.into(),
+                    });
                 }
-                if scope.targets.contains(&agent) && author != scope.human {
-                    return Err(invalid("managed agent definition belongs to another owner"));
-                }
-                authored && scope.targets.contains(&agent)
+                reason.is_none() && authored
             }
             30382 => {
                 let target = subject(&tags, "p")?;
@@ -171,7 +283,7 @@ pub(super) async fn select(
             _ => false,
         };
         if selected {
-            if row.try_get::<Option<Uuid>, _>("channel_id")?.is_some() {
+            if crate::channel_from_db(row.try_get("channel_id")?).is_some() {
                 return Err(invalid("channel-bearing profile requires content cleanup"));
             }
             if let Some(new_snapshot) = &snapshot {
@@ -186,11 +298,59 @@ pub(super) async fn select(
                 key: row.try_get("key")?,
                 fingerprint: row.try_get("fingerprint")?,
                 snapshot,
+                conditional,
             });
         }
     }
     Ok(out)
 }
+/// Definitions signed by anyone but the account that name `agent` or are
+/// signed by it. Selection always leaves these in place; this finds them
+/// before the agent's row goes and later plans can no longer see them.
+pub(super) async fn definitions_of(
+    conn: &mut PgConnection,
+    scope: &Scope,
+    agent: &str,
+) -> Result<Skipped> {
+    let rows = sqlx::query("SELECT encode(id,'hex') AS id, kind, encode(pubkey,'hex') AS author,
+          CASE WHEN pg_column_size(tags)<=65536 THEN tags END AS tags
+        FROM events e
+        WHERE community_id=$1 AND kind IN (30177,30179) AND pubkey<>decode($2,'hex')
+        AND (pubkey=decode($3,'hex') OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(tags)='array' THEN tags ELSE '[]'::jsonb END) tag
+          WHERE tag->>0='d' AND lower(tag->>1)=$3))
+        ORDER BY created_at,id LIMIT $4")
+        .bind(scope.community)
+        .bind(&scope.human)
+        .bind(agent)
+        .bind(SKIPPED_DETAILS as i64 + 1)
+        .fetch_all(&mut *conn)
+        .await?;
+    let mut skipped = Skipped::default();
+    for row in rows {
+        let signer: String = row.try_get("author")?;
+        let tags: Value = row
+            .try_get::<Option<Value>, _>("tags")?
+            .ok_or_else(|| invalid("profile tags exceed 64 KiB"))?;
+        // The same rule as planning: a definition must name exactly one
+        // well-formed agent. Failing rolls back the agent's removal, and the
+        // retry's plan reports the same malformed definition.
+        let named = subject(&tags, "d")?;
+        let reason = if signer == agent {
+            "is signed by a target agent"
+        } else {
+            "is signed by another key"
+        };
+        skipped.add(SkippedDefinition {
+            event: row.try_get("id")?,
+            kind: row.try_get("kind")?,
+            signer,
+            agent: named,
+            reason: reason.into(),
+        });
+    }
+    Ok(skipped)
+}
+
 fn trusted(scope: &Scope, author: &str) -> Result<()> {
     if !scope.relays.iter().any(|r| r == author) {
         return Err(invalid("subject profile/archive event has an untrusted relay signer; supply verified --relay-pubkey"));
@@ -216,10 +376,12 @@ pub(super) fn sign_snapshots(
             ));
         }
         let mut tags = vec![Tag::parse(["-"]).map_err(|_| invalid("invalid archive marker"))?];
-        for p in snapshot.survivors.iter() {
-            tags.push(
-                Tag::parse(["p", p.as_str()]).map_err(|_| invalid("invalid archive subject"))?,
-            );
+        for (p, replacement) in snapshot.survivors.iter() {
+            let tag = match replacement {
+                Some(replacement) => Tag::parse(["p", p.as_str(), replacement.as_str()]),
+                None => Tag::parse(["p", p.as_str()]),
+            };
+            tags.push(tag.map_err(|_| invalid("invalid archive subject"))?);
         }
         let event = EventBuilder::new(Kind::Custom(13535), "")
             .tags(tags)
@@ -235,7 +397,7 @@ pub(super) fn sign_snapshots(
 }
 
 pub(super) async fn replace_snapshot(
-    tx: &mut crate::AdmittedTx,
+    tx: &mut crate::CommunityTx,
     scope: &Scope,
     op: &rows::Operation,
     replacements: &HashMap<String, Event>,
@@ -243,19 +405,20 @@ pub(super) async fn replace_snapshot(
     let event = replacements
         .get(&op.key.to_string())
         .ok_or_else(|| invalid("missing signed archive replacement"))?;
-    let current: Vec<String> = sqlx::query_scalar(
-        "SELECT pubkey FROM archived_identities WHERE community_id=$1 ORDER BY pubkey LIMIT 10001",
+    let current: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT pubkey,replaced_by FROM archived_identities WHERE community_id=$1 ORDER BY pubkey LIMIT 10001",
     )
     .bind(scope.community)
     .fetch_all(tx.conn())
     .await?;
-    let expected: Vec<String> = event
+    // A replacement added since the preview changes the snapshot too.
+    let expected: Vec<(String, Option<String>)> = event
         .tags
         .iter()
         .filter_map(|t| {
             let t = t.as_slice();
             (t.first().map(String::as_str) == Some("p"))
-                .then(|| t.get(1).cloned())
+                .then(|| t.get(1).map(|p| (p.clone(), t.get(2).cloned())))
                 .flatten()
         })
         .collect();
@@ -275,4 +438,39 @@ pub(super) async fn replace_snapshot(
         return Err(invalid("archive replacement already exists; re-preview"));
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn definition(n: usize) -> SkippedDefinition {
+        SkippedDefinition {
+            event: format!("{n:064x}"),
+            kind: 30177,
+            signer: "a".repeat(64),
+            agent: "b".repeat(64),
+            reason: "test".into(),
+        }
+    }
+
+    #[test]
+    fn skipped_dedupes_before_capping_and_merge_keeps_truncation() {
+        let mut skipped = Skipped::default();
+        for n in 0..SKIPPED_DETAILS {
+            skipped.add(definition(n));
+        }
+        skipped.add(definition(0));
+        assert_eq!(skipped.definitions.len(), SKIPPED_DETAILS);
+        assert!(
+            !skipped.truncated,
+            "a duplicate at the cap is not an overflow"
+        );
+        skipped.add(definition(SKIPPED_DETAILS));
+        assert!(skipped.truncated);
+        let mut fresh = Skipped::default();
+        fresh.merge(skipped);
+        assert!(fresh.truncated);
+        assert_eq!(fresh.definitions.len(), SKIPPED_DETAILS);
+    }
 }

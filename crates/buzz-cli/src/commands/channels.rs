@@ -22,37 +22,42 @@ use crate::validate::{
 /// Stable, scriptable projection of a kind:39000 channel-metadata event: the
 /// JSON object `channels list`, `get` and `search` print for each channel.
 #[derive(Debug, Default, serde::Serialize)]
-struct ChannelSummary {
-    channel_id: String,
-    name: Option<String>,
-    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`).
-    channel_type: Option<String>,
+pub(crate) struct ChannelSummary {
+    pub(crate) channel_id: String,
+    pub(crate) name: Option<String>,
+    /// Value of the first `t` tag (`stream`, `forum`, `dm`, `workflow`, `system`,
+    /// `group`).
+    pub(crate) channel_type: Option<String>,
     /// `open` or `private`, from the single-element `["public"]` or
     /// `["private"]` tag; the same values `--visibility` takes.
     visibility: Option<String>,
     /// Values of the `t` tags after the first, in event order.
-    labels: Vec<String>,
+    pub(crate) labels: Vec<String>,
     /// Whether the relay marked the channel `["archived", "true"]`.
-    archived: bool,
+    pub(crate) archived: bool,
+    /// Whether only owners and admins may add people, from the bare
+    /// `["admin_adds"]` flag.
+    admin_adds: bool,
     /// The NIP-29 `about` tag.
-    description: Option<String>,
+    pub(crate) description: Option<String>,
     topic: Option<String>,
     purpose: Option<String>,
     /// Seconds without a message before the channel archives, from `["ttl", ...]`.
     ttl_seconds: Option<i64>,
     /// When the channel was created, from the `created_at` tag (NIP-CL).
-    created_at: Option<u64>,
+    pub(crate) created_at: Option<u64>,
     /// When the channel metadata last changed: the event's own `created_at`.
-    updated_at: Option<u64>,
+    pub(crate) updated_at: Option<u64>,
 }
 
 impl ChannelSummary {
-    fn from_event(event: &serde_json::Value) -> Self {
+    pub(crate) fn from_event(event: &serde_json::Value) -> Self {
         let mut summary = Self {
             updated_at: event.get("created_at").and_then(|v| v.as_u64()),
             ..Self::default()
         };
         let mut seen_type = false;
+        let mut seen_creator = false;
         let tags = event.get("tags").and_then(|t| t.as_array());
         for tag in tags.into_iter().flatten().filter_map(|t| t.as_array()) {
             let key = tag.first().and_then(|v| v.as_str()).unwrap_or("");
@@ -61,17 +66,21 @@ impl ChannelSummary {
                 "d" => summary.channel_id = val.unwrap_or_default().to_string(),
                 "name" => summary.name = val.map(str::to_string),
                 // The first `t` is the channel type, as in buzz-core's
-                // `channel_type_from_group_state_tags`; later `t` tags are labels.
+                // `channel_type_from_group_state_tags`; the `t` tags after it
+                // and before `P` are labels (NIP-CL identity tags). A `t` after
+                // `P`, such as a mentionable group's discovery tag, is not.
                 "t" if !seen_type => {
                     seen_type = true;
                     summary.channel_type = val.map(str::to_string);
                 }
-                "t" => summary.labels.extend(val.map(str::to_string)),
+                "t" if !seen_creator => summary.labels.extend(val.map(str::to_string)),
+                "P" => seen_creator = true,
                 // NIP-29 marks private channels; Buzz adds `public` for open ones.
                 // The presence of either tag is the source of truth; tag value is unused.
                 "private" => summary.visibility = Some("private".to_string()),
                 "public" => summary.visibility = Some("open".to_string()),
                 "archived" => summary.archived = val == Some("true"),
+                "admin_adds" => summary.admin_adds = true,
                 "about" => summary.description = val.map(str::to_string),
                 "topic" => summary.topic = val.map(str::to_string),
                 "purpose" => summary.purpose = val.map(str::to_string),
@@ -696,19 +705,40 @@ fn extract_head_expected_revision(head: &serde_json::Value) -> Option<String> {
 /// The NIP-11 extension a relay advertises when it honors the `unlisted` tag.
 const UNLISTED_EXTENSION: &str = "buzz-unlisted-channels";
 
+/// The NIP-11 extension a relay advertises when it honors the `admin_adds`
+/// tag.
+const ADMIN_ADDS_EXTENSION: &str = "buzz-admin-adds";
+
+/// Whether the relay's NIP-11 document lists `extension` in
+/// `supported_extensions`.
+pub(crate) async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+    Ok(relay_extensions(client)
+        .await?
+        .iter()
+        .any(|e| e == extension))
+}
+
+/// The relay's NIP-11 `supported_extensions`, read once for callers that
+/// check several.
+pub(crate) async fn relay_extensions(client: &BuzzClient) -> Result<Vec<String>, CliError> {
+    let raw = client.get_public("/info").await?;
+    let info: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
+    Ok(info
+        .get("supported_extensions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect())
+}
+
 /// Refuse to unlist a channel on a relay that does not advertise
 /// [`UNLISTED_EXTENSION`]. Such a relay applies the rest of the event and
 /// ignores `unlisted`, so an open channel would end up listed. Call it before
 /// anything is written.
 async fn require_unlisted_support(client: &BuzzClient) -> Result<(), CliError> {
-    let raw = client.get_public("/info").await?;
-    let info: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
-    let supported = info
-        .get("supported_extensions")
-        .and_then(|v| v.as_array())
-        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(UNLISTED_EXTENSION)));
-    if supported {
+    if relay_supports(client, UNLISTED_EXTENSION).await? {
         Ok(())
     } else {
         Err(CliError::Other(format!(
@@ -717,6 +747,21 @@ async fn require_unlisted_support(client: &BuzzClient) -> Result<(), CliError> {
     }
 }
 
+/// Refuse to turn on `admin_adds` on a relay that does not advertise
+/// [`ADMIN_ADDS_EXTENSION`]. Such a relay applies the rest of the event and
+/// ignores `admin_adds`, so anyone who may post could still add people. Call
+/// it before anything is written.
+async fn require_admin_adds_support(client: &BuzzClient) -> Result<(), CliError> {
+    if relay_supports(client, ADMIN_ADDS_EXTENSION).await? {
+        Ok(())
+    } else {
+        Err(CliError::Other(format!(
+            "this relay does not support admin-only adds (missing \"{ADMIN_ADDS_EXTENSION}\" in supported_extensions); it would ignore --admin-adds and let any member add people"
+        )))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_create_channel(
     client: &BuzzClient,
     name: &str,
@@ -725,6 +770,7 @@ pub async fn cmd_create_channel(
     description: Option<&str>,
     ttl: Option<i64>,
     unlisted: bool,
+    admin_adds: bool,
 ) -> Result<(), CliError> {
     match channel_type {
         "stream" | "forum" => {}
@@ -747,6 +793,9 @@ pub async fn cmd_create_channel(
     if unlisted {
         require_unlisted_support(client).await?;
     }
+    if admin_adds {
+        require_admin_adds_support(client).await?;
+    }
 
     let channel_uuid = Uuid::new_v4();
 
@@ -768,6 +817,7 @@ pub async fn cmd_create_channel(
         description,
         ttl,
         unlisted,
+        admin_adds,
     )
     .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
 
@@ -1497,6 +1547,7 @@ pub async fn cmd_create_channel_from_template(
     description: Option<&str>,
     ttl: Option<i64>,
     unlisted: bool,
+    admin_adds: bool,
 ) -> Result<(), CliError> {
     let templates_path = channel_templates::resolve_templates_path(templates_file)?;
     let template: ChannelTemplateRecord =
@@ -1523,6 +1574,9 @@ pub async fn cmd_create_channel_from_template(
     let ttl = ttl.map(validate_ttl_seconds).transpose()?;
     if unlisted {
         require_unlisted_support(client).await?;
+    }
+    if admin_adds {
+        require_admin_adds_support(client).await?;
     }
 
     // Owner invariant (F1): the auth-tag owner (already verified against the
@@ -1555,6 +1609,7 @@ pub async fn cmd_create_channel_from_template(
         effective_description,
         ttl,
         unlisted,
+        admin_adds,
     )
     .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
     let event = client.sign_event(builder).await?;
@@ -1671,6 +1726,7 @@ fn validate_ttl_seconds(secs: i64) -> Result<i32, CliError> {
         .map_err(|_| CliError::Usage(format!("--ttl is too large (max {} seconds)", i32::MAX)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_update_channel_fields(
     name: Option<&str>,
     description: Option<&str>,
@@ -1678,6 +1734,7 @@ fn validate_update_channel_fields(
     ttl_change: Option<Option<i32>>,
     join_role: Option<buzz_sdk::ChannelJoinRole>,
     unlisted: Option<bool>,
+    admin_adds: Option<bool>,
     auto_join: Option<bool>,
 ) -> Result<(), CliError> {
     if name.is_none()
@@ -1686,10 +1743,11 @@ fn validate_update_channel_fields(
         && ttl_change.is_none()
         && join_role.is_none()
         && unlisted.is_none()
+        && admin_adds.is_none()
         && auto_join.is_none()
     {
         return Err(CliError::Usage(
-            "at least one field required (--name, --description, --visibility, --ttl, --no-ttl, --join-role, --unlisted, --auto-join)"
+            "at least one field required (--name, --description, --visibility, --ttl, --no-ttl, --join-role, --unlisted, --admin-adds, --auto-join)"
                 .into(),
         ));
     }
@@ -1707,6 +1765,7 @@ pub async fn cmd_update_channel(
     no_ttl: bool,
     join_role: Option<buzz_sdk::ChannelJoinRole>,
     unlisted: Option<bool>,
+    admin_adds: Option<bool>,
     auto_join: Option<bool>,
 ) -> Result<(), CliError> {
     // Outer Option: None leaves TTL unchanged. Inner: Some(secs) sets it,
@@ -1724,13 +1783,17 @@ pub async fn cmd_update_channel(
         ttl_change,
         join_role,
         unlisted,
+        admin_adds,
         auto_join,
     )?;
     let channel_uuid = parse_uuid(channel_id)?;
     // `--unlisted false` needs no check: a relay without the extension lists
-    // every open channel already.
+    // every open channel already. The same holds for `--admin-adds false`.
     if unlisted == Some(true) {
         require_unlisted_support(client).await?;
+    }
+    if admin_adds == Some(true) {
+        require_admin_adds_support(client).await?;
     }
 
     let builder = buzz_sdk::build_update_channel(
@@ -1741,6 +1804,7 @@ pub async fn cmd_update_channel(
         ttl_change,
         join_role,
         unlisted,
+        admin_adds,
         auto_join,
     )
     .map_err(|e| CliError::Other(format!("build_update_channel failed: {e}")))?;
@@ -1850,10 +1914,33 @@ pub async fn cmd_add_channel_member(
     pubkeys_file: Option<&str>,
     role: Option<&str>,
 ) -> Result<(), CliError> {
-    // A lone `--pubkey` keeps the single-add output and errors unchanged.
+    let (pubkeys, single_add) = read_member_pubkeys(pubkeys, pubkeys_file)?;
+    add_channel_members(client, channel_id, &pubkeys, single_add, role).await
+}
+
+/// The people a `--pubkey`/`--pubkeys-file` add names, checked and without
+/// repeats, and whether it is a single add: a lone `--pubkey`, which keeps
+/// the single-add output and errors unchanged.
+pub(crate) fn read_member_pubkeys(
+    pubkeys: &[String],
+    pubkeys_file: Option<&str>,
+) -> Result<(Vec<String>, bool), CliError> {
     let single_add = pubkeys.len() == 1 && pubkeys_file.is_none();
     let file_text = pubkeys_file.map(read_file_or_stdin).transpose()?;
-    let pubkeys = collect_member_pubkeys(pubkeys, file_text.as_deref())?;
+    Ok((
+        collect_member_pubkeys(pubkeys, file_text.as_deref())?,
+        single_add,
+    ))
+}
+
+/// Add `pubkeys`, from [`read_member_pubkeys`], to a channel.
+pub(crate) async fn add_channel_members(
+    client: &BuzzClient,
+    channel_id: &str,
+    pubkeys: &[String],
+    single_add: bool,
+    role: Option<&str>,
+) -> Result<(), CliError> {
     let channel_uuid = parse_uuid(channel_id)?;
 
     let typed_role = match role {
@@ -1863,13 +1950,14 @@ pub async fn cmd_add_channel_member(
         Some("member") => Some(buzz_sdk::MemberRole::Member),
         Some("guest") => Some(buzz_sdk::MemberRole::Guest),
         Some("bot") => Some(buzz_sdk::MemberRole::Bot),
+        Some("writer") => Some(buzz_sdk::MemberRole::Writer),
         Some(other) => {
             return Err(CliError::Usage(format!(
-                "--role must be owner/admin/member/guest/bot (got: {other})"
+                "--role must be owner/admin/member/guest/bot/writer (got: {other})"
             )))
         }
     };
-    if let (true, [pubkey]) = (single_add, pubkeys.as_slice()) {
+    if let (true, [pubkey]) = (single_add, pubkeys) {
         let resp = send_add_members(
             client,
             channel_uuid,
@@ -2250,6 +2338,7 @@ pub async fn dispatch(
             description,
             ttl,
             unlisted,
+            admin_adds,
             template,
             templates_file,
         } => {
@@ -2264,6 +2353,7 @@ pub async fn dispatch(
                     description.as_deref(),
                     ttl,
                     unlisted,
+                    admin_adds,
                 )
                 .await
             } else {
@@ -2281,6 +2371,7 @@ pub async fn dispatch(
                     description.as_deref(),
                     ttl,
                     unlisted,
+                    admin_adds,
                 )
                 .await
             }
@@ -2294,6 +2385,7 @@ pub async fn dispatch(
             no_ttl,
             join_role,
             unlisted,
+            admin_adds,
             auto_join,
         } => {
             let visibility = visibility.as_ref().map(|v| v.to_string());
@@ -2307,6 +2399,7 @@ pub async fn dispatch(
                 no_ttl,
                 join_role.map(Into::into),
                 unlisted,
+                admin_adds,
                 auto_join,
             )
             .await
@@ -2416,6 +2509,22 @@ mod tests {
         assert_eq!(s.labels, vec!["workspace".to_string()]);
     }
 
+    /// A mentionable group's discovery tag follows `P`, so it is no label.
+    #[test]
+    fn from_event_reads_no_label_after_the_creator() {
+        let ev = event(json!([
+            ["d", "11111111-1111-1111-1111-111111111111"],
+            ["name", "design"],
+            ["t", "group"],
+            ["t", "team"],
+            ["P", "ab".repeat(32)],
+            ["t", "mentionable"],
+        ]));
+        let s = ChannelSummary::from_event(&ev);
+        assert_eq!(s.channel_type.as_deref(), Some("group"));
+        assert_eq!(s.labels, vec!["team".to_string()]);
+    }
+
     /// The channel identity tags the relay signs for a real Solo chat.
     fn solo_metadata_event() -> serde_json::Value {
         let fixture: serde_json::Value =
@@ -2458,6 +2567,7 @@ mod tests {
                 ["topic", "Composer work"],
                 ["purpose", "Track UI for the composer"],
                 ["ttl", "3600"],
+                ["admin_adds"],
                 ["created_at", "1700000000"],
             ],
         });
@@ -2471,6 +2581,7 @@ mod tests {
                 "visibility": "open",
                 "labels": [],
                 "archived": false,
+                "admin_adds": true,
                 "description": "About text",
                 "topic": "Composer work",
                 "purpose": "Track UI for the composer",
@@ -2497,6 +2608,7 @@ mod tests {
                 "visibility": null,
                 "labels": [],
                 "archived": false,
+                "admin_adds": false,
                 "description": null,
                 "topic": null,
                 "purpose": null,
@@ -2655,7 +2767,7 @@ mod tests {
 
     #[test]
     fn update_channel_fields_rejects_empty_update() {
-        let result = validate_update_channel_fields(None, None, None, None, None, None, None);
+        let result = validate_update_channel_fields(None, None, None, None, None, None, None, None);
         assert!(matches!(result, Err(CliError::Usage(_))));
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("at least one field required"));
@@ -2665,7 +2777,7 @@ mod tests {
     #[test]
     fn update_channel_fields_accepts_visibility_only_update() {
         let result =
-            validate_update_channel_fields(None, None, Some("open"), None, None, None, None);
+            validate_update_channel_fields(None, None, Some("open"), None, None, None, None, None);
         assert!(result.is_ok(), "visibility-only update should be accepted");
     }
 
@@ -5341,7 +5453,7 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-gif"]"#).await;
         let client = client(&url);
 
-        let err = cmd_create_channel(&client, "solo", "stream", "open", None, None, true)
+        let err = cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("buzz-unlisted-channels"), "{err}");
@@ -5357,6 +5469,7 @@ mod unlisted_support_tests {
             None,
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -5370,7 +5483,7 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-unlisted-channels"]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, true)
+        cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
             .await
             .unwrap();
         cmd_update_channel(
@@ -5384,6 +5497,7 @@ mod unlisted_support_tests {
             None,
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -5393,13 +5507,68 @@ mod unlisted_support_tests {
         assert!(submitted.iter().all(has_unlisted_true));
     }
 
+    fn has_admin_adds_true(event: &Value) -> bool {
+        event["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t[0] == "admin_adds" && t[1] == "true")
+    }
+
+    /// Turning `admin_adds` on needs the relay to enforce it; turning it off
+    /// does not.
+    #[tokio::test]
+    async fn admin_adds_needs_the_extension_only_to_turn_on() {
+        let (url, submitted) = relay(r#"["buzz-unlisted-channels"]"#).await;
+        let buzz = client(&url);
+        let update = |admin_adds| {
+            cmd_update_channel(
+                &buzz, CHANNEL, None, None, None, None, false, None, None, admin_adds, None,
+            )
+        };
+
+        let err = cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
+        let err = update(Some(true)).await.unwrap_err();
+        assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
+        assert!(submitted.lock().unwrap().is_empty(), "nothing is sent");
+        update(Some(false)).await.unwrap();
+        assert_eq!(submitted.lock().unwrap().len(), 1);
+
+        let (url, submitted) = relay(r#"["buzz-admin-adds"]"#).await;
+        let buzz = client(&url);
+        cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
+            .await
+            .unwrap();
+        cmd_update_channel(
+            &buzz,
+            CHANNEL,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        let submitted = submitted.lock().unwrap();
+        assert_eq!(submitted.len(), 2);
+        assert!(submitted.iter().all(has_admin_adds_true));
+    }
+
     #[tokio::test]
     async fn listed_writes_skip_the_check() {
         // The relay advertises no extensions, so a check would fail the command.
         let (url, submitted) = relay(r#"[]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, false)
+        cmd_create_channel(&client, "solo", "stream", "open", None, None, false, false)
             .await
             .unwrap();
         cmd_update_channel(
@@ -5412,6 +5581,7 @@ mod unlisted_support_tests {
             false,
             None,
             Some(false),
+            None,
             None,
         )
         .await

@@ -19,6 +19,7 @@
 //!
 //! Lane ownership: L5 (Sami).
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::{EventBuilder, Kind, Tag};
@@ -112,7 +113,7 @@ pub async fn send_moderation_notice(
     let (dm_channel, was_created) = state
         .db
         .open_dm(
-            tenant.community(),
+            Scope::Home(tenant.community()),
             &[recipient_pubkey],
             relay_pubkey_bytes.as_slice(),
             false,
@@ -146,7 +147,10 @@ pub async fn send_moderation_notice(
     // The closed-loop trust requirement needs the notice to reappear.
     state
         .db
-        .unhide_dm(tenant.community(), dm_channel_id, recipient_pubkey)
+        .unhide_dm(
+            Scope::Channel(tenant.community(), dm_channel_id),
+            recipient_pubkey,
+        )
         .await?;
     // Clients filter the sidebar on the NIP-DV snapshot, not `hidden_at`, so
     // republish it before the notice that makes them re-read.
@@ -194,6 +198,11 @@ pub async fn send_moderation_notice(
     //    (same pubkey + created_at + kind + tags + content = same SHA256 event ID).
     //    `insert_event`'s ON CONFLICT DO NOTHING ensures exactly one row is
     //    durably persisted regardless of how many workers reach this point.
+    //
+    //    So a notice can be stored more than ingest's 15 minutes after its
+    //    signed time. It is the one message that can, and activity repair
+    //    misses it only when its hand-off to the writer was lost too
+    //    (`LATE_ARRIVAL` in buzz-db's activity fill).
     let tags = vec![
         Tag::parse(["h", &dm_channel_id.to_string()])?,
         Tag::parse([MODERATION_SOURCE_TAG, &source_id.to_string()])?,
@@ -210,7 +219,7 @@ pub async fn send_moderation_notice(
 
     let (stored, _inserted) = state
         .db
-        .insert_event(tenant.community(), &event, Some(dm_channel_id))
+        .insert_event(Scope::Channel(tenant.community(), dm_channel_id), &event)
         .await?;
 
     let kind_u32 = event_kind_u32(&stored.event);
@@ -242,7 +251,7 @@ async fn publish_moderation_profile(
     // every other user profile so it is resolvable by any client.
     let (stored, was_inserted) = state
         .db
-        .replace_addressable_event(tenant.community(), &event, None)
+        .replace_addressable_event(Scope::Home(tenant.community()), &event)
         .await
         .map_err(|e| anyhow::anyhow!("moderation notice write failed: {}", e.kind()))?;
     if was_inserted {

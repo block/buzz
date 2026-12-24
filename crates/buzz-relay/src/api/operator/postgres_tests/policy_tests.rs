@@ -1,5 +1,6 @@
 mod postgres_tests {
     use super::super::*;
+    use buzz_db::Scope;
     // Included in operator::postgres_tests to reuse the real signed HTTP fixture.
     #[tokio::test]
     #[ignore = "requires Postgres"]
@@ -38,7 +39,7 @@ mod postgres_tests {
         );
         let community = state
             .db
-            .lookup_community_by_host(&host)
+            .lookup_community_by_host(Scope::Fleet, &host)
             .await
             .unwrap()
             .unwrap();
@@ -177,7 +178,11 @@ mod postgres_tests {
                 );
                 assert!(state
                     .db
-                    .community_auth_policy_status(refused_id, &operator.public_key().to_hex())
+                    .community_auth_policy_status(
+                        Scope::Fleet,
+                        refused_id,
+                        &operator.public_key().to_hex()
+                    )
                     .await
                     .unwrap()
                     .is_none());

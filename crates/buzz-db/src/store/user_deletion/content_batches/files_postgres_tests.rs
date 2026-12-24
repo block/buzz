@@ -1,6 +1,7 @@
 use super::scrub_postgres_tests::{options, setup};
 use super::*;
 use crate::user_deletion::ExecutionMode;
+use crate::Scope;
 use nostr::{EventBuilder, Kind};
 
 #[tokio::test]
@@ -8,7 +9,7 @@ use nostr::{EventBuilder, Kind};
 async fn historical_file_publications_follow_source_scope() {
     let (db, c, _, alice, bob) = setup().await;
     let other = db
-        .ensure_configured_community(&format!("files-{}.example", Uuid::new_v4()))
+        .ensure_configured_community(Scope::Fleet, &format!("files-{}.example", Uuid::new_v4()))
         .await
         .unwrap()
         .id;
@@ -19,11 +20,15 @@ async fn historical_file_publications_follow_source_scope() {
         .sign_with_keys(&bob)
         .unwrap();
     for community in [c, other] {
-        db.ensure_user(community, bob.public_key().as_bytes())
+        db.ensure_user(Scope::Home(community), bob.public_key().as_bytes())
             .await
             .unwrap();
-        db.insert_event(community, &source, None).await.unwrap();
-        db.insert_event(community, &survivor, None).await.unwrap();
+        db.insert_event(Scope::Home(community), &source)
+            .await
+            .unwrap();
+        db.insert_event(Scope::Home(community), &survivor)
+            .await
+            .unwrap();
     }
     for mode in [ExecutionMode::ReadOnly, ExecutionMode::Delete] {
         let result = db

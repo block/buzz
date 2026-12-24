@@ -1,5 +1,6 @@
 //! Exercise the production query with sparse targets amid unrelated upload history.
 use super::*;
+use crate::Scope;
 use serde_json::Value;
 
 #[tokio::test]
@@ -72,9 +73,12 @@ async fn media_discovery_and_sharing_use_indexes_without_current_membership() {
         .await
         .unwrap();
     let db = Db::from_pool(pool.clone());
-    let targets = db.user_media_targets(&alice).await.unwrap();
+    let targets = db.user_media_targets(Scope::Fleet, &alice).await.unwrap();
     assert_eq!(targets.agents, vec![(community, agent)]);
-    let actual = db.user_media_candidates(&targets, "", 500).await.unwrap();
+    let actual = db
+        .user_media_candidates(Scope::Fleet, &targets, "", 500)
+        .await
+        .unwrap();
     assert_eq!(
         actual,
         [1, 20001, 40001, 40002].map(|n| (format!("{n:064x}"), n < 40000))
@@ -113,6 +117,26 @@ async fn media_discovery_and_sharing_use_indexes_without_current_membership() {
         "idx_media_uploaders_actor_hash",
         "idx_media_uploaders_hash_actor",
         "idx_audit_media_actor_hash",
+        "idx_audit_media_hash_actor",
+    ] {
+        assert!(
+            indexes.iter().any(|index| index == expected),
+            "missing {expected}: {plan}"
+        );
+    }
+    let explain = format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {COMMUNITIES_SQL}");
+    let hashes: Vec<_> = actual.iter().map(|(hash, _)| hash.clone()).collect();
+    let plan: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
+        .bind(&hashes)
+        .bind("")
+        .bind(uuid::Uuid::nil())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    indexes.clear();
+    inspect(&plan[0]["Plan"], &mut indexes);
+    for expected in [
+        "idx_media_uploaders_hash_actor",
         "idx_audit_media_hash_actor",
     ] {
         assert!(

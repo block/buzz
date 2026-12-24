@@ -100,6 +100,7 @@ async fn run_listing_case(
         max_image_bytes: 1,
         max_gif_bytes: 1,
         max_video_bytes: 1,
+        max_video_duration_secs: 1800,
         max_file_bytes: 1,
         public_base_url: "https://media.example".into(),
         upload_records_enabled: false,
@@ -113,7 +114,13 @@ async fn run_listing_case(
     };
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        run_handler(&db, &media, ALICE, true, &mut Vec::new()),
+        run_handler(
+            &db,
+            &HandlerStorage::new(Some(&media)),
+            ALICE,
+            true,
+            &mut Vec::new(),
+        ),
     )
     .await;
     let _ = stop.send(());

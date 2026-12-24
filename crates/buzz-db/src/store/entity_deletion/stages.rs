@@ -33,6 +33,16 @@ pub struct EntityStage {
 impl EntityDeletionStore {
     /// Start the supplied current stage, preserving its first start time on retry.
     pub async fn start_stage(&self, lease: &EntityLease, stage_id: Uuid) -> Result<EntityStage> {
+        self.start_stage_with_waiting(lease, stage_id, None).await
+    }
+
+    /// Start a stage and atomically journal the intent that governs its recovery.
+    pub async fn start_stage_with_waiting(
+        &self,
+        lease: &EntityLease,
+        stage_id: Uuid,
+        waiting: Option<serde_json::Value>,
+    ) -> Result<EntityStage> {
         let mut tx = self.pool.begin().await?;
         let request = lock_owned(&mut tx, lease).await?;
         leases::validate_workflow_inventory(&mut tx, &request).await?;
@@ -59,12 +69,15 @@ impl EntityDeletionStore {
         let stage = sqlx::query_as(
             "UPDATE entity_deletion_stage_history
              SET status = 'running', started_at = COALESCE(started_at, clock_timestamp()),
+                 metadata_json = CASE WHEN $2::jsonb IS NULL THEN metadata_json
+                     ELSE jsonb_set(metadata_json, '{waiting}', $2) END,
                  updated_at = clock_timestamp()
              WHERE id = $1
              RETURNING id, request_id, target_community_id, stage, status, is_current,
                        started_at, finished_at, metadata_json, last_error, updated_at",
         )
         .bind(stage.id)
+        .bind(waiting)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -171,6 +184,9 @@ pub struct NewEntityStage {
     pub community: Option<Uuid>,
     /// Saved handler arguments.
     pub inputs: serde_json::Value,
+    /// Operator warning saved with the stage when it is created, so it is shown
+    /// before the stage runs and kept after it completes.
+    pub warning: Option<serde_json::Value>,
 }
 
 /// A workflow decision applied while the request's database lock is held.
@@ -349,7 +365,10 @@ async fn insert_stage(
     previous: Option<Uuid>,
     stage: NewEntityStage,
 ) -> Result<EntityStage> {
-    let metadata = serde_json::json!({"inputs": stage.inputs, "previous_stage_id": previous});
+    let mut metadata = serde_json::json!({"inputs": stage.inputs, "previous_stage_id": previous});
+    if let Some(warning) = stage.warning {
+        metadata["warning"] = warning;
+    }
     Ok(sqlx::query_as(
         "INSERT INTO entity_deletion_stage_history (request_id, target_community_id, stage, metadata_json)
          VALUES ($1, $2, $3, $4)

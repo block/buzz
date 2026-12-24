@@ -393,7 +393,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
         let mut lease = claim(&store, request.id, "worker").await;
         let mut stages = Vec::new();
         let mut previous = None;
-        for _ in 0..14 {
+        for _ in 0..15 {
             let row = match store.get_next_stage(&lease, previous).await.unwrap() {
                 NextStage::Finished => break,
                 NextStage::Stage(row) => row,
@@ -405,7 +405,14 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
                 .save_stage_success(
                     &lease,
                     row.id,
-                    if row.stage == "wait_for_draining" {
+                    if row.stage == "gate_user" {
+                        serde_json::json!({"identity_receipt":{"request_id":request.id,"pubkey":request.target,
+                            "identity_revoked":true,"identity_blocked":true,"revoked_at":"2026-11-18T23:00:00Z"}})
+                    } else if row.stage == "delete_account" {
+                        serde_json::json!({
+                            "deletion_receipt":{"request_id":request.id,"pubkey":request.target,"account_deleted":true}
+                        })
+                    } else if row.stage == "wait_for_draining" {
                         serde_json::json!({"drained":true})
                     } else if row.stage == "purge_content" {
                         serde_json::json!({"content": {"record": "delete_complete"}})
@@ -421,7 +428,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
             previous = None;
         }
         assert_eq!(store.get(request.id).await.unwrap().status, "completed");
-        assert_eq!(stages.len(), 4 + count as usize * 3);
+        assert_eq!(stages.len(), 5 + count as usize * 3);
         assert_eq!(
             stages.iter().filter(|(s, _)| s == "purge_profile").count(),
             count as usize
@@ -518,7 +525,7 @@ async fn corrupt_inventory_history_and_results_fail_without_inventing_progress()
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
+async fn legacy_skipped_gate_resumes_community_cleanup_without_deleting_identity() {
     let (store, _) = fixture().await;
     let target = nostr::Keys::generate().public_key().to_hex();
     let community = Uuid::new_v4();
@@ -551,6 +558,8 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
     assert_eq!(gate.target_community_id, None);
     let options = super::super::worker::RunOptions {
         db: Db::from_pool(store.pool.clone()),
+        identity: None,
+        cleanup_verified: false,
         media: None,
         row_ids: None,
         relay_pubkey: Some(nostr::Keys::generate().public_key().to_hex()),
@@ -563,17 +572,16 @@ async fn real_user_requires_gate_then_global_media_before_community_cleanup() {
         options: &options,
         report: None,
     };
-    super::super::handlers::dispatch(&store, &lease, &gate, &options)
+    // Replay a successful placeholder gate journaled by the previous release.
+    store.start_stage(&lease, gate.id).await.unwrap();
+    store
+        .save_stage_success(
+            &lease,
+            gate.id,
+            serde_json::json!({"execution_mode":"delete","implemented":false}),
+        )
         .await
         .unwrap();
-    let saved = store.inspect(request.id).await.unwrap();
-    assert_eq!(saved.stage_history[0].status, "completed");
-    assert_eq!(
-        saved.stage_history[0].metadata_json["result"],
-        serde_json::json!({
-            "execution_mode": "delete", "implemented": false
-        })
-    );
     let NextStage::Stage(drain) = store.get_next_stage(&lease, Some(gate.id)).await.unwrap() else {
         panic!("expected drain");
     };
@@ -676,4 +684,274 @@ async fn resumes_media_when_an_older_worker_committed_the_gate_transition() {
     let resumed = next(&store, &lease, None).await;
     assert_eq!(resumed.id, successor.id);
     assert_eq!(resumed.stage, "purge_media");
+}
+
+async fn insert_definition(
+    pool: &PgPool,
+    community: Uuid,
+    signer: &nostr::Keys,
+    kind: u16,
+    agent: &nostr::Keys,
+) -> String {
+    let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind), "")
+        .tags([nostr::Tag::parse(["d", &agent.public_key().to_hex()]).unwrap()])
+        .sign_with_keys(signer)
+        .unwrap();
+    sqlx::query("INSERT INTO events(community_id,id,pubkey,created_at,kind,tags,content,sig) VALUES($1,$2,$3,now(),$4,$5,'',$6)")
+        .bind(community).bind(event.id.to_bytes().as_slice()).bind(signer.public_key().to_bytes().as_slice())
+        .bind(i32::from(kind)).bind(serde_json::to_value(&event.tags).unwrap()).bind(event.sig.serialize().as_slice())
+        .execute(pool).await.unwrap();
+    event.id.to_hex()
+}
+
+/// A profile retry can no longer discover an agent whose identity an earlier
+/// attempt removed, so it would not see another key's definition of that agent
+/// as skipped. The stage journals skips before the first write, and again in
+/// the agent removal's own commit, which also catches a definition written
+/// after planning. The final list keeps only events that still exist, so a
+/// definition an earlier attempt kept and a later one deleted is not reported.
+/// Late definitions both naming the removed agent and signed by it count.
+/// RED-on-revert: drop any of the three journal or reconcile steps and an
+/// assertion below fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn profile_retry_keeps_skips_journaled_before_agent_removal() {
+    use buzz_db::user_deletion::profile_batches::ProfileBatchOptions;
+    use std::io::Write;
+    /// Once the first batch is proposed, writes a late definition of the
+    /// agent and a late definition the agent signs for an unrelated agent,
+    /// then loses output after the agent's row is removed.
+    struct Interrupt<'a> {
+        pool: &'a PgPool,
+        community: Uuid,
+        late: &'a nostr::Keys,
+        agent: &'a nostr::Keys,
+        unrelated: &'a nostr::Keys,
+        late_ids: Option<(String, String)>,
+        removing_agent: bool,
+    }
+    impl Write for Interrupt<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            for line in buf.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                let record: Value = serde_json::from_slice(line).unwrap();
+                if record["record"] == "proposed_batch" {
+                    if self.late_ids.is_none() {
+                        self.late_ids = Some(tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async {
+                                (
+                                    insert_definition(
+                                        self.pool,
+                                        self.community,
+                                        self.late,
+                                        30177,
+                                        self.agent,
+                                    )
+                                    .await,
+                                    insert_definition(
+                                        self.pool,
+                                        self.community,
+                                        self.agent,
+                                        30177,
+                                        self.unrelated,
+                                    )
+                                    .await,
+                                )
+                            })
+                        }));
+                    }
+                    self.removing_agent = record["items"][0]["table"] == "users"
+                        && record["items"][0]["key"]["pubkey"]
+                            == format!("\\x{}", self.agent.public_key());
+                }
+                if record["record"] == "batch_committed" && self.removing_agent {
+                    return Err(std::io::Error::other("lost output after agent removal"));
+                }
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let (store, _) = fixture().await;
+    let human = nostr::Keys::generate();
+    let agent = nostr::Keys::generate();
+    let other = nostr::Keys::generate();
+    let late = nostr::Keys::generate();
+    let unrelated = nostr::Keys::generate();
+    // An agent this community records under another owner until the retry.
+    let foreign = nostr::Keys::generate();
+    let target = human.public_key().to_hex();
+    let community = Uuid::new_v4();
+    sqlx::query("INSERT INTO communities(id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("{community}.profile.example"))
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO relay_members(community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(community)
+        .bind(&target)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    for key in [&human, &agent, &other, &foreign] {
+        sqlx::query("INSERT INTO users(community_id,pubkey,display_name) VALUES($1,$2,'fixture')")
+            .bind(community)
+            .bind(key.public_key().to_bytes().as_slice())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    for (owned, owner) in [(&agent, &human), (&foreign, &other)] {
+        sqlx::query("UPDATE users SET agent_owner_pubkey=$2 WHERE community_id=$1 AND pubkey=$3")
+            .bind(community)
+            .bind(owner.public_key().to_bytes().as_slice())
+            .bind(owned.public_key().to_bytes().as_slice())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+    let others = insert_definition(&store.pool, community, &other, 30179, &agent).await;
+    let claimed = insert_definition(&store.pool, community, &human, 30177, &foreign).await;
+    let request = store.submit(&target, "operator", None).await.unwrap();
+    store
+        .approve(
+            request.id,
+            "operator",
+            request.inventory_digest.as_deref().unwrap(),
+        )
+        .await
+        .unwrap();
+    // Account cleanup removes the membership before profile cleanup runs.
+    sqlx::query("DELETE FROM relay_members WHERE community_id=$1")
+        .bind(community)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let lease = claim(&store, request.id, "worker").await;
+    let options = super::super::worker::RunOptions {
+        db: Db::from_pool(store.pool.clone()),
+        identity: None,
+        cleanup_verified: false,
+        media: None,
+        row_ids: None,
+        relay_pubkey: None,
+        batch_size: 100,
+        max_items: 1_000_000,
+        delete: true,
+        next_step: true,
+    };
+    let handler = super::super::worker::HandlerOptions {
+        options: &options,
+        report: None,
+    };
+    let profile = loop {
+        let row = next(&store, &lease, None).await;
+        if row.stage == "purge_profile" {
+            break row;
+        }
+        if row.stage == "wait_for_draining" {
+            super::super::handlers::dispatch(&store, &lease, &row, &handler)
+                .await
+                .unwrap();
+            continue;
+        }
+        store.start_stage(&lease, row.id).await.unwrap();
+        let result = match row.stage.as_str() {
+            "gate_user" => serde_json::json!({"execution_mode":"delete","implemented":false}),
+            "purge_content" => serde_json::json!({"content": {"record": "delete_complete"}}),
+            _ => serde_json::json!({}),
+        };
+        store
+            .save_stage_success(&lease, row.id, result)
+            .await
+            .unwrap();
+        store.get_next_stage(&lease, Some(row.id)).await.unwrap();
+    };
+    let profiles = Db::from_pool(store.pool.clone()).user_deletion_store();
+    let batch = ProfileBatchOptions {
+        community,
+        pubkey: target.clone(),
+        relay_pubkeys: Vec::new(),
+        batch_size: 1,
+        max_items: 1000,
+    };
+    store.start_stage(&lease, profile.id).await.unwrap();
+    let mut interrupt = Interrupt {
+        pool: &store.pool,
+        community,
+        late: &late,
+        agent: &agent,
+        unrelated: &unrelated,
+        late_ids: None,
+        removing_agent: false,
+    };
+    assert!(profiles
+        .delete_profile_stage(&batch, None, (&lease, profile.id), &mut interrupt)
+        .await
+        .is_err());
+    let (late_id, signed_by_agent) = interrupt.late_ids.unwrap();
+    store
+        .fail_stage(&lease, profile.id, "lost output", Duration::from_millis(1))
+        .await
+        .unwrap();
+    // The conflicting owner goes away, so the retry deletes the account's own
+    // definition that the first attempt kept.
+    sqlx::query("DELETE FROM users WHERE community_id=$1 AND pubkey=$2")
+        .bind(community)
+        .bind(foreign.public_key().to_bytes().as_slice())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    store.start_stage(&lease, profile.id).await.unwrap();
+    let summary = profiles
+        .delete_profile_stage(&batch, None, (&lease, profile.id), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.target_pubkeys, vec![target]);
+    let events = |skipped: &Value| -> Vec<String> {
+        let mut events: Vec<String> = skipped["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["event"].as_str().unwrap().to_owned())
+            .collect();
+        events.sort();
+        events
+    };
+    let mut kept = vec![others.clone(), late_id.clone(), signed_by_agent.clone()];
+    kept.sort();
+    let mut journaled = vec![others, late_id, signed_by_agent.clone(), claimed.clone()];
+    journaled.sort();
+    assert_eq!(
+        events(&serde_json::to_value(&summary.skipped).unwrap()),
+        kept
+    );
+    let saved = store.inspect(request.id).await.unwrap();
+    let stage = saved
+        .stage_history
+        .iter()
+        .find(|s| s.id == profile.id)
+        .unwrap();
+    assert_eq!(events(&stage.metadata_json["skipped"]), kept);
+    assert_eq!(events(&stage.metadata_json["skipped_journal"]), journaled);
+    // The agent's own definition keeps the agent it names.
+    let named = summary
+        .skipped
+        .definitions
+        .iter()
+        .find(|d| d.event == signed_by_agent)
+        .unwrap();
+    assert_eq!(named.signer, agent.public_key().to_hex());
+    assert_eq!(named.agent, unrelated.public_key().to_hex());
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(id,'hex') FROM events WHERE community_id=$1 AND kind IN (30177,30179) ORDER BY 1",
+    )
+    .bind(community)
+    .fetch_all(&store.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, kept);
 }

@@ -42,6 +42,7 @@ macro_rules! backend_start_us {
 }
 
 /// This connection's backend: `(pid, backend_start in microseconds)`.
+// scope-lint: manual: reads pg_stat_activity only, no tenant table
 const BACKEND_SQL: &str = concat!(
     "SELECT pid, ",
     backend_start_us!(),
@@ -51,6 +52,7 @@ const BACKEND_SQL: &str = concat!(
 /// Signal the backend `($1 pid, $2 backend_start in microseconds)`: one row
 /// when it is on this server, none otherwise. Public only for its tests.
 #[doc(hidden)]
+// scope-lint: manual: reads pg_stat_activity only, no tenant table
 pub const CANCEL_SQL: &str = concat!(
     "SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND ",
     backend_start_us!(),

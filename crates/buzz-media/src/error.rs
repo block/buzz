@@ -60,6 +60,9 @@ pub enum MediaError {
     TokenExpired,
     #[error("timestamp out of window")]
     TimestampOutOfWindow,
+    /// This one listed object version could not supply stable, bounded receipt data.
+    #[error("{0}")]
+    InvalidObjectVersion(String),
     #[error("storage error: {0}")]
     StorageError(String),
     #[error("internal error")]
@@ -84,6 +87,9 @@ pub enum MediaError {
     CommunityWriteFenced,
     #[error("media service temporarily unavailable")]
     ServiceUnavailable,
+    /// An image variant needs building and every build slot is taken.
+    #[error("image variant is being prepared; retry shortly")]
+    VariantBusy,
     /// An access-policy lookup failed. Legacy responses match
     /// [`MediaError::ServiceUnavailable`]; Strict mode uses the NIP-FI body.
     #[error("media service temporarily unavailable")]
@@ -99,9 +105,13 @@ pub enum MediaError {
     /// A video/audio track does not use the canonical H.264/AAC codecs.
     #[error("unsupported media codec: only H.264 video and AAC audio are accepted")]
     WrongCodec,
-    /// Video duration exceeds the 600-second limit.
-    #[error("video too long: duration exceeds 600 seconds")]
-    DurationTooLong,
+    /// Video duration exceeds the configured limit
+    /// (`MediaConfig::max_video_duration_secs`).
+    #[error("video too long: duration exceeds {max_secs} seconds")]
+    DurationTooLong {
+        /// The configured maximum duration, in seconds.
+        max_secs: u32,
+    },
     /// Video resolution exceeds the 2160 short-edge / 3840 long-edge envelope.
     #[error(
         "video resolution too high: maximum is 2160 on the short edge and 3840 on the long edge"
@@ -183,6 +193,15 @@ impl MediaError {
 impl IntoResponse for MediaError {
     fn into_response(self) -> Response {
         let (status, msg) = match &self {
+            Self::VariantBusy => {
+                let body = axum::Json(serde_json::json!({"error": self.to_string()}));
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(axum::http::header::RETRY_AFTER, "1")],
+                    body,
+                )
+                    .into_response();
+            }
             Self::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             Self::DisallowedContentType(_) => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, self.to_string())
@@ -234,13 +253,16 @@ impl IntoResponse for MediaError {
             Self::UnknownContentType | Self::UnsupportedContainer | Self::WrongCodec => {
                 (StatusCode::UNSUPPORTED_MEDIA_TYPE, self.to_string())
             }
-            Self::DurationTooLong
+            Self::DurationTooLong { .. }
             | Self::ResolutionTooHigh
             | Self::MoovNotAtFront
             | Self::InvalidVideo
             | Self::InvalidImage
             | Self::MetadataForbidden => (StatusCode::UNPROCESSABLE_ENTITY, self.to_string()),
-            Self::Io(_) | Self::StorageError(_) | Self::Internal => {
+            Self::Io(_)
+            | Self::StorageError(_)
+            | Self::InvalidObjectVersion(_)
+            | Self::Internal => {
                 tracing::error!(error = %self, "media storage error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
             }
@@ -420,7 +442,7 @@ mod tests {
             MediaError::InvalidVideo,
             MediaError::MetadataForbidden,
             MediaError::MoovNotAtFront,
-            MediaError::DurationTooLong,
+            MediaError::DurationTooLong { max_secs: 1800 },
             MediaError::ResolutionTooHigh,
         ] {
             assert_eq!(
