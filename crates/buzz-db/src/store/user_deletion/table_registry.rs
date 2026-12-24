@@ -39,8 +39,9 @@ pub enum Stage {
     PurgeAccount,
     /// `purge_profile`: profile events, profile heads, archives and user rows.
     PurgeProfile,
-    /// The standalone deployment-wide account command. The workflow never runs it.
-    GlobalCommand,
+    /// `purge_global`: deployment-wide account rows. The standalone
+    /// `account-batches --global` command runs the same operations.
+    PurgeGlobal,
 }
 
 /// One table's user-deletion policy.
@@ -70,7 +71,7 @@ const fn t(
     }
 }
 
-use Stage::{GlobalCommand, PurgeAccount, PurgeContent, PurgeMedia, PurgeProfile};
+use Stage::{PurgeAccount, PurgeContent, PurgeGlobal, PurgeMedia, PurgeProfile};
 use Status::{Handled, Keep, NotUserData, Partial, Pending};
 
 /// Every relay table and what user deletion does with it, sorted by table name.
@@ -172,8 +173,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Allowlist command IDs prevent replay until expiry, independent of the signing account."),
     t("operator_listener_outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
         "Each stage deletes queued listener deliveries for the events it deletes."),
-    t("operator_listener_pubkeys", Partial, &[GlobalCommand],
-        "Only the standalone global command deletes these; the workflow never runs it."),
+    t("operator_listener_pubkeys", Handled, &[PurgeGlobal],
+        "Delete registrations naming the user as listener or target."),
     t("outbox", Keep, &[],
         "Short-lived job queue: rows are deleted when done or swept after they finish. \
          Until then, moderation deliveries name the moderator and target."),
@@ -183,9 +184,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Delete the user's read-state account row."),
     t("personal_read_frontiers", Handled, &[PurgeAccount],
         "Delete the user's read-state frontiers."),
-    t("product_feedback", Partial, &[PurgeAccount, GlobalCommand],
-        "Account deletes the user's feedback in each community. Rows with no community \
-         need the global command, which the workflow never runs."),
+    t("product_feedback", Handled, &[PurgeAccount, PurgeGlobal],
+        "Account deletes the user's feedback in each community; global deletes the rest, \
+         including feedback with no community."),
     t("pubkey_allowlist", Handled, &[PurgeAccount],
         "Delete the user's allowlist row; clear added_by on others."),
     t("push_gateway_challenges", NotUserData, &[],
@@ -224,8 +225,9 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Delete the user's community membership; clear added_by on others."),
     t("relay_operator_audit", Keep, &[],
         "Operator role audit history."),
-    t("relay_operators", Partial, &[GlobalCommand],
-        "Only the standalone global command removes operator roles; the workflow never runs it."),
+    t("relay_operators", Handled, &[PurgeGlobal],
+        "Global removes the user's database operator or moderator role, audited with the \
+         relay key. Roles from relay configuration must be removed there first."),
     t("replica_heartbeat", NotUserData, &[],
         "Single replication heartbeat row."),
     t("scheduled_sends", Handled, &[PurgeContent],
@@ -268,16 +270,38 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
 pub const COVERAGE_GAPS_MESSAGE: &str = "Automated cleanup has known gaps in these tables. \
      We haven't checked whether this user has data there.";
 
-/// Tables whose coverage is partial or pending, for the operator warning.
+/// Note on global tables a plan approved before `purge_global` leaves behind.
+pub const GLOBAL_NOT_IN_PLAN_NOTE: &str = "This plan was approved before purge_global. \
+     Run `buzz-admin user-deletions account-batches --global` for this user.";
+
+/// Tables whose coverage is partial or pending, for the operator warning on a
+/// plan that includes `purge_global`.
 ///
 /// This lists known gaps in automated cleanup. It does not check whether the
 /// user being deleted has rows in those tables.
 pub fn coverage_gaps() -> Value {
-    let tables: Vec<Value> = TABLE_POLICIES
+    coverage_gaps_for(true)
+}
+
+/// The operator warning for a plan. A plan approved before `purge_global`
+/// (`global_cleanup` false) also lists the deployment-wide tables it skips.
+pub fn coverage_gaps_for(global_cleanup: bool) -> Value {
+    let mut tables: Vec<Value> = TABLE_POLICIES
         .iter()
         .filter(|entry| matches!(entry.status, Status::Partial | Status::Pending))
         .map(|entry| json!({"table": entry.table, "status": entry.status, "note": entry.note}))
         .collect();
+    if !global_cleanup {
+        tables.extend(
+            TABLE_POLICIES
+                .iter()
+                .filter(|entry| entry.stages.contains(&Stage::PurgeGlobal))
+                .filter(|entry| !matches!(entry.status, Status::Partial | Status::Pending))
+                .map(|entry| {
+                    json!({"table": entry.table, "status": "not_in_plan", "note": GLOBAL_NOT_IN_PLAN_NOTE})
+                }),
+        );
+    }
     json!({"message": COVERAGE_GAPS_MESSAGE, "tables": tables})
 }
 
@@ -397,7 +421,7 @@ mod tests {
             Stage::PurgeContent => super::super::content_batches::cleaned_tables(),
             Stage::PurgeAccount => super::super::account_batches::cleaned_tables(),
             Stage::PurgeProfile => super::super::profile_batches::cleaned_tables(),
-            Stage::GlobalCommand => super::super::account_batches::global_cleaned_tables(),
+            Stage::PurgeGlobal => super::super::account_batches::global_cleaned_tables(),
         };
         tables.into_iter().collect()
     }
@@ -409,7 +433,7 @@ mod tests {
             Stage::PurgeContent,
             Stage::PurgeAccount,
             Stage::PurgeProfile,
-            Stage::GlobalCommand,
+            Stage::PurgeGlobal,
         ] {
             let declared = declared(stage);
             let registered: BTreeSet<&str> = TABLE_POLICIES
@@ -446,6 +470,27 @@ mod tests {
         assert!(!tables.contains(&"channels"));
         assert!(!tables.contains(&"api_tokens"));
         assert!(!tables.contains(&"audit_log"));
+        assert!(!tables.contains(&"relay_operators"));
         assert_eq!(gaps["message"], COVERAGE_GAPS_MESSAGE);
+    }
+
+    #[test]
+    fn plans_without_global_cleanup_warn_about_global_tables() {
+        let gaps = coverage_gaps_for(false);
+        let skipped: Vec<&str> = gaps["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|gap| gap["status"] == "not_in_plan")
+            .map(|gap| gap["table"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                "operator_listener_pubkeys",
+                "product_feedback",
+                "relay_operators"
+            ]
+        );
     }
 }

@@ -133,6 +133,15 @@ pub(super) fn print_warning(warning: &Value) {
         warning["message"].as_str().unwrap_or_default(),
         tables.join(", ")
     );
+    for gap in warning["tables"].as_array().into_iter().flatten() {
+        if gap["status"] == "not_in_plan" {
+            eprintln!(
+                "Warning: {}: {}",
+                gap["table"].as_str().unwrap_or_default(),
+                gap["note"].as_str().unwrap_or_default()
+            );
+        }
+    }
 }
 
 /// Account deletion, and only account deletion, carries the coverage warning,

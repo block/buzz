@@ -68,7 +68,6 @@ impl UserDeletionStore {
         .await?;
         let mut inventory = super::discovery::generate_inventory_on(&mut tx, &subject).await?;
         if skip_account {
-            inventory["workflow_version"] = 3.into();
             inventory["skip_account"] = true.into();
         }
         let digest = inventory_digest(&inventory)?;
