@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, PagerDuty, signed senders, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `pagerduty`, `signed`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite, GitHub, and signed-sender registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -601,6 +601,64 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
+
+Signed senders use `"provider":"signed"`. It suits a service that has no webhook
+format of its own and calls the gateway from the public internet, such as a CRM
+callout or a scheduled job. Unlike `internal`, every request is timestamped, so a
+captured request stops working once it is stale. Generate a random secret, use a
+distinct secret for each integration, register it with the integration, and store it
+where only the sender can read it. `PUT /v1/integrations/{id}/secret` rotates
+immediately: the old secret stops verifying at once, so update the sender's stored
+secret and the integration back to back, and have the sender retry a `401`.
+
+Each request sends `X-Buzz-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>`,
+computed over the `t` value, a `.`, and the exact request body. The header carries
+exactly one `t` and one `v1`, in either order; any other parameter is rejected as
+malformed. The gateway rejects a `t` outside its timestamp tolerance
+(`BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS`, five minutes by default), so sign every
+attempt, including retries, at send time. Post to the integration's full delivery URL
+(`/v1/webhooks/{id}` on its delivery host).
+
+The body is a JSON object with a top-level string `event_id`, which is the delivery
+ID (at most 256 bytes of printable ASCII, without spaces, `"` or `\`), and a top-level
+`event_type` of at most 128 lowercase letters, digits, `.`, `_` or `-`, for example
+`case.updated`. Reuse the `event_id` when retrying so the gateway reports the retry as
+a duplicate, and give each distinct event its own `event_id`: a delivery whose
+`event_id` the gateway still holds is a duplicate and its body is not delivered. After
+the retention period, a reused `event_id` is delivered again. Other fields are
+available under `payload`.
+
+The gateway answers `202` when it queues a delivery and `200` for a duplicate. `400`
+means a malformed header or body, `401` a bad or stale signature, and `429` or `503`
+that the sender should retry later with a fresh signature.
+
+#### Example: Salesforce
+
+Salesforce does not allow a callout inside a trigger's transaction or after
+uncommitted DML in the same transaction, so make the callout from an asynchronous
+job (`@future(callout=true)` or a Queueable that implements
+`Database.AllowsCallouts`), and reach the delivery URL through a Named Credential.
+Inside that job, with `secret` read from the org and `caseRecord` queried:
+
+```apex
+String body = JSON.serialize(new Map<String, Object>{
+    'event_id' => caseRecord.Id + '-' + caseRecord.SystemModstamp.getTime(),
+    'event_type' => 'case.updated',
+    'status' => caseRecord.Status
+});
+String t = String.valueOf(Datetime.now().getTime() / 1000);
+Blob mac = Crypto.generateMac('hmacSHA256', Blob.valueOf(t + '.' + body), Blob.valueOf(secret));
+HttpRequest req = new HttpRequest();
+req.setEndpoint('callout:Example_Buzz_Webhook');
+req.setMethod('POST');
+req.setHeader('Content-Type', 'application/json');
+req.setHeader('X-Buzz-Signature', 't=' + t + ',v1=' + EncodingUtil.convertToHex(mac));
+req.setBody(body);
+HttpResponse res = new Http().send(req);
+if (res.getStatusCode() != 200 && res.getStatusCode() != 202) {
+    // Log it, and retry 401, 429 and 503 from a new job that signs again.
+}
+```
 
 Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
