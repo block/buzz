@@ -6,6 +6,9 @@
 //! community B (NIP-43 admission confinement). `pubkey` values are 64-char
 //! lowercase hex strings.
 
+mod owner_linked_agents;
+pub use owner_linked_agents::OwnerLinkedAgent;
+
 use crate::Scope;
 use buzz_core::StoredEvent;
 use buzz_datastore_tracing::datastore_span;

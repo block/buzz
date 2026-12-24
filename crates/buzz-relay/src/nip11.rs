@@ -585,6 +585,9 @@ pub(crate) async fn nip11_document(
                 .push("buzz-v1-thread-follow".to_owned());
             info.supported_extensions
                 .get_or_insert_default()
+                .push(crate::api::buzz_v1::COMMUNITY_AGENTS_EXTENSION.to_owned());
+            info.supported_extensions
+                .get_or_insert_default()
                 .push("buzz-v1-carry-state".to_owned());
             info.supported_extensions
                 .get_or_insert_default()

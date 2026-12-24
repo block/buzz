@@ -85,6 +85,18 @@ pub(crate) async fn with_resolved_community<F: std::future::Future>(
     GUARD_COMMUNITY.scope(community, next).await
 }
 
+/// Whether the resolved community enforces admission with a configured JWT issuer.
+pub(crate) fn request_supports_jwt_delegation() -> bool {
+    crate::nip_fi_policy::request_requires_assertion()
+        && GUARD_COMMUNITY
+            .try_with(|resolution| {
+                resolution
+                    .as_ref()
+                    .is_ok_and(|community| community.jwt_binding().is_some())
+            })
+            .unwrap_or_default()
+}
+
 tokio::task_local! {
     /// Enforce: the one verdict of the guarded request in flight.
     static ENFORCE_VERDICT: RequestVerdict;

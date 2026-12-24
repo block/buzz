@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tower::ServiceExt;
 
+mod agent_directory_postgres_tests;
+
 fn proof(key: &Keys, host: &str, path: &str, method: &str, body: Option<&[u8]>) -> String {
     let mut tags = vec![
         Tag::parse(["u", &format!("https://{host}{path}")]).unwrap(),
@@ -634,12 +636,12 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                     "enabled={enabled} known_host={known_host} path={path}"
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
-                // is listed only where `buzz_v1` is served. Thread follows are
-                // listed wherever it is; the read-state signal also needs its
-                // own flag.
+                // is listed only where `buzz_v1` is served. The read-state
+                // signal also needs its own flag.
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-community-agents");
                     expected.push("buzz-v1-carry-state");
                     expected.push("buzz-v1-follow-sync");
                 }
@@ -666,7 +668,11 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         }
         // Disabled means unmounted: indistinguishable from a path that never existed.
         let mut statuses = Vec::new();
-        for path in ["/buzz/v1/me/activity", "/buzz/v1-never-existed"] {
+        for path in [
+            "/buzz/v1/me/activity",
+            "/buzz/v1/community/agents",
+            "/buzz/v1-never-existed",
+        ] {
             let request = Request::builder().uri(path).header("host", host.as_str());
             let response = crate::router::build_router(state.clone())
                 .oneshot(request.body(Body::empty()).unwrap())
@@ -674,7 +680,8 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 .unwrap();
             statuses.push(response.status());
         }
-        assert_eq!(statuses[0] == statuses[1], !enabled, "{statuses:?}");
+        assert_eq!(statuses[0] == statuses[2], !enabled, "{statuses:?}");
+        assert_eq!(statuses[1] == statuses[2], !enabled, "{statuses:?}");
     }
 }
 
