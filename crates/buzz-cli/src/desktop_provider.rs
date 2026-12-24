@@ -1584,6 +1584,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn proc_net_tcp_treats_an_unaccepted_socket_as_missing_proof() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+           0: 0100007F:1004 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 0\n";
+        assert_eq!(proc_net_tcp_uid(table, 0x1004, 0xC350), None);
+    }
+
+    #[test]
     fn lsof_finds_the_server_side_of_this_connection() {
         let out = "p100\nu501\nn127.0.0.1:50000->127.0.0.1:4100\np200\nu502\nn127.0.0.1:4100->127.0.0.1:50000\n";
         assert_eq!(lsof_uid(out, 4100, 50000), Some(502));
