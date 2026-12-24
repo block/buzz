@@ -59,6 +59,8 @@ CREATE TABLE channels (
     artifact_listed_access_lost_at TIMESTAMPTZ,
     artifact_open_access_lost_at TIMESTAMPTZ,
     artifact_member_access_lost_at TIMESTAMPTZ,
+    -- Reserved for the people-only policy. False preserves agent access.
+    people_only     BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );
