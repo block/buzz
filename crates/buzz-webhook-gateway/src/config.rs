@@ -43,6 +43,8 @@ pub struct Config {
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
     pub signing_keys: Option<Keys>,
+    /// Enable the local channel-name routing pilot.
+    pub channel_names_integration: Option<(uuid::Uuid, PublicKey)>,
     /// Operator-configured directory of the remote custody HTTP API.
     pub signer_url: Option<nostr::Url>,
     /// Request a fresh NIP-FI assertion for each remote-signer WebSocket session.
@@ -266,6 +268,25 @@ impl Config {
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
             signing_keys,
+            channel_names_integration: match (
+                env.get("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION"),
+                env.get("BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY"),
+            ) {
+                (None, None) => None,
+                (Some(id), Some(key)) => Some((
+                    id.parse().map_err(|_| {
+                        ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION")
+                    })?,
+                    PublicKey::parse(key).map_err(|_| {
+                        ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY")
+                    })?,
+                )),
+                _ => {
+                    return Err(ConfigError::Invalid(
+                        "BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY",
+                    ))
+                }
+            },
             signer_url,
             signer_assertions,
             relay_ws_connect_addr,
@@ -408,6 +429,28 @@ mod tests {
                 format!("k1:{key}"),
             ),
         ])
+    }
+
+    #[test]
+    fn channel_name_pilot_requires_both_integration_and_relay_identity() {
+        let mut env = base();
+        let integration = uuid::Uuid::new_v4();
+        let key = nostr::Keys::generate().public_key();
+        env.insert(
+            "BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION".into(),
+            integration.to_string(),
+        );
+        assert!(Config::from_map(&env).is_err());
+        env.insert(
+            "BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY".into(),
+            key.to_hex(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().channel_names_integration,
+            Some((integration, key))
+        );
+        env.remove("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION");
+        assert!(Config::from_map(&env).is_err());
     }
 
     #[test]

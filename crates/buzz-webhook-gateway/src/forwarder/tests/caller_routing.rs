@@ -72,6 +72,7 @@ async fn exercise(store: Arc<dyn Store>) {
     let subscriptions =
         Arc::new(crate::channel_subscriptions::fixtures::TestSubscriptions::default());
     let fanout = Fanout {
+        channel_names: None,
         store: store.clone(),
         subscriptions: subscriptions.clone(),
         concurrency: 10,
@@ -313,6 +314,7 @@ async fn verify_schema(pool: &sqlx::PgPool) {
         include_str!("../../../schema/tables/public/webhook_gateway_message_groups.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_user_proofs.sql"),
         include_str!("../../../schema/tables/public/webhook_gateway_agent_bindings.sql"),
+        include_str!("../../../schema/tables/public/webhook_gateway_channel_name_bindings.sql"),
     ] {
         sqlx::raw_sql(ddl).execute(&mut *tx).await.unwrap();
     }

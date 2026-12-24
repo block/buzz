@@ -419,6 +419,66 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
 
+## Experimental channel-name fallback
+
+Run the gateway migrations before starting the new binary. To enable the
+fallback for one signed `internal` integration, set both
+`BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
+`BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY` (trusted relay public key).
+Check the key against the community relay’s NIP-11 `self` at setup and
+on key rotation. Leave both unset to disable the feature. Existing bindings
+remain in PostgreSQL when disabled.
+
+Use `caller_selects_channel` with `channel_expr` set to `payload.channel_id`.
+A present `channel_id` always takes precedence. An invalid one fails delivery.
+Only if absent does the gateway use a string `channel_name`, such as
+`"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
+match must be a unique, visible, listed, active public stream or forum.
+Missing or ambiguous names fail during processing after intake. Check the
+delivery timeline. The intake acknowledgement alone does not prove delivery.
+
+The first lookup scans signed metadata and confirms the matching event by
+UUID before saving the binding. Later sends use that UUID for the same
+community, integration, agent and normalized name, even after a rename
+or reuse of the old name. The normal membership and posting checks still
+apply. To target the replacement explicitly, supply its UUID. The gateway never
+automatically redirects alerts to a new channel with the same name.
+
+For a name-only sender, verify the replacement UUID and posting permissions
+first. Pause the sender, drain pending deliveries and stop every gateway
+process for this deployment to clear in-memory bindings. In the gateway
+database, remove only the old binding using these parameters in order:
+community host, integration UUID, agent public key (hex), normalized name
+and old channel UUID.
+
+```sql
+DELETE FROM webhook_gateway_channel_name_bindings
+WHERE community_host = $1 AND integration_id = $2 AND agent = $3
+  AND channel_name = $4 AND channel_id = $5
+RETURNING channel_id;
+```
+
+Verify that exactly the old UUID was returned. Restart all gateway processes
+and send one test delivery. Confirm the saved UUID and the destination
+before resuming traffic.
+
+Only enable this for a trusted sender that authorizes the requested
+destination. A name is a routing hint, not an authorization check.
+The gateway keeps up to 1,024 positive bindings per process. Concurrent
+requests for the same new name share a successful lookup in that process.
+A cache miss checks PostgreSQL first. Each process remembers up to 64
+recent lookup failures (missing, ambiguous or over the scan limit) for
+five seconds. Transient failures are never cached. During that window a newly created
+channel may still appear missing. Distinct unknown names can each trigger
+a full scan. Prefer IDs for high-volume senders with many distinct
+destinations.
+
+Each lookup has eight seconds, including time waiting for other lookups.
+A scan is limited to 50 pages of 200 events and fails closed if the last
+page is full. Multi-page misses are scanned once more. A first binding depends on the relay’s latest
+published metadata. No check makes the read and a concurrent rename atomic.
+Use a UUID for sensitive destinations or when a precise binding is required.
+
 ## Channel-owned subscriptions
 
 In `channel_subscriptions` mode, the gateway syncs the current NIP-AR

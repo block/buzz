@@ -103,6 +103,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.forward_concurrency,
         retry_max_age,
     );
+    let fanout = if let Some((integration, relay_pubkey)) = c.channel_names_integration {
+        fanout.with_channel_names(Arc::new(
+            buzz_webhook_gateway::channel_names::ChannelNames::new(
+                store.pool().clone(),
+                Arc::clone(&signer),
+                c.relay_scheme,
+                c.relay_auth_scheme,
+                integration,
+                relay_pubkey,
+            ),
+        ))
+    } else {
+        fanout
+    };
     let fanout = tokio::spawn(fanout.run());
     let forwarder = tokio::spawn(
         Forwarder {
