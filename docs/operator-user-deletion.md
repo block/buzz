@@ -66,6 +66,16 @@ This command shares the serving relay container's memory limit. Pod replacement 
 
 ## 1. Submit once and preview the original
 
+**Accounts with more than one key.** Before submitting anything, list the current key and all historical keys from the identity provider. A request covers one key, but blocking and deletion affect the entire account. Confirm that the deployed provider supports multi-key deletion. For providers that use the following selection rules, choose one key for account deletion.
+
+1. Use the current key, even if it has no history row.
+2. Otherwise, find the latest timestamp across all links (`bound_at`) and retirements (`revoked_at`). If exactly one key marked `owner_target` was retired at that time, use it. This preserves a restored key through lockout.
+3. Otherwise, use the most recently linked key. Break equal link times with the highest binding ID.
+
+Run the steps below separately for each key with a fresh report directory and independent approval. Use the normal submission for the selected key only. For every other key, add `--skip-account` to the `ud submit` line in `start_preview` before running it. Confirm `inventory_manifest.skip_account` is true on that original request. This cleans the key’s Buzz data without calling the provider.
+
+If a provider returns 409, stop and inspect the request and provider state. The login may already be blocked while local sessions remain active. A conflict does not establish that the account is absent. If a Buzz-only request omitted `--skip-account`, reconcile any partial work before submitting a new request with the flag and obtaining fresh approval.
+
 You can submit a request even when you expect zero matching rows. A verified preview with zero proposed row changes can proceed through the same independent approval and deletion steps. The original request’s `--skip-account` setting still determines whether the workflow calls the external provider when one is configured.
 
 ```bash
@@ -229,6 +239,17 @@ jq '.stage_history[] | select(.stage == "wait_for_completion" or .stage == "glob
 ```
 
 Compare the selected records with the preview. Row files record selections before a batch commits, and retries can repeat entries. Use the saved handler results and direct checks for the outcome. For example, repeat the [event lookup](operator-user-deletion-preview.md) for an event selected for removal in Studio. Expect zero matching rows after successful deletion. Verify that an expected retained record or shared storage version still exists. Check pending community requests before reporting deletion of an entire community.
+
+**For multi-key account deletion**, verify cleanup for every listed key. In the selected key’s report directory, check for a provider deletion receipt matching the original request and key.
+
+```bash
+jq -e '. as $request | any(.stage_history[];
+    .stage == "delete_account" and .status == "completed" and
+    (.metadata_json.result.deletion_receipt |
+        .request_id == $request.id and .pubkey == $request.target and .account_deleted == true))' "$OUT/delete.json"
+```
+
+If this check fails, inspect the provider outcome before reporting the account deleted. A skipped stage or an absent-account response does not confirm that this request deleted the account.
 
 Share the final inspection (`$OUT/delete.json`) and saved row report (`$OUT/$DELETE_REPORT`) with the authorized requester through the restricted case record. Include the results of the source checks and identify any gaps across attempts.
 
