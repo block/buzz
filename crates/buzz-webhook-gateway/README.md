@@ -602,7 +602,12 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
-Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+Internal services use `"provider":"internal"`. Use the delivery URL as issued.
+The integration ID must be a lowercase, hyphenated UUID with no percent escapes
+so path-based access rules and the gateway agree on the URL. Other spellings
+of the same ID return 404.
+
+Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
 the header can carry up to eight comma-separated `v1=<hex>` signatures.
 
