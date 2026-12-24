@@ -551,26 +551,9 @@ async fn human_unread_cutover_and_late_person_write_since() {
     // Late-arriving person message whose `received_at` is behind `head_agent`
     // (but after viewer's `read_through`) updates `person_*` and bumps `updated_at`.
     let late_person = f.event(&f.other, 9, "late person", 19, vec![]);
-    let (_, inserted) =
-        f.db.insert_event_with_thread_metadata(
-            crate::Scope::Channel(f.community, f.channel),
-            &late_person,
-            None,
-        )
-        .await
-        .expect("insert late person");
-    assert!(inserted);
+    f.lose(&late_person, None).await;
     let late_at = head_at - chrono::Duration::milliseconds(1);
-    sqlx::query(
-        "UPDATE events SET received_at = $3 \
-         WHERE community_id = $1 AND id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(late_person.id.as_bytes().as_slice())
-    .bind(late_at)
-    .execute(&f.pool)
-    .await
-    .expect("set late received_at");
+    f.arrive(&late_person, late_at).await;
     writer::write_late_for_test(
         &f.pool,
         f.community,
