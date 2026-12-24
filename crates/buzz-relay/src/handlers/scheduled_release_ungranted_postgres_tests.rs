@@ -113,6 +113,7 @@ async fn enqueue_virtual_schedule(
     };
     let deferred = DeferredActionAdmission {
         nip_fi: Some(DeferredNipFi {
+            device_primary: None,
             issuer: issuer.to_owned(),
             iat_secs: b.now - 10,
             iat_nanos: 0,

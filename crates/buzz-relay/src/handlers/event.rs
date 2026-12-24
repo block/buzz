@@ -1347,11 +1347,13 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
         }
     };
 
-    // Only schedule instructions and agent role grants consume deferred admission; avoid locking
+    // Only schedules, DM opens and agent role grants consume admission evidence; avoid locking
     // `nip_fi_gate` / `auth_state` or allocating strings on ordinary live events.
     let deferred = matches!(
         kind_u32,
-        buzz_core::kind::KIND_SCHEDULE_INSTRUCTION | buzz_core::kind::KIND_AGENT_ROLE_GRANT
+        buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
+            | buzz_core::kind::KIND_AGENT_ROLE_GRANT
+            | buzz_core::kind::KIND_DM_OPEN
     )
     .then(|| super::ingest::DeferredActionAdmission {
         nip_fi: conn.nip_fi_assertion.as_ref().map(|a| {

@@ -506,6 +506,20 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
             None
         };
 
+        let device_primary = match claims.get("nostr_device_primary") {
+            None => None,
+            Some(raw)
+                if actor_class == ActorClass::Person
+                    && matches!(policy.token_class(), TokenClass::DedicatedNipFi) =>
+            {
+                let key = parse_lowercase_hex_key(raw)?;
+                if Some(key) == asserted_key {
+                    return Err(VerifierError::ClaimRejected);
+                }
+                Some(key)
+            }
+            Some(_) => return Err(VerifierError::ClaimRejected),
+        };
         Ok(VerifiedAssertion::seal(
             policy.issuer().to_owned(),
             subject,
@@ -524,6 +538,7 @@ impl<S: IssuerKeySource> FederatedAssertionVerifier<S> {
                 token.to_owned(),
             ),
         )
+        .with_device_primary(device_primary)
         .with_profile_assertion(profile_assertion))
     }
 

@@ -789,6 +789,19 @@ pub async fn grow_dm(
     // A DM of at most one person and their agents stays theirs: people
     // joining it start a DM of everyone instead.
     let current: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
+    // A service DM with sibling devices retains the original pair's hash.
+    // It cannot become a group in place or change identity on a history reopen.
+    // Ordinary DMs use either the exact set or the people-only fingerprint.
+    if stored.as_deref().is_some_and(|hash| {
+        hash != compute_participant_hash(&current) && hash != dm_identity_hash(&current, &agents)
+    }) {
+        tx.rollback().await?;
+        return if added.is_empty() {
+            Ok(DmGrowth::Grown { added: Vec::new() })
+        } else {
+            Ok(DmGrowth::PeopleStartNewDm)
+        };
+    }
     if count_people(&current, &agents) < 2 && count_people(&grown, &agents) >= 2 {
         tx.rollback().await?;
         return Ok(DmGrowth::PeopleStartNewDm);
@@ -1502,6 +1515,75 @@ impl Db {
             policy,
         )
         .await
+    }
+
+    /// Open a service DM for an additional issuer-proven device. The original
+    /// pair remains the unique lookup key. A concurrent first open converges
+    /// through the same constraint as an ordinary open. Never revive a removal.
+    #[datastore_span(name = "open_device_dm", system = "postgresql")]
+    pub async fn open_device_dm(
+        &self,
+        scope: Scope,
+        primary: &[u8; 32],
+        service: &[u8; 32],
+        device: &[u8; 32],
+    ) -> Result<(ChannelRecord, bool, bool)> {
+        let community = scope.home_key()?;
+        let denied = || DbError::AccessDenied("device DM unavailable".into());
+        if primary == service || primary == device || device == service {
+            return Err(denied());
+        }
+        let mut tx = crate::begin_community_write_transaction(
+            &self.pool,
+            community,
+            crate::observability::WriterOperation::EventWrite,
+        )
+        .await?;
+        for key in [primary, device, service] {
+            if crate::relay_members::lock_member_role(tx.conn(), community, &hex::encode(key))
+                .await?
+                .as_deref()
+                != Some("member")
+            {
+                return Err(denied());
+            }
+        }
+        let agents = agents_among(tx.conn(), community, &[primary, device]).await?;
+        if !agents.is_empty() {
+            return Err(denied());
+        }
+        let pair: [&[u8]; 2] = [primary, service];
+        let (channel, created) =
+            find_or_create_dm(tx.conn(), community, &pair, primary, false, &|_, _| {
+                Err("not a service DM".into())
+            })
+            .await?;
+        crate::channel_members::lock_channel_for_member_put(&mut tx, channel.id).await?;
+        let members = locked_dm_members(tx.conn(), community, channel.id, primary).await?;
+        // Recheck the pair under lock. A fork, member removal, or growth to
+        // a group must never admit a device to the wrong history.
+        let hash = compute_participant_hash(&pair);
+        let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 AND participant_hash = $3 AND visibility = 'private')")
+            .bind(community.as_uuid()).bind(channel.id).bind(hash.as_slice()).fetch_one(tx.conn()).await?;
+        if !active || !members.iter().any(|key| key.as_slice() == service) {
+            return Err(denied());
+        }
+        let joined = !members.iter().any(|key| key.as_slice() == device);
+        if joined {
+            if members.len() >= 5 {
+                return Err(denied());
+            }
+            let inserted = sqlx::query("INSERT INTO channel_members (community_id,channel_id,pubkey,role,invited_by) VALUES ($1,$2,$3,'member',$4) ON CONFLICT DO NOTHING")
+                .bind(community.as_uuid()).bind(channel.id).bind(device.as_slice()).bind(primary.as_slice()).execute(tx.conn()).await?;
+            if inserted.rows_affected() != 1 {
+                return Err(denied());
+            }
+        } else {
+            sqlx::query("UPDATE channel_members SET hidden_at = NULL, sync_modified_at = clock_timestamp() WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND hidden_at IS NOT NULL AND removed_at IS NULL")
+                .bind(community.as_uuid()).bind(channel.id).bind(device.as_slice()).execute(tx.conn()).await?;
+        }
+        tx.commit().await?;
+        Ok((channel, created, joined))
     }
 
     /// Add members to a DM in place, keeping its history.

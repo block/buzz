@@ -8,6 +8,129 @@ const ALLOW: AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn device_dm_reuses_existing_history_in_either_open_order() {
+    let (pool, _scratch) =
+        crate::test_support::ScratchDb::migrated(&crate::test_support::database_url(), "device_dm")
+            .await;
+    let db = Db::from_pool(pool);
+    let relay = nostr::Keys::generate();
+    let owner = nostr::Keys::generate().public_key().to_hex();
+    let community = match db
+        .create_community_with_owner(Scope::Fleet, "devices.example.org", &owner, &relay)
+        .await
+        .unwrap()
+        .outcome
+    {
+        CreateCommunityWithOwnerResult::Created(row) => row.id,
+        other => panic!("unexpected community: {other:?}"),
+    };
+    let next = || nostr::Keys::generate().public_key().to_bytes();
+    for first in [true, false] {
+        let original = nostr::Keys::generate();
+        let primary = original.public_key().to_bytes();
+        let other = nostr::Keys::generate();
+        let second = other.public_key().to_bytes();
+        let service = next();
+        for key in [primary, second, service] {
+            db.ensure_user(Scope::Home(community), &key).await.unwrap();
+            let _write = crate::relay_members::add_relay_member(
+                db.pool(),
+                community,
+                &hex::encode(key),
+                "member",
+                Some(&owner),
+                &relay,
+            )
+            .await
+            .unwrap();
+        }
+        let peers = [service.as_slice()];
+        let open = || open_dm(db.pool(), community, &peers, &primary, false, ALLOW);
+        let sign = |keys: &nostr::Keys, id: uuid::Uuid, text: &str| {
+            nostr::EventBuilder::new(nostr::Kind::Custom(9), text)
+                .tags([nostr::Tag::parse(["h", &id.to_string()]).unwrap()])
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+        let prior = if first {
+            let id = open().await.unwrap().0.id;
+            db.insert_event(
+                Scope::Channel(community, id),
+                &sign(&original, id, "before enrollment"),
+            )
+            .await
+            .unwrap();
+            Some(id)
+        } else {
+            None
+        };
+        let (channel, created, joined) = db
+            .open_device_dm(Scope::Home(community), &primary, &service, &second)
+            .await
+            .unwrap();
+        assert_eq!(created, !first);
+        assert!(joined);
+        if let Some(id) = prior {
+            assert_eq!(channel.id, id);
+        }
+        let scope = Scope::Channel(community, channel.id);
+        db.insert_event(
+            scope.clone(),
+            &sign(&other, channel.id, "from second device"),
+        )
+        .await
+        .unwrap();
+        let query = crate::event::EventQuery {
+            channel_id: Some(channel.id),
+            kinds: Some(vec![9]),
+            ..crate::event::EventQuery::for_community(community)
+        };
+        for reader in [primary, second] {
+            assert!(
+                crate::channel_members::is_member(db.pool(), community, channel.id, &reader)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                db.query_events(scope.clone(), &query).await.unwrap().len(),
+                if first { 2 } else { 1 }
+            );
+        }
+        assert!(
+            matches!(db.grow_dm(scope, &primary, &[], ALLOW, DmGrowMode::Include).await.unwrap(),DmGrowth::Grown{added} if added.is_empty())
+        );
+        assert_eq!(open().await.unwrap().0.id, channel.id);
+        let (again, created, joined) = db
+            .open_device_dm(Scope::Home(community), &primary, &service, &second)
+            .await
+            .unwrap();
+        assert_eq!(channel.id, again.id);
+        assert!(!created && !joined);
+        assert!(
+            crate::channel_members::is_member(db.pool(), community, channel.id, &second)
+                .await
+                .unwrap()
+        );
+        assert!(db
+            .open_device_dm(Scope::Home(community), &primary, &service, &next())
+            .await
+            .is_err());
+        sqlx::query("UPDATE channel_members SET removed_at = clock_timestamp() WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
+            .bind(community.as_uuid()).bind(channel.id).bind(second.as_slice()).execute(db.pool()).await.unwrap();
+        assert!(db
+            .open_device_dm(Scope::Home(community), &primary, &service, &second)
+            .await
+            .is_err());
+        assert!(
+            !crate::channel_members::is_member(db.pool(), community, channel.id, &second)
+                .await
+                .unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn cluster_global_concurrent_dm_creation_reports_only_the_inserter() {
     // Exercise both interactive opens racing each other, and a workflow's
     // visibility-preserving create racing an interactive open.

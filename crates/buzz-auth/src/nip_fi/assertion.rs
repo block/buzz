@@ -133,6 +133,7 @@ pub struct VerifiedAssertion {
     virtual_issuer: bool,
     grant_generation: Option<i64>,
     profile_assertion: Option<super::public_profile::ProfileAssertion>,
+    device_primary: Option<PublicKey>,
     asserted_key: Option<PublicKey>,
     owner: Option<PublicKey>,
     actor_class: ActorClass,
@@ -170,6 +171,7 @@ impl VerifiedAssertion {
             virtual_issuer: false,
             grant_generation: None,
             profile_assertion: None,
+            device_primary: None,
             asserted_key,
             owner,
             actor_class,
@@ -206,6 +208,7 @@ impl VerifiedAssertion {
             virtual_issuer: true,
             grant_generation: None,
             profile_assertion: None,
+            device_primary: None,
             asserted_key: Some(asserted_key),
             owner,
             actor_class,
@@ -221,6 +224,17 @@ impl VerifiedAssertion {
     /// Optional output-only evidence; absent for OAuth client-subject assertions.
     pub fn profile_assertion(&self) -> Option<&super::public_profile::ProfileAssertion> {
         self.profile_assertion.as_ref()
+    }
+
+    /// A person’s original device key, only for an explicitly trusted DM service.
+    /// Never substitutes for the asserted signer or grants general access.
+    pub fn device_primary(&self) -> Option<PublicKey> {
+        self.device_primary
+    }
+
+    pub(super) fn with_device_primary(mut self, key: Option<PublicKey>) -> Self {
+        self.device_primary = key;
+        self
     }
 
     pub(super) fn with_profile_assertion(
@@ -381,6 +395,7 @@ impl VerifiedAssertion {
             grant_generation: None,
             asserted_key,
             profile_assertion: None,
+            device_primary: None,
             owner: None,
             actor_class: ActorClass::Person,
             capabilities: CanonicalCapabilities::from_pairs(vec![]),

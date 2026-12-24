@@ -43,6 +43,16 @@ pub async fn handle_command(
     event: Event,
     auth: IngestAuth,
 ) -> Result<IngestResult, IngestError> {
+    handle_admitted_command(tenant, state, event, auth, None).await
+}
+
+pub(super) async fn handle_admitted_command(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    event: Event,
+    auth: IngestAuth,
+    admission: Option<&super::ingest::DeferredNipFi>,
+) -> Result<IngestResult, IngestError> {
     // Create the authenticated user's row on first use, as the REST handlers
     // did via extract_auth_context. Writers that reference this user (a
     // workflow's owner, for example) check the row in their own transaction
@@ -69,7 +79,7 @@ pub async fn handle_command(
 
     let kind = event.kind.as_u16() as u32;
     match kind {
-        KIND_DM_OPEN => handle_dm_open(tenant, state, &event, &auth).await,
+        KIND_DM_OPEN => handle_dm_open(tenant, state, &event, &auth, admission).await,
         KIND_DM_ADD_MEMBER => handle_dm_add_member(tenant, state, &event, &auth).await,
         KIND_DM_HIDE => handle_dm_hide(tenant, state, &event, &auth).await,
         KIND_WORKFLOW_DEF => handle_workflow_def(tenant, state, &event, &auth).await,
@@ -575,6 +585,7 @@ async fn handle_dm_open(
     state: &Arc<AppState>,
     event: &Event,
     auth: &IngestAuth,
+    admission: Option<&super::ingest::DeferredNipFi>,
 ) -> Result<IngestResult, IngestError> {
     let self_bytes = auth.pubkey().to_bytes().to_vec();
     let include_history = history_tag(event, false)? == History::Include;
@@ -639,22 +650,63 @@ async fn handle_dm_open(
     //    agents join a reopened DM: someone who left is not added back.
     let all_refs: Vec<&[u8]> = all_bytes.iter().map(|b| b.as_slice()).collect();
     let policy = agent_add_policy(&self_bytes);
-    let (channel, was_created) = state
-        .db
-        .open_dm(
-            Scope::Home(tenant.community()),
-            &all_refs,
-            &self_bytes,
-            include_history,
-            &policy,
-        )
-        .await
-        .map_err(dm_write_error)?;
-    let added = if was_created || !include_history {
-        Vec::new()
+    // The caller never names the primary. Only a verified, enforced issuer
+    // can bind a new signer to a DM with its explicitly configured service.
+    let device = admission.and_then(|proof| {
+        let config = &state.config.nip_fi;
+        let service = config
+            .device_dm_services
+            .get(&proof.issuer)?
+            .get(tenant.community().as_uuid())?;
+        if !config.mode.enforces()
+            || proof.virtual_issuer
+            || proof.owner.is_some()
+            || all_bytes.len() != 2
+            || all_bytes[1].as_slice() != service
+            || *service == relay_pubkey
+        {
+            return None;
+        }
+        Some((proof.device_primary?, *service))
+    });
+    let (channel, was_created, added) = if let Some((primary, service)) = device {
+        let (channel, created, joined) = state
+            .db
+            .open_device_dm(
+                Scope::Home(tenant.community()),
+                &primary,
+                &service,
+                &auth.pubkey().to_bytes(),
+            )
+            .await
+            .map_err(dm_write_error)?;
+        all_bytes.push(primary.to_vec());
+        let added = if joined {
+            vec![self_bytes.clone()]
+        } else {
+            Vec::new()
+        };
+        (channel, created, added)
     } else {
-        let named_agents: Vec<Vec<u8>> = agents.into_keys().collect();
-        grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents).await?
+        let (channel, was_created) = state
+            .db
+            .open_dm(
+                Scope::Home(tenant.community()),
+                &all_refs,
+                &self_bytes,
+                include_history,
+                &policy,
+            )
+            .await
+            .map_err(dm_write_error)?;
+        let added = if was_created || !include_history {
+            Vec::new()
+        } else {
+            let named_agents: Vec<Vec<u8>> = agents.into_keys().collect();
+            grow_with_agents(tenant, state, channel.id, &self_bytes, &named_agents).await?
+        };
+
+        (channel, was_created, added)
     };
 
     // Finalize the idempotency record after the separate mutation succeeds.

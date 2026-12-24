@@ -143,6 +143,9 @@ pub(super) struct IssuerEnvConfig {
     /// Operator opt-in for output-only verified profiles.
     #[serde(default)]
     pub public_profile: bool,
+    /// Pin the service signing key separately for each community UUID.
+    #[serde(default)]
+    pub device_dm_services: BTreeMap<uuid::Uuid, String>,
     /// Public display label, never an issuer URI.
     pub public_issuer_label: Option<String>,
     /// Seconds between unchanged-name refreshes (default one hour).
@@ -318,6 +321,8 @@ pub struct NipFiRelayConfig {
     pub command_configs: Vec<(String, crate::api::nip_fi::CommandIssuerEnvConfig)>,
     /// Output-only publication policies; independent of authorization capabilities.
     pub profile_policies: Vec<buzz_db::verified_profiles::ProfilePolicy>,
+    /// Optional service key per trusted issuer and community, empty by default.
+    pub device_dm_services: BTreeMap<String, BTreeMap<uuid::Uuid, [u8; 32]>>,
     /// `BUZZ_NIP_FI_ENFORCE_PERCENT`: share of communities required in shadow.
     pub enforce_percent: u8,
     /// `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS`: an enforce pod also receives
@@ -387,6 +392,7 @@ impl NipFiRelayConfig {
                 max_connection_lifetime_secs: 0,
                 command_configs: Vec::new(),
                 profile_policies: Vec::new(),
+                device_dm_services: Default::default(),
                 enforce_percent,
                 accept_shadow_disconnects,
                 max_retained_disconnect_records_per_issuer,
@@ -456,6 +462,7 @@ impl NipFiRelayConfig {
         let mut jwks_configs = Vec::with_capacity(issuer_entries.len());
         let mut command_configs = Vec::new();
         let mut profile_policies = Vec::new();
+        let mut device_dm_services = BTreeMap::new();
 
         for (issuer_idx, entry) in issuer_entries.iter().enumerate() {
             let (policy, jwks_config) = build_issuer(entry).map_err(|e| {
@@ -465,6 +472,14 @@ impl NipFiRelayConfig {
                     "BUZZ_NIP_FI_ISSUERS: issuer at index {issuer_idx}: {e}"
                 ))
             })?;
+            for (community, raw) in &entry.device_dm_services {
+                let key = nostr::PublicKey::from_hex(raw)
+                    .map_err(|_| ConfigError::InvalidValue("invalid device_dm_service".into()))?;
+                device_dm_services
+                    .entry(entry.issuer.clone())
+                    .or_insert_with(BTreeMap::new)
+                    .insert(*community, key.to_bytes());
+            }
             let refresh = entry.verified_at_refresh_seconds.unwrap_or(3600);
             if refresh > 86400 {
                 return Err(ConfigError::InvalidValue(
@@ -622,6 +637,7 @@ impl NipFiRelayConfig {
             max_connection_lifetime_secs,
             command_configs,
             profile_policies,
+            device_dm_services,
             enforce_percent,
             accept_shadow_disconnects,
             max_retained_disconnect_records_per_issuer,
@@ -1086,6 +1102,7 @@ mod tests {
             max_connection_lifetime_secs: 0,
             command_configs: Vec::new(),
             profile_policies: Vec::new(),
+            device_dm_services: Default::default(),
             enforce_percent,
             accept_shadow_disconnects: false,
             max_retained_disconnect_records_per_issuer:
@@ -1799,6 +1816,42 @@ mod tests {
             msg.contains("authorized_principals"),
             "error names the missing field: {msg}"
         );
+    }
+
+    #[test]
+    fn device_dm_service_is_pinned_to_one_issuer_and_community() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        let id = uuid::Uuid::new_v4();
+        let key = nostr::Keys::generate().public_key();
+        let mut issuer = valid_enforce_issuer();
+        issuer["device_dm_services"] = serde_json::json!({(id.to_string()): key.to_hex()});
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+        std::env::set_var(
+            "BUZZ_NIP_FI_COMMUNITIES",
+            serde_json::json!([community_entry(
+                "https://a.relay.test",
+                &["https://issuer.test"]
+            )])
+            .to_string(),
+        );
+        std::env::set_var(
+            "BUZZ_NIP_FI_ISSUERS",
+            serde_json::json!([issuer]).to_string(),
+        );
+        let config = NipFiRelayConfig::from_env().unwrap();
+        let services = &config.device_dm_services["https://issuer.test"];
+        assert_eq!(services.get(&id), Some(&key.to_bytes()));
+        assert!(!services.contains_key(&uuid::Uuid::new_v4()));
+        issuer["device_dm_services"][id.to_string()] = "bad".into();
+        std::env::set_var(
+            "BUZZ_NIP_FI_ISSUERS",
+            serde_json::json!([issuer]).to_string(),
+        );
+        assert!(NipFiRelayConfig::from_env().is_err());
     }
 
     #[test]

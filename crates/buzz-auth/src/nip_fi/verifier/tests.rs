@@ -2182,6 +2182,27 @@ fn community_binding_rejects_empty_parts() {
 }
 
 #[test]
+fn device_primary_is_verified_separately_from_the_signer() {
+    let verifier = verifier_with(dedicated_policy(ISSUER));
+    let community = CommunityBinding::new(AUDIENCE.into(), vec![ISSUER.into()]).unwrap();
+    let primary = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+    let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    let token = |value: &str| {
+        mint(
+            Some("nip-fi+jwt"),
+            TEST_KID,
+            json!({"sub":"user","nostr_pubkey":key,"nostr_device_primary":value}),
+        )
+    };
+    let proof = verifier.verify(&token(primary), &community).unwrap();
+    assert_eq!(proof.device_primary().unwrap().to_hex(), primary);
+    assert_eq!(proof.asserted_key().unwrap().to_hex(), key);
+    assert!(proof.owner().is_none());
+    assert!(verifier.verify(&token(key), &community).is_err());
+    assert!(verifier.verify(&token("bad"), &community).is_err());
+}
+
+#[test]
 fn public_profile_is_output_only_and_malformed_claims_do_not_deny() {
     // FI-TRACE-PUBLIC-PROFILE-MALFORMED and FI-TRACE-PUBLIC-PROFILE-SCOPE.
     let verifier = verifier_with(dedicated_policy(ISSUER));
