@@ -49,6 +49,8 @@ pub mod nip_fi;
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.
 pub mod pairing;
+/// Signed, channel-scoped extension-panel manifest types.
+pub mod panel;
 /// Presence status types shared across crates.
 pub mod presence;
 /// NIP-PMA owner-encrypted private managed-agent wire codec.
@@ -67,6 +69,7 @@ pub mod verification;
 pub use error::VerificationError;
 pub use event::StoredEvent;
 pub use nostr::{Event, EventId, Filter, Keys, Kind, PublicKey};
+pub use panel::{PanelManifest, PanelManifestError};
 pub use presence::PresenceStatus;
 pub use row_id::new_row_id;
 pub use tenant::{normalize_host, CommunityId, TenantContext};
