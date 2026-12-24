@@ -28,6 +28,7 @@ pub fn validate_imeta_tags(tags: &[Vec<String>], media_base_url: &str) -> Result
         "image/gif",
         "image/webp",
         "video/mp4",
+        "audio/mp4",
     ];
 
     for tag in tags {
@@ -162,15 +163,19 @@ pub fn validate_imeta_tags(tags: &[Vec<String>], media_base_url: &str) -> Result
             return Err("imeta tag must include url, m, x, and size".into());
         }
 
-        // Video-only NIP-71 fields must not appear on image blobs.
+        // Timed-media fields (NIP-94 duration and bitrate) belong to video and
+        // audio; the NIP-71 preview image only to video.
         let is_video = m_value == "video/mp4";
-        if !is_video {
-            for key in &["duration", "bitrate", "image"] {
-                if seen_keys.contains(*key) {
-                    return Err(format!(
-                        "imeta {key} is only valid for video/mp4, not {m_value}"
-                    ));
-                }
+        let is_timed = is_video || m_value == "audio/mp4";
+        for (key, allowed, valid_for) in [
+            ("duration", is_timed, "video/mp4 and audio/mp4"),
+            ("bitrate", is_timed, "video/mp4 and audio/mp4"),
+            ("image", is_video, "video/mp4"),
+        ] {
+            if !allowed && seen_keys.contains(key) {
+                return Err(format!(
+                    "imeta {key} is only valid for {valid_for}, not {m_value}"
+                ));
             }
         }
 
@@ -615,6 +620,36 @@ mod tests {
             err.contains("thumb must be a local thumbnail path"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_imeta_audio_mp4_carries_duration_but_no_preview_image() {
+        let tag = |m: &str, ext: &str, extra: &str| {
+            vec![
+                "imeta".into(),
+                format!("url /media/{HASH}.{ext}"),
+                format!("m {m}"),
+                format!("x {HASH}"),
+                "size 100".into(),
+                extra.into(),
+            ]
+        };
+        assert!(validate_imeta_tags(&[tag("audio/mp4", "m4a", "duration 25.4")], BASE).is_ok());
+        let err =
+            validate_imeta_tags(&[tag("audio/mp4", "mp4", "duration 25.4")], BASE).unwrap_err();
+        assert!(err.contains("extension does not match m"), "{err}");
+        let err = validate_imeta_tags(
+            &[tag(
+                "audio/mp4",
+                "m4a",
+                &format!("image /media/{}.jpg", "b".repeat(64)),
+            )],
+            BASE,
+        )
+        .unwrap_err();
+        assert!(err.contains("image is only valid for video/mp4"), "{err}");
+        let err = validate_imeta_tags(&[tag("image/png", "png", "duration 1")], BASE).unwrap_err();
+        assert!(err.contains("duration is only valid for"), "{err}");
     }
 
     #[test]
