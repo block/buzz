@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::{
     attention::is_person_sql,
-    model::{LATE_ARRIVAL, PREVIEW_CHARS},
+    model::{COMMIT_SKEW_SECONDS, LATE_ARRIVAL, PREVIEW_CHARS},
 };
 use crate::{
     observability,
@@ -1271,8 +1271,22 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str, from_fill: boo
     let (known_set, updated_extra, where_extra) = if from_fill {
         let known = person_known_from_sql();
         let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
-        let checked_changed = "(EXCLUDED.person_checked_at IS NOT NULL \
-            AND (h.person_checked_at IS NULL OR EXCLUDED.person_checked_at > h.person_checked_at))";
+        // Advance `person_checked_at` using the surviving head (either the
+        // newly scanned head or the existing row's head when reactions or
+        // thread replies pushed it past `FILL_SCAN`), capped by the commit-skew
+        // overlap so a slow-committing person message is never skipped.
+        let surviving_head = format!(
+            "(CASE WHEN {HEAD} THEN EXCLUDED.head_received_at ELSE h.head_received_at END)"
+        );
+        let checked_target = format!(
+            "(CASE WHEN {surviving_head} IS NOT NULL \
+                  THEN LEAST({surviving_head}, \
+                      statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds') END)"
+        );
+        let checked_changed = format!(
+            "({checked_target} IS NOT NULL \
+             AND (h.person_checked_at IS NULL OR {checked_target} > h.person_checked_at))"
+        );
         // Becoming verified (`seen_at` NULL -> non-NULL) can only change
         // `unread_from_person` when the head is ahead of the newest person
         // message (an agent-led row); when the head itself is a person's,
@@ -1287,7 +1301,7 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str, from_fill: boo
         (
             format!(
                 "person_known_from = {known}, \
-                 person_checked_at = GREATEST(h.person_checked_at, EXCLUDED.person_checked_at), "
+                 person_checked_at = GREATEST(h.person_checked_at, {checked_target}), "
             ),
             format!(" OR {known_changed} OR {verified_changed}"),
             format!(" OR {known_changed} OR {checked_changed}"),
@@ -1337,8 +1351,17 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str, from_fill: bool
     let (known_set, updated_extra, where_extra) = if from_fill {
         let known = person_known_from_sql();
         let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
-        let checked_changed = "(EXCLUDED.person_checked_at IS NOT NULL \
-            AND (h.person_checked_at IS NULL OR EXCLUDED.person_checked_at > h.person_checked_at))";
+        let surviving_activity =
+            format!("(CASE WHEN {ACTIVITY} THEN EXCLUDED.activity_at ELSE h.activity_at END)");
+        let checked_target = format!(
+            "(CASE WHEN {surviving_activity} IS NOT NULL \
+                  THEN LEAST({surviving_activity}, \
+                      statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds') END)"
+        );
+        let checked_changed = format!(
+            "({checked_target} IS NOT NULL \
+             AND (h.person_checked_at IS NULL OR {checked_target} > h.person_checked_at))"
+        );
         let verified_changed = format!(
             "(h.seen_at IS NULL AND {seen_first} IS NOT NULL \
              AND h.activity_at IS NOT NULL \
@@ -1347,7 +1370,7 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str, from_fill: bool
         (
             format!(
                 "person_known_from = {known}, \
-                 person_checked_at = GREATEST(h.person_checked_at, EXCLUDED.person_checked_at), "
+                 person_checked_at = GREATEST(h.person_checked_at, {checked_target}), "
             ),
             format!(" OR {known_changed} OR {verified_changed}"),
             format!(" OR {known_changed} OR {checked_changed}"),

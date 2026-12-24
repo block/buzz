@@ -1027,14 +1027,18 @@ impl Db {
             #[cfg(test)]
             super::test_hooks::before(super::test_hooks::Query::Channels, community, &mut tx)
                 .await?;
-            wanting.channels =
-                fill::wanting_channels(&mut tx, community, actor, channels, human_unread_since)
+            let channel_probe =
+                fill::probe_channels(&mut tx, community, actor, channels, human_unread_since)
                     .await?;
+            wanting.channels = channel_probe.rebuild;
+            wanting.checked_channels = channel_probe.checked;
             #[cfg(test)]
             super::test_hooks::before(super::test_hooks::Query::Threads, community, &mut tx)
                 .await?;
-            wanting.threads =
-                fill::wanting_threads(&mut tx, community, actor, roots, human_unread_since).await?;
+            let thread_probe =
+                fill::probe_threads(&mut tx, community, actor, roots, human_unread_since).await?;
+            wanting.threads = thread_probe.rebuild;
+            wanting.checked_threads = thread_probe.checked;
             Ok::<_, DbError>(())
         }
         .await

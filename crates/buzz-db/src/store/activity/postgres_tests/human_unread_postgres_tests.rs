@@ -1010,13 +1010,24 @@ async fn human_unread_idle_thread_replies_advance_person_checked_at_without_chur
 
     let me = f.me.public_key().to_bytes();
     let mut conn = f.pool.acquire().await.expect("conn");
-    // Unset cutover: zero extra work.
+    // Unset cutover: zero rebuilds and zero watermark advances.
+    let unset_probe = fill::probe_channels(&mut conn, f.community, &me, None, None)
+        .await
+        .expect("probe unset");
+    assert!(unset_probe.rebuild.is_empty() && unset_probe.checked.is_empty());
+
+    // With cutover set, a non-eligible person thread reply behind two agents
+    // must NOT trigger a locked rebuild: only a lightweight watermark advance.
+    let before_probe = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe before read 1");
     assert!(
-        fill::wanting_channels(&mut conn, f.community, &me, None, None)
-            .await
-            .expect("wanting unset")
-            .is_empty()
+        before_probe.rebuild.is_empty(),
+        "thread-only person reply must not request a locked rebuild"
     );
+    assert_eq!(before_probe.checked.len(), 1);
+    assert_eq!(before_probe.checked[0].channel_id, f.channel);
+    assert_eq!(before_probe.checked[0].checked_at, t_a2);
     drop(conn);
 
     let updated_before: DateTime<Utc> = sqlx::query_scalar(
@@ -1028,7 +1039,7 @@ async fn human_unread_idle_thread_replies_advance_person_checked_at_without_chur
     .await
     .expect("updated_at before");
 
-    // Take a marker before Read #1 runs `person_checked_at` fill.
+    // Take a marker before Read #1 advances `person_checked_at`.
     let marker = read_as(&f, &f.me, None, &all())
         .await
         .marker
@@ -1063,16 +1074,16 @@ async fn human_unread_idle_thread_replies_advance_person_checked_at_without_chur
             .await
             .rows
             .is_empty(),
-        "since must stay quiet after watermark-only fill"
+        "since must stay quiet after watermark-only advance"
     );
 
-    // Read #2: `wanting_channels` is now empty.
+    // Read #2: neither rebuild nor watermark advance is needed.
     let mut conn = f.pool.acquire().await.expect("conn");
+    let after_probe = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe read 2");
     assert!(
-        fill::wanting_channels(&mut conn, f.community, &me, None, Some(cutover))
-            .await
-            .expect("wanting read 2")
-            .is_empty(),
+        after_probe.rebuild.is_empty() && after_probe.checked.is_empty(),
         "repeated unchanged read must skip already-checked thread replies"
     );
 
@@ -1098,4 +1109,393 @@ async fn human_unread_idle_thread_replies_advance_person_checked_at_without_chur
         find_row(&repaired, &f.channel.to_string()).unread_from_person,
         Some(true)
     );
+}
+
+/// Agent-only channels and threads advance `person_checked_at` after one pass
+/// (without triggering a locked rebuild or bumping `updated_at`), respect the
+/// 30 s commit-skew overlap for recent posts without per-read write churn, and
+/// make subsequent unchanged reads skip `users` lookups entirely.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn human_unread_agent_only_channel_and_thread_advance_person_checked_at() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let agent1 = Keys::generate();
+    let agent2 = Keys::generate();
+    register_agent(&f, &agent1, Some(&owner)).await;
+    register_agent(&f, &agent2, Some(&owner)).await;
+    for member in [&owner, &agent1, &agent2] {
+        join_channel(&f, f.channel, member).await;
+    }
+
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(600);
+    set_account_start(&f, &f.me, cutover).await;
+    let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
+
+    // Seed an agent-only channel and an agent-only thread, all > 30 s old.
+    let root = f.event(&agent1, 9, "agent root", 10, vec![]);
+    let a1 = f.event(&agent1, 9, "agent1 top", 15, vec![]);
+    let a2 = f.event(&agent2, 9, "agent2 top", 16, vec![]);
+    let r1 = f.event(&agent1, 9, "agent1 reply", 17, vec![]);
+    let r2 = f.event(&agent2, 9, "agent2 reply", 18, vec![]);
+    f.store(&root, f.channel, None).await;
+    f.store(&a1, f.channel, None).await;
+    f.store(&a2, f.channel, None).await;
+    f.store(&r1, f.channel, Some((&root, false))).await;
+    f.store(&r2, f.channel, Some((&root, false))).await;
+
+    let t_root = now - chrono::Duration::seconds(200);
+    let t_a1 = now - chrono::Duration::seconds(120);
+    let t_a2 = now - chrono::Duration::seconds(60);
+    let t_r1 = now - chrono::Duration::seconds(110);
+    let t_r2 = now - chrono::Duration::seconds(55);
+    f.arrive(&root, t_root).await;
+    f.arrive(&a1, t_a1).await;
+    f.arrive(&a2, t_a2).await;
+    f.arrive(&r1, t_r1).await;
+    f.arrive(&r2, t_r2).await;
+
+    let root_id = root.id.as_bytes().to_vec();
+    sqlx::query(
+        "INSERT INTO personal_read_frontiers \
+            (community_id, actor, channel_id, root_id, state, engaged_at, seq) \
+         VALUES ($1, $2, $3, $4, 'followed', now(), 1) \
+         ON CONFLICT (community_id, actor, channel_id, root_id) DO UPDATE \
+            SET state = 'followed', engaged_at = now()",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(&root_id)
+    .execute(&f.pool)
+    .await
+    .expect("follow thread");
+
+    let ts = |ev: &nostr::Event| {
+        DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0).expect("ts")
+    };
+    sqlx::query(
+        "UPDATE channel_heads \
+         SET head_id = $3, head_created_at = $4, head_received_at = $5, head_pubkey = $6, \
+             other_id = $7, other_created_at = $8, other_received_at = $9, \
+             person_id = NULL, person_created_at = NULL, person_received_at = NULL, \
+             person_known_from = NULL, person_checked_at = NULL, seen_at = $10 \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(a2.id.as_bytes().as_slice())
+    .bind(ts(&a2))
+    .bind(t_a2)
+    .bind(agent2.public_key().to_bytes().as_slice())
+    .bind(a1.id.as_bytes().as_slice())
+    .bind(ts(&a1))
+    .bind(t_a1)
+    .bind(ts(&r2))
+    .execute(&f.pool)
+    .await
+    .expect("seed channel_heads");
+
+    sqlx::query(
+        "UPDATE thread_heads \
+         SET activity_id = $3, activity_created_at = $4, activity_at = $5, activity_pubkey = $6, \
+             other_id = $7, other_created_at = $8, other_received_at = $9, \
+             person_id = NULL, person_created_at = NULL, person_received_at = NULL, \
+             person_known_from = NULL, person_checked_at = NULL, seen_at = $4 \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&root_id)
+    .bind(r2.id.as_bytes().as_slice())
+    .bind(ts(&r2))
+    .bind(t_r2)
+    .bind(agent2.public_key().to_bytes().as_slice())
+    .bind(r1.id.as_bytes().as_slice())
+    .bind(ts(&r1))
+    .bind(t_r1)
+    .execute(&f.pool)
+    .await
+    .expect("seed thread_heads");
+    f.quiet().await;
+
+    let me = f.me.public_key().to_bytes();
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let ch_probe = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe agent-only channel");
+    assert!(ch_probe.rebuild.is_empty());
+    assert_eq!(ch_probe.checked.len(), 1);
+    assert_eq!(ch_probe.checked[0].checked_at, t_a2);
+
+    let th_probe = fill::probe_threads(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe agent-only thread");
+    assert!(th_probe.rebuild.is_empty());
+    assert_eq!(th_probe.checked.len(), 1);
+    assert_eq!(th_probe.checked[0].root_id, root_id);
+    assert_eq!(th_probe.checked[0].checked_at, t_r2);
+    drop(conn);
+
+    let ch_updated_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("ch updated_at");
+    let th_updated_before: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT updated_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&root_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("th updated_at");
+
+    // Read #1 advances both watermarks without bumping updated_at.
+    let page = read_as(&f, &f.me, Some(cutover), &all()).await;
+    assert_eq!(
+        find_row(&page, &f.channel.to_string()).unread_from_person,
+        Some(false)
+    );
+    assert_eq!(
+        find_row(&page, &root.id.to_hex()).unread_from_person,
+        Some(false)
+    );
+
+    let (ch_checked, ch_updated_after): (Option<DateTime<Utc>>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT person_checked_at, updated_at FROM channel_heads \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("ch after");
+    assert_eq!(ch_checked, Some(t_a2));
+    assert_eq!(ch_updated_after, ch_updated_before);
+
+    let (th_checked, th_updated_after): (Option<DateTime<Utc>>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT person_checked_at, updated_at FROM thread_heads \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&root_id)
+    .fetch_one(&f.pool)
+    .await
+    .expect("th after");
+    assert_eq!(th_checked, Some(t_r2));
+    assert_eq!(th_updated_after, th_updated_before);
+
+    // Read #2: both probes are completely empty.
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let ch_probe2 = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe ch 2");
+    let th_probe2 = fill::probe_threads(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe th 2");
+    assert!(ch_probe2.rebuild.is_empty() && ch_probe2.checked.is_empty());
+    assert!(th_probe2.rebuild.is_empty() && th_probe2.checked.is_empty());
+    drop(conn);
+
+    // A fresh agent post (< 30 s old) advances `head_received_at` past the aged
+    // thread reply `r2` (`t_r2 = now - 55 s > t_a2 = now - 60 s`). One read
+    // advances `person_checked_at` past `r2` up to the 30 s commit-skew overlap
+    // (staying strictly below the fresh post), and an immediate repeat probe
+    // returns empty (zero per-read watermark write churn).
+    let _fresh = f.post(&agent1, "agent1 fresh", 30).await;
+    let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
+    let (ch_checked_fresh, fresh_head): (Option<DateTime<Utc>>, DateTime<Utc>) = sqlx::query_as(
+        "SELECT person_checked_at, head_received_at FROM channel_heads \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("ch after fresh");
+    let ch_checked_fresh = ch_checked_fresh.expect("person_checked_at advanced past r2");
+    assert!(ch_checked_fresh >= t_r2);
+    assert!(
+        ch_checked_fresh < fresh_head,
+        "watermark must respect the 30 s commit-skew overlap before a fresh post"
+    );
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let fresh_probe = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe fresh");
+    assert!(fresh_probe.rebuild.is_empty());
+    assert!(
+        fresh_probe.checked.is_empty(),
+        "no aged events in (person_checked_at, now - 30s] means zero watermark churn"
+    );
+}
+
+/// Reaction-masked agent head + person thread reply:
+/// when two top-level agent posts were signed slightly earlier and 511
+/// reactions follow (pushing both agents past `FILL_SCAN`), a person thread
+/// reply still inside `FILL_SCAN` must NOT trigger a locked rebuild or a
+/// repeated rebuild loop — both the lightweight watermark advance and a full
+/// rebuild advance `person_checked_at` using the surviving `h.head_received_at`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn human_unread_reaction_masked_thread_reply_avoids_rebuild_loop() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let agent1 = Keys::generate();
+    let agent2 = Keys::generate();
+    register_agent(&f, &agent1, Some(&owner)).await;
+    register_agent(&f, &agent2, Some(&owner)).await;
+    for member in [&owner, &agent1, &agent2] {
+        join_channel(&f, f.channel, member).await;
+    }
+
+    let now = db_now(&f).await;
+    let cutover = now - chrono::Duration::seconds(600);
+    set_account_start(&f, &f.me, cutover).await;
+    let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
+
+    let root = f.event(&agent1, 9, "old root", 1, vec![]);
+    let a1 = f.event(&agent1, 9, "agent1 earlier signed", 10, vec![]);
+    let a2 = f.event(&agent2, 9, "agent2 earlier signed", 11, vec![]);
+    let reply = f.event(&f.other, 9, "person thread reply", 20, vec![]);
+    f.store(&root, f.channel, None).await;
+    f.store(&a1, f.channel, None).await;
+    f.store(&a2, f.channel, None).await;
+    f.store(&reply, f.channel, Some((&root, false))).await;
+
+    let t_root = cutover - chrono::Duration::seconds(60);
+    let t_reply = now - chrono::Duration::seconds(70);
+    let t_a1 = now - chrono::Duration::seconds(60);
+    let t_a2 = now - chrono::Duration::seconds(55);
+    f.arrive(&root, t_root).await;
+    f.arrive(&reply, t_reply).await;
+    f.arrive(&a1, t_a1).await;
+    f.arrive(&a2, t_a2).await;
+
+    let ts = |ev: &nostr::Event| {
+        DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0).expect("ts")
+    };
+
+    // Bulk-insert 511 reactions signed after `reply` so `a1` and `a2` fall
+    // outside `ORDER BY created_at DESC, id LIMIT 512`, while `reply` stays in.
+    let newest_reaction_ts: DateTime<Utc> = sqlx::query_scalar(
+        "WITH ins AS ( \
+             INSERT INTO events (id, community_id, pubkey, created_at, received_at, \
+                 kind, tags, content, sig, channel_id) \
+             SELECT decode(md5('rx_' || g) || md5('rx2_' || g), 'hex'), \
+                    $1, $2, \
+                    $3 + make_interval(secs => g * 0.5), \
+                    $3 + make_interval(secs => g * 0.5), \
+                    7, '[]'::jsonb, '+', decode(repeat('aa', 64), 'hex'), $4 \
+             FROM generate_series(1, 511) AS g \
+             RETURNING created_at \
+         ) SELECT max(created_at) FROM ins",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind(ts(&reply) + chrono::Duration::seconds(1))
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("insert 511 reactions");
+
+    sqlx::query(
+        "UPDATE channel_heads \
+         SET head_id = $3, head_created_at = $4, head_received_at = $5, head_pubkey = $6, \
+             other_id = $7, other_created_at = $8, other_received_at = $9, \
+             person_id = NULL, person_created_at = NULL, person_received_at = NULL, \
+             person_known_from = NULL, person_checked_at = NULL, seen_at = $10 \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(a2.id.as_bytes().as_slice())
+    .bind(ts(&a2))
+    .bind(t_a2)
+    .bind(agent2.public_key().to_bytes().as_slice())
+    .bind(a1.id.as_bytes().as_slice())
+    .bind(ts(&a1))
+    .bind(t_a1)
+    .bind(newest_reaction_ts)
+    .execute(&f.pool)
+    .await
+    .expect("seed reaction-masked head");
+    f.quiet().await;
+
+    let me = f.me.public_key().to_bytes();
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let before = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe masked before");
+    assert!(
+        before.rebuild.is_empty(),
+        "reaction-masked channel with only thread reply must not rebuild"
+    );
+    assert_eq!(before.checked.len(), 1);
+    assert_eq!(before.checked[0].checked_at, t_a2);
+    drop(conn);
+
+    // Read #1 advances `person_checked_at` to the surviving head (`t_a2`).
+    let page = read_as(&f, &f.me, Some(cutover), &all()).await;
+    assert_eq!(
+        find_row(&page, &f.channel.to_string()).unread_from_person,
+        Some(false)
+    );
+    let checked_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT person_checked_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("checked_at after read 1");
+    assert_eq!(checked_at, Some(t_a2));
+
+    // Read #2: completely quiet.
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let after = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe masked after");
+    assert!(after.rebuild.is_empty() && after.checked.is_empty());
+    drop(conn);
+
+    // Even when a full rebuild DOES run (e.g. `seen_at` behind the newest reaction)
+    // and the 512-event scan finds no eligible top-level head, `fill_channels`
+    // still advances `person_checked_at` using the surviving `h.head_received_at`.
+    sqlx::query(
+        "UPDATE channel_heads \
+         SET person_checked_at = NULL, seen_at = $3 \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(newest_reaction_ts - chrono::Duration::seconds(5))
+    .execute(&f.pool)
+    .await
+    .expect("make seen_at slightly behind");
+
+    let _ = read_as(&f, &f.me, Some(cutover), &all()).await;
+    let checked_after_fill: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT person_checked_at FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_one(&f.pool)
+    .await
+    .expect("checked_at after full fill");
+    assert_eq!(
+        checked_after_fill,
+        Some(t_a2),
+        "full rebuild must advance person_checked_at from surviving head when scan finds no head"
+    );
+
+    let mut conn = f.pool.acquire().await.expect("conn");
+    let after_fill = fill::probe_channels(&mut conn, f.community, &me, None, Some(cutover))
+        .await
+        .expect("probe after full fill");
+    assert!(after_fill.rebuild.is_empty() && after_fill.checked.is_empty());
 }

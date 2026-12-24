@@ -47,103 +47,221 @@ const WARM_ATTEMPTS: u8 = 4;
 /// The span of history one step of the thread pass covers.
 const WARM_WINDOW_HOURS: i64 = 24;
 
-/// A channel row `h` of channel `c` that is missing, behind the log, or names
-/// a deleted message or edit. "Behind" is one index probe, pruned to the
-/// partitions after `seen_at`: is any stored event newer than the row
-/// accounts for? A second probe covers the last [`LATE_ARRIVAL`] before
-/// `seen_at`: did a message that could be the head arrive after the head? It
-/// finds a message signed at or before `seen_at` whose hand-off was lost. It
-/// looks only at the newest [`FILL_SCAN`] events, the ones a rebuild reads, so
-/// it costs at most that many rows and a rebuild always clears it. A single
-/// scan filters rows to candidate `head`/`other` or `person` messages before
-/// touching `thread_metadata` (checked before `tags` so non-broadcast thread
-/// replies skip JSONB scanning). When a person event behind `head` has aged
-/// past [`COMMIT_SKEW_SECONDS`], the probe triggers one fill to advance the
-/// fill-only `person_checked_at` watermark (without bumping `updated_at`), so
-/// repeated unchanged reads on idle agent-topped channels skip older thread
-/// replies in O(1). `missing_other` extends the `other` check when
-/// `other_received_at` is NULL (for a reader whose own head sits ahead of
-/// their read position), leaving legacy rows untouched on rollout.
-fn channel_wanting(missing_other: &str, cutover: &str) -> String {
+/// Freshness status of a channel row `h` of channel `c`:
+/// - `1`: needs a full rebuild (missing, behind `seen_at`, a newer eligible
+///   head/other or missed eligible person message in the last [`FILL_SCAN`]
+///   events within [`LATE_ARRIVAL`], or names a deleted message/edit).
+/// - `2`: current row whose `person_checked_at` watermark can advance directly
+///   using the surviving `h.head_received_at` and [`COMMIT_SKEW_SECONDS`]
+///   overlap without a locked rebuild.
+/// - `0`: current and nothing to advance.
+///
+/// The fast path (cutover unset, human-led row, or already-checked agent row)
+/// runs the same arrival probe as before without materializing CTEs or touching
+/// `users`. On an unchecked agent-topped row with cutover set, a single
+/// [`FILL_SCAN`] scan checks each distinct author in `users` once and checks
+/// timeline/attention eligibility before requesting a rebuild, so agent-only
+/// rows and non-eligible thread replies never trigger locked rebuilds and
+/// advance `person_checked_at` after one pass.
+fn channel_wanting_status(missing_other: &str, cutover: &str) -> String {
     let person_floor = format!(
         "GREATEST(COALESCE(h.person_received_at, '-infinity'), \
             COALESCE(h.person_checked_at, '-infinity'), {cutover})"
     );
+    let not_thread_reply = "NOT EXISTS (SELECT 1 FROM thread_metadata tm \
+        WHERE tm.community_id = c.community_id \
+            AND tm.event_created_at = n.created_at AND tm.event_id = n.id \
+            AND NOT (tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast)) \
+        OFFSET 0)";
     format!(
-        "(h.channel_id IS NULL
-    OR EXISTS (SELECT 1 FROM events n
-        WHERE n.community_id = c.community_id AND n.channel_id = c.id
-            AND n.created_at > COALESCE(h.seen_at, '-infinity')
-            AND n.created_at <= clock_timestamp())
-    OR EXISTS (SELECT 1 FROM (
+        "CASE
+    WHEN h.channel_id IS NULL
+        OR EXISTS (SELECT 1 FROM events n
+            WHERE n.community_id = c.community_id AND n.channel_id = c.id
+                AND n.created_at > COALESCE(h.seen_at, '-infinity')
+                AND n.created_at <= clock_timestamp())
+        OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
+                AND e.id = h.head_id AND e.deleted_at IS NULL))
+        OR (h.head_edit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = h.community_id AND e.created_at = h.head_edit_at
+                AND e.id = h.head_edit_id AND e.deleted_at IS NULL))
+        OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = h.community_id AND e.created_at = h.other_created_at
+                AND e.id = h.other_id AND e.deleted_at IS NULL))
+        OR ({cutover} IS NOT NULL
+            AND h.person_id IS NOT NULL
+            AND h.person_received_at > {cutover}
+            AND h.person_id IS DISTINCT FROM h.head_id
+            AND h.person_id IS DISTINCT FROM h.other_id
+            AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = h.community_id AND e.created_at = h.person_created_at
+                AND e.id = h.person_id AND e.deleted_at IS NULL))
+    THEN 1
+    WHEN {cutover} IS NOT NULL
+        AND h.seen_at IS NOT NULL
+        AND h.head_received_at > {person_floor}
+    THEN (
+        WITH live AS MATERIALIZED (
+            SELECT id, created_at, received_at, pubkey, tags
+            FROM (
+                SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags
+                FROM events
+                WHERE community_id = c.community_id AND channel_id = c.id
+                    AND created_at > h.seen_at - {LATE_ARRIVAL}
+                ORDER BY created_at DESC, id LIMIT {FILL_SCAN}
+            ) n
+            WHERE n.kind IN ({kinds}) AND n.deleted_at IS NULL
+        ),
+        person_candidates AS MATERIALIZED (
+            SELECT id, created_at, received_at, pubkey, tags
+            FROM live
+            WHERE received_at > {person_floor} AND received_at <= h.head_received_at
+        ),
+        real_people AS MATERIALIZED (
+            SELECT a.pubkey
+            FROM (SELECT DISTINCT pubkey FROM person_candidates) a
+            WHERE {is_person}
+        )
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1 FROM (
+                    SELECT n.id, n.created_at, n.tags FROM live n
+                    WHERE n.received_at > COALESCE(h.head_received_at, '-infinity')
+                        OR (n.pubkey <> h.head_pubkey
+                            AND (n.received_at > h.other_received_at{missing_other}))
+                    OFFSET 0
+                ) n
+                WHERE CASE WHEN {not_thread_reply} THEN {earns} ELSE false END
+            ) THEN 1
+            WHEN EXISTS (SELECT 1 FROM real_people)
+                AND EXISTS (
+                    SELECT 1 FROM (
+                        SELECT n.id, n.created_at, n.tags
+                        FROM real_people p
+                        JOIN person_candidates n ON n.pubkey = p.pubkey
+                        OFFSET 0
+                    ) n
+                    WHERE CASE WHEN {not_thread_reply} THEN {earns} ELSE false END
+                ) THEN 1
+            WHEN LEAST(h.head_received_at, statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds') > {person_floor}
+                AND (h.head_received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                    OR EXISTS (
+                        SELECT 1 FROM person_candidates n
+                        WHERE n.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                    ))
+            THEN 2
+            ELSE 0
+        END
+    )
+    WHEN EXISTS (SELECT 1 FROM (
             SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags FROM events
             WHERE community_id = c.community_id AND channel_id = c.id
                 AND created_at > h.seen_at - {LATE_ARRIVAL}
             ORDER BY created_at DESC, id LIMIT {FILL_SCAN}
         ) n
-        WHERE n.kind IN ({kinds}) AND n.deleted_at IS NULL
-            AND CASE (
-                CASE
-                    WHEN n.received_at > COALESCE(h.head_received_at, '-infinity')
-                        OR (n.pubkey <> h.head_pubkey
-                            AND (n.received_at > h.other_received_at{missing_other}))
-                        THEN 1
-                    WHEN {cutover} IS NOT NULL
-                        AND h.head_received_at > {person_floor}
-                        AND n.received_at > {person_floor}
-                        AND n.received_at <= h.head_received_at
-                        AND {is_person}
-                        THEN CASE WHEN n.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
-                            THEN 2 ELSE 1 END
-                    ELSE 0
-                END)
-                WHEN 2 THEN true
-                WHEN 1 THEN CASE WHEN NOT EXISTS (SELECT 1 FROM thread_metadata tm
-                    WHERE tm.community_id = c.community_id
-                        AND tm.event_created_at = n.created_at AND tm.event_id = n.id
-                        AND NOT (tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-                    OFFSET 0)
-                    THEN {earns}
-                    ELSE false END
-                ELSE false
-            END)
-    OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
-            AND e.id = h.head_id AND e.deleted_at IS NULL))
-    OR (h.head_edit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = h.community_id AND e.created_at = h.head_edit_at
-            AND e.id = h.head_edit_id AND e.deleted_at IS NULL))
-    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = h.community_id AND e.created_at = h.other_created_at
-            AND e.id = h.other_id AND e.deleted_at IS NULL))
-    OR (h.person_id IS NOT NULL
-        AND h.person_id IS DISTINCT FROM h.head_id
-        AND h.person_id IS DISTINCT FROM h.other_id
-        AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = h.community_id AND e.created_at = h.person_created_at
-            AND e.id = h.person_id AND e.deleted_at IS NULL)))",
+        WHERE (n.received_at > COALESCE(h.head_received_at, '-infinity')
+                OR (n.pubkey <> h.head_pubkey
+                    AND (n.received_at > h.other_received_at{missing_other})))
+            AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
+            AND CASE WHEN {not_thread_reply} THEN {earns} ELSE false END)
+    THEN 1
+    ELSE 0
+END",
         kinds = eligible_sql(),
         earns = earns_attention_sql("n.tags"),
-        is_person = is_person_sql("c.community_id", "n.pubkey"),
+        is_person = is_person_sql("c.community_id", "a.pubkey"),
     )
 }
 
-/// A thread row `h` of thread `root` in `channel` (community `$1`) that is
-/// missing, behind the log, or names a deleted reply: the channel checks of
-/// [`channel_wanting`], over the thread's replies (the newest [`FILL_SCAN`]
-/// of them for the arrival probe, as a rebuild reads).
-fn thread_wanting(root: &str, channel: &str, missing_other: &str, cutover: &str) -> String {
+/// Freshness status of a thread row `h` of thread `root` in `channel`
+/// (community `$1`): the same `0`/`1`/`2` contract as
+/// [`channel_wanting_status`], over the thread's newest [`FILL_SCAN`] replies.
+fn thread_wanting_status(root: &str, channel: &str, missing_other: &str, cutover: &str) -> String {
     let person_floor = format!(
         "GREATEST(COALESCE(h.person_received_at, '-infinity'), \
             COALESCE(h.person_checked_at, '-infinity'), {cutover})"
     );
     format!(
-        "(h.root_id IS NULL
-    OR EXISTS (SELECT 1 FROM thread_metadata n
-        WHERE n.community_id = $1 AND n.root_event_id = {root}
-            AND n.event_created_at > COALESCE(h.seen_at, '-infinity')
-            AND n.event_created_at <= clock_timestamp())
-    OR EXISTS (SELECT 1 FROM (
+        "CASE
+    WHEN h.root_id IS NULL
+        OR EXISTS (SELECT 1 FROM thread_metadata n
+            WHERE n.community_id = $1 AND n.root_event_id = {root}
+                AND n.event_created_at > COALESCE(h.seen_at, '-infinity')
+                AND n.event_created_at <= clock_timestamp())
+        OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
+                AND e.id = h.activity_id AND e.deleted_at IS NULL))
+        OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = $1 AND e.created_at = h.other_created_at
+                AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns}))
+        OR ({cutover} IS NOT NULL
+            AND h.person_id IS NOT NULL
+            AND h.person_received_at > {cutover}
+            AND h.person_id IS DISTINCT FROM h.activity_id
+            AND h.person_id IS DISTINCT FROM h.other_id
+            AND NOT EXISTS (SELECT 1 FROM events e
+            WHERE e.community_id = $1 AND e.created_at = h.person_created_at
+                AND e.id = h.person_id AND e.deleted_at IS NULL))
+    THEN 1
+    WHEN {cutover} IS NOT NULL
+        AND h.seen_at IS NOT NULL
+        AND h.activity_at > {person_floor}
+    THEN (
+        WITH live AS MATERIALIZED (
+            SELECT e.id, e.created_at, e.received_at, e.pubkey, e.tags
+            FROM (
+                SELECT event_id, event_created_at FROM thread_metadata
+                WHERE community_id = $1 AND root_event_id = {root}
+                    AND event_created_at > h.seen_at - {LATE_ARRIVAL}
+                ORDER BY event_created_at DESC, event_id LIMIT {FILL_SCAN}
+            ) n
+            JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
+                AND e.id = n.event_id
+            WHERE e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+        ),
+        person_candidates AS MATERIALIZED (
+            SELECT id, created_at, received_at, pubkey, tags
+            FROM live
+            WHERE received_at > {person_floor} AND received_at <= h.activity_at
+        ),
+        real_people AS MATERIALIZED (
+            SELECT a.pubkey
+            FROM (SELECT DISTINCT pubkey FROM person_candidates) a
+            WHERE {is_person}
+        )
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1 FROM (
+                    SELECT tags FROM live e
+                    WHERE e.received_at > COALESCE(h.activity_at, '-infinity')
+                        OR (e.pubkey <> h.activity_pubkey
+                            AND (e.received_at > h.other_received_at{missing_other}))
+                    OFFSET 0
+                ) e
+                WHERE {earns}
+            ) THEN 1
+            WHEN EXISTS (SELECT 1 FROM real_people)
+                AND EXISTS (
+                    SELECT 1 FROM (
+                        SELECT e.tags
+                        FROM real_people p
+                        JOIN person_candidates e ON e.pubkey = p.pubkey
+                        OFFSET 0
+                    ) e
+                    WHERE {earns}
+                ) THEN 1
+            WHEN LEAST(h.activity_at, statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds') > {person_floor}
+                AND (h.activity_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                    OR EXISTS (
+                        SELECT 1 FROM person_candidates e
+                        WHERE e.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
+                    ))
+            THEN 2
+            ELSE 0
+        END
+    )
+    WHEN EXISTS (SELECT 1 FROM (
             SELECT event_id, event_created_at FROM thread_metadata
             WHERE community_id = $1 AND root_event_id = {root}
                 AND event_created_at > h.seen_at - {LATE_ARRIVAL}
@@ -151,41 +269,17 @@ fn thread_wanting(root: &str, channel: &str, missing_other: &str, cutover: &str)
         ) n
         JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
             AND e.id = n.event_id
-        WHERE e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
-            AND CASE (
-                CASE
-                    WHEN e.received_at > COALESCE(h.activity_at, '-infinity')
-                        OR (e.pubkey <> h.activity_pubkey
-                            AND (e.received_at > h.other_received_at{missing_other}))
-                        THEN 1
-                    WHEN {cutover} IS NOT NULL
-                        AND h.activity_at > {person_floor}
-                        AND e.received_at > {person_floor}
-                        AND e.received_at <= h.activity_at
-                        AND {is_person}
-                        THEN CASE WHEN e.received_at <= statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds'
-                            THEN 2 ELSE 1 END
-                    ELSE 0
-                END)
-                WHEN 2 THEN true
-                WHEN 1 THEN {earns}
-                ELSE false
-            END)
-    OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
-            AND e.id = h.activity_id AND e.deleted_at IS NULL))
-    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = $1 AND e.created_at = h.other_created_at
-            AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns}))
-    OR (h.person_id IS NOT NULL
-        AND h.person_id IS DISTINCT FROM h.activity_id
-        AND h.person_id IS DISTINCT FROM h.other_id
-        AND NOT EXISTS (SELECT 1 FROM events e
-        WHERE e.community_id = $1 AND e.created_at = h.person_created_at
-            AND e.id = h.person_id AND e.deleted_at IS NULL)))",
+        WHERE (e.received_at > COALESCE(h.activity_at, '-infinity')
+                OR (e.pubkey <> h.activity_pubkey
+                    AND (e.received_at > h.other_received_at{missing_other})))
+            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+            AND {earns})
+    THEN 1
+    ELSE 0
+END",
         kinds = eligible_sql(),
         earns = earns_attention_sql("e.tags"),
-        is_person = is_person_sql("$1", "e.pubkey"),
+        is_person = is_person_sql("$1", "a.pubkey"),
     )
 }
 
@@ -206,30 +300,76 @@ pub struct Warmed {
     pub skipped: u64,
 }
 
-/// Shared rows a read found wanting.
+/// A current channel row whose `person_checked_at` watermark can advance
+/// without a full rebuild.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckedChannel {
+    pub(super) channel_id: Uuid,
+    pub(super) checked_at: DateTime<Utc>,
+    pub(super) seen_at: DateTime<Utc>,
+}
+
+/// A current thread row whose `person_checked_at` watermark can advance
+/// without a full rebuild.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckedThread {
+    pub(super) root_id: Vec<u8>,
+    pub(super) checked_at: DateTime<Utc>,
+    pub(super) seen_at: DateTime<Utc>,
+}
+
+/// Result of probing a person's channels: those needing a full rebuild, and
+/// current rows whose `person_checked_at` can advance directly.
+#[derive(Debug, Default)]
+pub(super) struct ChannelProbe {
+    pub(super) rebuild: Vec<Uuid>,
+    pub(super) checked: Vec<CheckedChannel>,
+}
+
+/// Result of probing a person's threads: those needing a full rebuild, and
+/// current rows whose `person_checked_at` can advance directly.
+#[derive(Debug, Default)]
+pub(super) struct ThreadProbe {
+    pub(super) rebuild: Vec<(Uuid, Vec<u8>)>,
+    pub(super) checked: Vec<CheckedThread>,
+}
+
+/// Shared rows a read found wanting: either needing a full rebuild, or current
+/// rows whose `person_checked_at` watermark can advance directly.
 #[derive(Debug, Default)]
 pub(super) struct Wanting {
     pub(super) channels: Vec<Uuid>,
     /// `(channel, thread root)`.
     pub(super) threads: Vec<(Uuid, Vec<u8>)>,
+    pub(super) checked_channels: Vec<CheckedChannel>,
+    pub(super) checked_threads: Vec<CheckedThread>,
 }
 
 impl Wanting {
     pub(super) fn is_empty(&self) -> bool {
-        self.channels.is_empty() && self.threads.is_empty()
+        !self.has_rebuilds() && !self.has_checked()
+    }
+
+    pub(super) fn has_rebuilds(&self) -> bool {
+        !self.channels.is_empty() || !self.threads.is_empty()
+    }
+
+    pub(super) fn has_checked(&self) -> bool {
+        !self.checked_channels.is_empty() || !self.checked_threads.is_empty()
     }
 }
 
-/// The person's joined channels whose shared row is missing, behind the log,
-/// or names a deleted message; `only` restricts the check to those channels.
-pub(super) async fn wanting_channels(
+/// Probe the person's joined channels for rows needing a full rebuild or a
+/// lightweight `person_checked_at` watermark advance; `only` restricts the
+/// check to those channels.
+pub(super) async fn probe_channels(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
     only: Option<&[Uuid]>,
     human_unread_since: Option<DateTime<Utc>>,
-) -> Result<Vec<Uuid>> {
-    // scope-lint: manual: cm, c, h, f, a on community_id = $1; channel_wanting() probes key on c.community_id
+) -> Result<ChannelProbe> {
+    // scope-lint: manual: cm, c, h, f, a on community_id = $1; channel_wanting_status() probes key on c.community_id
     let missing_other = " OR (h.other_received_at IS NULL AND h.head_pubkey = $2 \
         AND n.received_at > GREATEST(\
             COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f \
@@ -238,15 +378,24 @@ pub(super) async fn wanting_channels(
             COALESCE((SELECT a.started_at FROM personal_read_accounts a \
                 WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"SELECT c.id FROM channel_members cm
+        r#"SELECT c.id, probe.status,
+                CASE WHEN probe.status = 2
+                    THEN LEAST(h.head_received_at,
+                        statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds')
+                END AS checked_at,
+                h.seen_at
+            FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
+            CROSS JOIN LATERAL (
+                SELECT ({wanting})::smallint AS status OFFSET 0
+            ) probe
             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
-                AND {wanting}
+                AND probe.status > 0
             ORDER BY c.id LIMIT $4"#,
-        wanting = channel_wanting(missing_other, "$5::timestamptz"),
+        wanting = channel_wanting_status(missing_other, "$5::timestamptz"),
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
@@ -256,26 +405,67 @@ pub(super) async fn wanting_channels(
     .bind(human_unread_since)
     .fetch_all(&mut *conn)
     .await?;
-    rows.iter().map(|row| Ok(row.try_get("id")?)).collect()
+    let mut result = ChannelProbe::default();
+    for row in &rows {
+        let id: Uuid = row.try_get("id")?;
+        let status: i16 = row.try_get("status")?;
+        if status == 1 {
+            result.rebuild.push(id);
+        } else if let (Some(checked_at), Some(seen_at)) = (
+            row.try_get::<Option<DateTime<Utc>>, _>("checked_at")?,
+            row.try_get::<Option<DateTime<Utc>>, _>("seen_at")?,
+        ) {
+            result.checked.push(CheckedChannel {
+                channel_id: id,
+                checked_at,
+                seen_at,
+            });
+        }
+    }
+    Ok(result)
 }
 
-/// The person's listed threads whose shared row is missing, behind the log,
-/// or names a deleted message; `only` restricts the check to those roots.
-pub(super) async fn wanting_threads(
+/// The person's joined channels whose shared row needs a full rebuild; `only`
+/// restricts the check to those channels.
+#[cfg(test)]
+pub(super) async fn wanting_channels(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    only: Option<&[Uuid]>,
+    human_unread_since: Option<DateTime<Utc>>,
+) -> Result<Vec<Uuid>> {
+    Ok(
+        probe_channels(conn, community, actor, only, human_unread_since)
+            .await?
+            .rebuild,
+    )
+}
+
+/// Probe the person's listed threads for rows needing a full rebuild or a
+/// lightweight `person_checked_at` watermark advance; `only` restricts the
+/// check to those roots.
+pub(super) async fn probe_threads(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
     only: Option<&[Vec<u8>]>,
     human_unread_since: Option<DateTime<Utc>>,
-) -> Result<Vec<(Uuid, Vec<u8>)>> {
-    // scope-lint: manual: f, cm, c, h, a on community_id = $1; thread_wanting() probes bind community_id = $1
+) -> Result<ThreadProbe> {
+    // scope-lint: manual: f, cm, c, h, a on community_id = $1; thread_wanting_status() probes bind community_id = $1
     let missing_other = " OR (h.other_received_at IS NULL AND h.activity_pubkey = $2 \
         AND e.received_at > GREATEST(\
             COALESCE(f.through_timestamp, '-infinity'), \
             COALESCE((SELECT a.started_at FROM personal_read_accounts a \
                 WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        r#"SELECT f.channel_id, f.root_id FROM (
+        r#"SELECT f.channel_id, f.root_id, probe.status,
+                CASE WHEN probe.status = 2
+                    THEN LEAST(h.activity_at,
+                        statement_timestamp() - interval '{COMMIT_SKEW_SECONDS} seconds')
+                END AS checked_at,
+                h.seen_at
+            FROM (
                 SELECT f.channel_id, f.root_id, f.through_timestamp,
                     row_number() OVER (ORDER BY (f.state = 'followed') DESC,
                         f.engaged_at DESC NULLS LAST) AS probe_rank
@@ -292,11 +482,14 @@ pub(super) async fn wanting_threads(
                     AND ($3::bytea[] IS NULL OR f.root_id = ANY($3))
             ) f
             LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
-            WHERE CASE WHEN h.root_id IS NULL THEN true
-                WHEN f.probe_rank <= $6 THEN {wanting}
-                ELSE false END
+            CROSS JOIN LATERAL (
+                SELECT (CASE WHEN h.root_id IS NULL THEN 1
+                    WHEN f.probe_rank <= $6 THEN {wanting}
+                    ELSE 0 END)::smallint AS status OFFSET 0
+            ) probe
+            WHERE probe.status > 0
             ORDER BY f.channel_id, f.root_id LIMIT $4"#,
-        wanting = thread_wanting(
+        wanting = thread_wanting_status(
             "f.root_id",
             "f.channel_id",
             missing_other,
@@ -313,18 +506,70 @@ pub(super) async fn wanting_threads(
     .bind(human_unread_since)
     .fetch_all(&mut *conn)
     .await?;
-    rows.iter()
-        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("root_id")?)))
-        .collect()
+    let mut result = ThreadProbe::default();
+    for row in &rows {
+        let channel_id: Uuid = row.try_get("channel_id")?;
+        let root_id: Vec<u8> = row.try_get("root_id")?;
+        let status: i16 = row.try_get("status")?;
+        if status == 1 {
+            result.rebuild.push((channel_id, root_id));
+        } else if let (Some(checked_at), Some(seen_at)) = (
+            row.try_get::<Option<DateTime<Utc>>, _>("checked_at")?,
+            row.try_get::<Option<DateTime<Utc>>, _>("seen_at")?,
+        ) {
+            result.checked.push(CheckedThread {
+                root_id,
+                checked_at,
+                seen_at,
+            });
+        }
+    }
+    Ok(result)
+}
+
+/// The person's listed threads whose shared row needs a full rebuild; `only`
+/// restricts the check to those roots.
+#[cfg(test)]
+pub(super) async fn wanting_threads(
+    conn: &mut PgConnection,
+    community: CommunityId,
+    actor: &[u8; 32],
+    only: Option<&[Vec<u8>]>,
+    human_unread_since: Option<DateTime<Utc>>,
+) -> Result<Vec<(Uuid, Vec<u8>)>> {
+    Ok(
+        probe_threads(conn, community, actor, only, human_unread_since)
+            .await?
+            .rebuild,
+    )
 }
 
 impl Db {
-    /// Rebuild the rows a read found wanting. Best effort and bounded: when
-    /// it cannot run or fails, the read serves what is stored (a deleted
-    /// message is never returned) and the next read tries again.
+    /// Rebuild the rows a read found wanting, and advance `person_checked_at`
+    /// on current rows whose freshness probe already verified no missed person
+    /// message exists. Best effort and bounded: when it cannot run or fails,
+    /// the read serves what is stored (a deleted message is never returned)
+    /// and the next read tries again.
     pub(super) async fn repair_activity(&self, community: CommunityId, wanting: &Wanting) {
         static REPAIRS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(REPAIRS_AT_ONCE);
         let deadline = tokio::time::Instant::now() + REBUILD_BUDGET;
+        if !wanting.has_rebuilds() {
+            // Watermark-only advance: never wait on the repair semaphore or row
+            // locks. If all repair slots are busy, skip silently and let a
+            // later read advance `person_checked_at`.
+            let Ok(_turn) = REPAIRS.try_acquire() else {
+                return;
+            };
+            if let Ok(Err(error)) = tokio::time::timeout_at(
+                deadline,
+                self.advance_checked(community, wanting, deadline),
+            )
+            .await
+            {
+                tracing::debug!(error_kind = %error.kind(), %community, "activity person_checked_at not advanced");
+            }
+            return;
+        }
         let repaired = match tokio::time::timeout(REPAIR_WAIT, REPAIRS.acquire()).await {
             // A batch still running at the deadline is abandoned and rolls
             // back, so a slow statement cannot outlast the budget.
@@ -332,6 +577,16 @@ impl Db {
                 match tokio::time::timeout_at(deadline, self.rebuild(community, wanting, deadline))
                     .await
                 {
+                    Ok(Ok(true)) => {
+                        if wanting.has_checked() {
+                            let _ = tokio::time::timeout_at(
+                                deadline,
+                                self.advance_checked(community, wanting, deadline),
+                            )
+                            .await;
+                        }
+                        Ok(true)
+                    }
                     Ok(rebuilt) => rebuilt.map_err(|error| error.kind()),
                     Err(_) => Ok(false),
                 }
@@ -348,6 +603,93 @@ impl Db {
                 tracing::debug!(error_kind = %kind, %community, "activity rows not rebuilt");
             }
         }
+    }
+
+    /// Advance `person_checked_at` on current rows without a full rebuild.
+    /// Locks in primary-key order with `SKIP LOCKED`, re-checks `seen_at` and
+    /// `head_received_at`/`activity_at` under the lock so concurrent distrust
+    /// or deletion cannot be overwritten, and never bumps `updated_at`.
+    async fn advance_checked(
+        &self,
+        community: CommunityId,
+        wanting: &Wanting,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let mut channels = wanting.checked_channels.clone();
+        channels.sort_by_key(|c| c.channel_id);
+        for batch in channels.chunks(FILL_BATCH) {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            let ids: Vec<Uuid> = batch.iter().map(|c| c.channel_id).collect();
+            let checked_ats: Vec<DateTime<Utc>> = batch.iter().map(|c| c.checked_at).collect();
+            let seen_ats: Vec<DateTime<Utc>> = batch.iter().map(|c| c.seen_at).collect();
+            let mut tx = self.begin_repair(community).await?;
+            sqlx::query(
+                "UPDATE channel_heads h \
+                 SET person_checked_at = GREATEST(h.person_checked_at, locked.checked_at) \
+                 FROM ( \
+                     SELECT h.channel_id, t.checked_at \
+                     FROM unnest($2::uuid[], $3::timestamptz[], $4::timestamptz[]) \
+                         AS t(channel_id, checked_at, seen_at) \
+                     JOIN channel_heads h \
+                         ON h.community_id = $1 AND h.channel_id = t.channel_id \
+                     WHERE h.seen_at IS NOT NULL \
+                         AND h.seen_at >= t.seen_at \
+                         AND h.head_received_at IS NOT NULL \
+                         AND h.head_received_at >= t.checked_at \
+                         AND (h.person_checked_at IS NULL OR h.person_checked_at < t.checked_at) \
+                     ORDER BY h.channel_id \
+                     FOR UPDATE OF h SKIP LOCKED \
+                 ) locked \
+                 WHERE h.community_id = $1 AND h.channel_id = locked.channel_id",
+            )
+            .bind(community.as_uuid())
+            .bind(&ids)
+            .bind(&checked_ats)
+            .bind(&seen_ats)
+            .execute(tx.conn())
+            .await?;
+            tx.commit().await?;
+        }
+        let mut threads = wanting.checked_threads.clone();
+        threads.sort_by(|a, b| a.root_id.cmp(&b.root_id));
+        for batch in threads.chunks(FILL_BATCH) {
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(());
+            }
+            let roots: Vec<Vec<u8>> = batch.iter().map(|t| t.root_id.clone()).collect();
+            let checked_ats: Vec<DateTime<Utc>> = batch.iter().map(|t| t.checked_at).collect();
+            let seen_ats: Vec<DateTime<Utc>> = batch.iter().map(|t| t.seen_at).collect();
+            let mut tx = self.begin_repair(community).await?;
+            sqlx::query(
+                "UPDATE thread_heads h \
+                 SET person_checked_at = GREATEST(h.person_checked_at, locked.checked_at) \
+                 FROM ( \
+                     SELECT h.root_id, t.checked_at \
+                     FROM unnest($2::bytea[], $3::timestamptz[], $4::timestamptz[]) \
+                         AS t(root_id, checked_at, seen_at) \
+                     JOIN thread_heads h \
+                         ON h.community_id = $1 AND h.root_id = t.root_id \
+                     WHERE h.seen_at IS NOT NULL \
+                         AND h.seen_at >= t.seen_at \
+                         AND h.activity_at IS NOT NULL \
+                         AND h.activity_at >= t.checked_at \
+                         AND (h.person_checked_at IS NULL OR h.person_checked_at < t.checked_at) \
+                     ORDER BY h.root_id \
+                     FOR UPDATE OF h SKIP LOCKED \
+                 ) locked \
+                 WHERE h.community_id = $1 AND h.root_id = locked.root_id",
+            )
+            .bind(community.as_uuid())
+            .bind(&roots)
+            .bind(&checked_ats)
+            .bind(&seen_ats)
+            .execute(tx.conn())
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(())
     }
 
     /// Each batch is its own admitted transaction. Returns whether every row
@@ -512,15 +854,15 @@ impl Db {
         let mut warmed = Warmed::default();
         let mut after: Option<Uuid> = None;
         loop {
-            // scope-lint: manual: c, h on community_id = $1; channel_wanting() probes key on c.community_id
+            // scope-lint: manual: c, h on community_id = $1; channel_wanting_status() probes key on c.community_id
             let channels: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT c.id FROM channels c \
                  LEFT JOIN channel_heads h ON h.community_id = c.community_id \
                     AND h.channel_id = c.id \
                  WHERE c.community_id = $1 AND c.deleted_at IS NULL \
-                    AND ($2::uuid IS NULL OR c.id > $2) AND {wanting} \
+                    AND ($2::uuid IS NULL OR c.id > $2) AND ({wanting}) = 1 \
                  ORDER BY c.id LIMIT $3",
-                wanting = channel_wanting("", "NULL::timestamptz"),
+                wanting = channel_wanting_status("", "NULL::timestamptz"),
             )))
             .bind(community.as_uuid())
             .bind(after)
@@ -545,7 +887,7 @@ impl Db {
             let to = (from + chrono::Duration::hours(WARM_WINDOW_HOURS)).min(now);
             let mut after: Option<Vec<u8>> = None;
             loop {
-                // scope-lint: manual: tm, h on community_id = $1; thread_wanting() probes bind community_id = $1
+                // scope-lint: manual: tm, h on community_id = $1; thread_wanting_status() probes bind community_id = $1
                 let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT DISTINCT ON (tm.root_event_id) tm.channel_id, tm.root_event_id \
                      FROM thread_metadata tm \
@@ -555,9 +897,9 @@ impl Db {
                         AND tm.event_created_at < $3 AND tm.depth >= 1 \
                         AND tm.root_event_id IS NOT NULL \
                         AND ($4::bytea IS NULL OR tm.root_event_id > $4) \
-                        AND {wanting} \
+                        AND ({wanting}) = 1 \
                      ORDER BY tm.root_event_id LIMIT $5",
-                    wanting = thread_wanting(
+                    wanting = thread_wanting_status(
                         "tm.root_event_id",
                         "tm.channel_id",
                         "",
@@ -602,11 +944,11 @@ impl Db {
             .chunks(FILL_BATCH)
             .map(|batch| Wanting {
                 channels: batch.to_vec(),
-                threads: Vec::new(),
+                ..Wanting::default()
             })
             .chain(threads.chunks(FILL_BATCH).map(|batch| Wanting {
-                channels: Vec::new(),
                 threads: batch.to_vec(),
+                ..Wanting::default()
             }));
         let mut skipped = 0;
         for wanting in batches {
