@@ -117,6 +117,8 @@ mod test_support;
 pub mod tunnel;
 /// The worker that fills the per-user mentions index from the outbox.
 pub mod user_mentions_index;
+/// Coalesces concurrent uncached channel-visibility lookups in flight.
+mod visibility_flights;
 /// Webhook secret generation and constant-time comparison.
 pub mod webhook_secret;
 /// Workflow action sink — relay-side implementation of [`buzz_workflow::ActionSink`].
