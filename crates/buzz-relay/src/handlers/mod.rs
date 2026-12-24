@@ -36,6 +36,8 @@ pub mod discovery_repair;
 #[cfg(test)]
 mod discovery_repair_postgres_tests;
 #[cfg(test)]
+mod dm_delete_postgres_tests;
+#[cfg(test)]
 mod dm_growth_postgres_tests;
 #[cfg(test)]
 mod edit_metadata_postgres_tests;
