@@ -261,6 +261,7 @@ Read once at startup.
 | `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS` | `not set` | Usage metrics idle timeout; defaults from the interval. |
 | `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` | `72` | Missing channel discovery repair lookback at startup; 0 disables. |
 | `BUZZ_STORAGE_METRICS` | `snapshot` | Storage metrics reader: on unless off. |
+| `BUZZ_TRACE_DISCUSSION_AUDIENCE` | `false` | Set to `true` with `buzz_discussion_audience=trace` to record repository audience decisions. Traced Git reads use the primary database. |
 | `RUST_LOG` | `not set` | Log filter. |
 | `BUZZ_OTEL_FILTER` | `not set` | Trace export filter. |
 | `OTEL_SERVICE_NAME` | `not set` | Trace service name (default buzz-relay). |

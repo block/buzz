@@ -206,8 +206,6 @@ async fn query(
         append(&mut events, budget, &row.event)?;
     }
     if request.include_aux {
-        let row_count = events.len();
-        let original_targets = targets;
         // The root is always a target and the rows are replies, so the root
         // anchors the bound (see `window_aux_since`).
         let aux_since = super::window_aux_since(
@@ -217,59 +215,51 @@ async fn query(
                 .into_iter()
                 .chain(window.rows.iter().map(super::stored_event_secs)),
         );
-        // A writer retry at an older aux cursor alone would miss newer writer
-        // edits. Restart both closure hops once after permanent degradation;
-        // preserve the request ledger/deadline, never reset work allowances.
-        'closure: loop {
-            let mut targets = original_targets.clone();
-            let mut seen = HashSet::new();
-            for kinds in [&WINDOW_AUX_KINDS[..], &WINDOW_AUX_DELETE_KINDS[..]] {
-                let mut next_targets = HashSet::new();
-                // Bound SQL expression size, including deletion-of-aux fanout.
-                for batch in targets.chunks(200) {
-                    let mut query = AuxQuery {
-                        community: tenant.community(),
-                        targets: batch,
-                        kinds,
-                        accessible,
-                        cursor: None,
-                        since: aux_since,
-                    };
-                    loop {
-                        let was_replica = session.is_replica();
-                        let page = session
-                            .thread_window_aux(&query, &mut budget.scan)
-                            .await
-                            .map_err(|e| database_error("auxiliary closure", e))?;
-                        if was_replica && !session.is_replica() {
-                            events.truncate(row_count);
-                            continue 'closure;
+        let mut seen = HashSet::new();
+        for kinds in [&WINDOW_AUX_KINDS[..], &WINDOW_AUX_DELETE_KINDS[..]] {
+            let mut next_targets = HashSet::new();
+            // Bound SQL expression size, including deletion-of-aux fanout.
+            for batch in targets.chunks(200) {
+                let mut query = AuxQuery {
+                    community: tenant.community(),
+                    targets: batch,
+                    kinds,
+                    reader: buzz_db::git_visibility::Reader {
+                        pubkey: reader_bytes,
+                        channel_ids: None,
+                    },
+                    accessible,
+                    cursor: None,
+                    since: aux_since,
+                };
+                loop {
+                    let page = session
+                        .thread_window_aux(&query, &mut budget.scan)
+                        .await
+                        .map_err(|e| database_error("auxiliary closure", e))?;
+                    next_targets.extend(page.target_ids);
+                    for event in page.events {
+                        if visible(&event) && seen.insert(event.event.id) {
+                            append(&mut events, budget, &event.event)?;
                         }
-                        next_targets.extend(page.target_ids);
-                        for event in page.events {
-                            if visible(&event) && seen.insert(event.event.id) {
-                                append(&mut events, budget, &event.event)?;
-                            }
-                        }
-                        let Some(cursor) = page.next_cursor else {
-                            break;
-                        };
-                        if query.cursor.as_ref().is_some_and(|old| {
-                            cursor.created_at > old.created_at
-                                || (cursor.created_at == old.created_at && cursor.id <= old.id)
-                        }) {
-                            return Err(unavailable("thread auxiliary scan did not advance"));
-                        }
-                        query.cursor = Some(cursor);
                     }
-                }
-                targets = next_targets.into_iter().collect();
-                targets.sort_unstable();
-                if targets.is_empty() {
-                    break;
+                    let Some(cursor) = page.next_cursor else {
+                        break;
+                    };
+                    if query.cursor.as_ref().is_some_and(|old| {
+                        cursor.created_at > old.created_at
+                            || (cursor.created_at == old.created_at && cursor.id <= old.id)
+                    }) {
+                        return Err(unavailable("thread auxiliary scan did not advance"));
+                    }
+                    query.cursor = Some(cursor);
                 }
             }
-            break;
+            targets = next_targets.into_iter().collect();
+            targets.sort_unstable();
+            if targets.is_empty() {
+                break;
+            }
         }
     }
     let tags = [

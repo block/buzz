@@ -347,6 +347,9 @@ pub async fn prepare_command(
             .bind(expires_at)
             .execute(tx.conn())
             .await?;
+            if let Some(repo) = repo {
+                crate::git_visibility::trace::stage_grant(tx, agent.as_bytes(), &repo.to_string());
+            }
             Ok(GrantOutcome::Granted {
                 id,
                 scope: command.scope,

@@ -110,6 +110,9 @@ docker exec -i -e PGPASSWORD="${PGPASSWORD}" buzz-postgres \
 # pgschema cannot drop the partitioned tables' foreign keys (see the script).
 docker exec -i -e PGPASSWORD="${PGPASSWORD}" buzz-postgres \
   psql -U "${PGUSER}" -d "${PGDATABASE}" -v ON_ERROR_STOP=1 < scripts/drop-partitioned-foreign-keys.sql
+# Nor can it add a column to a partitioned table (see the script).
+docker exec -i -e PGPASSWORD="${PGPASSWORD}" buzz-postgres \
+  psql -U "${PGUSER}" -d "${PGDATABASE}" -v ON_ERROR_STOP=1 < scripts/add-partitioned-columns.sql
 # Apply the table-dropping migration first, as deployments do: pgschema drops
 # the fence function before the tables whose triggers still use it.
 docker exec -i -e PGPASSWORD="${PGPASSWORD}" buzz-postgres \
