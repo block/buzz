@@ -14,16 +14,17 @@
 //! An event is dropped on this node when its worker's queue is full, when one
 //! delivery attempt runs past [`MAX_DELIVERY_ATTEMPT`] (a database connection
 //! that stops answering would otherwise hold its worker forever), or when the
-//! dispatcher lags the broadcast and skips it. A reaction whose derived
-//! recipients cannot be read reaches only the subscriptions its own tags
-//! match, and is counted as dropped for the rest. Every drop is counted, and
+//! dispatcher lags the broadcast and skips it. Every drop is counted, and
 //! the syncs the dropped events would have reached get `CLOSED "resync: ..."`
-//! (NIP-AR Sync rule 5). A plain subscription is not told. Its client may
-//! replay the event when it next reconnects, but only if later deliveries did
-//! not move its resume cursor past the event by more than the client's replay
-//! slack. A live mention subscription is not told either: this is a loss the
-//! relay does not signal (NIP-LM), and its client's periodic read of history
-//! covers it.
+//! (NIP-AR Sync rule 5). A reaction whose derived recipients cannot be read
+//! reaches the subscriptions its own tags match and is counted under
+//! `recipients_unread` for the derived `#p` subscribers it missed; artifact
+//! syncs do not subscribe to reactions. A plain subscription is not told. Its
+//! client may replay the event when it next reconnects, but only if later
+//! deliveries did not move its resume cursor past the event by more than the
+//! client's replay slack. A live mention subscription is not told either: this
+//! is a loss the relay does not signal (NIP-LM), and its client's periodic read
+//! of history covers it.
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,7 +92,13 @@ async fn deliver_queued(
     match tokio::time::timeout(MAX_DELIVERY_ATTEMPT, delivery).await {
         Ok(PubsubDelivery::Complete) => {}
         Ok(PubsubDelivery::RecipientsUnread) => {
-            drop_event(state, community_id, stored, route, "recipients_unread");
+            // Artifact syncs do not subscribe to kind-7 reactions, and plain
+            // `#p` subscriptions are never closed on a DB stall (Rule 9).
+            metrics::counter!(
+                "buzz_multinode_fanout_dropped_total",
+                "reason" => "recipients_unread"
+            )
+            .increment(1);
         }
         Err(_) => drop_event(state, community_id, stored, route, "stale"),
     }
@@ -438,17 +445,51 @@ mod tests {
         assert_eq!(v[2]["id"], id);
     }
 
-    /// A reaction whose derived recipients cannot be read still reaches the
-    /// subscriptions its own tags match, and is counted as dropped so the
-    /// syncs it matched resync. No connection closes.
+    /// A reaction whose derived recipients cannot be read still reaches a `#p`
+    /// subscription matching its literal `p` tag, misses a `#p` subscription
+    /// for an untagged target author, counts `recipients_unread`, and closes
+    /// no connection.
     #[tokio::test]
     async fn reaction_with_unreadable_recipients_is_delivered_by_its_tags_and_dropped() {
         let state = crate::state::tests::test_state().await;
         state.db.pool().close().await;
-        let (_plain, mut frames, plain_cancel) = subscriber(&state, 7);
-        let (synced, sync_cancel) = sync(&state, 7);
+        let p_tag = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+        let tagged_recipient = Keys::generate().public_key().to_hex();
+        let untagged_author = Keys::generate().public_key().to_hex();
+
+        let register_p_sub = |recipient: &str| {
+            let conn_id = Uuid::new_v4();
+            let (tx, rx) = mpsc::channel(64);
+            let cancel = CancellationToken::new();
+            state.conn_manager.register(
+                conn_id,
+                tx,
+                mpsc::channel(10).0,
+                mpsc::channel(1).0,
+                None,
+                cancel.clone(),
+                community(),
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+                3,
+                crate::state::CommunityConnectionControl::new(CancellationToken::new()),
+            );
+            state.sub_registry.register(
+                conn_id,
+                "sub".to_string(),
+                vec![Filter::new()
+                    .kind(Kind::Reaction)
+                    .custom_tags(p_tag, [recipient])],
+                None,
+            );
+            (rx, cancel)
+        };
+
+        let (mut tagged_frames, tagged_cancel) = register_p_sub(&tagged_recipient);
+        let (mut untagged_frames, untagged_cancel) = register_p_sub(&untagged_author);
         let reaction = ChannelEvent {
             event: EventBuilder::new(Kind::Reaction, "+")
+                .tags([nostr::Tag::parse(["p", &tagged_recipient]).expect("p tag")])
                 .sign_with_keys(&Keys::generate())
                 .expect("sign reaction"),
             ..event(7, 0)
@@ -461,17 +502,17 @@ mod tests {
         let _guard = metrics::set_default_local_recorder(&recorder);
         deliver_queued(&state, community(), &stored, FanoutRoute::Channel).await;
 
-        let Ok(Message::Text(text)) = frames.try_recv() else {
-            panic!("expected the reaction");
+        let Ok(Message::Text(text)) = tagged_frames.try_recv() else {
+            panic!("expected the reaction for the tagged #p subscriber");
         };
         let v: serde_json::Value = serde_json::from_str(&text).expect("frame JSON");
         assert_eq!(v[2]["id"], id);
-        assert_eq!(dropped(&snapshotter, "recipients_unread"), 1);
-        assert_eq!(
-            state.artifact_syncs.pending_resync(synced, "sub"),
-            Some(LAG_RESYNC)
+        assert!(
+            untagged_frames.try_recv().is_err(),
+            "untagged author #p subscriber misses the live reaction when recipient lookup fails"
         );
-        assert!(!plain_cancel.is_cancelled() && !sync_cancel.is_cancelled());
+        assert_eq!(dropped(&snapshotter, "recipients_unread"), 1);
+        assert!(!tagged_cancel.is_cancelled() && !untagged_cancel.is_cancelled());
     }
 
     /// A delivery that hangs (here on a database that accepts the connection

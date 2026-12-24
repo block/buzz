@@ -490,3 +490,75 @@ async fn an_untagged_reaction_reaches_its_author_live_on_another_node() {
 
     assert_eq!(delivered_ids(&mut frames), vec![reaction.id.to_hex()]);
 }
+
+/// When the receiving node cannot read derived recipients from Postgres, an
+/// untagged reaction misses the target author's live `#p` subscription and
+/// reports `RecipientsUnread`, while a historical `#p` REQ against a healthy
+/// database still recovers the reaction.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_recipient_read_misses_live_delivery_and_recovers_on_history_req() {
+    let accepting = state().await;
+    let receiving = state().await;
+    let tenant = community(&accepting, "reaction-recipient-cross-node-recovery").await;
+    let owner = Keys::generate();
+    let author = Keys::generate();
+    let reactor = Keys::generate();
+    let author_hex = author.public_key().to_hex();
+    let channel_id =
+        create_channel(&accepting, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let channel = channel_id.to_string();
+    for member in [&author_hex, &reactor.public_key().to_hex()] {
+        publish(
+            &accepting,
+            &tenant,
+            &owner,
+            9000,
+            "",
+            &[&["h", &channel], &["p", member]],
+        )
+        .await;
+    }
+    let message = publish(
+        &accepting,
+        &tenant,
+        &author,
+        9,
+        "hello",
+        &[&["h", &channel]],
+    )
+    .await;
+    let filter = json!({"kinds": [7], "#h": [channel], "#p": [author_hex]});
+    let mut frames = subscribe(&receiving, &tenant, &author, channel_id, filter.clone());
+    let reaction = publish(
+        &accepting,
+        &tenant,
+        &reactor,
+        7,
+        "+",
+        &[&["h", &channel], &["e", &message.id.to_hex()]],
+    )
+    .await;
+
+    receiving.db.pool().close().await;
+    let delivery = crate::handlers::event::fan_out_pubsub_event(
+        &receiving,
+        buzz_pubsub::ChannelEvent {
+            community_id: tenant.community(),
+            topic: buzz_pubsub::EventTopic::Channel(channel_id),
+            channel_id: Some(channel_id),
+            event: reaction.clone(),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        delivery,
+        crate::handlers::event::PubsubDelivery::RecipientsUnread
+    );
+    assert!(delivered_ids(&mut frames).is_empty());
+    assert_eq!(
+        req_event_ids(&accepting, &tenant, &author, filter).await,
+        vec![reaction.id.to_hex()]
+    );
+}
