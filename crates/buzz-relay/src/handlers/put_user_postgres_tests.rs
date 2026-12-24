@@ -79,7 +79,7 @@ async fn refuse_third_party_adds(state: &AppState, tenant: &TenantContext, agent
         .expect("policy");
 }
 
-async fn joined_notices(
+pub(super) async fn joined_notices(
     state: &AppState,
     tenant: &TenantContext,
     channel_id: Uuid,

@@ -20,6 +20,7 @@ use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
 use super::group_state_postgres_tests::{create_channel, http_auth, test_conn};
+use super::put_user_postgres_tests::joined_notices;
 use super::side_effects::notice_barrier;
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -694,7 +695,9 @@ async fn dm_hide_racing_a_message_lands_after_it() {
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn put_user_publishes_discovery_before_notifying_members() {
-    let (state, tenant) = fixture().await;
+    let (mut state, tenant) = fixture().await;
+    let (audit_tx, mut audit_rx) = tokio::sync::mpsc::channel(100);
+    Arc::get_mut(&mut state).expect("fresh fixture").audit_tx = Some(audit_tx);
     let owner = Keys::generate();
     let solo = Keys::generate();
     let first = Keys::generate();
@@ -713,13 +716,19 @@ async fn put_user_publishes_discovery_before_notifying_members() {
     let mut solo_rx = subscribe_notices(&state, &tenant, &solo);
     let mut first_rx = subscribe_notices(&state, &tenant, &first);
     let mut second_rx = subscribe_notices(&state, &tenant, &second);
-    let mut roster_rx = subscribe(
-        &state,
-        &tenant,
-        &owner,
-        json!({"kinds": [39002], "#d": [h]}),
-        Some(channel),
-    );
+
+    // Audit is enqueued on the request path before detached delivery. Drain
+    // creation separately, then check each interval between notice barriers.
+    let mut roster_writes = || {
+        let mut count = 0;
+        while let Ok(entry) = audit_rx.try_recv() {
+            if entry.detail["channel_id"] == h && entry.detail["event_kind"] == 39002 {
+                count += 1;
+            }
+        }
+        count
+    };
+    assert_eq!(roster_writes(), 1, "initial roster");
 
     // 1. Single add: on receipt of solo's 44100, their channel list already
     // includes the channel, and one 39002 was published.
@@ -745,6 +754,7 @@ async fn put_user_publishes_discovery_before_notifying_members() {
         }
     });
     let (noticed, listed) = at_receipt(&mut solo_barrier, async |_| {
+        assert_eq!(roster_writes(), 1, "single add before notice");
         listed_channels(&state, &tenant, &solo).await
     })
     .await;
@@ -760,11 +770,7 @@ async fn put_user_publishes_discovery_before_notifying_members() {
         notices(&mut solo_rx),
         vec![(KIND_MEMBER_ADDED_NOTIFICATION as u64, h.clone())]
     );
-    assert_eq!(
-        live_notices(&mut roster_rx).len(),
-        1,
-        "single add publishes kind:39002 once"
-    );
+    assert_eq!(roster_writes(), 0, "extra roster after single notice");
 
     // 2. Batch add naming a new member, an existing member (solo), and a second
     // new member: one 39002 is published with everyone before the first 44100
@@ -808,6 +814,13 @@ async fn put_user_publishes_discovery_before_notifying_members() {
     // At the very first notice of the batch, both newly added members already
     // see the channel in their 39002 read.
     let (noticed, (first_listed, second_listed)) = at_receipt(&mut first_barrier, async |_| {
+        assert_eq!(roster_writes(), 1, "batch before first notice");
+        assert_eq!(joined_notices(&state, &tenant, channel, &first).await, 1);
+        assert_eq!(
+            joined_notices(&state, &tenant, channel, &second).await,
+            0,
+            "first notice waited for a later join"
+        );
         (
             listed_channels(&state, &tenant, &first).await,
             listed_channels(&state, &tenant, &second).await,
@@ -830,6 +843,7 @@ async fn put_user_publishes_discovery_before_notifying_members() {
 
     // The second new member also sees the channel on receipt of its notice.
     let (noticed, listed) = at_receipt(&mut second_barrier, async |_| {
+        assert_eq!(joined_notices(&state, &tenant, channel, &second).await, 1);
         listed_channels(&state, &tenant, &second).await
     })
     .await;
@@ -841,11 +855,7 @@ async fn put_user_publishes_discovery_before_notifying_members() {
 
     batch.await.expect("batch put-user task");
 
-    assert_eq!(
-        live_notices(&mut roster_rx).len(),
-        1,
-        "batch add publishes kind:39002 once for the whole batch"
-    );
+    assert_eq!(roster_writes(), 0, "extra roster after batch notice");
     for (label, rx) in [
         ("first", &mut first_rx),
         ("existing", &mut solo_rx),
