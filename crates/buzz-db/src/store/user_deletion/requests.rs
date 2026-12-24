@@ -1,9 +1,7 @@
 //! Submit a user request and its discovered inventory in one transaction.
 use super::{normalize_user_deletion_pubkey, UserDeletionStore};
 use crate::entity_deletion::EntityRequest;
-use crate::store::entity_deletion::requests::{
-    inventory_digest, validate_operator, REQUEST_COLUMNS,
-};
+use crate::store::entity_deletion::requests::{inventory_digest, validate_operator};
 use crate::{DbError, Result};
 impl UserDeletionStore {
     /// Submit a new deletion with a fresh inventory of the subject.
@@ -72,13 +70,13 @@ impl UserDeletionStore {
             inventory["skip_account"] = true.into();
         }
         let digest = inventory_digest(&inventory)?;
-        // scope-lint: manual: updates operator-global entity_deletion_requests by ID.
-        let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let request = sqlx::query_as(
             "UPDATE entity_deletion_requests
              SET status = 'inventoried', inventory_manifest = $2, inventory_digest = $3,
                  updated_at = now()
-             WHERE id = $1 RETURNING {REQUEST_COLUMNS}",
-        )))
+             WHERE id = $1 RETURNING id, entity_type, target, status, requested_by, reason, created_at, \
+         updated_at, inventory_manifest, inventory_digest",
+)
         .bind(id)
         .bind(inventory)
         .bind(digest)
@@ -94,8 +92,7 @@ impl UserDeletionStore {
         let id = uuid::Uuid::new_v4();
         // Keep the original request and preview IDs in the existing preview target format.
         let mut tx = self.pool.begin().await?;
-        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
-        let preview: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let preview: EntityRequest = sqlx::query_as(
             "INSERT INTO entity_deletion_requests
                  (id, target, requested_by, reason, status, inventory_manifest, inventory_digest)
              SELECT $2, 'read-only:' || id::text || '/' || $2::uuid::text || '/' || target,
@@ -103,8 +100,9 @@ impl UserDeletionStore {
              FROM entity_deletion_requests
              WHERE id = $1 AND entity_type = 'user' AND target NOT LIKE 'read-only:%'
                AND inventory_digest IS NOT NULL
-             RETURNING {REQUEST_COLUMNS}"
-        )))
+             RETURNING id, entity_type, target, status, requested_by, reason, created_at, \
+         updated_at, inventory_manifest, inventory_digest",
+        )
         .bind(original_id)
         .bind(id)
         .fetch_optional(&mut *tx)

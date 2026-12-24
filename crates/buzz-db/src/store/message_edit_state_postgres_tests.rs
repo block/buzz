@@ -1,4 +1,4 @@
-use super::media::latest_message_edit_sql;
+use super::media::LATEST_MESSAGE_EDIT_SQL;
 use crate::{
     channel::{ChannelType, ChannelVisibility},
     Db, Scope,
@@ -118,7 +118,7 @@ async fn effective_edit_uses_target_index_and_fresh_channel_authorization() {
         .await
         .unwrap()
         .is_none());
-    let sql = format!("EXPLAIN (FORMAT JSON) {}", latest_message_edit_sql());
+    let sql = format!("EXPLAIN (FORMAT JSON) {LATEST_MESSAGE_EDIT_SQL}");
     let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())
         .bind(channel)
