@@ -1453,8 +1453,8 @@ async fn apply_people(
     .execute(&mut *conn)
     .await?;
     // `seq` is left alone: a `since` read finds these rows through the shared
-    // row this same transaction updates. A manual unread is left alone, and so
-    // is the position while it is set: this write runs after its message
+    // row this same transaction updates, or their own times. A manual unread is
+    // left alone, and so is the position while it is set: this write runs after its message
     // committed and cannot tell whether the flag, or a rewind with it, came
     // before or after it. Only `mark_through` clears the flag and moves on.
     sqlx::query(
