@@ -78,6 +78,9 @@ mod moderation_home_backfill_postgres_tests;
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
 
+/// Backfill: the per-user mentions index for mentions stored before activation.
+pub mod user_mentions_backfill;
+
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.

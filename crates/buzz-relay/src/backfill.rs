@@ -28,6 +28,7 @@ use buzz_db::backfill::{
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
+use buzz_db::user_mentions_backfill::UserMentionsIndex;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -69,12 +70,20 @@ pub struct Registration {
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
 pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = vec![Registration {
-        definition: Arc::new(
-            ModerationHomeChannel::new().context("moderation home channel backfill")?,
-        ),
-        automatic: false,
-    }];
+    let mut registrations = vec![
+        Registration {
+            definition: Arc::new(
+                ModerationHomeChannel::new().context("moderation home channel backfill")?,
+            ),
+            automatic: false,
+        },
+        // Waits for the index activation marker, so an operator may start it
+        // before any relay activates the index.
+        Registration {
+            definition: Arc::new(UserMentionsIndex::new().context("user mentions backfill")?),
+            automatic: false,
+        },
+    ];
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),
