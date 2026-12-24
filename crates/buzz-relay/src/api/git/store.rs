@@ -1066,14 +1066,51 @@ mod tests {
         assert!(GitStore::is_pre_response_failure(&S3Error::Io(
             std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
         )));
-        assert!(!GitStore::is_pre_response_failure(&S3Error::HttpFailWithBody(
-            412,
-            "PreconditionFailed".into()
-        )));
-        assert!(!GitStore::is_pre_response_failure(&S3Error::HttpFailWithBody(
-            500,
-            "internal".into()
-        )));
+        assert!(!GitStore::is_pre_response_failure(
+            &S3Error::HttpFailWithBody(412, "PreconditionFailed".into())
+        ));
+        assert!(!GitStore::is_pre_response_failure(
+            &S3Error::HttpFailWithBody(500, "internal".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_only_put_pointer_retries_a_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Close the first connection without answering it.
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert!(first.read(&mut request).await.unwrap() > 0);
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert!(second.read(&mut request).await.unwrap() > 0);
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let store = GitStore::new(
+            &format!("http://{addr}"),
+            "fake",
+            "fake",
+            "bucket",
+            "us-east-1",
+            buzz_media::config::S3AddressingStyle::Path,
+        )
+        .expect("construct git store");
+
+        let outcome = store
+            .put_pointer("pointer", b"{}", Precond::IfNoneMatchStar)
+            .await
+            .expect("retried put succeeds");
+
+        assert!(matches!(outcome, CasOutcome::Won(_)));
+        server.await.unwrap();
     }
 
     #[test]
