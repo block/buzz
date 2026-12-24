@@ -307,10 +307,10 @@ fn mentioned_since_sql() -> String {
 /// does not move the shared row, so a read position moved to a message that
 /// arrived since the marker reports it too. A relayed or scheduled one moves
 /// neither, so joining a thread since the marker reports the thread. Archiving
-/// or unarchiving a channel, or hiding a DM or bringing it back, changes what the totals count,
-/// so each reports its conversation and the read recounts; a read of threads
-/// alone does not look for it. Only channels of the types the list shows, so a
-/// busy system channel doesn't make every member recount,
+/// or unarchiving a channel, or hiding a DM or bringing it back, changes what
+/// the totals count, so each reports its conversation and the read recounts; a
+/// read of threads alone does not look for it. Only channels of the types the
+/// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
 /// shows it. A conversation also changed when the person's position in its
 /// broadcast head's thread moved ([`HEAD_READ_IN_THREAD`]). The third branch

@@ -1454,9 +1454,9 @@ async fn apply_people(
     .await?;
     // `seq` is left alone: a `since` read finds these rows through the shared
     // row this same transaction updates, or their own times. A manual unread is
-    // left alone, and so is the position while it is set: this write runs after its message
-    // committed and cannot tell whether the flag, or a rewind with it, came
-    // before or after it. Only `mark_through` clears the flag and moves on.
+    // left alone, and so is the position while it is set: this write runs after
+    // its message committed and cannot tell whether the flag, or a rewind with
+    // it, came before or after it. Only `mark_through` clears the flag and moves on.
     sqlx::query(
         "INSERT INTO personal_read_frontiers AS f (community_id, actor, channel_id, root_id, \
             through_timestamp, through_message_id, engaged_at) \
