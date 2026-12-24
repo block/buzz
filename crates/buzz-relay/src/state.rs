@@ -1829,6 +1829,9 @@ pub struct AppState {
     open_channels_loads: Arc<crate::load_fence::LoadFence<CommunityId>>,
     /// Lets concurrent misses on [`Self::open_channels_cache`] share one read.
     pub(crate) open_channels_reads: Arc<crate::shared_reads::SharedReads<CommunityId>>,
+    /// The gate the group mention workers use in place of
+    /// [`Self::open_channels_reads`] (see [`Self::for_group_fanout`]).
+    pub(crate) group_open_channels_reads: Arc<crate::shared_reads::SharedReads<CommunityId>>,
     /// Per-community channel visibility string, used to gate the private-channel fan-out
     /// access check so open channels stay zero-cost. Invalidated on a flip.
     pub channel_visibility_cache: Arc<moka::sync::Cache<(CommunityId, Uuid), String>>,
@@ -1981,6 +1984,10 @@ pub struct AppState {
     /// byte-identically to a relay without the mesh. Access via
     /// [`AppState::mesh`].
     pub mesh: Arc<std::sync::OnceLock<crate::mesh_boot::MeshHandle>>,
+
+    /// Queue of the events whose group mentions this node still has to
+    /// deliver (see [`crate::handlers::group_fanout`]).
+    pub group_fanout: Arc<crate::handlers::group_fanout::GroupFanout>,
 
     /// NIP-FI federated-identity assertion verifier, shared across all HTTP
     /// ingress and WebSocket upgrade checks.
@@ -2254,6 +2261,10 @@ impl AppState {
                 10_000,
                 shared_read_wait,
             )),
+            group_open_channels_reads: Arc::new(crate::shared_reads::SharedReads::new(
+                10_000,
+                shared_read_wait,
+            )),
             channel_visibility_cache: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(10_000)
@@ -2338,6 +2349,7 @@ impl AppState {
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
             fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
+            group_fanout: Arc::default(),
             nip_fi_verifier,
             nip_fi_policy,
             nip_fi_jwks_source,
@@ -3346,7 +3358,7 @@ impl AppState {
         let (member, member_read) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(user),
+                self.read_member_channels_db(user),
             )
             .await?;
         let open = self
@@ -3382,7 +3394,7 @@ impl AppState {
         let (member, _) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(user),
+                self.read_member_channels_db(user),
             )
             .await?;
         if member.implicit.contains(&channel_id) {
@@ -3396,6 +3408,64 @@ impl AppState {
             )
             .await?;
         Ok(open.ids.contains(&channel_id))
+    }
+
+    /// This state as the group mention workers use it: the same caches and
+    /// connections, but none of the queues an ordinary delivery waits in for
+    /// another check's database read. So a group mention's check that hangs never
+    /// holds up the check of an ordinary recipient.
+    pub(crate) fn for_group_fanout(&self) -> Self {
+        Self {
+            open_channels_reads: Arc::clone(&self.group_open_channels_reads),
+            nip_fi_virtual_grant_batcher: Arc::default(),
+            ..self.clone()
+        }
+    }
+
+    /// The database read behind the member half of a reader's channel access.
+    /// While group mentions are on it also reads when the reader's membership
+    /// in each of their groups began (`ChannelSet::group_starts`), which only
+    /// the group-mention paths use; with the switch off it is exactly the read
+    /// that predates them.
+    fn read_member_channels_db(
+        &self,
+        user: buzz_db::Scope,
+    ) -> impl std::future::Future<
+        Output = Result<buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>, buzz_db::DbError>,
+    > + '_ {
+        let with_starts = self.config.mentionable_groups;
+        async move {
+            if with_starts {
+                self.db
+                    .get_member_channels_with_group_starts_read_at(user)
+                    .await
+            } else {
+                self.db.get_member_channels_read_at(user).await
+            }
+        }
+    }
+
+    /// The groups the reader is a member of (any role but `writer`, which a
+    /// group never gives), each with when the reader's current membership
+    /// began, from the cached member half that every REQ's channel access
+    /// already reads: a reconnecting reader's live `#g` subscription adds no
+    /// read of its own, however many groups it names. A group mention counts
+    /// for the reader only if the relay received it at or after that start.
+    pub async fn member_groups_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+    ) -> Result<HashMap<Uuid, DateTime<Utc>>, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
+        let (member, _) = self
+            .member_channels(
+                (community_id, pubkey.to_vec()),
+                self.read_member_channels_db(user),
+            )
+            .await?;
+        // A group in `named_only` with no start is one the reader left while
+        // the member half was read: not a member.
+        Ok(member.group_starts.iter().copied().collect())
     }
 
     /// Re-reads `access`'s member half from the database, skipping the cached
@@ -3421,7 +3491,7 @@ impl AppState {
         let user = user_scope(community_id, pubkey)?;
         self.refresh_member_channels_from(
             (community_id, pubkey.to_vec()),
-            self.db.get_member_channels_read_at(user),
+            self.read_member_channels_db(user),
             access,
         )
         .await
@@ -3602,6 +3672,18 @@ impl AppState {
         );
     }
 
+    /// Whether this node holds `pubkey`'s own member-channels read.
+    #[cfg(test)]
+    pub(crate) fn has_member_channels_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+    ) -> bool {
+        self.member_channels_cache
+            .get(&(community_id, pubkey.to_vec()))
+            .is_some()
+    }
+
     /// Seeds both accessible-channel caches so `pubkey` reads exactly
     /// `channels`, with no open channels, without touching the database.
     #[cfg(test)]
@@ -3616,6 +3698,7 @@ impl AppState {
             buzz_db::channel_members::ChannelSet {
                 implicit: channels,
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         self.open_channels_cache.insert(
@@ -5634,6 +5717,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let refresh = {
@@ -5683,6 +5767,7 @@ pub(crate) mod tests {
         let first = ChannelSet {
             implicit: Vec::new(),
             named_only: vec![(Uuid::from_u128(1), "system".to_owned())],
+            ..Default::default()
         };
         let (release_a, held_a) = tokio::sync::oneshot::channel::<()>();
         let a = {
@@ -5749,6 +5834,7 @@ pub(crate) mod tests {
         let old = ChannelSet {
             implicit: vec![Uuid::from_u128(1)],
             named_only: Vec::new(),
+            ..Default::default()
         };
         let aged = buzz_db::ReadAt {
             value: old.clone(),
@@ -5795,6 +5881,7 @@ pub(crate) mod tests {
         let stale = ChannelSet {
             implicit: vec![revoked],
             named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+            ..Default::default()
         };
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let task = {
@@ -5827,6 +5914,7 @@ pub(crate) mod tests {
                 Ok(read_now(ChannelSet {
                     implicit: vec![revoked],
                     named_only: Vec::new(),
+                    ..Default::default()
                 }))
             })
             .await
@@ -5889,6 +5977,7 @@ pub(crate) mod tests {
             buzz_db::channel_members::ChannelSet {
                 implicit: vec![member],
                 named_only: Vec::new(),
+                ..Default::default()
             },
         );
         assert!(state

@@ -89,6 +89,8 @@ pub mod process_env;
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.
 pub mod push_runtime;
+/// Reading mentions of the reader's groups (`buzz:mentions-groups`).
+pub mod reader_groups;
 /// Readiness-probe telemetry and the per-pod dependency sampler behind `/_status`.
 pub mod readiness;
 /// Axum router construction.

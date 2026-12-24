@@ -53,6 +53,33 @@ pub(crate) const FILTER_QUERY_CONCURRENCY: usize = 4;
 // the range fails the build.
 const _: () = assert!(FILTER_QUERY_CONCURRENCY >= 2 && FILTER_QUERY_CONCURRENCY <= 8);
 
+/// The group side of a `buzz:mentions-groups` read for `reader`: their groups
+/// now, from the cached member set, over `filter` (markers removed). `None`
+/// when there is nothing to read; `Err` is the CLOSED reason.
+async fn reader_group_side(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
+    filter: &Filter,
+) -> Result<Option<crate::reader_groups::GroupSide>, &'static str> {
+    let groups = state
+        .member_groups_cached(community, reader)
+        .await
+        .map_err(|e| {
+            warn!(error_kind = %e.kind(), "live mention group lookup failed");
+            DATABASE_ERROR_CLOSED
+        })?;
+    if groups.len() > crate::reader_groups::MAX_READER_GROUPS {
+        return Err(crate::reader_groups::TOO_MANY_GROUPS);
+    }
+    Ok(crate::reader_groups::GroupSide::new(
+        filter,
+        &groups,
+        reader,
+        nostr::Timestamp::now(),
+    ))
+}
+
 /// Admit a `REQ` and handle it inline. The read loop admits before it spawns
 /// the handler, so arrival order decides ownership; this is the same path for
 /// callers that run the handler in place.
@@ -122,30 +149,80 @@ pub async fn handle_admitted_req(
     let pubkey_bytes = pubkey.to_vec();
 
     // A live mention subscription (see `crate::addressed`): validate it and
-    // match on the filter without its opt-in marker, which events do not carry.
-    let (filters, addressed) = if crate::addressed::any_marker(&filters) {
-        let refusal = if state.config.live_mentions_enabled {
-            crate::addressed::parse_req(&filters)
-        } else {
-            Err(crate::addressed::NOT_ENABLED.to_string())
-        };
-        match refusal {
-            Ok(filter) => (
-                vec![crate::addressed::clamp_history_limit(
-                    filter,
-                    state.config.send_buffer_size,
-                )],
-                true,
-            ),
-            Err(reason) => {
-                super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state).await;
-                access.deny("invalid_live_mentions");
-                return;
+    // match on the filter without its opt-in markers, which events do not
+    // carry. With `buzz:mentions-groups` it also reads the mentions of the
+    // reader's groups: `filters` is then the `p` side only, and `group_side`
+    // the group side (see `crate::reader_groups`).
+    let mut group_side = None;
+    // Whether this is the pair read (`buzz:mentions-groups` accepted), as
+    // opposed to the marker alone, which reads as it always has.
+    let mut by_groups = false;
+    let (filters, addressed) =
+        if crate::addressed::any_marker(&filters, state.config.mentionable_groups) {
+            let wants_groups =
+                crate::addressed::wants_reader_groups(&filters, state.config.mentionable_groups);
+            by_groups = wants_groups;
+            let refusal = if state.config.live_mentions_enabled {
+                crate::addressed::parse_req(
+                    &filters,
+                    state.config.mentionable_groups,
+                    &hex::encode(pubkey_bytes.as_slice()),
+                )
+            } else {
+                Err(crate::addressed::NOT_ENABLED.to_string())
+            };
+            // Which groups a token's owner is in is not for a channel-scoped
+            // credential to learn: refuse rather than narrow.
+            let refusal = match refusal {
+                Ok(_) if wants_groups && token_channel_ids.is_some() => {
+                    Err(crate::reader_groups::SCOPED_TOKEN.to_string())
+                }
+                other => other,
+            };
+            match refusal {
+                Ok(filter) => {
+                    let filter = crate::addressed::clamp_history_limit(
+                        filter,
+                        state.config.send_buffer_size,
+                    );
+                    if wants_groups {
+                        match reader_group_side(
+                            &state,
+                            conn.tenant.community(),
+                            &pubkey_bytes,
+                            &filter,
+                        )
+                        .await
+                        {
+                            Ok(side) => group_side = side,
+                            Err(reason) => {
+                                super::close::close_if_owner(
+                                    &sub_id,
+                                    owner,
+                                    Some(reason),
+                                    &conn,
+                                    &state,
+                                )
+                                .await;
+                                access.deny("invalid_live_mentions");
+                                return;
+                            }
+                        }
+                        (vec![crate::reader_groups::p_side(&filter)], true)
+                    } else {
+                        (vec![filter], true)
+                    }
+                }
+                Err(reason) => {
+                    super::close::close_if_owner(&sub_id, owner, Some(&reason), &conn, &state)
+                        .await;
+                    access.deny("invalid_live_mentions");
+                    return;
+                }
             }
-        }
-    } else {
-        (filters, false)
-    };
+        } else {
+            (filters, false)
+        };
 
     let channel_id = extract_channel_id_from_filters(&filters);
     let requested_channel_ids = match extract_channel_ids_from_filters_limited(&filters) {
@@ -566,8 +643,11 @@ pub async fn handle_admitted_req(
     // addressed holder records it, so a link-loss sweep retires only holders
     // promised delivery on an older epoch.
     let link_at_claim = *state.pubsub.link_state().borrow();
-    let live_filters = filters
+    let mut live_filters: Vec<(Filter, crate::subscription::SubscriptionScope)> = filters
         .iter()
+        // A `p` side with no kind (the filter named only group kinds) has
+        // nothing to route.
+        .filter(|filter| !addressed || filter.kinds.as_ref().is_none_or(|k| !k.is_empty()))
         .map(|filter| {
             let scope = if addressed {
                 // Reads and live delivery both follow the reader's channel
@@ -587,10 +667,26 @@ pub async fn handle_admitted_req(
             (filter.clone(), scope)
         })
         .collect();
+    // The group side registers under one community-wide key per kind; each
+    // delivery is gated on the reader's membership of a group the event names
+    // (see `group_fanout`).
+    if let Some(side) = &group_side {
+        live_filters.push((
+            side.live_filter(),
+            SubscriptionScope::default().with_reader_groups(
+                crate::subscription::AddressedAccess::new(token_channel_ids.as_deref())
+                    .on_link_epoch(link_at_claim.epoch),
+            ),
+        ));
+    }
+    // The topics this subscription retains, which are the ones it confirms: a
+    // forum-only pair read has no `p` side, so it holds the addressed topic
+    // alone and must not wait on one it never retained.
+    let retained = SubscriptionScope::union(live_filters.iter().map(|(_, scope)| scope));
     let Some(owner) = claim_admitted_live(&sub_id, owner, live_filters, &conn, &state).await else {
         return;
     };
-    if addressed && !confirm_addressed_live(link_at_claim, &conn, &state).await {
+    if addressed && !confirm_addressed_live(link_at_claim, &retained, &conn, &state).await {
         // Live delivery cannot be promised, so no history replay: the client
         // would otherwise take a replay that has a gap behind it as complete.
         super::close::close_if_owner(
@@ -629,56 +725,83 @@ pub async fn handle_admitted_req(
         let mut total_sent: usize = 0;
 
         // Phase 1 — pure query construction, in filter order.
+        let build_params = |filter: &Filter, before_id: Option<Vec<u8>>| {
+            // Use per-filter #h channel scope when available, falling back to the
+            // subscription-level channel_id. This prevents unrelated accessible-channel
+            // rows from consuming the LIMIT when filters target specific channels but
+            // the subscription is global (multiple distinct #h values across filters).
+            let per_filter_channel = {
+                let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
+                filter
+                    .generic_tags
+                    .get(&h)
+                    .and_then(|vs| {
+                        if vs.len() == 1 {
+                            vs.iter().next()?.parse::<uuid::Uuid>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .or(channel_id)
+            };
+            let mut params = filter_to_query_params(
+                filter,
+                per_filter_channel,
+                conn.tenant.community(),
+                &state.relay_keypair.public_key(),
+            );
+            // Only the pair read: the marker alone keeps its generic tags to
+            // the post-filter, as on a relay without group mentions.
+            if by_groups {
+                push_remaining_tag_values(&mut params, filter);
+            }
+            params.git_reader = git_metadata_reader(
+                params.kinds.as_deref(),
+                &pubkey,
+                token_channel_ids.as_deref(),
+            );
+            params.before_id = before_id;
+            apply_channel_scope_to_query(
+                &mut params,
+                filter,
+                per_filter_channel,
+                &super::system_channels::filter_channel_scope(
+                    filter,
+                    &accessible_channels,
+                    &named_only,
+                ),
+            );
+            super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
+            // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
+            params.reader = Some(pubkey_bytes.clone());
+            (per_filter_channel, params)
+        };
         let filter_queries: Vec<(usize, Option<uuid::Uuid>, EventQuery)> = filters
             .iter()
             .enumerate()
             .map(|(idx, filter)| {
-                // Use per-filter #h channel scope when available, falling back to the
-                // subscription-level channel_id. This prevents unrelated accessible-channel
-                // rows from consuming the LIMIT when filters target specific channels but
-                // the subscription is global (multiple distinct #h values across filters).
-                let per_filter_channel = {
-                    let h = nostr::SingleLetterTag::lowercase(nostr::Alphabet::H);
-                    filter
-                        .generic_tags
-                        .get(&h)
-                        .and_then(|vs| {
-                            if vs.len() == 1 {
-                                vs.iter().next()?.parse::<uuid::Uuid>().ok()
-                            } else {
-                                None
-                            }
-                        })
-                        .or(channel_id)
-                };
-                let mut params = filter_to_query_params(
-                    filter,
-                    per_filter_channel,
-                    conn.tenant.community(),
-                    &state.relay_keypair.public_key(),
-                );
-                params.git_reader = git_metadata_reader(
-                    params.kinds.as_deref(),
-                    &pubkey,
-                    token_channel_ids.as_deref(),
-                );
-                params.before_id = before_ids.get(idx).cloned().flatten();
-                apply_channel_scope_to_query(
-                    &mut params,
-                    filter,
-                    per_filter_channel,
-                    &super::system_channels::filter_channel_scope(
-                        filter,
-                        &accessible_channels,
-                        &named_only,
-                    ),
-                );
-                super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
-                // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
-                params.reader = Some(pubkey_bytes.clone());
+                let (per_filter_channel, params) =
+                    build_params(filter, before_ids.get(idx).cloned().flatten());
                 (idx, per_filter_channel, params)
             })
             .collect();
+        // The group side of a `buzz:mentions-groups` read: one query per chunk
+        // of the reader's groups, over channels the reader can read and never
+        // a channel-less event (those do not count as group mentions). Every
+        // statement carries the window, and the merge below cuts the union at
+        // the limit, so the page is one globally ordered `UNION`.
+        let group_queries: Vec<EventQuery> = group_side
+            .iter()
+            .flat_map(|side| side.read_filters())
+            .map(|filter| {
+                let (_, mut params) = build_params(&filter, before_ids.first().cloned().flatten());
+                if let Some(side) = &group_side {
+                    side.narrow(&mut params);
+                }
+                params
+            })
+            .collect();
+        let page_limit = filters.first().and_then(|filter| filter.limit);
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
         // yields results in input order, so phase 3 observes filters in their
@@ -689,19 +812,44 @@ pub async fn handle_admitted_req(
         let mut results = stream::iter(filter_queries.into_iter().map(
             |(idx, per_filter_channel, params)| {
                 let db = db.clone();
+                let group_queries = group_queries.clone();
                 async move {
                     // A live mention REQ confirmed its live interest at
                     // `live_since`, so the read must see everything committed
                     // before it: a lagging replica would miss a mention that
                     // neither this page nor the live stream then delivers.
                     let filter_events = if addressed {
-                        db.query_events_live_history(
+                        let own = db.query_events_live_history(
                             params.scope(),
                             "req_historical",
                             &params,
                             live_since,
-                        )
-                        .await
+                        );
+                        if group_queries.is_empty() {
+                            own.await
+                        } else {
+                            let groups =
+                                crate::reader_groups::read_branches(group_queries, |query| {
+                                    let db = db.clone();
+                                    async move {
+                                        db.query_events_live_history(
+                                            query.scope(),
+                                            "req_historical",
+                                            &query,
+                                            live_since,
+                                        )
+                                        .await
+                                    }
+                                });
+                            let (own, groups) = tokio::join!(own, groups);
+                            match (own, groups) {
+                                (Ok(own), Ok(mut branches)) => {
+                                    branches.push(own);
+                                    Ok(crate::reader_groups::merge(branches, page_limit))
+                                }
+                                (Err(e), _) | (_, Err(e)) => Err(e),
+                            }
+                        }
                     } else {
                         db.query_events_routed(params.scope(), "req_historical", &params)
                             .await
@@ -792,7 +940,9 @@ pub async fn handle_admitted_req(
                 // Per-filter NIP-01 matching — use the current filter only, not the
                 // full filter set. OR semantics across filters are handled by the outer
                 // loop (each filter gets its own DB query).
-                if !filters_match(std::slice::from_ref(filter), stored) {
+                if !filters_match(std::slice::from_ref(filter), stored)
+                    && !group_side.as_ref().is_some_and(|side| side.matches(stored))
+                {
                     continue;
                 }
 
@@ -1653,12 +1803,18 @@ fn filter_to_query_params(
 
     let mut tag_values = group_state_tag_values(filter);
     tag_values.extend(profile_tag_values(filter));
+    tag_values.extend(group_mention_tag_values(filter, &tag_values));
     // NIP-CL: a membership notice's `#t` is its channel type. SQL keeps only
     // the types this filter may see; a filter without `#t` sees legacy types.
     let notice_channel_types = buzz_core::filter::notice_channel_types(filter);
     // NIP-CW: a filter with `#p` is never a plain thread-reply read. Only a
     // single value reaches SQL as `p_tag_hex`, so mark every `#p` filter here.
-    let exact_match = filter.generic_tags.contains_key(&p_tag);
+    // A `#g` read is exact too: the thread-reply projection would read only
+    // indexed replies and miss a matching event (NOSTR.md, Mentionable groups).
+    let exact_match = filter.generic_tags.contains_key(&p_tag)
+        || filter
+            .generic_tags
+            .contains_key(&nostr::SingleLetterTag::lowercase(nostr::Alphabet::G));
 
     EventQuery {
         notice_channel_types,
@@ -1680,6 +1836,79 @@ fn filter_to_query_params(
         tag_values,
         ..EventQuery::for_community(community)
     }
+}
+
+/// Push every tag constraint of `filter` that `filter_to_query_params` leaves
+/// to the NIP-01 post-filter into `query`'s SQL, so it applies before `LIMIT`.
+/// A mentions read (the `buzz:mentions` filter and its group side) merges
+/// branch pages and cuts them at the limit, so a constraint evaluated only
+/// afterwards, such as an extra `#t` value, would leave a page short while
+/// older matches exist, and a client would stop paging.
+///
+/// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
+/// value in the set), through the same GIN-prefiltered containment as
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e` and `#a`,
+/// which `filter_to_query_params` already matches; a `#d` it already pushed;
+/// and a multi-value `#p`, which the post-filter reads without a workflow's
+/// owner attribution, so a plain tag match would not be the same predicate.
+///
+/// A single `#p` joins the mention index, which stores the signed value
+/// lowercased, while the post-filter compares it as signed. So it is also
+/// matched literally, minus a workflow's owner attribution
+/// ([`EventQuery::p_tag_literal`]); otherwise a newer event whose only `p` is
+/// the reader's key in capitals would join, take a page slot, and be dropped
+/// afterwards.
+pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
+    for (key, values) in &filter.generic_tags {
+        let name = key.to_string();
+        let pushed = match key.as_char() {
+            'h' | 'e' | 'a' => true,
+            'p' if key.is_lowercase() => {
+                if values.len() == 1 {
+                    query.p_tag_literal = values.iter().next().map(ToString::to_string);
+                }
+                true
+            }
+            'd' if key.is_lowercase() => {
+                query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
+            }
+            _ => false,
+        };
+        if pushed
+            || values.is_empty()
+            || query
+                .tag_values
+                .iter()
+                .any(|(existing, _)| *existing == name)
+        {
+            continue;
+        }
+        query
+            .tag_values
+            .push((name, values.iter().map(|value| value.to_string()).collect()));
+    }
+}
+
+/// `#g` (mentioned groups, NOSTR.md) values to match in SQL before `LIMIT`
+/// on any filter, unless an earlier rule in `already` matches them. Without
+/// this a page of the newest events is read first and `#g` runs after it,
+/// so `{kinds:[9], #g:[<group>], limit:n}` can return fewer than `n`
+/// matches, or none, while older ones exist. The match is exact NIP-01 tag
+/// matching; the caller's post-filter still runs on each event.
+fn group_mention_tag_values(
+    filter: &Filter,
+    already: &[(String, Vec<String>)],
+) -> Option<(String, Vec<String>)> {
+    let values = filter
+        .generic_tags
+        .get(&nostr::SingleLetterTag::lowercase(nostr::Alphabet::G))?;
+    if values.is_empty() || already.iter().any(|(key, _)| key == "g") {
+        return None;
+    }
+    Some((
+        "g".to_owned(),
+        values.iter().map(|v| v.to_string()).collect(),
+    ))
 }
 
 /// `#t` (channel type and labels) and `#P` (creator) values to match in SQL
@@ -2077,26 +2306,38 @@ pub(crate) async fn claim_admitted_live(
     Some(owner)
 }
 
-/// How long Redis may take to confirm the addressed and global topics.
+/// How long Redis may take to confirm the topics a mention subscription holds.
 const ADDRESSED_CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Wait until Redis confirms the addressed topic, and the global topic
-/// that channel-less mentions arrive on, for this connection's community, on
-/// the link epoch `at_claim` was read on and never a later one. A later change
-/// of the epoch closes the subscription (see `artifact_sync::watch_link`), so
-/// a subscription that passes here is live on an unbroken link from before its
-/// history is read.
+/// Wait until Redis confirms the topics `retained` names (the addressed topic,
+/// and the global topic that channel-less mentions arrive on, when the
+/// subscription holds them) for this connection's community, on the link epoch
+/// `at_claim` was read on and never a later one. Only retained topics are
+/// confirmed: Redis reports a topic nothing on this pod retains as
+/// unconfirmed, so asking for one the subscription never took would close it
+/// on a healthy relay. A later change of the epoch closes the subscription
+/// (see `artifact_sync::watch_link`), so a subscription that passes here is
+/// live on an unbroken link from before its history is read.
 pub(super) async fn confirm_addressed_live(
     at_claim: buzz_pubsub::LinkState,
+    retained: &SubscriptionScope,
     conn: &ConnectionState,
     state: &AppState,
 ) -> bool {
     if !at_claim.up {
         return false;
     }
-    let topics = [EventTopic::Addressed, EventTopic::Global];
+    let topics: Vec<EventTopic> = [
+        (retained.is_addressed(), EventTopic::Addressed),
+        (retained.is_global(), EventTopic::Global),
+    ]
+    .into_iter()
+    .filter_map(|(held, topic)| held.then_some(topic))
+    .collect();
     let confirm_all = futures_util::future::join_all(
-        topics.map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
+        topics
+            .into_iter()
+            .map(|topic| state.pubsub.confirm_topic(&conn.tenant, topic)),
     );
     let Ok(confirmed) = tokio::time::timeout(ADDRESSED_CONFIRM_TIMEOUT, confirm_all).await else {
         return false;
@@ -2582,6 +2823,33 @@ mod tests {
         community: buzz_core::CommunityId,
     ) -> EventQuery {
         filter_to_query_params(filter, channel_id, community, &test_relay())
+    }
+
+    /// A `#g` read matches its groups in SQL before `LIMIT` and is exact, so
+    /// neither a newer non-match nor the thread-reply projection (with a
+    /// single `#e`) can hide a match; a filter without `#g` keeps both.
+    /// Mutation: drop `group_mention_tag_values` or the `#g` exact flag → RED.
+    #[test]
+    fn group_reads_match_in_sql_and_exactly() {
+        let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let group = uuid::Uuid::new_v4().to_string();
+        let channel = uuid::Uuid::new_v4();
+        let with_g: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9], "#g": [group], "#e": ["a".repeat(64)], "#h": [channel.to_string()],
+        }))
+        .unwrap();
+        let q = query_params(&with_g, Some(channel), community);
+        assert!(q.exact_match);
+        assert!(q
+            .tag_values
+            .contains(&("g".to_string(), vec![group.clone()])));
+        let without: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9], "#e": ["a".repeat(64)], "#h": [channel.to_string()],
+        }))
+        .unwrap();
+        let q = query_params(&without, Some(channel), community);
+        assert!(!q.exact_match);
+        assert!(!q.tag_values.iter().any(|(key, _)| key == "g"));
     }
 
     /// Each channel pin on a history query maps to the scope that names it.

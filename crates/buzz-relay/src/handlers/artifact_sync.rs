@@ -313,7 +313,8 @@ pub(crate) async fn publish_reliably(
     topic: EventTopic,
     stored: &StoredEvent,
 ) {
-    if publish_once(state, tenant, topic, &stored.event).await {
+    let received_at = stored.received_at;
+    if publish_once(state, tenant, topic, &stored.event, received_at).await {
         return;
     }
     let kind_u16 = stored.event.kind.as_u16();
@@ -331,7 +332,7 @@ pub(crate) async fn publish_reliably(
         let mut delay = Duration::from_millis(100);
         loop {
             tokio::time::sleep(delay).await;
-            if publish_once(&state, &tenant, topic, &event).await {
+            if publish_once(&state, &tenant, topic, &event, received_at).await {
                 return;
             }
             delay = (delay * 2).min(Duration::from_secs(5));
@@ -346,13 +347,14 @@ async fn publish_once(
     tenant: &buzz_core::TenantContext,
     topic: EventTopic,
     event: &Event,
+    received_at: chrono::DateTime<chrono::Utc>,
 ) -> bool {
     state.mark_local_event(tenant.community(), &event.id);
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_event_publish(tenant.community());
     match state.pubsub.publish_event(tenant, topic, event).await {
         Ok(_) => {
-            publish_addressed_copy(state, tenant, topic, event).await;
+            publish_addressed_copy(state, tenant, topic, event, received_at).await;
             true
         }
         Err(e) => {
@@ -368,7 +370,8 @@ async fn publish_once(
 /// Also publish a channel event that mentions someone to its addressed
 /// partition, for the live mention subscriptions on other nodes (see
 /// [`crate::addressed`]). The envelope carries `channel_id`, the channel this
-/// relay stored the event under.
+/// relay stored the event under, and `received_at`, when it stored it, so a
+/// receiver gates on the commit time rather than on when it reads the message.
 ///
 /// A failed publish is counted and logged but not retried, like the channel
 /// publish of the same event: a subscriber's client replays from history after
@@ -378,17 +381,18 @@ async fn publish_addressed_copy(
     tenant: &buzz_core::TenantContext,
     topic: EventTopic,
     event: &Event,
+    received_at: chrono::DateTime<chrono::Utc>,
 ) {
     let EventTopic::Channel(channel_id) = topic else {
         return;
     };
-    if !crate::addressed::is_addressed_event(event) {
+    if !crate::addressed::is_addressed_event(event, state.config.mentionable_groups) {
         return;
     }
     state.mark_local_addressed_event(tenant.community(), &event.id);
     if let Err(e) = state
         .pubsub
-        .publish_addressed_event(tenant, channel_id, event)
+        .publish_addressed_event(tenant, channel_id, event, received_at)
         .await
     {
         state

@@ -76,12 +76,15 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         before_id,
         global_only,
         authors,
+        exclude_author,
+        group_starts,
         ids,
         e_tags,
         a_tags,
         d_tag_values,
         custom_tag,
         tag_values,
+        p_tag_literal,
         channel_ids: _,
         channel_ids_include_global,
         max_limit,
@@ -100,6 +103,9 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         || offset.is_some()
         || p_tag_hex.is_some()
         || before_id.is_some()
+        || exclude_author.is_some()
+        || group_starts.is_some()
+        || p_tag_literal.is_some()
         || ids.is_some()
         || e_tags.is_some()
         || a_tags.is_some()

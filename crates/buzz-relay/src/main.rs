@@ -1457,6 +1457,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         &state,
     )));
 
+    // Group mentions, delivered off the ordinary fan-out path.
+    buzz_relay::handlers::group_fanout::spawn(&state);
+
     // Multi-node fan-out: deliver events other relay instances published to
     // Redis to local WS subscribers (see `handlers::multinode_fanout`).
     buzz_relay::handlers::multinode_fanout::spawn(

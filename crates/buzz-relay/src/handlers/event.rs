@@ -24,7 +24,7 @@ use nostr::{Event, PublicKey};
 
 use crate::connection::{AuthState, ConnectionState};
 use crate::state::AppState;
-use crate::subscription::FanoutMatch;
+use crate::subscription::{FanoutMatch, FanoutRoute};
 
 use super::ingest::{reject_with_transport, IngestAuth, IngestError};
 
@@ -319,7 +319,7 @@ async fn route_fanout_stages(
 /// Deliver one fan-out batch through [`route_fanout_stages`], serializing the
 /// event lazily once and sending ordinary/JWT frames immediately before any
 /// virtual grant check starts.
-async fn deliver_fanout_matches(
+pub(super) async fn deliver_fanout_matches(
     state: &AppState,
     community_id: CommunityId,
     stored: &StoredEvent,
@@ -578,6 +578,11 @@ async fn check_channel_fanout_access(
             Ok(t.visibility.clone())
         }
         _ => {
+            #[cfg(test)]
+            if !super::groups::mentioned_groups_lenient(stored_event).is_empty() {
+                use super::group_fanout::test_seam::{stall, Read};
+                stall(community_id, Read::GroupEventVisibility).await;
+            }
             state
                 .channel_visibility_cached(community_id, channel_id, None)
                 .await
@@ -671,6 +676,7 @@ pub(crate) async fn fan_out_event_to_local_subscribers(
     community_id: CommunityId,
     stored: &StoredEvent,
 ) {
+    super::group_fanout::enqueue(state, community_id, stored, FanoutRoute::Local);
     let matches = state.sub_registry.fan_out_scoped(community_id, stored);
     match deliver_fanout_matches(state, community_id, stored, matches, None).await {
         Ok((delivered, drop_count)) => {
@@ -730,13 +736,9 @@ pub async fn fan_out_pubsub_event(state: &Arc<AppState>, channel_event: buzz_pub
     }
     let community_id = channel_event.community_id;
     let route = pubsub_route(&channel_event);
-    deliver_pubsub_event(
-        state,
-        community_id,
-        &pubsub_stored_event(channel_event),
-        route,
-    )
-    .await;
+    let stored = pubsub_stored_event(channel_event);
+    super::group_fanout::enqueue(state, community_id, &stored, route);
+    deliver_pubsub_event(state, community_id, &stored, route).await;
 }
 
 /// Report whether `channel_event` is the Redis echo of an event this relay
@@ -774,8 +776,20 @@ pub(crate) fn take_local_echo(state: &AppState, channel_event: &buzz_pubsub::Cha
 /// The publishing relay resolved the channel id: the `Channel(id)` topic's own
 /// id, the addressed envelope's id, or none for a channel-less event, which
 /// selects the global subscriber index. It never comes from the event's tags.
+///
+/// `received_at` is the publisher's receive time when the message carries it
+/// (an addressed envelope from a relay that sends it): the group-mention gate
+/// compares it with the reader's membership start, and a delayed delivery must
+/// not look newer than the commit. Without it (a bare channel or global event,
+/// or an envelope from a relay that predates the field) it is this relay's
+/// clock, as before the field existed.
 pub(crate) fn pubsub_stored_event(channel_event: buzz_pubsub::ChannelEvent) -> StoredEvent {
-    StoredEvent::new(channel_event.event, channel_event.channel_id)
+    StoredEvent::with_received_at(
+        channel_event.event,
+        channel_event.received_at.unwrap_or_else(chrono::Utc::now),
+        channel_event.channel_id,
+        false,
+    )
 }
 
 /// Which subscription scopes the topic `channel_event` arrived on delivers to.
@@ -791,12 +805,14 @@ pub(crate) fn pubsub_route(
 }
 
 /// Deliver one Redis event that is not a local echo to this relay's local
-/// subscribers, through the access gate.
+/// subscribers, through the access gate. Its group mentions are not part of
+/// this: whoever took the event off Redis queues them first
+/// ([`super::group_fanout::enqueue`]), before it waits for an ordinary worker.
 pub(crate) async fn deliver_pubsub_event(
     state: &Arc<AppState>,
     community_id: CommunityId,
     stored: &StoredEvent,
-    route: crate::subscription::FanoutRoute,
+    route: FanoutRoute,
 ) {
     let matches = state
         .sub_registry
@@ -897,6 +913,7 @@ async fn dispatch_persistent_event_inner(
     };
     super::artifact_sync::publish_reliably(state, tenant, topic, stored_event).await;
 
+    super::group_fanout::enqueue(state, tenant.community(), stored_event, FanoutRoute::Local);
     let matches = state
         .sub_registry
         .fan_out_scoped(tenant.community(), stored_event);
@@ -2983,6 +3000,7 @@ mod tests {
                             topic: EventTopic::Global,
                             channel_id: None,
                             event,
+                            received_at: None,
                         },
                     )
                     .await;
@@ -3079,6 +3097,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3103,6 +3122,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3146,6 +3166,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3176,6 +3197,7 @@ mod tests {
                     topic: EventTopic::Global,
                     channel_id: None,
                     event,
+                    received_at: None,
                 },
             )
             .await;
@@ -3770,6 +3792,7 @@ mod tests {
                     topic: buzz_pubsub::EventTopic::Channel(channel_id),
                     channel_id: Some(channel_id),
                     event: artifact(channel_id).event,
+                    received_at: None,
                 },
             )
             .await;

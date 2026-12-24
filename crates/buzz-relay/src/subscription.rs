@@ -53,7 +53,7 @@ impl FanoutRoute {
         !matches!(self, Self::Addressed)
     }
 
-    fn reaches_addressed_scopes(self) -> bool {
+    pub(crate) fn reaches_addressed_scopes(self) -> bool {
         !matches!(self, Self::Channel)
     }
 }
@@ -67,6 +67,11 @@ impl FanoutRoute {
 pub struct AddressedAccess {
     token_channels: Option<Arc<[Uuid]>>,
     link_epoch: u64,
+    /// Whether the scope's filter selects by the reader's groups (see
+    /// [`crate::reader_groups`]) rather than by `#p`: every `g`-tagged event
+    /// of its kinds reaches it, and delivery checks the reader is in one of
+    /// the event's groups.
+    reader_groups: bool,
 }
 
 impl AddressedAccess {
@@ -76,7 +81,16 @@ impl AddressedAccess {
         Self {
             token_channels: token_channels.map(Arc::from),
             link_epoch: 0,
+            reader_groups: false,
         }
+    }
+
+    /// This access, for a filter that selects by the reader's groups: it is
+    /// indexed under one community-wide key per kind, and each delivery is
+    /// gated on the reader being in a group the event names.
+    pub fn for_reader_groups(mut self) -> Self {
+        self.reader_groups = true;
+        self
     }
 
     /// This access, for a subscription whose live delivery is promised on the
@@ -149,6 +163,15 @@ impl SubscriptionScope {
     pub fn with_addressed(mut self, access: AddressedAccess) -> Self {
         self.addressed = Some(access);
         self.global = true;
+        self
+    }
+
+    /// This scope plus the channel events that name a group, for a filter
+    /// that selects by the reader's groups (see [`crate::reader_groups`]).
+    /// Unlike [`Self::with_addressed`] it takes no community-global topic: an
+    /// event with no channel never counts as a group mention.
+    pub fn with_reader_groups(mut self, access: AddressedAccess) -> Self {
+        self.addressed = Some(access.for_reader_groups());
         self
     }
 
@@ -248,13 +271,27 @@ struct GlobalSelectorIndexKey {
     selector: GlobalSelector,
 }
 
-/// Addressed index key: the community, a mention kind, and a `#p` recipient.
-/// Independent of the global selector index and its budget.
+/// Addressed index key: the community, a mention kind, and a `#p` recipient
+/// or every group. Independent of the global selector index and its budget.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct AddressedIndexKey {
     community_id: CommunityId,
     kind: Kind,
-    p: String,
+    selector: AddressedSelector,
+}
+
+/// What an addressed filter selects mentions by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AddressedSelector {
+    /// A `#p` recipient.
+    P(String),
+    /// Any group: one community-wide key per kind that routes every
+    /// `g`-tagged event to the subscriptions that read mentions through the
+    /// reader's groups (see [`crate::reader_groups`]). Which group the
+    /// event names is checked on delivery, by the group queue (see
+    /// [`crate::handlers::group_fanout`]), so a join or a leave never moves a
+    /// registration. The ordinary fan-out never looks this key up.
+    AnyGroup,
 }
 
 /// One fan-out index entry a subscription occupies. All slots of one
@@ -355,6 +392,17 @@ impl FanoutMatch {
     }
 }
 
+/// How an event matched a subscription's filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FilterMatch {
+    /// Some filter that matched has an addressed scope.
+    addressed: bool,
+    /// Every filter that matched is a reader-groups filter, so the event is a
+    /// mention only if the reader is in one of the groups it names. The
+    /// ordinary fan-out leaves such a match to the group queue.
+    only_by_groups: bool,
+}
+
 impl std::borrow::Borrow<(ConnId, SubId)> for FanoutMatch {
     fn borrow(&self) -> &(ConnId, SubId) {
         &self.key
@@ -368,21 +416,36 @@ impl LiveSubscription {
     }
 
     /// Whether some filter both matches `event` and has its channel in scope
-    /// for `route`; `Some(true)` when one does through an addressed scope. A
-    /// read-state signal reaches only a filter that names its kind: a client
-    /// that did not ask for it has no use for it.
-    fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<bool> {
+    /// for `route`. A read-state signal reaches only a filter that names its
+    /// kind: a client that did not ask for it has no use for it.
+    fn matches(&self, event: &StoredEvent, route: FanoutRoute) -> Option<FilterMatch> {
         let must_name_kind = must_name_kind(event);
-        let mut matched = None;
+        let mut matched: Option<FilterMatch> = None;
         for (filter, scope) in &self.filters {
             if must_name_kind && filter.kinds.is_none() {
                 continue;
             }
-            if let Some(addressed) = scope.matches_channel(event.channel_id, route) {
-                if filters_match(std::slice::from_ref(filter), event) {
-                    matched = Some(matched.unwrap_or(false) | addressed);
-                }
+            let Some(addressed) = scope.matches_channel(event.channel_id, route) else {
+                continue;
+            };
+            let by_groups = scope.addressed.as_ref().is_some_and(|a| a.reader_groups);
+            // A reader-groups filter holds only for an event that names a
+            // group.
+            if (by_groups && event_groups(event).is_empty())
+                || !filters_match(std::slice::from_ref(filter), event)
+            {
+                continue;
             }
+            matched = Some(match matched {
+                None => FilterMatch {
+                    addressed,
+                    only_by_groups: by_groups,
+                },
+                Some(so_far) => FilterMatch {
+                    addressed: so_far.addressed | addressed,
+                    only_by_groups: so_far.only_by_groups && by_groups,
+                },
+            });
         }
         matched
     }
@@ -401,6 +464,14 @@ impl LiveSubscription {
         self.filters
             .iter()
             .any(|(_, scope)| scope.addressed.is_some())
+    }
+
+    /// Stop delivery; the returned token is cancelled when this registration
+    /// is dropped.
+    fn silence(&mut self) -> tokio_util::sync::CancellationToken {
+        let retired = tokio_util::sync::CancellationToken::new();
+        self.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
+        retired
     }
 
     /// Every index entry that can surface an event this subscription matches.
@@ -429,7 +500,11 @@ impl LiveSubscription {
                 }
             }
             if scope.addressed.is_some() {
-                slots.extend(addressed_index_keys(self.community_id, filter));
+                slots.extend(addressed_index_keys(
+                    self.community_id,
+                    filter,
+                    scope.addressed.as_ref().is_some_and(|a| a.reader_groups),
+                ));
             }
             if scope.global {
                 global_filters.push(filter);
@@ -957,7 +1032,9 @@ impl SubscriptionRegistry {
 
     /// Whether any addressed subscription is indexed for `event`'s kind and one
     /// of its `p` tags. A cheap index probe, so a node can drop an addressed
-    /// event nobody here reads before it takes a queue slot.
+    /// event nobody here reads before it takes a queue slot. One that is read
+    /// only through groups does not count: it has a queue of its own
+    /// ([`Self::has_group_interest`]).
     pub fn has_addressed_interest(&self, community_id: CommunityId, event: &StoredEvent) -> bool {
         addressed_event_keys(community_id, event)
             .iter()
@@ -1058,11 +1135,7 @@ impl SubscriptionRegistry {
         match send() {
             FrameSend::Queued => Some(AddressedSend::Queued),
             FrameSend::Closed => Some(AddressedSend::ConnectionClosed),
-            FrameSend::Full => {
-                let retired = tokio_util::sync::CancellationToken::new();
-                holder.silenced = Some(Arc::new(RetireOnDrop(retired.clone())));
-                Some(AddressedSend::Lost(retired))
-            }
+            FrameSend::Full => Some(AddressedSend::Lost(holder.silence())),
         }
     }
 
@@ -1125,28 +1198,87 @@ impl SubscriptionRegistry {
         results: &mut Vec<FanoutMatch>,
         seen: &mut HashSet<(ConnId, SubId)>,
     ) {
-        if let Some(conn_subs) = self.subs.get(&conn_id) {
-            if let Some(subscription) = conn_subs.get(sub_id) {
-                // Candidate snapshots can become stale while a same-ID replacement
-                // moves the subscription. Re-check its authoritative per-filter
-                // scope before matching so an old index entry cannot deliver
-                // across scopes.
-                if subscription.community_id != community_id {
-                    return;
-                }
-                if let Some(addressed) = subscription.matches(event, route) {
-                    let key = (conn_id, sub_id.to_string());
-                    if seen.insert(key.clone()) {
-                        results.push(FanoutMatch {
-                            key,
-                            generation: subscription.generation,
-                            addressed,
-                            holder_addressed: subscription.is_addressed(),
-                        });
-                    }
-                }
+        if let Some((found, how)) = self.find_match(conn_id, sub_id, community_id, event, route) {
+            if !how.only_by_groups && seen.insert(found.key.clone()) {
+                results.push(found);
             }
         }
+    }
+
+    /// The match of `event` with the registration now under `sub_id`, if any.
+    fn find_match(
+        &self,
+        conn_id: ConnId,
+        sub_id: &str,
+        community_id: CommunityId,
+        event: &StoredEvent,
+        route: FanoutRoute,
+    ) -> Option<(FanoutMatch, FilterMatch)> {
+        let conn_subs = self.subs.get(&conn_id)?;
+        let subscription = conn_subs.get(sub_id)?;
+        // Candidate snapshots can become stale while a same-ID replacement
+        // moves the subscription. Re-check its authoritative per-filter
+        // scope before matching so an old index entry cannot deliver
+        // across scopes.
+        if subscription.community_id != community_id {
+            return None;
+        }
+        let how = subscription.matches(event, route)?;
+        let found = FanoutMatch {
+            key: (conn_id, sub_id.to_string()),
+            generation: subscription.generation,
+            addressed: how.addressed,
+            holder_addressed: subscription.is_addressed(),
+        };
+        Some((found, how))
+    }
+
+    /// The generation the next registration gets: every subscription
+    /// registered so far has a lower one.
+    pub fn next_generation(&self) -> u64 {
+        self.next_generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether any subscription here reads `event`'s kind through its
+    /// reader's groups, and `event` names a group. A cheap index probe, so a
+    /// node queues group work only for an event someone may be owed.
+    pub fn has_group_interest(&self, community_id: CommunityId, event: &StoredEvent) -> bool {
+        any_group_key(community_id, event)
+            .is_some_and(|key| self.addressed_index.contains_key(&key))
+    }
+
+    /// The subscriptions `event` matches only through their reader-groups
+    /// filters: the ones [`Self::fan_out_routed`] leaves out. Each is a
+    /// mention only if its reader is in a group the event names, which the
+    /// caller checks (see [`crate::handlers::group_fanout`]). A subscription
+    /// that also selects the event by `#p` is not here: it gets the event
+    /// once, from the ordinary fan-out.
+    pub fn fan_out_groups(
+        &self,
+        community_id: CommunityId,
+        event: &StoredEvent,
+    ) -> Vec<FanoutMatch> {
+        let Some(candidates) = any_group_key(community_id, event).and_then(|key| {
+            self.addressed_index
+                .get(&key)
+                .map(|entry| entry.value().clone())
+        }) else {
+            return Vec::new();
+        };
+        candidates
+            .into_iter()
+            .filter_map(|(conn_id, sub_id)| {
+                self.find_match(
+                    conn_id,
+                    &sub_id,
+                    community_id,
+                    event,
+                    FanoutRoute::Addressed,
+                )
+            })
+            .filter(|(_, how)| how.only_by_groups)
+            .map(|(found, _)| found)
+            .collect()
     }
 
     /// Removes a subscription from every index slot it occupies, using
@@ -1354,55 +1486,102 @@ fn extract_global_selector_index_keys<'a>(
 /// a filter over it, so the registry never indexes more.
 pub const MAX_ADDRESSED_P_VALUES: usize = 256;
 
+/// The groups `event` mentions: its `g` tags, as push reads them (see
+/// `handlers::groups::mentioned_groups_lenient`). Empty for an event with no
+/// channel or a kind that does not mention groups.
+fn event_groups(event: &StoredEvent) -> Vec<Uuid> {
+    crate::handlers::groups::mentioned_groups_lenient(event)
+}
+
 /// Addressed index keys for `filter`: each addressed kind it names, crossed
 /// with each `#p` recipient. A kind outside [`ADDRESSED_KINDS`] adds none.
+///
+/// A filter that selects by the reader's groups (`reader_groups`) takes one
+/// key per kind that mentions groups instead, whatever group an event names:
+/// which group is checked per reader on delivery.
 fn addressed_index_keys(
     community_id: CommunityId,
     filter: &Filter,
+    reader_groups: bool,
 ) -> impl Iterator<Item = IndexSlot> + '_ {
     let recipients = filter.generic_tags.get(&p_tag());
+    let selectors: Vec<AddressedSelector> = if reader_groups {
+        vec![AddressedSelector::AnyGroup]
+    } else {
+        recipients
+            .into_iter()
+            .flatten()
+            .map(|p| AddressedSelector::P(p.clone()))
+            .collect()
+    };
     filter
         .kinds
         .iter()
         .flatten()
         .copied()
-        .filter(|&kind| is_addressed_kind(kind))
         .flat_map(move |kind| {
-            recipients.into_iter().flatten().map(move |p| {
-                IndexSlot::Addressed(AddressedIndexKey {
-                    community_id,
-                    kind,
-                    p: p.clone(),
+            selectors
+                .clone()
+                .into_iter()
+                .filter(move |selector| selector_takes_kind(selector, kind))
+                .map(move |selector| {
+                    IndexSlot::Addressed(AddressedIndexKey {
+                        community_id,
+                        kind,
+                        selector,
+                    })
                 })
-            })
         })
+}
+
+/// Whether an addressed filter selecting by `selector` may name `kind`: the
+/// live mention kinds for `#p`, the kinds that mention groups for the
+/// reader's groups.
+fn selector_takes_kind(selector: &AddressedSelector, kind: Kind) -> bool {
+    match selector {
+        AddressedSelector::P(_) => is_addressed_kind(kind),
+        AddressedSelector::AnyGroup => {
+            crate::handlers::groups::mentions_groups(u32::from(kind.as_u16()))
+        }
+    }
 }
 
 /// The addressed index keys an event can be routed by: its kind crossed with
 /// each distinct `p` tag. Empty for a kind addressed filters cannot name.
+/// Groups have their own key, [`any_group_key`].
 fn addressed_event_keys(community_id: CommunityId, event: &StoredEvent) -> Vec<AddressedIndexKey> {
     let kind = event.event.kind;
-    if !is_addressed_kind(kind) {
-        return Vec::new();
-    }
     let mut seen = HashSet::new();
     let mut keys = Vec::new();
+    let mut push = |selector: AddressedSelector| {
+        if selector_takes_kind(&selector, kind) && seen.insert(selector.clone()) {
+            keys.push(AddressedIndexKey {
+                community_id,
+                kind,
+                selector,
+            });
+        }
+    };
     // Must read `p` tags exactly as `buzz_core::filter::filters_match` does.
     for tag in event.event.tags.iter() {
         if tag.kind().to_string() != "p" {
             continue;
         }
         if let Some(value) = tag.content() {
-            if seen.insert(value.to_string()) {
-                keys.push(AddressedIndexKey {
-                    community_id,
-                    kind,
-                    p: value.to_string(),
-                });
-            }
+            push(AddressedSelector::P(value.to_string()));
         }
     }
     keys
+}
+
+/// The index key of the subscriptions that may read `event` through their
+/// reader's groups. `None` when it names no group.
+fn any_group_key(community_id: CommunityId, event: &StoredEvent) -> Option<AddressedIndexKey> {
+    (!event_groups(event).is_empty()).then_some(AddressedIndexKey {
+        community_id,
+        kind: event.event.kind,
+        selector: AddressedSelector::AnyGroup,
+    })
 }
 
 /// Whether only a filter that names `event`'s kind receives it.
@@ -4167,5 +4346,133 @@ mod tests {
         assert!(registry.remove_holder(conn, "m", current).is_some());
         assert!(registry.addressed_subscriptions().is_empty());
         assert!(registry.addressed_index.is_empty());
+    }
+
+    // ---- Reader-groups scopes ----
+
+    fn group_event(
+        kind: Kind,
+        groups: &[Uuid],
+        p: Option<&str>,
+        channel: Option<Uuid>,
+    ) -> StoredEvent {
+        let keys = Keys::generate();
+        let mut tags: Vec<Tag> = groups
+            .iter()
+            .map(|g| Tag::parse(["g", &g.to_string()]).expect("g tag"))
+            .collect();
+        tags.extend(p.map(|p| Tag::parse(["p", p]).expect("p tag")));
+        let event = EventBuilder::new(kind, "test")
+            .tags(tags)
+            .sign_with_keys(&keys)
+            .expect("sign");
+        StoredEvent::with_received_at(event, Utc::now(), channel, true)
+    }
+
+    fn register_reader_groups(registry: &SubscriptionRegistry, conn: ConnId, me: Option<&str>) {
+        let mut filters = vec![(
+            Filter::new().kinds([Kind::Custom(9), Kind::Custom(40002)]),
+            SubscriptionScope::default().with_reader_groups(AddressedAccess::default()),
+        )];
+        if let Some(me) = me {
+            filters.push((
+                addressed_filter(&ADDRESSED_KINDS, &[me.to_string()]),
+                SubscriptionScope::default().with_addressed(AddressedAccess::default()),
+            ));
+        }
+        registry.register_filters_scoped(test_community(), conn, "m".to_string(), filters);
+    }
+
+    /// A reader-groups filter is routed by one key per kind that mentions
+    /// groups, whatever group an event names, and only by the group fan-out:
+    /// the ordinary one never returns it. An event with no group, no channel,
+    /// or a kind outside the group kinds does not match.
+    /// Mutation: index per group instead of any group, return a match by
+    /// groups alone from `fan_out_routed`, take a channel-less event, or index
+    /// the `p` kinds → RED.
+    #[test]
+    fn a_reader_groups_filter_is_routed_by_any_group_and_only_by_the_group_fanout() {
+        let registry = SubscriptionRegistry::new();
+        let conn = Uuid::new_v4();
+        register_reader_groups(&registry, conn, None);
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let channel = Some(Uuid::new_v4());
+        let event = group_event(CHAT, &[a, b], None, channel);
+        let matches = registry.fan_out_groups(test_community(), &event);
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].addressed && matches[0].holder_addressed);
+        assert!(registry.fan_out_scoped(test_community(), &event).is_empty());
+        let none =
+            |event: StoredEvent| registry.fan_out_groups(test_community(), &event).is_empty();
+        assert!(none(group_event(CHAT, &[], None, channel)), "no group");
+        assert!(none(group_event(CHAT, &[a], None, None)), "no channel");
+        assert!(
+            none(group_event(Kind::Custom(40007), &[a], None, channel)),
+            "kind"
+        );
+        assert!(
+            none(group_event(Kind::TextNote, &[a], None, channel)),
+            "kind"
+        );
+        // A kind both sides take, and one only the group side takes.
+        assert_eq!(
+            registry
+                .fan_out_groups(
+                    test_community(),
+                    &group_event(Kind::Custom(40002), &[a], None, channel)
+                )
+                .len(),
+            1
+        );
+    }
+
+    /// When the same subscription also selects by `#p`, an event that
+    /// `p`-tags the reader goes out on the ordinary path alone, whatever groups
+    /// it names, so the reader gets one frame; one that only names a group
+    /// goes out on the group path alone.
+    /// Mutation: call a match by both sides `only_by_groups`, or keep it in
+    /// `fan_out_groups` → RED.
+    #[test]
+    fn a_direct_mention_takes_the_ordinary_path_alone() {
+        let registry = SubscriptionRegistry::new();
+        let me = pubkey_hex();
+        register_reader_groups(&registry, Uuid::new_v4(), Some(&me));
+        let group = Uuid::new_v4();
+        let channel = Some(Uuid::new_v4());
+        for (groups, p, paths) in [
+            (vec![group], Some(me.as_str()), (1, 0)),
+            (vec![], Some(me.as_str()), (1, 0)),
+            (vec![group], None, (0, 1)),
+        ] {
+            let event = group_event(CHAT, &groups, p, channel);
+            let ordinary = registry.fan_out_scoped(test_community(), &event).len();
+            let by_groups = registry.fan_out_groups(test_community(), &event).len();
+            assert_eq!((ordinary, by_groups), paths, "{groups:?} {p:?}");
+        }
+    }
+
+    /// The registry holds nothing per group: one subscription reading through
+    /// groups occupies one index entry per group kind, and an event
+    /// that names a group is group work only when such a subscription is
+    /// indexed. It is never `#p` interest.
+    /// Mutation: index per group, or count group interest in
+    /// `has_addressed_interest` → RED.
+    #[test]
+    fn interest_in_group_events_is_one_key_per_kind() {
+        let registry = SubscriptionRegistry::new();
+        let community = test_community();
+        let event = group_event(CHAT, &[Uuid::new_v4()], None, Some(Uuid::new_v4()));
+        assert!(!registry.has_group_interest(community, &event));
+        register_reader_groups(&registry, Uuid::new_v4(), None);
+        assert!(registry.has_group_interest(community, &event));
+        assert!(!registry.has_addressed_interest(community, &event));
+        assert_eq!(registry.addressed_index.len(), 2, "kinds 9 and 40002");
+        let other_kind = group_event(
+            Kind::Custom(45001),
+            &[Uuid::new_v4()],
+            None,
+            Some(Uuid::new_v4()),
+        );
+        assert!(!registry.has_group_interest(community, &other_kind));
     }
 }
