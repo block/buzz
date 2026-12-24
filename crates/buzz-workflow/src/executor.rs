@@ -1266,6 +1266,43 @@ pub async fn execute_run(
         )
     })?;
 
+    // Precheck gate (#2297): evaluate once before any step runs. When false,
+    // short-circuit with zero step actions (no messages, webhooks, or agent
+    // turns). Evaluation errors are treated as "run" (fail open) so a bad gate
+    // never silently disables a workflow, and the error is recorded in the
+    // trace.
+    let mut initial_trace: Vec<JsonValue> = Vec::new();
+    if let Some(expr) = def.precheck.as_deref() {
+        match evaluate_condition(expr, trigger_ctx, &HashMap::new()).await {
+            Ok(false) => {
+                let trace = vec![serde_json::json!({
+                    "precheck": expr,
+                    "status": "skipped",
+                    "reason": "precheck-false",
+                })];
+                return Ok(ExecutionResult {
+                    approval_token: None,
+                    step_index: 0,
+                    step_outputs: HashMap::new(),
+                    trace,
+                });
+            }
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!(
+                    workflow = %def.name,
+                    "precheck evaluation failed; running steps (fail-open): {e}"
+                );
+                initial_trace.push(serde_json::json!({
+                    "precheck": expr,
+                    "status": "error",
+                    "reason": "fail-open",
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
+
     engine
         .db
         .update_workflow_run(
@@ -1273,18 +1310,30 @@ pub async fn execute_run(
             run_id,
             buzz_db::workflow::RunStatus::Running,
             0,
-            &serde_json::json!([]),
+            &serde_json::json!(&initial_trace),
             None,
         )
         .await
         .map_err(|e| {
             (
                 WorkflowError::from(e),
-                crate::error::PartialProgress::default(),
+                crate::error::PartialProgress {
+                    step_index: 0,
+                    trace: initial_trace.clone(),
+                },
             )
         })?;
 
-    execute_steps(engine, community_id, run_id, def, trigger_ctx, None).await
+    execute_steps(
+        engine,
+        community_id,
+        run_id,
+        def,
+        trigger_ctx,
+        None,
+        initial_trace,
+    )
+    .await
 }
 
 /// Resume a run after its approval was granted, from a specific step index.
@@ -1358,6 +1407,7 @@ pub async fn execute_from_step(
         def,
         trigger_ctx,
         Some((start_index, initial_outputs.unwrap_or_default())),
+        Vec::new(),
     )
     .await
 }
@@ -1376,13 +1426,14 @@ async fn execute_steps(
     def: &WorkflowDef,
     trigger_ctx: &TriggerContext,
     resume: Option<(usize, HashMap<String, JsonValue>)>,
+    initial_trace: Vec<JsonValue>,
 ) -> Result<ExecutionResult, (WorkflowError, crate::error::PartialProgress)> {
     // A resumed run continues on restored outputs and on a definition that
     // may have changed since the approval, so it never directs agents.
     let resumed = resume.is_some();
     let definition_may_direct_agents = definition_may_direct_agents(def);
     let (start_index, mut step_outputs) = resume.unwrap_or_default();
-    let mut trace: Vec<JsonValue> = Vec::new();
+    let mut trace: Vec<JsonValue> = initial_trace;
 
     for (i, step) in def.steps.iter().enumerate() {
         if i < start_index {
@@ -2410,6 +2461,83 @@ mod tests {
         assert!(
             !cause_may_direct_agents(None, &owner),
             "legacy runs have no cause"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_run_short_circuits_when_precheck_is_false() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let engine = WorkflowEngine::new(
+            buzz_db::Db::from_pool(pool),
+            crate::WorkflowConfig::default(),
+        );
+        let yaml = r#"
+name: top-level-only
+trigger:
+  on: message_posted
+precheck: "trigger_is_reply == false"
+steps:
+  - id: notify
+    action: send_message
+    channel_id: "00000000-0000-0000-0000-000000000001"
+    text: "should not run"
+"#;
+        let def: WorkflowDef = serde_yaml::from_str(yaml).expect("valid workflow yaml");
+        let mut ctx = TriggerContext::default();
+        ctx.is_reply = true;
+
+        let res = execute_run(&engine, CommunityId::from_uuid(Uuid::new_v4()), Uuid::new_v4(), &def, &ctx)
+            .await
+            .expect("false precheck should return Ok without touching db or steps");
+
+        assert_eq!(res.step_index, 0);
+        assert!(res.step_outputs.is_empty());
+        assert_eq!(res.trace.len(), 1);
+        assert_eq!(res.trace[0]["status"], "skipped");
+        assert_eq!(res.trace[0]["reason"], "precheck-false");
+        assert_eq!(res.trace[0]["precheck"], "trigger_is_reply == false");
+    }
+
+    #[tokio::test]
+    async fn execute_run_records_precheck_error_in_trace_on_fail_open() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let engine = WorkflowEngine::new(
+            buzz_db::Db::from_pool(pool),
+            crate::WorkflowConfig::default(),
+        );
+        let yaml = r#"
+name: bad-precheck
+trigger:
+  on: webhook
+precheck: "missing_trigger_var > 0"
+steps:
+  - id: notify
+    action: send_message
+    channel_id: "00000000-0000-0000-0000-000000000001"
+    text: "fail-open reaches db"
+"#;
+        let def: WorkflowDef = serde_yaml::from_str(yaml).expect("valid workflow yaml");
+        let ctx = TriggerContext::default();
+
+        let err = execute_run(&engine, CommunityId::from_uuid(Uuid::new_v4()), Uuid::new_v4(), &def, &ctx)
+            .await
+            .expect_err("fail-open should proceed past precheck to db update");
+        let (_wf_err, progress) = err;
+        assert_eq!(progress.step_index, 0);
+        assert_eq!(progress.trace.len(), 1);
+        assert_eq!(progress.trace[0]["status"], "error");
+        assert_eq!(progress.trace[0]["reason"], "fail-open");
+        assert_eq!(progress.trace[0]["precheck"], "missing_trigger_var > 0");
+        assert!(
+            progress.trace[0]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "trace should include non-empty evaluation error"
         );
     }
 }
