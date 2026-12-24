@@ -671,6 +671,22 @@ once. An item whose version was replaced, deleted or delivered finishes without
 publishing. The scan now only queues items for reminders written before the
 queue; it stays until they are backfilled.
 
+The default-channel join worker (`handlers/default_channel_join_worker.rs`)
+handles `relay_member.default_channels` items. A roster admission (admin add,
+invite claim) commits `relay_members` and a pending-join token in its home
+transaction and queues one item, keyed by the token, in that same transaction.
+The channel joins are separate steps, each in its own channel transaction. The
+admitting request runs them first; the item (due 30 seconds later) and the
+member's next sign-in are the retries, and all three run the same idempotent
+pass. An item names its admission, and the pass compares that token with the
+admission it reads, so an item does nothing once the member was removed or
+re-admitted, however late it runs. Each channel step still re-checks the token under a `FOR SHARE`
+lock on the member's roster row, taken after the channel membership lock, so a
+removal or re-admission wins over a pass that read the admission earlier. That
+read is the one deliberate cross-scope read left in the path; sharding replaces
+it with a per-member token on `channel_members` and a cleanup fan-out from the
+removal.
+
 **Does NOT:** run the other per-feature outboxes (push wake and match queue,
 operator-listener mentions, search indexing). They keep their own tables until
 each moves here in its own change.

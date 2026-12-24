@@ -108,18 +108,23 @@ pub async fn claim_relay_membership_with_owner(
     if claimant_restricted(tx.conn(), community, pubkey, verified_owner).await? {
         return Err(DbError::InviteRestricted);
     }
+    let token = crate::relay_members::new_default_channel_token();
     let inserted = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by, auto_join_pending) \
-         VALUES ($1, $2, $3, 'invite', gen_random_uuid()) \
+         VALUES ($1, $2, $3, 'invite', $4) \
          ON CONFLICT (community_id, pubkey) DO NOTHING",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
     .bind(role)
+    .bind(token)
     .execute(tx.conn())
     .await?
     .rows_affected()
         > 0;
+    if inserted {
+        crate::relay_members::enqueue_default_channel_join(&mut tx, pubkey, token).await?;
+    }
 
     if let Some(version) = policy_version {
         // The conflict above locks nothing when the member already exists.
