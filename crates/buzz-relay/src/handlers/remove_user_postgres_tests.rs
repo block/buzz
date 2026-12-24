@@ -12,8 +12,8 @@ use super::group_state_postgres_tests::{community, create_channel, http_auth};
 use super::ingest::{ingest_event, IngestError};
 use crate::nip_fi_test_hooks::event_publish_counter;
 
-/// Hold the membership lock until ingest has passed admission, then promote
-/// its target. Refusal must roll back the command and never reach dispatch.
+/// After admission, either delete the channel or promote the target under
+/// the membership lock. Refusal must roll back the command and never reach dispatch.
 /// The same command can subsequently remove a member, but its replay cannot
 /// remove someone who rejoined. Restoring the old post-insert path fails here.
 #[tokio::test]
@@ -22,6 +22,16 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .expect("local Postgres and Redis");
+    check_removal_after(Arc::clone(&state), Change::DeleteChannel).await;
+    check_removal_after(state, Change::PromoteTarget).await;
+}
+
+enum Change {
+    DeleteChannel,
+    PromoteTarget,
+}
+
+async fn check_removal_after(state: Arc<crate::state::AppState>, change: Change) {
     let tenant = community(&state, "remove-user-locked-refusal").await;
     let (owner, admin, target) = (Keys::generate(), Keys::generate(), Keys::generate());
     let owner_key = owner.public_key().to_bytes();
@@ -59,7 +69,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     let published = event_publish_counter::register(community);
     let lock_key = format!("buzz_channel_membership:{}:{channel}", community.as_uuid());
     let pool = state.db.pool();
-    let mut holder = pool.begin().await.expect("begin promotion");
+    let mut holder = pool.begin().await.expect("begin concurrent change");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(&lock_key)
         .execute(&mut *holder)
@@ -95,21 +105,37 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     })
     .await
     .expect("removal reaches membership lock");
-    sqlx::query("UPDATE channel_members SET role = 'owner' WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
-        .bind(community.as_uuid())
-        .bind(channel)
-        .bind(target_key.as_slice())
-        .execute(&mut *holder)
-        .await
-        .expect("promote target after admission");
-    holder.commit().await.expect("commit promotion");
+    let expected = match change {
+        Change::DeleteChannel => {
+            sqlx::query(
+                "UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(&mut *holder)
+            .await
+            .expect("delete channel after admission");
+            "invalid: channel not found"
+        }
+        Change::PromoteTarget => {
+            sqlx::query("UPDATE channel_members SET role = 'owner' WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
+                .bind(community.as_uuid())
+                .bind(channel)
+                .bind(target_key.as_slice())
+                .execute(&mut *holder)
+                .await
+                .expect("promote target after admission");
+            "invalid: only owners may remove another owner"
+        }
+    };
+    holder.commit().await.expect("commit concurrent change");
     let result = tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .expect("removal returns")
         .expect("removal task");
     match result {
         Err(IngestError::Rejected(reason)) => {
-            assert_eq!(reason, "invalid: only owners may remove another owner")
+            assert_eq!(reason, expected)
         }
         Err(error) => panic!("expected locked refusal, got {error:?}"),
         Ok(result) => panic!(
@@ -117,15 +143,6 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
             result.accepted, result.message
         ),
     }
-    assert_eq!(
-        state
-            .db
-            .get_member_role(Scope::Channel(community, channel), &target_key)
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("owner")
-    );
     assert!(state
         .db
         .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
@@ -138,6 +155,19 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         "refusal must never reach publication"
     );
 
+    if matches!(change, Change::DeleteChannel) {
+        event_publish_counter::deregister(community);
+        return;
+    }
+    assert_eq!(
+        state
+            .db
+            .get_member_role(Scope::Channel(community, channel), &target_key)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("owner")
+    );
     // A refused command was not stored: it can succeed once authorized.
     state
         .db
