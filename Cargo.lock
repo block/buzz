@@ -1932,6 +1932,7 @@ dependencies = [
  "opensearch",
  "rand 0.10.1",
  "reqwest 0.13.4",
+ "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.18",

@@ -1,0 +1,256 @@
+//! How the evaluation reads message text: words, links, and when two texts
+//! are the same.
+
+use std::collections::HashSet;
+
+/// Fewest characters in a candidate word.
+const MIN_WORD_CHARS: usize = 3;
+
+/// Most characters in a candidate word. Ties in rarity go to the longer
+/// word, so without a cap pasted hashes and keys would fill the queries.
+const MAX_WORD_CHARS: usize = 30;
+
+/// English words too common to search for, of at least three characters.
+const STOPWORDS: &[&str] = &[
+    "about", "after", "again", "all", "also", "and", "any", "are", "back", "because", "been",
+    "before", "being", "between", "both", "but", "can", "come", "could", "did", "does", "doing",
+    "done", "down", "each", "even", "few", "for", "from", "get", "gets", "getting", "going", "got",
+    "had", "has", "have", "having", "her", "here", "hers", "him", "his", "how", "into", "its",
+    "just", "know", "let", "like", "made", "make", "many", "may", "might", "more", "most", "much",
+    "must", "new", "nor", "not", "now", "off", "one", "only", "other", "our", "ours", "out",
+    "over", "own", "really", "same", "see", "she", "should", "some", "still", "such", "sure",
+    "take", "than", "that", "the", "their", "theirs", "them", "then", "there", "these", "they",
+    "thing", "things", "think", "this", "those", "through", "too", "under", "until", "use", "very",
+    "want", "was", "way", "well", "were", "what", "when", "where", "which", "while", "who", "whom",
+    "why", "will", "with", "would", "yes", "yet", "you", "your", "yours",
+];
+
+/// Lowercase Latin letters with a diacritic and the ASCII that OpenSearch's
+/// `asciifolding` filter gives for each. An integration test checks every
+/// letter against the index's analyzer.
+pub const FOLDED_LETTERS: &[(&str, &str)] = &[
+    ("a", "àáâãäåāăąạảấầẩẫậắằẳẵặ"),
+    ("c", "çćĉċč"),
+    ("d", "ðďđ"),
+    ("e", "èéêëēĕėęěẹẻẽếềểễệ"),
+    ("g", "ĝğġģ"),
+    ("h", "ĥħ"),
+    ("i", "ìíîïĩīĭįıỉị"),
+    ("j", "ĵ"),
+    ("k", "ķ"),
+    ("l", "ĺļľŀł"),
+    ("n", "ñńņňŉŋ"),
+    ("o", "òóôõöøōŏőơọỏốồổỗộớờởỡợ"),
+    ("q", "ĸ"),
+    ("r", "ŕŗř"),
+    ("s", "śŝşšſ"),
+    ("t", "ţťŧ"),
+    ("u", "ùúûüũūŭůűųưụủứừửữự"),
+    ("w", "ŵ"),
+    ("y", "ýÿŷỳỵỷỹ"),
+    ("z", "źżž"),
+    ("ae", "æ"),
+    ("ij", "ĳ"),
+    ("oe", "œ"),
+    ("ss", "ß"),
+    ("th", "þ"),
+];
+
+/// One run of letters and digits in a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Word {
+    /// Which run it is, counting from 0: what a selector records.
+    pub position: u32,
+    /// The run, lowercased.
+    pub text: String,
+    /// Whether a query may use it: 3 to 30 characters, standing alone
+    /// between spaces apart from punctuation around it, and not a stopword,
+    /// a number, a mention, or `or`.
+    ///
+    /// A word joined to another, as in `search/index.rs` or `a.b.c`, is not
+    /// a candidate. Postgres indexes such text as one path or host, so it
+    /// could never find the part, and a query built from one would measure
+    /// token splitting instead of ranking. Links are joined text too.
+    pub candidate: bool,
+}
+
+/// Every run of letters and digits in `text`, in order.
+pub(super) fn words(text: &str) -> Vec<Word> {
+    let mut words = Vec::new();
+    for token in text.split_whitespace() {
+        let runs: Vec<&str> = token
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|run| !run.is_empty())
+            .collect();
+        let alone = runs.len() == 1 && !token.contains('@');
+        for run in runs {
+            let text = run.to_lowercase();
+            let candidate = alone && searchable(&text);
+            words.push(Word {
+                position: words.len() as u32,
+                text,
+                candidate,
+            });
+        }
+    }
+    words
+}
+
+fn searchable(word: &str) -> bool {
+    (MIN_WORD_CHARS..=MAX_WORD_CHARS).contains(&word.chars().count())
+        && word.chars().any(char::is_alphabetic)
+        && STOPWORDS.binary_search(&word).is_err()
+}
+
+/// The distinct candidate words of `words`, each at its first position.
+pub(super) fn candidates(words: &[Word]) -> Vec<&Word> {
+    let mut seen = HashSet::new();
+    words
+        .iter()
+        .filter(|word| word.candidate && seen.insert(word.text.as_str()))
+        .collect()
+}
+
+/// `word` with its diacritics folded away, if it has any and what is left
+/// is all ASCII and long enough to search for.
+pub(super) fn fold_accents(word: &str) -> Option<String> {
+    let mut folded = String::with_capacity(word.len());
+    for c in word.chars() {
+        if c.is_ascii() {
+            folded.push(c);
+        } else {
+            let (ascii, _) = FOLDED_LETTERS
+                .iter()
+                .find(|(_, letters)| letters.contains(c))?;
+            folded.push_str(ascii);
+        }
+    }
+    (folded != word && folded.chars().count() >= MIN_WORD_CHARS).then_some(folded)
+}
+
+/// The `url` query for each link in `text`: its host, without the scheme or
+/// `www.`, and its longest path segment. `None` for a link without a
+/// segment of three characters.
+pub(super) fn link_queries(text: &str) -> Vec<Option<String>> {
+    // ASCII lowercasing keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    let mut queries = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find("http") {
+        let start = from + found;
+        from = start + "http".len();
+        let rest = &lower[from..];
+        let Some(rest) = rest
+            .strip_prefix("s://")
+            .or_else(|| rest.strip_prefix("://"))
+        else {
+            continue;
+        };
+        let start = lower.len() - rest.len();
+        let end = rest
+            .find(|c: char| c.is_whitespace() || "<>()[]{}\"'`|\\".contains(c))
+            .map_or(lower.len(), |end| start + end);
+        let link = text[start..end].trim_end_matches(|c: char| ".,;:!?*_~".contains(c));
+        queries.push(link_query(link));
+        from = end;
+    }
+    queries
+}
+
+/// The query for `link`, which has no scheme.
+fn link_query(link: &str) -> Option<String> {
+    let end = link.find(['/', '?', '#']).unwrap_or(link.len());
+    let (authority, rest) = link.split_at(end);
+    let host = authority.split(':').next()?.to_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host);
+    if !host.contains('.') || host.contains('@') {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next()?;
+    // The first of the longest.
+    let segment = path.split('/').rev().max_by_key(|s| s.chars().count())?;
+    (segment.chars().count() >= MIN_WORD_CHARS).then(|| format!("{host} {segment}"))
+}
+
+/// `text` as compared for duplicates: lowercased, with runs of whitespace
+/// made one space.
+pub(super) fn normalized(text: &str) -> String {
+    text.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate_words(text: &str) -> Vec<String> {
+        candidates(&words(text))
+            .into_iter()
+            .map(|word| word.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn stopwords_can_be_looked_up() {
+        assert!(STOPWORDS.is_sorted());
+    }
+
+    #[test]
+    fn candidates_leave_out_words_a_query_should_not_use() {
+        assert_eq!(
+            candidate_words(
+                "The **Deploy** of v2 at 1234 or 12:30, ask @jordan: deploy (rollback) \
+                 https://example.org/docs/intro crates/foo/bar.rs snake_case don't Café!"
+            ),
+            ["deploy", "ask", "rollback", "café"]
+        );
+        assert!(candidate_words(&"a".repeat(31)).is_empty());
+        assert_eq!(candidate_words(&"a".repeat(30)).len(), 1);
+    }
+
+    #[test]
+    fn positions_count_every_run() {
+        let words = words("see foo/bar then Deploy");
+        let deploy = words.last().unwrap();
+        assert_eq!((deploy.position, deploy.text.as_str()), (4, "deploy"));
+        assert!(!words[1].candidate && !words[2].candidate);
+    }
+
+    #[test]
+    fn only_words_that_fold_to_ascii_are_folded() {
+        assert_eq!(fold_accents("café").as_deref(), Some("cafe"));
+        assert_eq!(fold_accents("straße").as_deref(), Some("strasse"));
+        for word in ["cafe", "été", "日本語", "кофе", "naïve日"] {
+            let folded = fold_accents(word);
+            assert_eq!(folded.is_some(), word == "été", "{word}: {folded:?}");
+        }
+        assert_eq!(fold_accents("éa"), None, "too short once folded");
+    }
+
+    #[test]
+    fn links_become_a_host_and_their_longest_segment() {
+        let queries = link_queries(
+            "[docs](https://www.Example.org/a/Search-Guide/x?q=longer-than-all#frag), \
+             HTTP://example.com:8080/one/two. https://example.net/ and httpd, \
+             https://user@example.org/secret-path https://localhost/abc/def",
+        );
+        assert_eq!(
+            queries,
+            [
+                Some("example.org Search-Guide".to_string()),
+                Some("example.com one".to_string()),
+                None,
+                None,
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn same_text_ignores_case_and_spacing_only() {
+        assert_eq!(normalized(" Ship  it\nNOW "), normalized("ship it now"));
+        assert_ne!(normalized("ship it now"), normalized("ship it now!"));
+    }
+}

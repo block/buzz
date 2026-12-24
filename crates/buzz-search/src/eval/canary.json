@@ -1,0 +1,14 @@
+[
+  { "key": "person-1", "author": "person", "text": "zelquora brimvale harbor ledger" },
+  { "key": "person-2", "author": "person", "text": "zelquora trindock winter ferry" },
+  { "key": "person-3", "author": "person", "text": "zelquora mosfern copper kettle" },
+  { "key": "agent-1", "author": "agent", "text": "zelquora plenwick orchard gate" },
+  { "key": "agent-2", "author": "agent", "text": "zelquora corvane silver bridge" },
+  { "key": "agent-3", "author": "agent", "text": "zelquora dunmarsh quiet valley" },
+  { "key": "short", "author": "person", "text": "vantrique ostelmar handover" },
+  {
+    "key": "long",
+    "author": "person",
+    "text": "The vantrique lamp stood by the north window through the whole of that long winter, and nobody in the village could remember who had first carried it up the hill. Children told each other that it had come from a ship, or from a market three valleys away, and every year the story grew a little. In spring the road opened again and the carts came back with flour, rope and new glass for the greenhouse. The baker painted her door green, the school got a second bell, and the old bridge was mended with planks from the fallen oak. By the time the summer fair began there were so many visitors that some of them slept in the barn beside the mill. When the evenings grew short once more the lamp was lit again, and a traveller named ostelmar stopped to ask about it. He listened to every version of the story, wrote them all down in a small brown book, and left before the first snow. The handover of that book to the library took place many years later."
+  }
+]

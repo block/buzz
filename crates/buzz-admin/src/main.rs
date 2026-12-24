@@ -30,6 +30,7 @@ mod media_backfill;
 mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
+mod search_eval;
 mod search_index;
 mod tune_gin;
 mod user_deletions;
@@ -166,6 +167,12 @@ enum Command {
         #[command(subcommand)]
         command: search_index::SearchIndexCommand,
     },
+    /// Measure search quality on Postgres and OpenSearch with searches whose
+    /// right answer is known. See `docs/search-eval.md`.
+    SearchEval {
+        #[command(subcommand)]
+        command: search_eval::SearchEvalCommand,
+    },
     /// Import retained S3 upload records for deletion lookups across all communities.
     MediaBackfill {
         #[command(subcommand)]
@@ -285,6 +292,9 @@ async fn run(cli: Cli) -> Result<i32> {
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::UserDeletions { command } => user_deletions::run(command).await,
         Command::SearchIndex { command } => search_index::run(command).await,
+        Command::SearchEval { command } => search_eval::run(command)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFi { command } => nip_fi::run(command).await,
         // Retain transport/file causes for this operator command without changing
         // the diagnostics of other admin commands. Key parse errors are redacted.

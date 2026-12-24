@@ -147,9 +147,9 @@ pub use store::{
     media_backfill, membership_snapshot, moderation, moderation_home_backfill, nip_fi_binding,
     nip_fi_disconnect, operator_listener, outbox, partition, personal_read, pins, product_feedback,
     push, reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
-    reminder, replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
-    storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences,
-    user_mentions, workflow,
+    reminder, replaceable, scheduled_send, search, search_backfill, search_eval, search_index,
+    search_outbox, storage_accounting, thread, thread_window, user, user_deletion,
+    user_deletion_fences, user_mentions, workflow,
 };
 
 pub use allowlist::AllowlistEntry;
