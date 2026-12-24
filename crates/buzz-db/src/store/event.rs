@@ -1592,9 +1592,61 @@ fn push_artifact_d_tag_predicate(
     qb.push(")");
 }
 
+/// Reconstruct a [`nostr::Event`] directly from stored column values without
+/// building an intermediate `serde_json::Value` DOM or hex-encoding/decoding
+/// `BYTEA` columns.
+///
+/// Returns `None` if any byte slice has an invalid length or curve point, or if
+/// `created_at_secs` is negative.
+pub fn reconstruct_event(
+    id_bytes: &[u8],
+    pubkey_bytes: &[u8],
+    created_at_secs: i64,
+    kind_u16: u16,
+    tags: Vec<nostr::Tag>,
+    content: String,
+    sig_bytes: &[u8],
+) -> Option<nostr::Event> {
+    let Ok(id_array) = <[u8; 32]>::try_from(id_bytes) else {
+        tracing::warn!(
+            len = id_bytes.len(),
+            "failed to reconstruct event id from DB row"
+        );
+        return None;
+    };
+    let Ok(pubkey) = nostr::PublicKey::from_slice(pubkey_bytes) else {
+        tracing::warn!(
+            len = pubkey_bytes.len(),
+            "failed to reconstruct event pubkey from DB row"
+        );
+        return None;
+    };
+    let Ok(sig) = nostr::secp256k1::schnorr::Signature::from_slice(sig_bytes) else {
+        tracing::warn!(
+            len = sig_bytes.len(),
+            "failed to reconstruct event sig from DB row"
+        );
+        return None;
+    };
+    let Ok(created_at_u64) = u64::try_from(created_at_secs) else {
+        tracing::warn!("failed to reconstruct event created_at from DB row");
+        return None;
+    };
+
+    Some(nostr::Event::new(
+        nostr::EventId::from_byte_array(id_array),
+        pubkey,
+        nostr::Timestamp::from(created_at_u64),
+        nostr::Kind::from(kind_u16),
+        tags,
+        content,
+        sig,
+    ))
+}
+
 pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<StoredEvent>> {
-    let id_bytes: Vec<u8> = row.try_get("id")?;
-    let pubkey_bytes: Vec<u8> = row.try_get("pubkey")?;
+    let id_bytes: &[u8] = row.try_get("id")?;
+    let pubkey_bytes: &[u8] = row.try_get("pubkey")?;
     // Bulk erasure retains an unsigned, hidden structural row. Never reconstruct
     // or expose it as a signed event, even through including-deleted lookups.
     if pubkey_bytes.is_empty() {
@@ -1602,35 +1654,39 @@ pub(crate) fn row_to_stored_event(row: sqlx::postgres::PgRow) -> Result<Option<S
     }
     let created_at: DateTime<Utc> = row.try_get("created_at")?;
     let kind_i32: i32 = row.try_get("kind")?;
-    let tags_json: serde_json::Value = row.try_get("tags")?;
-    let content: String = row.try_get("content")?;
-    let sig_bytes: Vec<u8> = row.try_get("sig")?;
-    let received_at: DateTime<Utc> = row.try_get("received_at")?;
-
-    let channel_id = crate::channel_from_db(row.try_get("channel_id")?);
-
     // kind is stored as i32 (Postgres INT) but Nostr uses u16. Values > 65535 are corrupt.
     let kind_u16 = u16::try_from(kind_i32)
         .map_err(|_| DbError::InvalidData(format!("kind out of u16 range: {kind_i32}")))?;
 
-    let event_json = serde_json::json!({
-        "id": hex::encode(&id_bytes),
-        "pubkey": hex::encode(&pubkey_bytes),
-        "created_at": created_at.timestamp(),
-        "kind": kind_u16,
-        "tags": tags_json,
-        "content": content,
-        "sig": hex::encode(&sig_bytes),
-    });
-
-    // Avoid the Value → String → parse round-trip: deserialize directly from the Value.
-    let event: nostr::Event = match serde_json::from_value(event_json) {
-        Ok(e) => e,
-        Err(e) => {
+    let tags: Vec<nostr::Tag> = match row.try_get::<sqlx::types::Json<Vec<nostr::Tag>>, _>("tags") {
+        Ok(sqlx::types::Json(tags)) => tags,
+        Err(sqlx::Error::ColumnDecode { source, .. }) if source.is::<serde_json::Error>() => {
+            let category = source
+                .downcast_ref::<serde_json::Error>()
+                .map(serde_json::Error::classify);
             // serde messages can quote the offending value; keep only its class.
-            tracing::warn!(category = ?e.classify(), "failed to reconstruct event from DB row");
+            tracing::warn!(?category, "failed to reconstruct event tags from DB row");
             return Ok(None);
         }
+        Err(e) => return Err(e.into()),
+    };
+
+    let content: String = row.try_get("content")?;
+    let sig_bytes: &[u8] = row.try_get("sig")?;
+    let received_at: DateTime<Utc> = row.try_get("received_at")?;
+
+    let channel_id = crate::channel_from_db(row.try_get("channel_id")?);
+
+    let Some(event) = reconstruct_event(
+        id_bytes,
+        pubkey_bytes,
+        created_at.timestamp(),
+        kind_u16,
+        tags,
+        content,
+        sig_bytes,
+    ) else {
+        return Ok(None);
     };
 
     Ok(Some(StoredEvent::with_received_at(

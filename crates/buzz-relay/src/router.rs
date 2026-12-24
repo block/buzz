@@ -18,6 +18,9 @@ use tower_http::classify::{
     ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsAsFailures,
     ServerErrorsFailureClass, SharedClassifier,
 };
+use tower_http::compression::{
+    predicate::SizeAbove, CompressionLayer, CompressionLevel, Predicate,
+};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
@@ -495,15 +498,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .admin
         .as_ref()
         .and_then(|config| config.web_dir.clone());
-    let admin_router = admin_enabled
-        .then(|| Router::new().nest("/api/admin/v1", api::admin::router(state.clone())));
+    let admin_router = admin_enabled.then(|| {
+        Router::new()
+            .nest("/api/admin/v1", api::admin::router(state.clone()))
+            .layer(json_compression_layer())
+    });
 
     // Unmounted when disabled, so every /buzz/v1 path answers exactly as it
     // did before the accessory API existed.
-    let accessory_router = state
-        .config
-        .buzz_v1_enabled
-        .then(|| Router::new().nest(api::buzz_v1::BASE_PATH, api::buzz_v1::router(state.clone())));
+    let accessory_router = state.config.buzz_v1_enabled.then(|| {
+        Router::new()
+            .nest(api::buzz_v1::BASE_PATH, api::buzz_v1::router(state.clone()))
+            .layer(json_compression_layer())
+    });
 
     let api_router = Router::new()
         // WebSocket + NIP-11
@@ -639,6 +646,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         // Reject request bodies larger than 1 MB to prevent resource exhaustion.
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
+        .layer(json_compression_layer())
         .with_state(state.clone());
 
     // Merge — each sub-router carries its own body limit.
@@ -1393,8 +1401,55 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
         .allow_headers(tower_http::cors::Any)
 }
 
+const GZIP_MIN_RESPONSE_BYTES: u16 = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct JsonCompressionPredicate;
+
+impl Predicate for JsonCompressionPredicate {
+    fn should_compress<B>(&self, response: &axum::http::Response<B>) -> bool
+    where
+        B: axum::body::HttpBody,
+    {
+        if response.status().is_informational() || response.headers().contains_key(header::UPGRADE)
+        {
+            return false;
+        }
+        let is_json = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(is_compressible_json_content_type);
+        if !is_json {
+            return false;
+        }
+        SizeAbove::new(GZIP_MIN_RESPONSE_BYTES).should_compress(response)
+    }
+}
+
+fn is_compressible_json_content_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+        || media_type.eq_ignore_ascii_case("application/nostr+json")
+        || (media_type
+            .get(..12)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/"))
+            && media_type
+                .get(media_type.len().saturating_sub(5)..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json")))
+}
+
+fn json_compression_layer() -> CompressionLayer<JsonCompressionPredicate> {
+    CompressionLayer::new()
+        .gzip(true)
+        .quality(CompressionLevel::Fastest)
+        .compress_when(JsonCompressionPredicate)
+}
+
 #[cfg(test)]
 mod agent_tier_postgres_tests;
+#[cfg(test)]
+mod compression_tests;
 #[cfg(test)]
 mod migration_postgres_tests;
 
