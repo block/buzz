@@ -781,8 +781,10 @@ not shown.
 Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
 `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
 relay skips messages tagged `["audience","agents"]` unless they mention
-the lease author directly with a `p` tag. Group membership and workflow
-owner attribution do not count as direct mentions. An
+the lease author with a `p` tag or, on a lease that opted into groups
+([`buzz-push-groups`](buzz-push.md#group-mentions-buzz-push-groups)), with a
+`g` tag naming a group the author counts as a member of. Workflow owner
+attribution does not count as a mention. An
 agents-only thread title stays quiet even when it mentions the reader.
 Subscriptions, including the phone's DM mute choices, still determine
 which messages can match. Already queued wakes keep their delivery rules.
@@ -809,6 +811,20 @@ checks before completion may get no preview. A completed retry can also
 reflect an ambiguous gateway response, so eligibility proves neither
 acceptance nor delivery. The request shares one two-second deadline from
 host policy through final authorization. Timeout returns HTTP 503.
+
+A lease that opted into groups also counts a group mention here, as it counts
+a `p` mention: it admits a listed-channel message the reader is not a member of
+and exempts the message from the agents-only rule, except a thread title. The
+message must be of a kind that mentions groups, sit in a channel, be written by
+someone else and carry a `g` tag that names, in canonical lowercase hyphenated
+form, a group the reader was in when the relay received it, and the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch must be on. Delivery reads the same rule. A
+`g` tag for any other group counts for nothing, even when another subscription
+woke the phone for the message.
+
+A lease without `skip_aware` gets an empty result, unless it opted into
+groups. Then it gets only the candidates that carry such a group mention, with
+no agents-only rule applied, since the relay never skips its wakes.
 
 Present only returned candidates that the phone has not already shown. An
 empty result, a failed lookup or a missing extension after opt-in gives no

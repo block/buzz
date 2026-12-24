@@ -783,13 +783,15 @@ fn match_job(
         }
         _ => None,
     };
+    let recipients = grouped.as_ref().unwrap_or(&literal);
     // Only remove wakes. A mention never bypasses membership, filters,
-    // ignore rules or the subscription's p-tag limit.
+    // ignore rules or the subscription's p-tag limit. In the group pass a
+    // mention of the lease author's group counts, as it does for those rules.
     let event = &job.event.event;
     let agents_only = context.skip_agents_only && !buzz_core::attention::earns_attention(event);
     let title = agents_only && is_thread_title(event.kind.as_u16(), &event.tags);
     let tagged: HashSet<_> = if agents_only && !title {
-        literal
+        recipients
             .readers
             .iter()
             .map(|key| key.to_ascii_lowercase())
@@ -817,7 +819,6 @@ fn match_job(
             continue;
         }
         let member = job_member(job, context, lease);
-        let recipients = grouped.as_ref().unwrap_or(&literal);
         // A non-member is woken only in a listed channel, and only when
         // mentioned: decided before the lease's subscriptions are parsed.
         if !member && !(listed && recipients.readers.contains(author_hex.as_str())) {
@@ -2191,16 +2192,22 @@ mod tests {
         let (team_id, crew_id, quiet_id) = (team.to_string(), crew.to_string(), quiet.to_string());
         let team_tag: &[&str] = &["g", &team_id];
 
-        // Group expansion satisfies #p, but only a direct mention exempts
-        // an agents-only message from the installation's skip policy.
+        // A group mention satisfies #p and exempts an agents-only message
+        // from the installation's skip policy, as a direct mention does. A
+        // group the reader is not in does neither, and an agents-only title
+        // stays quiet. Mutation: build `tagged` from `literal` alone -> RED.
         let mut both = context(mine.clone(), Some(private));
         both.skip_agents_only = true;
         both.leases[0].skip_aware = true;
         let agents: &[&str] = &["audience", "agents"];
         let direct: &[&str] = &["p", &me];
+        let quiet_tag: &[&str] = &["g", &quiet_id];
+        let title: &[&str] = &["thread-title", "1"];
         for (tags, ordinary, grouped) in [
             (vec![team_tag], 0, 1),
-            (vec![agents, team_tag], 0, 0),
+            (vec![agents, team_tag], 0, 1),
+            (vec![agents, quiet_tag], 0, 0),
+            (vec![agents, team_tag, title], 0, 0),
             (vec![agents, team_tag, direct], 0, 1),
             (vec![agents, direct], 1, 0),
         ] {
@@ -3615,7 +3622,7 @@ mod postgres_tests {
     /// `g` tag does not stand in for the membership they lost, even on an
     /// opted-in lease whose membership in S began before the message.
     /// Mutation: drop the `channel_type = 'group'` condition from
-    /// `MEMBER_OF_ANY_AT_SQL` → RED.
+    /// `member_of_any_at_sql!` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn a_stream_tagged_as_a_group_does_not_keep_a_departed_reader_woken() {

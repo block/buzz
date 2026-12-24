@@ -43,7 +43,7 @@ impl Candidates {
 fn preview_allowed(row: &buzz_db::push::PreviewCandidate, skip_agents_only: bool) -> bool {
     buzz_core::filter::reader_authorized_for_kind(row.kind, || row.reader_tag)
         && (!row.needs_mention || row.mentioned)
-        && !(skip_agents_only && row.agents_only && (row.title || !row.tagged))
+        && !(skip_agents_only && row.skip_aware && row.agents_only && (row.title || !row.tagged))
 }
 
 pub(super) async fn lookup(
@@ -69,9 +69,20 @@ pub(super) async fn lookup(
     {
         return auth::response(serde_json::json!({"eligible_event_ids":[]}));
     }
+    let group_kinds: &[u32] = if state.config.mentionable_groups {
+        &crate::handlers::groups::MENTIONS_GROUPS_KINDS
+    } else {
+        &[]
+    };
     let rows = state
         .db
-        .push_preview_candidates(scope, &request.installation_id, &ids)
+        .push_preview_candidates(
+            scope,
+            &request.installation_id,
+            &ids,
+            group_kinds,
+            crate::handlers::groups::MAX_GROUP_MENTIONS,
+        )
         .await
         .map_err(|err| {
             tracing::warn!(%err, "push eligibility lookup failed");

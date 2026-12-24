@@ -205,15 +205,17 @@ pub(crate) const GROUP_MENTION_INVALID: &str =
 /// comments). Every other kind keeps `g` for its own uses, such as a NIP-52
 /// geohash or a NIP-PMA generation.
 pub(crate) fn mentions_groups(kind: u32) -> bool {
-    matches!(
-        kind,
-        KIND_STREAM_MESSAGE
-            | KIND_STREAM_MESSAGE_V2
-            | KIND_STREAM_MESSAGE_EDIT
-            | KIND_FORUM_POST
-            | KIND_FORUM_COMMENT
-    )
+    MENTIONS_GROUPS_KINDS.contains(&kind)
 }
+
+/// The kinds [`mentions_groups`] names, for a NIP-11 descriptor.
+pub(crate) const MENTIONS_GROUPS_KINDS: [u32; 5] = [
+    KIND_STREAM_MESSAGE,
+    KIND_STREAM_MESSAGE_V2,
+    KIND_STREAM_MESSAGE_EDIT,
+    KIND_FORUM_POST,
+    KIND_FORUM_COMMENT,
+];
 
 /// The distinct group ids `event`'s `g` tags name, or why they are refused:
 /// a `g` tag whose value is not a UUID in its canonical lowercase,
