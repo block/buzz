@@ -490,6 +490,82 @@ pub async fn enqueue_in_transaction(
     Ok(inserted == 1)
 }
 
+/// One item of [`enqueue_many_in_backfill`].
+pub(crate) struct BackfillItem {
+    /// The item's community.
+    pub community: CommunityId,
+    /// The item's channel, or `None` for the home.
+    pub channel_id: Option<Uuid>,
+    /// The item's dedup key.
+    pub dedup_key: String,
+    /// The item's payload.
+    pub payload: serde_json::Value,
+    /// Delay before the first claim, in whole seconds.
+    pub run_after_secs: u64,
+}
+
+/// Queue `items` of one `kind` on a backfill batch's connection, each with no
+/// expiry. An item whose channel and dedup key already hold one of this kind
+/// queues nothing. Returns how many items were queued.
+///
+/// The caller has called `BackfillTx::admit_community` for every community in
+/// `items` and holds the answer `Active`: the transaction is the batch's, not a
+/// [`CommunityTx`], so nothing here checks admission. Ids are UUIDv7, as in
+/// [`enqueue_in_transaction`].
+pub(crate) async fn enqueue_many_in_backfill(
+    conn: &mut sqlx::PgConnection,
+    kind: &str,
+    max_attempts: i32,
+    items: &[BackfillItem],
+) -> Result<u64> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    validate_kind(kind)?;
+    for item in items {
+        validate_text("dedup_key", &item.dedup_key, MAX_DEDUP_KEY_LEN)?;
+        if has_nul(&item.payload) || item.payload.to_string().len() > MAX_PAYLOAD_BYTES {
+            return Err(invalid("outbox payload is too large or holds a NUL"));
+        }
+    }
+    let communities: Vec<Uuid> = items.iter().map(|i| *i.community.as_uuid()).collect();
+    let channels: Vec<Uuid> = items
+        .iter()
+        .map(|i| i.channel_id.unwrap_or(HOME_CHANNEL_ID))
+        .collect();
+    let ids: Vec<Uuid> = items.iter().map(|_| Uuid::now_v7()).collect();
+    let dedup_keys: Vec<&str> = items.iter().map(|i| i.dedup_key.as_str()).collect();
+    let payloads: Vec<serde_json::Value> = items.iter().map(|i| i.payload.clone()).collect();
+    let max_delay = MAX_INTERVAL.as_secs();
+    let delays: Vec<i64> = items
+        .iter()
+        .map(|i| i64::try_from(i.run_after_secs.min(max_delay)).unwrap_or(i64::MAX))
+        .collect();
+    // scope-lint: fleet: a backfill batch queues items across communities, each admitted by the caller and keyed by its own (community, channel)
+    let queued = sqlx::query(
+        "INSERT INTO outbox \
+         (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
+          max_attempts, next_attempt_at, expires_at, created_at) \
+         SELECT k.community_id, k.channel_id, k.id, $1, k.dedup_key, k.payload, 'pending', 0, \
+                $2, now() + k.delay * interval '1 second', NULL, now() \
+         FROM unnest($3::uuid[], $4::uuid[], $5::uuid[], $6::text[], $7::jsonb[], $8::bigint[]) \
+              AS k(community_id, channel_id, id, dedup_key, payload, delay) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(kind)
+    .bind(max_attempts)
+    .bind(&communities)
+    .bind(&channels)
+    .bind(&ids)
+    .bind(&dedup_keys)
+    .bind(&payloads)
+    .bind(&delays)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(queued)
+}
+
 /// Whether a write in `scope` may queue an item in `channel_id`.
 fn covers(scope: WriteScope, channel_id: Option<Uuid>) -> bool {
     match scope {
