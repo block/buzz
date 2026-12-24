@@ -8,7 +8,9 @@
 //!
 //! Validity mirrors ingest: a marker counts only when its event id is exactly
 //! 64 ASCII-hex characters. A malformed id (e.g. `["e","bad","","reply"]`) is
-//! ignored, never treated as a thread link.
+//! ignored, never treated as a thread link. Ingest rejects such channel events
+//! up front via [`first_malformed_thread_marker`], so only stored legacy events
+//! reach the parser with one.
 
 /// The `root` and `reply` event ids parsed from an event's NIP-10 `e` tags.
 ///
@@ -78,6 +80,27 @@ where
         }
     }
     markers
+}
+
+/// Return the marker (`"root"` or `"reply"`) of the first NIP-10 marked `e`
+/// tag whose event id is not exactly 64 ASCII-hex characters.
+///
+/// [`parse_thread_markers`] silently ignores such tags, so a client that sends
+/// a shortened or mistyped parent id would otherwise land as a top-level post
+/// with no error. Relay ingest calls this first and rejects the event instead,
+/// so the sender learns the reply did not thread and can resend it.
+pub fn first_malformed_thread_marker(tags: &nostr::Tags) -> Option<&'static str> {
+    tags.iter().find_map(|tag| {
+        let parts = tag.as_slice();
+        if parts.len() < 4 || parts[0] != "e" || is_event_id_hex(&parts[1]) {
+            return None;
+        }
+        match parts[3].as_str() {
+            "root" => Some("root"),
+            "reply" => Some("reply"),
+            _ => None,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -193,5 +216,61 @@ mod tests {
         let m = parse_thread_markers_from_parts(tags.iter().map(Vec::as_slice));
         assert_eq!(m.root.as_deref(), Some(id().as_str()));
         assert_eq!(m.reply.as_deref(), Some("b".repeat(64).as_str()));
+    }
+
+    fn malformed_for(tags: Vec<Tag>) -> Option<&'static str> {
+        let event = EventBuilder::new(Kind::Custom(9), "")
+            .tags(tags)
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        first_malformed_thread_marker(&event.tags)
+    }
+
+    #[test]
+    fn well_formed_markers_are_not_malformed() {
+        assert_eq!(
+            malformed_for(vec![
+                Tag::parse(["e", &id(), "", "root"]).unwrap(),
+                Tag::parse(["e", &"B".repeat(64), "", "reply"]).unwrap(),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn shortened_reply_id_is_malformed() {
+        // The 2026-12-01 case: a valid root plus a 12-char reply prefix.
+        assert_eq!(
+            malformed_for(vec![
+                Tag::parse(["e", &id(), "", "root"]).unwrap(),
+                Tag::parse(["e", "2fd2c619aec3", "", "reply"]).unwrap(),
+            ]),
+            Some("reply")
+        );
+    }
+
+    #[test]
+    fn malformed_root_id_is_malformed() {
+        assert_eq!(
+            malformed_for(vec![
+                Tag::parse(["e", &"g".repeat(64), "", "root"]).unwrap(),
+                Tag::parse(["e", &id(), "", "reply"]).unwrap(),
+            ]),
+            Some("root")
+        );
+    }
+
+    #[test]
+    fn unmarked_or_other_marker_tags_are_not_checked() {
+        // Only NIP-10 root/reply markers are thread links; bare e-tags, other
+        // markers, and non-e tags keep their existing (ignored) behaviour.
+        assert_eq!(
+            malformed_for(vec![
+                Tag::parse(["e", "bad"]).unwrap(),
+                Tag::parse(["e", "bad", "", "mention"]).unwrap(),
+                Tag::parse(["q", "bad", "", "reply"]).unwrap(),
+            ]),
+            None
+        );
     }
 }

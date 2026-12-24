@@ -585,6 +585,46 @@ async fn test_nip10_root_mismatch_rejected() {
     client.disconnect().await.expect("disconnect");
 }
 
+/// Send a reply whose `root` tag is valid but whose `reply` tag carries a
+/// shortened (12-char) parent id. Verify: relay rejects with OK false instead
+/// of silently storing the intended reply as a top-level post.
+#[tokio::test]
+#[ignore]
+async fn test_nip10_shortened_reply_id_rejected() {
+    let url = relay_url();
+    let keys = Keys::generate();
+    let channel = create_test_channel(&keys).await;
+
+    let root_event_id = send_rest_message(&keys, &channel, "root for short-id test").await;
+    let short_parent_id = &root_event_id[..12];
+
+    let mut client = BuzzTestClient::connect(&url, &keys).await.expect("connect");
+
+    let h_tag = Tag::parse(["h", &channel]).expect("h tag");
+    let e_root_tag = Tag::parse(["e", &root_event_id, "", "root"]).expect("e root tag");
+    let e_reply_tag = Tag::parse(["e", short_parent_id, "", "reply"]).expect("e reply tag");
+
+    let event = EventBuilder::new(Kind::Custom(9), "reply with shortened parent id")
+        .tags([h_tag, e_root_tag, e_reply_tag])
+        .sign_with_keys(&keys)
+        .expect("sign event");
+
+    let ok = client.send_event(event).await.expect("send event");
+
+    assert!(
+        !ok.accepted,
+        "relay should have rejected a shortened reply id, but accepted it"
+    );
+    assert!(
+        ok.message
+            .contains("reply e-tag must carry a full 64-character hex event id"),
+        "expected malformed reply-id rejection, got: {}",
+        ok.message
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
 /// Create a kind:1059 event signed by an ephemeral key (different from auth key).
 /// Verify: relay accepts despite pubkey mismatch (gift wraps are exempt).
 #[tokio::test]
