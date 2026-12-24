@@ -527,11 +527,43 @@ impl GitStore {
                 );
             }
         }
-        let result = self
+        let mut result = self
             .bucket
-            .put_object_with_content_type_and_headers(key, body, "application/json", Some(headers))
+            .put_object_with_content_type_and_headers(
+                key,
+                body,
+                "application/json",
+                Some(headers.clone()),
+            )
             .await;
+        // MinIO closes the TCP connection after a 412 and does not send
+        // Connection: close. The next create-only pointer PUT can then reuse
+        // that dead idle connection and fail before any response. rust-s3 0.38
+        // does not retry writes, so retry this create-only PUT once. If the
+        // first attempt actually landed, If-None-Match: * turns the retry into
+        // a 412, which classify_cas already treats as LostRace.
+        if matches!(precond, Precond::IfNoneMatchStar)
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(Self::is_pre_response_failure)
+        {
+            result = self
+                .bucket
+                .put_object_with_content_type_and_headers(
+                    key,
+                    body,
+                    "application/json",
+                    Some(headers),
+                )
+                .await;
+        }
         Self::classify_cas(result)
+    }
+
+    /// True when the PUT never got a classified S3 response.
+    fn is_pre_response_failure(err: &S3Error) -> bool {
+        matches!(err, S3Error::Reqwest(_) | S3Error::Http(_) | S3Error::Io(_))
     }
 
     /// Whether an S3 HTTP error represents a lost conditional write race.
@@ -1027,6 +1059,58 @@ mod tests {
     fn classify_cas_412_is_lost_race() {
         let r = Err(S3Error::HttpFailWithBody(412, "PreconditionFailed".into()));
         assert_eq!(GitStore::classify_cas(r).unwrap(), CasOutcome::LostRace);
+    }
+
+    #[test]
+    fn pre_response_failures_are_retryable_http_failures_are_not() {
+        assert!(GitStore::is_pre_response_failure(&S3Error::Io(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")
+        )));
+        assert!(!GitStore::is_pre_response_failure(
+            &S3Error::HttpFailWithBody(412, "PreconditionFailed".into())
+        ));
+        assert!(!GitStore::is_pre_response_failure(
+            &S3Error::HttpFailWithBody(500, "internal".into())
+        ));
+    }
+
+    #[tokio::test]
+    async fn create_only_put_pointer_retries_a_dropped_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Close the first connection without answering it.
+            let (mut first, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            assert!(first.read(&mut request).await.unwrap() > 0);
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            assert!(second.read(&mut request).await.unwrap() > 0);
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nETag: \"abc\"\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let store = GitStore::new(
+            &format!("http://{addr}"),
+            "fake",
+            "fake",
+            "bucket",
+            "us-east-1",
+            buzz_media::config::S3AddressingStyle::Path,
+        )
+        .expect("construct git store");
+
+        let outcome = store
+            .put_pointer("pointer", b"{}", Precond::IfNoneMatchStar)
+            .await
+            .expect("retried put succeeds");
+
+        assert!(matches!(outcome, CasOutcome::Won(_)));
+        server.await.unwrap();
     }
 
     #[test]
