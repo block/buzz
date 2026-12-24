@@ -3315,6 +3315,54 @@ impl Db {
         get_members(&self.pool, community_id, channel_id).await
     }
 
+    /// Read the active membership rows needed to authorize a kind:9000 batch.
+    /// Only a batch naming an active owner can demote one. For those batches,
+    /// one owner outside the batch is enough to rule out a last-owner demotion.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "get_put_user_members", system = "postgresql")]
+    pub async fn get_put_user_members(
+        &self,
+        scope: Scope,
+        actor: &[u8],
+        targets: &[Vec<u8>],
+    ) -> Result<Vec<MemberRecord>> {
+        let (community, channel_id) = scope.channel_key()?;
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        // scope-lint: roster: write authorization uses all roles, including writers
+        let rows = sqlx::query(
+            r#"
+            WITH active AS NOT MATERIALIZED (
+                SELECT cm.channel_id, cm.pubkey, cm.role::text AS role,
+                       cm.joined_at, cm.invited_by, cm.removed_at
+                FROM channel_members cm
+                JOIN channels c ON c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL
+                WHERE cm.community_id = $1 AND cm.channel_id = $2 AND cm.removed_at IS NULL
+            ),
+            related AS MATERIALIZED (
+                SELECT * FROM active WHERE pubkey = ANY(array_append($4::bytea[], $3))
+            )
+            SELECT * FROM related
+            UNION ALL
+            (SELECT * FROM active
+             WHERE role = 'owner' AND pubkey <> $3 AND pubkey <> ALL($4)
+               AND EXISTS (SELECT 1 FROM related WHERE role = 'owner' AND pubkey = ANY($4))
+             LIMIT 1)
+            "#,
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .bind(actor)
+        .bind(targets)
+        .fetch_all(&mut *connection)
+        .await?;
+        rows.into_iter().map(row_to_member_record).collect()
+    }
+
     /// Return a channel roster used to build or validate an event mutation.
     ///
     /// Scope: [`Scope::Channel`].
@@ -4167,7 +4215,7 @@ mod postgres_tests {
                 $1,
                 $2,
                 decode(lpad(to_hex(n), 64, '0'), 'hex'),
-                (CASE WHEN n = $3 THEN 'owner' ELSE 'member' END)::member_role,
+                (CASE WHEN n = $3 THEN 'owner' WHEN n = 1 THEN 'writer' ELSE 'member' END)::member_role,
                 NOW() + (n || ' seconds')::interval
             FROM generate_series(1, $3) n
             "#,
@@ -4200,6 +4248,53 @@ mod postgres_tests {
         assert_eq!(
             late.role, "owner",
             "role of a late-joining owner must resolve correctly"
+        );
+
+        let db = Db::from_pool(pool);
+        let scope = Scope::Channel(community, channel.id);
+        let writer = hex::decode(format!("{:064x}", 1)).expect("writer pubkey");
+        let absent = hex::decode(format!("{:064x}", extra_members + 1)).expect("absent pubkey");
+        let targets = [creator.clone(), writer.clone(), absent];
+        let relevant = db
+            .get_put_user_members(scope.clone(), &creator, &targets)
+            .await
+            .expect("load members needed for put-user authorization");
+        assert_eq!(relevant.len(), 3);
+        for (key, role) in [
+            (&creator, "owner"),
+            (&writer, "writer"),
+            (&late_owner, "owner"),
+        ] {
+            assert!(relevant
+                .iter()
+                .any(|member| member.pubkey == *key && member.role == role));
+        }
+        let ordinary_targets = [writer];
+        let relevant = db
+            .get_put_user_members(scope.clone(), &creator, &ordinary_targets)
+            .await
+            .expect("load members for a batch that cannot demote an owner");
+        assert_eq!(relevant.len(), 2);
+        assert!(relevant.iter().all(|member| member.pubkey != late_owner));
+
+        sqlx::query("UPDATE channel_members SET removed_at = NOW() WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
+            .bind(community_id)
+            .bind(channel.id)
+            .bind(late_owner)
+            .execute(db.pool())
+            .await
+            .expect("remove the outside owner");
+        let relevant = db
+            .get_put_user_members(scope, &creator, &targets)
+            .await
+            .expect("load active members needed for put-user authorization");
+        assert_eq!(relevant.len(), 2);
+        assert_eq!(
+            relevant
+                .iter()
+                .filter(|member| member.role == "owner")
+                .count(),
+            1
         );
     }
 
