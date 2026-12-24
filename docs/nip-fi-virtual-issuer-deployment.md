@@ -6,6 +6,14 @@ identity provider. The operator controls a per-community switch, and the
 community's owners and admins manage the key list. The switch is off and the
 list is empty by default. Neither state permits virtual sign-in.
 
+Set `BUZZ_NIP_FI_VIRTUAL_ISSUER=true` and restart every relay replica
+before enabling any community. The default is false. With the setting off,
+the relay refuses virtual sign-in, community enables and key additions.
+Virtual scheduled sends wait within their existing release window. Stored
+switches and grants survive restart and can take effect again on opt-in.
+Disable communities and remove keys before shutdown for permanent revocation.
+During a rolling restart, old replicas can still admit clients and release sends.
+
 This guide covers turning the feature on, turning it off, and rolling back a
 relay release that has served it.
 

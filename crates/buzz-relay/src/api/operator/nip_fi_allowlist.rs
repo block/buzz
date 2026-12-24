@@ -91,6 +91,13 @@ pub async fn set_community_nip_fi_allowlist(
     authorize_operator_request(&state, &slot, &headers, "POST", PATH, None, Some(&body)).await?;
     let change: Change = serde_json::from_slice(&body).map_err(|_| invalid())?;
     let scope = target_scope(change.community_id, &change.expected_host)?;
+    if change.enabled && !state.config.nip_fi_virtual_issuer {
+        return Err(coded_api_error(
+            StatusCode::FORBIDDEN,
+            "virtual_issuer_disabled",
+            "virtual issuer disabled on this relay",
+        ));
+    }
     let result = state
         .db
         .set_nip_fi_allowlist_enabled(scope, &change.expected_host, change.enabled)

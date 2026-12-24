@@ -87,6 +87,7 @@ impl Relay {
             ("RELAY_URL", "ws://relay.example.org"),
             ("RELAY_OPERATOR_API_ORIGIN", &operator_origin),
             ("RELAY_OPERATOR_PUBKEYS", &operator_key),
+            ("BUZZ_NIP_FI_VIRTUAL_ISSUER", "true"),
             ("BUZZ_MULTI_COMMUNITY_RELAY", "true"),
             ("BUZZ_GIT_CONFORMANCE_PROBE", "false"),
         ];

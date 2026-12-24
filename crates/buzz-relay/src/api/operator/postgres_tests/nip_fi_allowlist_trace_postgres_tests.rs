@@ -35,6 +35,7 @@ mod postgres_tests {
             exclusive.fi_tracer = trace.clone();
             let mut config = (*exclusive.config).clone();
             config.nip_fi.mode = mode;
+            config.nip_fi_virtual_issuer = true;
             exclusive.config = Arc::new(config);
             let owner = Keys::generate();
             let host = format!("fi-trace-{}.example.org", Uuid::new_v4().simple());

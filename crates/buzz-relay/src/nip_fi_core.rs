@@ -153,6 +153,9 @@ impl VirtualIssuer {
         tenant: &buzz_core::TenantContext,
         headers: &HeaderMap,
     ) -> Self {
+        if !state.config.nip_fi_virtual_issuer {
+            return Self::Off;
+        }
         let Some(audience) = crate::nip_fi_nostr_policy::audience(tenant) else {
             return Self::Off;
         };
@@ -1683,7 +1686,9 @@ pub(crate) mod tests {
         impl Fixture {
             pub(crate) async fn new(pool: sqlx::PgPool) -> Self {
                 use buzz_db::CreateCommunityWithOwnerResult::Created;
-                let state = crate::state::tests::test_state_with_database_pool(pool).await;
+                let mut state = crate::state::tests::test_state_with_database_pool(pool).await;
+                let exclusive = std::sync::Arc::get_mut(&mut state).expect("exclusive state");
+                std::sync::Arc::make_mut(&mut exclusive.config).nip_fi_virtual_issuer = true;
                 let owner = Keys::generate();
                 let host = format!("fi-admit-{}.example.org", uuid::Uuid::new_v4().simple());
                 let Created(community) = state
@@ -1831,6 +1836,26 @@ pub(crate) mod tests {
             sqlx::PgPool::connect(&crate::test_support::database_url())
                 .await
                 .expect("connect test database")
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn relay_switch_overrides_an_enabled_community() {
+            let mut f = Fixture::new(pool().await).await;
+            let key = Keys::generate();
+            f.edit(&key, true).await;
+            let tenant = buzz_core::TenantContext::resolved(f.community, f.host());
+            let headers = f.carrier(&key, None);
+            assert!(matches!(
+                VirtualIssuer::read(&f.state, &tenant, &headers).await,
+                VirtualIssuer::On(_)
+            ));
+            let exclusive = std::sync::Arc::get_mut(&mut f.state).expect("exclusive state");
+            std::sync::Arc::make_mut(&mut exclusive.config).nip_fi_virtual_issuer = false;
+            assert_eq!(
+                VirtualIssuer::read(&f.state, &tenant, &headers).await,
+                VirtualIssuer::Off
+            );
         }
 
         #[tokio::test]

@@ -242,7 +242,7 @@ struct LiveRelay {
 }
 
 impl LiveRelay {
-    fn start(issuer_env: &str, communities_env: &str) -> Self {
+    fn start(issuer_env: &str, communities_env: &str, virtual_issuer: bool) -> Self {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
         let redis_url = std::env::var("REDIS_URL").expect("test Redis URL");
         let health_port = reserve_closed_port();
@@ -252,7 +252,7 @@ impl LiveRelay {
         let operator = Keys::generate();
         let operator_key = operator.public_key().to_hex();
         let operator_origin = format!("http://{OPERATOR}");
-        let env: Vec<(&str, &str)> = vec![
+        let mut env: Vec<(&str, &str)> = vec![
             ("BUZZ_RELAY_PRIVATE_KEY", VALID_RELAY_PRIVATE_KEY),
             ("BUZZ_BIND_ADDR", &addr),
             ("BUZZ_HEALTH_PORT", &health),
@@ -270,6 +270,9 @@ impl LiveRelay {
             ("BUZZ_NIP_FI_COMMUNITIES", communities_env),
             ("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "600"),
         ];
+        if virtual_issuer {
+            env.push(("BUZZ_NIP_FI_VIRTUAL_ISSUER", "true"));
+        }
         let mut process = RelayProcess::spawn(&env);
         let readiness =
             wait_for_readiness_with_timeout(&mut process, health_port, Duration::from_secs(20));
@@ -547,7 +550,7 @@ async fn external_jwt_baseline_admits_http_and_ws_and_enforces_isolation_pairing
         "authorized_issuers": [ISSUER],
     }])
     .to_string();
-    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env, false);
 
     assert!(
         issuer.fetches.load(Ordering::SeqCst) >= 1,
@@ -705,7 +708,7 @@ async fn mixed_allowlist_checks_the_agent_owner_even_for_a_direct_admin() {
         "authorized_issuers": [ISSUER],
     }])
     .to_string();
-    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env, true);
     assert!(
         issuer.fetches.load(Ordering::SeqCst) >= 1,
         "relay must warm JWKS from the local loopback mesh server"
@@ -783,7 +786,7 @@ async fn virtual_grant_removal_fences_virtual_sessions_while_external_jwt_person
         "authorized_issuers": [ISSUER],
     }])
     .to_string();
-    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env);
+    let relay = LiveRelay::start(&issuer_env_json(&issuer.jwks_uri), &communities_env, true);
     assert!(
         issuer.fetches.load(Ordering::SeqCst) >= 1,
         "relay must warm JWKS from the local loopback mesh server"

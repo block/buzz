@@ -1385,6 +1385,9 @@ async fn release_with_clock(
         end_unsent(state, &tenant, &schedule, None, now).await?;
         return Ok(false);
     }
+    if due.virtual_grant_generation.is_some() && !state.config.nip_fi_virtual_issuer {
+        return Ok(false);
+    }
     if !is_enabled(state, community) {
         return Ok(false);
     }
