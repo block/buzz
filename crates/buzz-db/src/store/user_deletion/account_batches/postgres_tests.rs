@@ -20,6 +20,9 @@ mod community_memberships_postgres_tests;
 #[path = "ownership_postgres_tests.rs"]
 mod ownership_postgres_tests;
 
+#[path = "mentions_postgres_tests.rs"]
+mod mentions_postgres_tests;
+
 const TARGET: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
 const TABLES: &[&str] = &[
     "api_tokens",
@@ -186,7 +189,6 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
     let mut output = Vec::new();
     let summary = f.run(ExecutionMode::ReadOnly, &mut output).await.unwrap();
     assert!(summary.read_only && summary.supported_scope_exhausted);
-    assert!(!summary.account_erasure_complete);
     // 24 owned rows plus 11 nullable attribution operations.
     assert_eq!(summary.items, 35);
     let mut keys = BTreeSet::new();
@@ -211,11 +213,7 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
     assert_eq!(f.snapshot().await, before);
     let summary = f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
     assert_eq!(summary.items, 35);
-    assert!(
-        !summary.read_only
-            && summary.supported_scope_exhausted
-            && !summary.account_erasure_complete
-    );
+    assert!(!summary.read_only && summary.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
     assert_eq!(
         f.run(ExecutionMode::Delete, &mut Vec::new())
@@ -273,4 +271,22 @@ async fn cap_is_global_and_resumes_in_the_middle_of_an_operation() {
     assert_eq!(rest.items, 34);
     assert!(rest.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn quiescing_community_preserves_generic_account_rows() {
+    let f = Fixture::new().await;
+    sqlx::query("UPDATE communities SET deletion_state='quiescing' WHERE id=$1")
+        .bind(f.options.community)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before = f.snapshot().await;
+    let err = f
+        .run(ExecutionMode::Delete, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("quiescing"), "{err}");
+    assert_eq!(f.snapshot().await, before);
 }

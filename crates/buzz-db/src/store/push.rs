@@ -12,10 +12,11 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::Db;
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 
 mod delivery;
-pub use delivery::due_wake_communities;
+pub use delivery::{due_wake_communities, PreviewCandidate};
 
 async fn acquire_operation_connection(
     pool: &PgPool,
@@ -77,8 +78,16 @@ pub struct ActiveLease<'a> {
     pub endpoint_grant: &'a str,
     /// Highest delivery class this lease permits.
     pub max_class: &'a str,
-    /// Validated subscription array stored for matching.
+    /// Validated subscription array stored for matching, without the
+    /// `groups` opt-in (a relay that predates it refuses unknown keys there).
     pub subscriptions: &'a Value,
+    /// Whether the installation presents a wake only from what the relay
+    /// would wake it for (NIP-PL `skip_aware`), so relay-local skips may
+    /// apply to it.
+    pub skip_aware: bool,
+    /// Whether the lease opted into group mentions (`buzz-push-groups`),
+    /// stored as `groups_generation`.
+    pub groups: bool,
 }
 
 /// Result of applying a lease replacement.
@@ -101,6 +110,9 @@ pub enum EnqueueWakeOutcome {
     Duplicate(Uuid),
     /// No current active, unexpired lease matched the supplied generation.
     InactiveLease,
+    /// The wake's matcher job is no longer held by the caller's claim (it
+    /// expired and another worker took the job), so nothing was inserted.
+    ClaimLost,
 }
 
 /// Durable wake fields not copied from the effective lease.
@@ -137,6 +149,9 @@ pub struct ClaimedWake {
     pub lease_generation: i64,
     /// Opaque endpoint capability for the stateless gateway.
     pub endpoint_grant: String,
+    /// Whether the lease generation the wake was queued for opted into group
+    /// mentions (`buzz-push-groups`), read from that exact lease row.
+    pub lease_groups: bool,
     /// Wake class sent to the gateway.
     pub class: String,
     /// Delivery deadline, in Unix seconds.
@@ -167,8 +182,12 @@ pub struct MatchLease {
     pub generation: i64,
     /// Validated restricted subscription array.
     pub subscriptions: Value,
+    /// Whether this generation of the lease opted into group mentions.
+    pub groups: bool,
     /// Lease expiry as a Unix timestamp.
     pub expires_at: i64,
+    /// Whether relay-local skips may apply to this lease (NIP-PL `skip_aware`).
+    pub skip_aware: bool,
 }
 
 /// Result of atomically accepting a signed push lease and its effective state.
@@ -208,7 +227,7 @@ pub async fn accept_lease_event(
     let author = event.pubkey.as_bytes();
     let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
         pool,
-        community,
+        crate::WriteScope::Community(community),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -344,7 +363,7 @@ pub async fn accept_lease_event(
     let created_at = DateTime::from_timestamp(version.source_created_at, 0)
         .ok_or(crate::DbError::InvalidTimestamp(version.source_created_at))?;
     if let Err(error) = sqlx::query(
-        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),NULL,$8)",
+        "INSERT INTO events (community_id,id,pubkey,created_at,kind,tags,content,sig,received_at,channel_id,d_tag)          VALUES ($1,$2,$3,$4,30350,$5,$6,$7,now(),'00000000-0000-0000-0000-000000000000'::uuid,$8)",
     )
     .bind(community.as_uuid())
     .bind(event.id.as_bytes().as_slice())
@@ -372,31 +391,36 @@ pub async fn accept_lease_event(
     )
     .await?;
 
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = active
-        .map_or((false, None, None, None, None), |active| {
+    let skip_aware_generation = skip_aware_generation(active.as_ref(), &version);
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = active
+        .map_or((false, None, None, None, None, false), |active| {
             (
                 true,
                 Some(active.endpoint_hash),
                 Some(active.endpoint_grant),
                 Some(active.max_class),
                 Some(active.subscriptions),
+                active.groups,
             )
         });
     if let Err(error) = sqlx::query(
         r#"INSERT INTO push_leases (community_id,author,installation_id,source_event_id,
             source_created_at,generation,active,endpoint_hash,endpoint_grant,max_class,
-            subscriptions,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+            subscriptions,expires_at,groups_generation,skip_aware_generation)
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,CASE WHEN $13 THEN $6 END,$14)
         ON CONFLICT (community_id,author,installation_id) DO UPDATE SET
             source_event_id=EXCLUDED.source_event_id, source_created_at=EXCLUDED.source_created_at,
             generation=EXCLUDED.generation, active=EXCLUDED.active, endpoint_enabled=true,
             endpoint_hash=EXCLUDED.endpoint_hash,
             endpoint_grant=EXCLUDED.endpoint_grant, max_class=EXCLUDED.max_class,
-            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at, updated_at=now()"#,
+            subscriptions=EXCLUDED.subscriptions, expires_at=EXCLUDED.expires_at,
+            groups_generation=EXCLUDED.groups_generation,
+            skip_aware_generation=EXCLUDED.skip_aware_generation, updated_at=now()"#,
     )
     .bind(community.as_uuid()).bind(author).bind(installation_id)
     .bind(version.source_event_id).bind(version.source_created_at).bind(version.generation)
     .bind(is_active).bind(endpoint_hash).bind(endpoint_grant)
-    .bind(max_class).bind(subscriptions).bind(version.expires_at)
+    .bind(max_class).bind(subscriptions).bind(version.expires_at).bind(groups).bind(skip_aware_generation)
     .execute(tx.conn()).await
     {
         if let Some(outcome) = constraint_acceptance_outcome(&error) {
@@ -451,6 +475,19 @@ pub async fn replace_active_lease(
     .await
 }
 
+/// The generation an active lease that is skip-aware (NIP-PL `skip_aware`)
+/// stores with its opt-in. The lease counts as skip-aware only while this
+/// equals its current generation, so a renewal by a relay that predates the
+/// column, which raises the generation without writing this, drops it.
+fn skip_aware_generation(
+    active: Option<&ActiveLease<'_>>,
+    version: &LeaseVersion<'_>,
+) -> Option<i64> {
+    active
+        .is_some_and(|active| active.skip_aware)
+        .then_some(version.generation)
+}
+
 /// Revoke one installation with a higher-generation inactive replacement.
 pub async fn revoke_lease(
     pool: &PgPool,
@@ -470,16 +507,19 @@ async fn replace_lease(
     version: LeaseVersion<'_>,
     active: Option<ActiveLease<'_>>,
 ) -> Result<ReplaceLeaseOutcome> {
-    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions) = match active {
+    let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = match active
+    {
         Some(active) => (
             true,
             Some(active.endpoint_hash),
             Some(active.endpoint_grant),
             Some(active.max_class),
             Some(active.subscriptions),
+            active.groups,
         ),
-        None => (false, None, None, None, None),
+        None => (false, None, None, None, None, false),
     };
+    let skip_aware_generation = skip_aware_generation(active.as_ref(), &version);
 
     // T1b: an activating replacement can flip the community from "no eligible
     // lease" to "eligible"; serialize it against the event producer's shared
@@ -503,8 +543,8 @@ async fn replace_lease(
         INSERT INTO push_leases (
             community_id, author, installation_id, source_event_id,
             source_created_at, generation, active, endpoint_hash,
-            endpoint_grant, max_class, subscriptions, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            endpoint_grant, max_class, subscriptions, expires_at, groups_generation, skip_aware_generation
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CASE WHEN $13 THEN $6 END, $14)
         ON CONFLICT (community_id, author, installation_id) DO UPDATE SET
             source_event_id = EXCLUDED.source_event_id,
             source_created_at = EXCLUDED.source_created_at,
@@ -516,6 +556,8 @@ async fn replace_lease(
             max_class = EXCLUDED.max_class,
             subscriptions = EXCLUDED.subscriptions,
             expires_at = EXCLUDED.expires_at,
+            skip_aware_generation = EXCLUDED.skip_aware_generation,
+            groups_generation = EXCLUDED.groups_generation,
             updated_at = now()
         WHERE (
                 EXCLUDED.source_created_at > push_leases.source_created_at
@@ -540,6 +582,8 @@ async fn replace_lease(
     .bind(max_class)
     .bind(subscriptions)
     .bind(version.expires_at)
+    .bind(groups)
+    .bind(skip_aware_generation)
     .fetch_optional(tx.conn())
     .await?;
 
@@ -635,8 +679,61 @@ pub async fn enqueue_wakes(
     community: CommunityId,
     requests: &[WakeRequest],
 ) -> Result<Vec<EnqueueWakeOutcome>> {
-    if requests.is_empty() {
-        return Ok(Vec::new());
+    Ok(enqueue_wakes_settling(pool, community, requests, None)
+        .await?
+        .outcomes)
+}
+
+/// The claim a matcher stage holds on the jobs its wakes belong to, and the
+/// queue rows it settles in the transaction of those wakes. The group stage
+/// settles nothing here (both lists empty) but is fenced the same way.
+pub struct SettledJobs<'a> {
+    /// Fence of the claimed batch.
+    pub claim_id: Uuid,
+    /// Jobs still owing group work: released for the group stage at once
+    /// (`ordinary_done = true`).
+    pub to_group: &'a [Vec<u8>],
+    /// Jobs with nothing left to do: deleted.
+    pub finished: &'a [Vec<u8>],
+}
+
+/// What [`enqueue_wakes_settling`] committed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SettledWakes {
+    /// One outcome per request, index-aligned with the requests.
+    pub outcomes: Vec<EnqueueWakeOutcome>,
+    /// Whether the transaction released at least one job to the group stage.
+    /// A claim lost on every job named in `to_group` releases none, so this is
+    /// false even though the transaction committed.
+    pub handed_off: bool,
+}
+
+/// [`enqueue_wakes`], and in the same transaction the fate of the jobs that
+/// produced them. Wakes and the queue state commit together, so the ordinary
+/// pass of a job is recorded as done exactly when its wakes are queued, even
+/// when it matched nothing. A failed transaction changes nothing.
+///
+/// The claim is verified in the transaction, before anything is inserted:
+/// the rows of every job a wake or a settlement names are locked `FOR UPDATE`
+/// while `claim_id` still holds them. A worker that stalled past its claim
+/// lease, whose job another worker has reclaimed or settled, inserts no wake
+/// for it (`ClaimLost`) and settles nothing; its other jobs proceed. The
+/// lock is held to commit, so a reclaim waits for this transaction.
+///
+/// `handed_off` reports the rows the release actually updated, so a caller
+/// that wakes the group stage does so only for a handoff that committed.
+pub async fn enqueue_wakes_settling(
+    pool: &PgPool,
+    community: CommunityId,
+    requests: &[WakeRequest],
+    settled: Option<&SettledJobs<'_>>,
+) -> Result<SettledWakes> {
+    if requests.is_empty() && settled.is_none_or(|s| s.to_group.is_empty() && s.finished.is_empty())
+    {
+        return Ok(SettledWakes {
+            outcomes: Vec::new(),
+            handed_off: false,
+        });
     }
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -645,18 +742,56 @@ pub async fn enqueue_wakes(
     )
     .await?;
 
+    // 0. Verify the claim: lock the queue rows of the jobs this call names
+    //    that `claim_id` still holds. A wake whose job is not held is never
+    //    inserted. (Without a claim, nothing is fenced.)
+    let held: Option<std::collections::HashSet<Vec<u8>>> = match settled {
+        Some(settled) => {
+            let mut named: Vec<&[u8]> = requests
+                .iter()
+                .map(|r| r.event_id.as_slice())
+                .chain(settled.to_group.iter().map(Vec::as_slice))
+                .chain(settled.finished.iter().map(Vec::as_slice))
+                .collect();
+            named.sort_unstable();
+            named.dedup();
+            let rows: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT event_id FROM push_match_queue \
+                 WHERE community_id=$1 AND claim_id=$2 AND state='matching' \
+                   AND event_id = ANY($3) \
+                 ORDER BY event_id FOR UPDATE",
+            )
+            .bind(community.as_uuid())
+            .bind(settled.claim_id)
+            .bind(&named)
+            .fetch_all(tx.conn())
+            .await?;
+            Some(rows.into_iter().collect())
+        }
+        None => None,
+    };
+    let owned = |request: &WakeRequest| {
+        held.as_ref()
+            .is_none_or(|held| held.contains(&request.event_id))
+    };
+
     // 1. Lock and read the current lease row for every distinct requested
     //    (author, installation), in deterministic order.
     let mut pairs: Vec<(&[u8], &str)> = requests
         .iter()
+        .filter(|r| owned(r))
         .map(|r| (r.author.as_slice(), r.installation_id.as_str()))
         .collect();
     pairs.sort_unstable();
     pairs.dedup();
     let lock_authors: Vec<&[u8]> = pairs.iter().map(|(a, _)| *a).collect();
     let lock_installs: Vec<&str> = pairs.iter().map(|(_, i)| *i).collect();
-    let lease_rows = sqlx::query(
-        r#"
+    // No pair, no lock to take: every request is for a job this claim lost.
+    let lease_rows = if pairs.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query(
+            r#"
         SELECT author, installation_id, generation, endpoint_hash
         FROM push_leases
         WHERE community_id = $1
@@ -668,12 +803,13 @@ pub async fn enqueue_wakes(
         ORDER BY author, installation_id
         FOR UPDATE
         "#,
-    )
-    .bind(community.as_uuid())
-    .bind(&lock_authors)
-    .bind(&lock_installs)
-    .fetch_all(tx.conn())
-    .await?;
+        )
+        .bind(community.as_uuid())
+        .bind(&lock_authors)
+        .bind(&lock_installs)
+        .fetch_all(tx.conn())
+        .await?
+    };
     let mut leases: std::collections::HashMap<(Vec<u8>, String), (i64, Vec<u8>)> =
         std::collections::HashMap::with_capacity(lease_rows.len());
     for row in lease_rows {
@@ -691,6 +827,7 @@ pub async fn enqueue_wakes(
         .map(|r| {
             leases
                 .get(&(r.author.clone(), r.installation_id.clone()))
+                .filter(|_| owned(r))
                 .filter(|(generation, _)| *generation == r.lease_generation)
                 .map(|(_, endpoint_hash)| endpoint_hash.clone())
         })
@@ -777,6 +914,37 @@ pub async fn enqueue_wakes(
             }
         }
     }
+    let mut handed_off = false;
+    if let Some(settled) = settled {
+        if !settled.to_group.is_empty() {
+            handed_off = sqlx::query(
+                "UPDATE push_match_queue \
+                 SET state='pending', claim_id=NULL, lease_until=NULL, \
+                     next_attempt_at=clock_timestamp(), ordinary_done=true \
+                 WHERE community_id=$1 AND claim_id=$2 AND state='matching' \
+                   AND event_id = ANY($3)",
+            )
+            .bind(community.as_uuid())
+            .bind(settled.claim_id)
+            .bind(settled.to_group)
+            .execute(tx.conn())
+            .await?
+            .rows_affected()
+                > 0;
+        }
+        if !settled.finished.is_empty() {
+            sqlx::query(
+                "DELETE FROM push_match_queue \
+                 WHERE community_id=$1 AND claim_id=$2 AND state='matching' \
+                   AND event_id = ANY($3)",
+            )
+            .bind(community.as_uuid())
+            .bind(settled.claim_id)
+            .bind(settled.finished)
+            .execute(tx.conn())
+            .await?;
+        }
+    }
     tx.commit().await?;
 
     // First request to claim an inserted key reports Enqueued; later
@@ -784,10 +952,13 @@ pub async fn enqueue_wakes(
     // sequential single-request calls would have returned.
     let mut reported: std::collections::HashSet<(Vec<u8>, Vec<u8>)> =
         std::collections::HashSet::new();
-    requests
+    let outcomes = requests
         .iter()
         .zip(&resolved)
         .map(|(request, endpoint_hash)| {
+            if !owned(request) {
+                return Ok(EnqueueWakeOutcome::ClaimLost);
+            }
             let Some(endpoint_hash) = endpoint_hash else {
                 return Ok(EnqueueWakeOutcome::InactiveLease);
             };
@@ -803,7 +974,11 @@ pub async fn enqueue_wakes(
                 EnqueueWakeOutcome::Duplicate(id)
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(SettledWakes {
+        outcomes,
+        handed_off,
+    })
 }
 
 /// One batch of matcher jobs claimed from a single community.
@@ -826,6 +1001,56 @@ pub struct BatchedMatch {
     pub attempt: i32,
 }
 
+/// Which kind of matcher work a claim takes. A job starts as ordinary work.
+/// The ordinary pass that finishes it either deletes it or, when an opted-in
+/// lease still waits on a group read, hands it to the group stage in the same
+/// transaction as the pass's wakes (`ordinary_done = true`, see
+/// [`enqueue_wakes_settling`]). The two stages claim different rows, so a slow
+/// group read never holds up the next ordinary batch, and a reclaimed job
+/// never runs its ordinary pass again.
+///
+/// A relay that predates the split ignores `ordinary_done`: it claims every
+/// pending row, matches the whole job and deletes it, so a handed-off job is
+/// drained by it, and the outbox dedupes the repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchStage {
+    /// Jobs whose ordinary pass has not been committed.
+    Ordinary,
+    /// Jobs handed off after their ordinary pass.
+    Group,
+}
+
+// Both statements filter on `COALESCE(q.ordinary_done, false) = <stage>` and
+// order by `(next_attempt_at, created_at)`, which is exactly the key of
+// `push_match_queue_due_stage`: a claim reads only its own stage's due rows, in
+// order, and never walks the other stage's backlog. Change the predicate and
+// that index together; a Postgres test pins both plans.
+// scope-lint: fleet: picks the next community with due push work
+const MATCH_CANDIDATE_SQL: &str = "SELECT q.community_id FROM push_match_queue q \
+     JOIN communities c ON c.id = q.community_id \
+     WHERE q.attempts < $1 AND q.next_attempt_at <= now() \
+       AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
+       AND COALESCE(q.ordinary_done, false) = $3 \
+       AND c.deletion_state = 'active' AND c.deleted_at IS NULL \
+       AND q.community_id <> ALL($2) \
+     ORDER BY q.next_attempt_at, q.created_at LIMIT 1";
+const MATCH_CLAIM_SQL: &str = "WITH candidates AS ( \
+        SELECT q.community_id, q.event_id \
+        FROM push_match_queue q \
+        WHERE q.community_id = $5 AND q.attempts < $3 \
+          AND q.next_attempt_at <= now() \
+          AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
+          AND COALESCE(q.ordinary_done, false) = $6 \
+        ORDER BY q.next_attempt_at, q.created_at \
+        FOR UPDATE OF q SKIP LOCKED \
+        LIMIT $4 \
+     ) \
+     UPDATE push_match_queue q \
+     SET state='matching', claim_id=$1, lease_until=$2, attempts=q.attempts+1 \
+     FROM candidates c \
+     WHERE q.community_id=c.community_id AND q.event_id=c.event_id \
+     RETURNING q.community_id, q.event_id, q.attempts";
+
 /// Exclusively claim up to `limit` due matcher jobs from ONE community and
 /// load their non-deleted events in a single query (T2b).
 ///
@@ -837,11 +1062,13 @@ pub struct BatchedMatch {
 /// DELETE rescans the pending set and under backlog made every claim slower.
 pub async fn claim_due_match_batch(
     pool: &PgPool,
+    stage: MatchStage,
     limit: i64,
     lease_until: DateTime<Utc>,
 ) -> Result<Option<ClaimedMatchBatch>> {
     claim_due_match_batch_with_loader(
         pool,
+        stage,
         limit,
         lease_until,
         |pool, community, ids| async move {
@@ -860,6 +1087,7 @@ pub async fn claim_due_match_batch(
 
 async fn claim_due_match_batch_with_loader<F, Fut>(
     pool: &PgPool,
+    stage: MatchStage,
     limit: i64,
     lease_until: DateTime<Utc>,
     load: F,
@@ -869,6 +1097,7 @@ where
     Fut: std::future::Future<Output = Result<Vec<buzz_core::StoredEvent>>>,
 {
     let claim_id = Uuid::new_v4();
+    let handed_off = stage == MatchStage::Group;
     let mut refused = Vec::<Uuid>::new();
     let mut claimed = None;
     for _ in 0..MATCH_CLAIM_COMMUNITY_CANDIDATES {
@@ -876,19 +1105,12 @@ where
             acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
                 .await?;
         // Exclude fenced tenants so they cannot occupy the queue head.
-        let candidate: Option<Uuid> = sqlx::query_scalar(
-            "SELECT q.community_id FROM push_match_queue q \
-             JOIN communities c ON c.id = q.community_id \
-             WHERE q.attempts < $1 AND q.next_attempt_at <= now() \
-               AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now())) \
-               AND c.deletion_state = 'active' AND c.deleted_at IS NULL \
-               AND q.community_id <> ALL($2) \
-             ORDER BY q.next_attempt_at, q.created_at LIMIT 1",
-        )
-        .bind(MAX_MATCH_ATTEMPTS)
-        .bind(&refused)
-        .fetch_optional(&mut *connection)
-        .await?;
+        let candidate: Option<Uuid> = sqlx::query_scalar(MATCH_CANDIDATE_SQL)
+            .bind(MAX_MATCH_ATTEMPTS)
+            .bind(&refused)
+            .bind(handed_off)
+            .fetch_optional(&mut *connection)
+            .await?;
         drop(connection);
         let Some(id) = candidate else {
             break;
@@ -904,32 +1126,15 @@ where
             refused.push(id);
             continue;
         };
-        let rows = sqlx::query(
-            r#"
-        WITH candidates AS (
-            SELECT q.community_id, q.event_id
-            FROM push_match_queue q
-            WHERE q.community_id = $5 AND q.attempts < $3
-              AND q.next_attempt_at <= now()
-              AND (q.state = 'pending' OR (q.state = 'matching' AND q.lease_until < now()))
-            ORDER BY q.next_attempt_at, q.created_at
-            FOR UPDATE OF q SKIP LOCKED
-            LIMIT $4
-        )
-        UPDATE push_match_queue q
-        SET state='matching', claim_id=$1, lease_until=$2, attempts=q.attempts+1
-        FROM candidates c
-        WHERE q.community_id=c.community_id AND q.event_id=c.event_id
-        RETURNING q.community_id, q.event_id, q.attempts
-        "#,
-        )
-        .bind(claim_id)
-        .bind(lease_until)
-        .bind(MAX_MATCH_ATTEMPTS)
-        .bind(limit)
-        .bind(community.as_uuid())
-        .fetch_all(tx.conn())
-        .await?;
+        let rows = sqlx::query(MATCH_CLAIM_SQL)
+            .bind(claim_id)
+            .bind(lease_until)
+            .bind(MAX_MATCH_ATTEMPTS)
+            .bind(limit)
+            .bind(community.as_uuid())
+            .bind(handed_off)
+            .fetch_all(tx.conn())
+            .await?;
         tx.commit().await?;
         claimed = Some((community, rows));
         break;
@@ -1000,6 +1205,7 @@ pub async fn reap_exhausted_matches(pool: &PgPool) -> Result<u64> {
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
+    // scope-lint: fleet: finds the communities to sweep; deletes run per community
     let communities: Vec<Uuid> = sqlx::query_scalar(
         "SELECT DISTINCT community_id FROM push_match_queue WHERE attempts >= $1 \
          AND (state='pending' OR (state='matching' AND lease_until < now()))",
@@ -1036,7 +1242,9 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
     let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at \
+        "SELECT author, installation_id, generation, subscriptions, expires_at, \
+         groups_generation IS NOT DISTINCT FROM generation AS groups, \
+         COALESCE(skip_aware_generation = generation, false) AS skip_aware \
          FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
          AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
     )
@@ -1051,6 +1259,8 @@ pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Resul
                 generation: row.try_get("generation")?,
                 subscriptions: row.try_get("subscriptions")?,
                 expires_at: row.try_get("expires_at")?,
+                skip_aware: row.try_get("skip_aware")?,
+                groups: row.try_get("groups")?,
             })
         })
         .collect()
@@ -1090,6 +1300,8 @@ pub async fn complete_match_batch(
 
 /// Release fenced matcher claims from one batch for retry at the supplied
 /// time (one statement for any number of jobs).
+///
+/// A job keeps its stage: one retried by the group stage stays handed off.
 pub async fn retry_match_batch(
     pool: &PgPool,
     community: CommunityId,
@@ -1178,7 +1390,8 @@ pub async fn claim_due_wakes(
           AND l.endpoint_hash = o.endpoint_hash
         RETURNING o.community_id, o.id, o.claim_id, o.event_id, c.channel_id,
                   o.author, o.installation_id, o.lease_generation,
-                  l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+                  l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                   o.attempts
         "#,
     )
@@ -1211,7 +1424,8 @@ pub async fn revalidate_wake_for_send(
         r#"
         SELECT o.community_id, o.id, o.claim_id, o.event_id, e.channel_id,
                o.author, o.installation_id, o.lease_generation,
-               l.endpoint_grant, o.class, o.expires_at, o.created_at AS queued_at,
+               l.endpoint_grant, l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
+                  o.class, o.expires_at, o.created_at AS queued_at,
                o.attempts
         FROM push_wake_outbox o
         JOIN push_leases l
@@ -1257,9 +1471,11 @@ pub async fn author_admitted(
     author: &[u8],
     admission: crate::operator_listener::DeliveryAdmission,
 ) -> Result<bool> {
-    let mut connection =
-        acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
-            .await?;
+    let mut connection = crate::runtime::request_deadline::acquire_read(
+        pool,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
     Ok(sqlx::query_scalar(
         "WITH principals AS ( \
              SELECT $2::bytea AS pubkey \
@@ -1274,7 +1490,9 @@ pub async fn author_admitted(
                     SELECT 1 FROM community_bans b \
                     WHERE b.community_id = $1 AND b.pubkey IN (SELECT pubkey FROM principals) \
                       AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now())) \
-            AND (NOT $3 OR EXISTS ( \
+            AND (NOT ($3 OR COALESCE(( \
+                    SELECT require_relay_membership FROM communities WHERE id = $1), true)) \
+                 OR EXISTS ( \
                     SELECT 1 FROM relay_members rm \
                     WHERE rm.community_id = $1 AND rm.pubkey IN ( \
                         SELECT encode(p.pubkey, 'hex') FROM principals p \
@@ -1372,6 +1590,40 @@ pub async fn fail_wake(
     Ok(result.rows_affected() == 1)
 }
 
+/// Permanently fail a claim that has not sent anything because the wake must
+/// not be sent (the recipient is not authorised, the lease was replaced, the
+/// community is fenced). Unlike [`fail_wake`] it only acts while the claim's
+/// lease is still live: a worker that outlived its claim, for example waiting
+/// on a slow membership read, leaves the row `sending` with an expired lease,
+/// so another worker reclaims it and decides again. Returns whether it failed
+/// the wake.
+pub async fn suppress_unsent_wake(
+    pool: &PgPool,
+    community: CommunityId,
+    id: Uuid,
+    claim_id: Uuid,
+) -> Result<bool> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let result = sqlx::query(
+        "UPDATE push_wake_outbox \
+         SET state = 'failed', claim_id = NULL, lease_until = NULL \
+         WHERE community_id = $1 AND id = $2 AND claim_id = $3 AND state = 'sending' \
+           AND lease_until >= now()",
+    )
+    .bind(community.as_uuid())
+    .bind(id)
+    .bind(claim_id)
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Disable exactly the current endpoint generation after a permanent response.
 ///
 /// Strict generation monotonicity is the underlying safety invariant. The
@@ -1444,11 +1696,12 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
         id: row.try_get("id")?,
         claim_id: row.try_get("claim_id")?,
         event_id: row.try_get("event_id")?,
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         author: row.try_get("author")?,
         installation_id: row.try_get("installation_id")?,
         lease_generation: row.try_get("lease_generation")?,
         endpoint_grant: row.try_get("endpoint_grant")?,
+        lease_groups: row.try_get("lease_groups")?,
         class: row.try_get("class")?,
         expires_at: row.try_get("expires_at")?,
         queued_at: row.try_get("queued_at")?,
@@ -1458,167 +1711,263 @@ fn row_to_claimed_wake(row: sqlx::postgres::PgRow) -> Result<ClaimedWake> {
 
 impl Db {
     /// Exclusively claim a batch of due matcher jobs from one community.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "claim_due_push_match_batch", system = "postgresql")]
     pub async fn claim_due_push_match_batch(
         &self,
+        scope: Scope,
+        stage: crate::push::MatchStage,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Option<crate::push::ClaimedMatchBatch>> {
-        crate::push::claim_due_match_batch(&self.pool, limit, lease_until).await
+        scope.fleet_key()?;
+        crate::push::claim_due_match_batch(&self.pool, stage, limit, lease_until).await
     }
 
     /// Load active endpoint-enabled leases eligible for push matching.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope read: it reads every user's
+    /// active lease rows in the community. Lease writes address those rows
+    /// by [`Scope::User`], the lease author.
     #[datastore_span(name = "active_push_match_leases", system = "postgresql")]
     pub async fn active_push_match_leases(
         &self,
-        community: CommunityId,
+        scope: Scope,
     ) -> Result<Vec<crate::push::MatchLease>> {
+        let community = scope.whole_community_key()?;
         crate::push::active_match_leases(&self.pool, community).await
     }
 
     /// Complete matcher jobs from one claimed batch while the fence holds.
+    ///
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "complete_push_match_batch", system = "postgresql")]
     pub async fn complete_push_match_batch(
         &self,
-        community: CommunityId,
+        scope: Scope,
         claim_id: uuid::Uuid,
         event_ids: &[Vec<u8>],
     ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
         crate::push::complete_match_batch(&self.pool, community, claim_id, event_ids).await
     }
 
     /// Release fenced matcher claims from one batch for retry.
+    ///
+    /// Scope: [`Scope::Community`]. The jobs are found by event id, and the
+    /// batch's events can be in any channel.
     #[datastore_span(name = "retry_push_match_batch", system = "postgresql")]
     pub async fn retry_push_match_batch(
         &self,
-        community: CommunityId,
+        scope: Scope,
         claim_id: uuid::Uuid,
         event_ids: &[Vec<u8>],
         next: DateTime<Utc>,
     ) -> Result<u64> {
+        let community = scope.whole_community_key()?;
         crate::push::retry_match_batch(&self.pool, community, claim_id, event_ids, next).await
     }
 
     /// Delete exhausted matcher jobs (periodic sweep, off the claim path).
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "reap_exhausted_push_matches", system = "postgresql")]
-    pub async fn reap_exhausted_push_matches(&self) -> Result<u64> {
+    pub async fn reap_exhausted_push_matches(&self, scope: Scope) -> Result<u64> {
+        scope.fleet_key()?;
         crate::push::reap_exhausted_matches(&self.pool).await
     }
 
     /// Idempotently enqueue a wake for a matched lease and event.
+    ///
+    /// Scope: [`Scope::User`], the lease author.
     #[datastore_span(name = "enqueue_push_wake", system = "postgresql")]
     pub async fn enqueue_push_wake(
         &self,
-        community: CommunityId,
-        author: &[u8],
+        scope: Scope,
         installation_id: &str,
         wake: crate::push::NewWake<'_>,
     ) -> Result<crate::push::EnqueueWakeOutcome> {
-        crate::push::enqueue_wake(&self.pool, community, author, installation_id, wake).await
+        let (community, author) = scope.user_key()?;
+        crate::push::enqueue_wake(
+            &self.pool,
+            community,
+            author.as_bytes(),
+            installation_id,
+            wake,
+        )
+        .await
     }
 
     /// Set-wise [`Self::enqueue_push_wake`]: one transaction per batch.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope write: a batch can carry wakes
+    /// for many authors, and it locks each author's lease row
+    /// ([`Scope::User`]) to fence its wakes by lease generation.
     #[datastore_span(name = "enqueue_push_wakes", system = "postgresql")]
     pub async fn enqueue_push_wakes(
         &self,
-        community: CommunityId,
+        scope: Scope,
         requests: &[crate::push::WakeRequest],
     ) -> Result<Vec<crate::push::EnqueueWakeOutcome>> {
+        let community = scope.whole_community_key()?;
         crate::push::enqueue_wakes(&self.pool, community, requests).await
+    }
+
+    /// [`Self::enqueue_push_wakes`] that also settles the matcher jobs that
+    /// produced the wakes, in the same transaction: jobs owing group work go
+    /// to the group stage, finished jobs are deleted.
+    ///
+    /// Scope: [`Scope::Community`], as `enqueue_push_wakes`; the jobs are found
+    /// by event id under the batch's claim.
+    #[datastore_span(name = "enqueue_push_wakes_settling", system = "postgresql")]
+    pub async fn enqueue_push_wakes_settling(
+        &self,
+        scope: Scope,
+        requests: &[crate::push::WakeRequest],
+        settled: &crate::push::SettledJobs<'_>,
+    ) -> Result<crate::push::SettledWakes> {
+        let community = scope.whole_community_key()?;
+        crate::push::enqueue_wakes_settling(&self.pool, community, requests, Some(settled)).await
     }
 
     /// Discover the next bounded page of communities with eligible delivery work.
     ///
     /// Continue after the last returned ID until empty, then start a new sweep.
     /// Discovery is advisory: claims and send-time validation remain authoritative.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "due_push_wake_communities", system = "postgresql")]
     pub async fn due_push_wake_communities(
         &self,
+        scope: Scope,
         after: Option<CommunityId>,
     ) -> Result<Vec<CommunityId>> {
+        scope.fleet_key()?;
         due_wake_communities(&self.pool, after).await
     }
 
     /// Exclusively claim due wake jobs for one community.
+    ///
+    /// Scope: [`Scope::Community`]. It joins each wake's source event, which
+    /// can be in any channel, and returns its channel. A cross-scope read and
+    /// write: it claims due wakes for every author in the community and joins
+    /// each author's lease row ([`Scope::User`]).
     #[datastore_span(name = "claim_due_push_wakes", system = "postgresql")]
     pub async fn claim_due_push_wakes(
         &self,
-        community: CommunityId,
+        scope: Scope,
         limit: i64,
         lease_until: DateTime<Utc>,
     ) -> Result<Vec<crate::push::ClaimedWake>> {
+        let community = scope.whole_community_key()?;
         crate::push::claim_due_wakes(&self.pool, community, limit, lease_until).await
     }
 
     /// Revalidate a wake's claim, source event, and current lease before send.
+    ///
+    /// Scope: [`Scope::Community`]. It rereads the wake's source event, which
+    /// can be in any channel. A cross-scope read: it also reads the wake
+    /// author's current lease row ([`Scope::User`]).
     #[datastore_span(name = "revalidate_push_wake", system = "postgresql")]
     pub async fn revalidate_push_wake(
         &self,
-        community: CommunityId,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
     ) -> Result<crate::push::RevalidateWakeOutcome> {
+        let community = scope.whole_community_key()?;
         crate::push::revalidate_wake_for_send(&self.pool, community, id, claim_id).await
     }
 
     /// Whether a lease author still passes the relay's connection gate.
+    ///
+    /// Scope: [`Scope::User`], the lease author. A cross-scope read: it reads
+    /// the author's allowlist row, and the ban and member rows of the author
+    /// and, for an agent, its owner.
     #[datastore_span(name = "push_author_admitted", system = "postgresql")]
     pub async fn push_author_admitted(
         &self,
-        community: CommunityId,
-        author: &[u8],
+        scope: Scope,
         admission: crate::operator_listener::DeliveryAdmission,
     ) -> Result<bool> {
-        crate::push::author_admitted(&self.pool, community, author, admission).await
+        let (community, author) = scope.user_key()?;
+        crate::push::author_admitted(&self.pool, community, author.as_bytes(), admission).await
     }
 
     /// Mark a fenced wake claim delivered.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "complete_push_wake", system = "postgresql")]
-    pub async fn complete_push_wake(
-        &self,
-        community: CommunityId,
-        id: Uuid,
-        claim_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn complete_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::complete_wake(&self.pool, community, id, claim_id).await
     }
 
     /// Release a fenced wake claim for retry at the supplied time.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "retry_push_wake", system = "postgresql")]
     pub async fn retry_push_wake(
         &self,
-        community: CommunityId,
+        scope: Scope,
         id: Uuid,
         claim_id: Uuid,
         next: DateTime<Utc>,
     ) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::retry_wake(&self.pool, community, id, claim_id, next).await
     }
 
     /// Mark a fenced wake claim terminally failed.
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
     #[datastore_span(name = "fail_push_wake", system = "postgresql")]
-    pub async fn fail_push_wake(
-        &self,
-        community: CommunityId,
-        id: Uuid,
-        claim_id: Uuid,
-    ) -> Result<bool> {
+    pub async fn fail_push_wake(&self, scope: Scope, id: Uuid, claim_id: Uuid) -> Result<bool> {
+        let community = scope.whole_community_key()?;
         crate::push::fail_wake(&self.pool, community, id, claim_id).await
     }
 
+    /// Fail a claim whose wake must not be sent, unless the claim's lease has
+    /// expired (then the row stays for another worker to reclaim). See
+    /// [`suppress_unsent_wake`].
+    ///
+    /// Scope: [`Scope::Community`]. A cross-scope point write: the wake is found by
+    /// id and claim token, and its row belongs to the lease author's outbox
+    /// ([`Scope::User`]).
+    #[datastore_span(name = "suppress_unsent_push_wake", system = "postgresql")]
+    pub async fn suppress_unsent_push_wake(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        claim_id: Uuid,
+    ) -> Result<bool> {
+        let community = scope.whole_community_key()?;
+        crate::push::suppress_unsent_wake(&self.pool, community, id, claim_id).await
+    }
+
     /// Disable an endpoint only if the specified lease generation is current.
+    ///
+    /// Scope: [`Scope::User`], the lease author.
     #[datastore_span(name = "disable_push_endpoint", system = "postgresql")]
     pub async fn disable_push_endpoint(
         &self,
-        community: CommunityId,
-        author: &[u8],
+        scope: Scope,
         installation_id: &str,
         generation: i64,
     ) -> Result<bool> {
+        let (community, author) = scope.user_key()?;
         crate::push::disable_endpoint_generation(
             &self.pool,
             community,
-            author,
+            author.as_bytes(),
             installation_id,
             generation,
         )
@@ -1626,17 +1975,30 @@ impl Db {
     }
 
     /// Atomically persist a validated kind:30350 event and its effective lease.
+    ///
+    /// Scope: [`Scope::User`], the lease author. The author must be the
+    /// event's pubkey; the lease is written under the event's author. It also
+    /// replaces the author's channel-less kind:30350 event, a home row. An
+    /// activating lease also takes the community-wide push-gate lock
+    /// exclusively, which serializes it against the community's push enqueue
+    /// worker.
     #[allow(clippy::too_many_arguments)]
     #[datastore_span(name = "accept_push_lease_event", system = "postgresql")]
     pub async fn accept_push_lease_event(
         &self,
-        community: CommunityId,
+        scope: Scope,
         event: &nostr::Event,
         installation_id: &str,
         version: crate::push::LeaseVersion<'_>,
         active: Option<crate::push::ActiveLease<'_>>,
         max_active_leases: i64,
     ) -> Result<crate::push::AcceptLeaseOutcome> {
+        let (community, author) = scope.user_key()?;
+        if author != event.pubkey {
+            return Err(crate::error::DbError::InvalidData(
+                "push lease scope user must be the event author".to_owned(),
+            ));
+        }
         crate::push::accept_lease_event(
             &self.pool,
             community,
@@ -1651,13 +2013,105 @@ impl Db {
 }
 
 #[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use crate::error::DbError;
+    use sqlx::postgres::PgPoolOptions;
+
+    /// A wrong scope kind is rejected before any statement runs, so a pool
+    /// that never connects is enough.
+    #[tokio::test]
+    async fn push_calls_reject_the_wrong_scope_kind() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+
+        let err = db
+            .reap_exhausted_push_matches(Scope::Home(community))
+            .await
+            .expect_err("a community scope is not the fleet");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .complete_push_wake(Scope::Fleet, Uuid::new_v4(), Uuid::new_v4())
+            .await
+            .expect_err("fleet scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        // Cross-user wake and lease calls take the whole community, not the
+        // home channel.
+        let err = db
+            .complete_push_wake(Scope::Home(community), Uuid::new_v4(), Uuid::new_v4())
+            .await
+            .expect_err("home scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .active_push_match_leases(Scope::Home(community))
+            .await
+            .expect_err("home scope is not the whole community");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+
+        let err = db
+            .disable_push_endpoint(Scope::Home(community), "phone", 1)
+            .await
+            .expect_err("home scope is not a user");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+
+    /// A push lease is written under its event's author, so a user scope for
+    /// anyone else is refused.
+    #[tokio::test]
+    async fn push_lease_rejects_a_user_scope_that_is_not_the_author() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
+            .expect("lazy pool");
+        pool.close().await;
+        let db = Db::from_pool(pool);
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let author = nostr::Keys::generate();
+        let other = nostr::Keys::generate();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(30350), "")
+            .sign_with_keys(&author)
+            .expect("sign");
+        let version = LeaseVersion {
+            source_event_id: event.id.as_bytes(),
+            source_created_at: 1,
+            generation: 1,
+            expires_at: 2,
+        };
+
+        let err = db
+            .accept_push_lease_event(
+                Scope::User(community, other.public_key()),
+                &event,
+                "install",
+                version,
+                None,
+                1,
+            )
+            .await
+            .expect_err("the scope user is not the author");
+        assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
 #[path = "push/delivery_postgres_tests.rs"]
 mod delivery_postgres_tests;
+
+#[cfg(test)]
+#[path = "push/match_queue_plan_postgres_tests.rs"]
+mod match_queue_plan_postgres_tests;
 
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
     use crate::migration;
+    use crate::Scope;
     use sqlx::postgres::PgPoolOptions;
     use std::sync::Arc;
     use std::time::Duration;
@@ -1690,7 +2144,9 @@ mod postgres_tests {
         })
         .await
         .expect("connect application writer");
-        let result = db.insert_event(community, event, channel).await;
+        let result = db
+            .insert_event(Scope::channel_or_home(community, channel), event)
+            .await;
         db.push_enqueue
             .as_ref()
             .expect("enabled producer")
@@ -1750,6 +2206,8 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
+                    groups: false,
                 },
             )
             .await
@@ -1780,6 +2238,8 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
+                    groups: false,
                 }),
             ),
             (&inactive, 2, None),
@@ -1807,12 +2267,113 @@ mod postgres_tests {
         query.kinds = Some(vec![30_350]);
         query.authors = Some(vec![keys.public_key().to_bytes().to_vec()]);
         query.d_tag = Some("install".to_string());
+        query.reader = Some(keys.public_key().to_bytes().to_vec());
         query.limit = Some(1);
         let events = crate::event::query_events(&pool, &query)
             .await
             .expect("query lease");
         let ids: Vec<_> = events.iter().map(|e| e.event.id).collect();
         assert_eq!(ids, vec![inactive.id]);
+
+        // The lease events are home rows: the writer stores the home id, not
+        // NULL, and the reader above still returns them as channel-less.
+        let stored: Vec<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT channel_id FROM events WHERE community_id = $1 AND kind = 30350",
+        )
+        .bind(community.as_uuid())
+        .fetch_all(&pool)
+        .await
+        .expect("read stored lease channels");
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|c| *c == Some(crate::HOME_CHANNEL_ID)));
+        assert!(events.iter().all(|e| e.channel_id.is_none()));
+    }
+
+    /// Both lease writers store the generation that carried the lease's
+    /// NIP-PL `skip_aware` capability, and a renewal without it clears it, so
+    /// the matcher reads what the current lease says. Mutations: leave the
+    /// column out of either writer's update → RED (a renewal that opts in
+    /// again keeps the earlier generation and reads false); store a constant
+    /// instead of the generation → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn both_lease_writers_store_the_current_skip_aware_capability() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let keys = nostr::Keys::generate();
+        let endpoint = [43; 32];
+        let subscriptions = serde_json::json!([]);
+        let active = |skip_aware| ActiveLease {
+            groups: false,
+            endpoint_hash: &endpoint,
+            endpoint_grant: "opaque-grant",
+            max_class: "default",
+            subscriptions: &subscriptions,
+            skip_aware,
+        };
+        let read = || async {
+            active_match_leases(&pool, community)
+                .await
+                .expect("load leases")
+                .into_iter()
+                .map(|lease| (lease.generation, lease.skip_aware))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = Vec::new();
+        for (generation, skip_aware) in [(1_i64, true), (2, false), (3, true)] {
+            let created_at = 100 + generation as u64;
+            let event = lease_event(&keys, "install", created_at);
+            let outcome = accept_lease_event(
+                &pool,
+                community,
+                &event,
+                "install",
+                LeaseVersion {
+                    source_event_id: event.id.as_bytes(),
+                    source_created_at: created_at as i64,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                Some(active(skip_aware)),
+                16,
+            )
+            .await
+            .expect("accept lease");
+            assert_eq!(outcome, AcceptLeaseOutcome::Accepted);
+            seen.extend(read().await);
+        }
+        for (generation, skip_aware) in [(4_i64, false), (5, true)] {
+            let outcome = replace_active_lease(
+                &pool,
+                community,
+                keys.public_key().as_bytes(),
+                "install",
+                LeaseVersion {
+                    source_event_id: &[generation as u8; 32],
+                    source_created_at: 100 + generation,
+                    generation,
+                    expires_at: i64::MAX / 2,
+                },
+                active(skip_aware),
+            )
+            .await
+            .expect("replace lease");
+            assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
+            seen.extend(read().await);
+        }
+        assert_eq!(
+            seen,
+            [(1, true), (2, false), (3, true), (4, false), (5, true)]
+        );
+
+        // A v1 relay updates the generation without touching the opt-in.
+        sqlx::query("UPDATE push_leases SET generation = 6 WHERE community_id = $1 AND author = $2 AND installation_id = 'install'")
+            .bind(community.as_uuid())
+            .bind(keys.public_key().as_bytes().as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(read().await, [(6, false)]);
     }
 
     #[tokio::test]
@@ -1841,6 +2402,8 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "not-a-class",
                 subscriptions: &subscriptions,
+                skip_aware: false,
+                groups: false,
             }),
             16,
         )
@@ -1894,6 +2457,8 @@ mod postgres_tests {
                     endpoint_grant: "opaque-grant",
                     max_class: "default",
                     subscriptions: &subscriptions,
+                    skip_aware: false,
+                    groups: false,
                 }),
                 16,
             )
@@ -1919,6 +2484,8 @@ mod postgres_tests {
                 endpoint_grant: "replacement-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: false,
+                groups: false,
             }),
             16,
         )
@@ -1967,6 +2534,8 @@ mod postgres_tests {
                 endpoint_grant: "opaque-grant",
                 max_class: "default",
                 subscriptions: &subscriptions,
+                skip_aware: false,
+                groups: false,
             },
         )
         .await
@@ -2028,6 +2597,8 @@ mod postgres_tests {
                     endpoint_grant: "grant",
                     max_class: "default",
                     subscriptions: &serde_json::json!([]),
+                    skip_aware: false,
+                    groups: false,
                 },
             )
             .await
@@ -2087,7 +2658,9 @@ mod postgres_tests {
         for task in tasks {
             ids.push(match task.await.expect("join") {
                 EnqueueWakeOutcome::Enqueued(id) | EnqueueWakeOutcome::Duplicate(id) => id,
-                EnqueueWakeOutcome::InactiveLease => panic!("lease unexpectedly inactive"),
+                EnqueueWakeOutcome::InactiveLease | EnqueueWakeOutcome::ClaimLost => {
+                    panic!("lease unexpectedly inactive")
+                }
             });
         }
         assert!(ids.iter().all(|id| *id == ids[0]));
@@ -2448,12 +3021,15 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .expect("soft delete before matching");
-        assert!(
-            claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-                .await
-                .expect("claim deleted event")
-                .is_none()
-        );
+        assert!(claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1)
+        )
+        .await
+        .expect("claim deleted event")
+        .is_none());
         let remaining: i64 =
             sqlx::query_scalar("SELECT count(*) FROM push_match_queue WHERE community_id=$1")
                 .bind(community.as_uuid())
@@ -2479,6 +3055,7 @@ mod postgres_tests {
 
         let error = claim_due_match_batch_with_loader(
             &pool,
+            MatchStage::Ordinary,
             16,
             Utc::now() - chrono::Duration::seconds(1),
             |_pool, _community, _event_ids| async {
@@ -2497,12 +3074,15 @@ mod postgres_tests {
         .await
         .expect("load failure must preserve matcher row");
         assert_eq!(row, ("matching".to_string(), 1));
-        assert!(
-            claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-                .await
-                .expect("expired claim remains recoverable")
-                .is_some()
-        );
+        assert!(claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1)
+        )
+        .await
+        .expect("expired claim remains recoverable")
+        .is_some());
     }
 
     #[tokio::test]
@@ -2531,7 +3111,12 @@ mod postgres_tests {
             .expect("connect size-one matcher pool");
         let batch = tokio::time::timeout(
             Duration::from_secs(2),
-            claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1)),
+            claim_due_match_batch(
+                &pool,
+                MatchStage::Ordinary,
+                16,
+                Utc::now() + chrono::Duration::minutes(1),
+            ),
         )
         .await
         .expect("matcher must not self-starve on a size-one pool")
@@ -2577,9 +3162,14 @@ mod postgres_tests {
             let barrier = Arc::clone(&barrier);
             tasks.push(tokio::spawn(async move {
                 barrier.wait().await;
-                claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-                    .await
-                    .expect("claim matcher job")
+                claim_due_match_batch(
+                    &pool,
+                    MatchStage::Ordinary,
+                    16,
+                    Utc::now() + chrono::Duration::minutes(1),
+                )
+                .await
+                .expect("claim matcher job")
             }));
         }
         let mut claimed = 0;
@@ -2694,12 +3284,15 @@ mod postgres_tests {
         .expect("exhaust matcher job");
         // The reap lives off the claim path now (periodic sweep): a claim must
         // skip the exhausted row, and the sweep must delete it.
-        assert!(
-            claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-                .await
-                .expect("claim skips exhausted matcher")
-                .is_none()
-        );
+        assert!(claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1)
+        )
+        .await
+        .expect("claim skips exhausted matcher")
+        .is_none());
         assert_eq!(
             reap_exhausted_matches(&pool)
                 .await
@@ -2786,10 +3379,15 @@ mod postgres_tests {
         seed_matcher_fixture(&pool, active_x, 3, 0, 20).await;
         quiesce_test_community(&pool, target).await;
 
-        let batch = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-            .await
-            .expect("claim active bystander")
-            .expect("active A is claimable despite older target row");
+        let batch = claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim active bystander")
+        .expect("active A is claimable despite older target row");
         assert_eq!(batch.community, active_a);
         let target_state: String =
             sqlx::query_scalar("SELECT state FROM push_match_queue WHERE community_id = $1")
@@ -2872,10 +3470,15 @@ mod postgres_tests {
             .await
             .expect("insert community-b event");
 
-        let batch = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-            .await
-            .expect("claim first batch")
-            .expect("batch present");
+        let batch = claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim first batch")
+        .expect("batch present");
         assert_eq!(
             batch.jobs.len(),
             3,
@@ -2930,10 +3533,15 @@ mod postgres_tests {
 
         // The retried job is claimable again, but its retry time is later
         // than community B's untouched row, so B's batch comes first.
-        let second = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-            .await
-            .expect("claim community-b batch")
-            .expect("community-b batch present");
+        let second = claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim community-b batch")
+        .expect("community-b batch present");
         assert_eq!(second.community, community_b);
         assert_eq!(second.jobs.len(), 1);
         assert_eq!(
@@ -2949,24 +3557,228 @@ mod postgres_tests {
         );
 
         // Then the retried community-a job, on its second attempt.
-        let third = claim_due_match_batch(&pool, 16, Utc::now() + chrono::Duration::minutes(1))
-            .await
-            .expect("claim retried job")
-            .expect("retried job present");
+        let third = claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim retried job")
+        .expect("retried job present");
         assert_eq!(third.community, community_a);
         assert_eq!(third.jobs.len(), 1);
         assert_eq!(third.jobs[0].attempt, 2);
+        let third_id = vec![third.jobs[0].event.event.id.as_bytes().to_vec()];
         assert_eq!(
-            complete_match_batch(
+            retry_match_batch(
                 &pool,
                 third.community,
                 third.claim_id,
-                &[third.jobs[0].event.event.id.as_bytes().to_vec()]
+                &third_id,
+                Utc::now()
             )
             .await
-            .expect("complete retried job"),
+            .expect("retry again"),
             1
         );
+        let fourth = claim_due_match_batch(
+            &pool,
+            MatchStage::Ordinary,
+            16,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim again")
+        .expect("job present");
+        assert_eq!(fourth.jobs[0].attempt, 3);
+        assert_eq!(
+            complete_match_batch(&pool, fourth.community, fourth.claim_id, &third_id)
+                .await
+                .expect("complete retried job"),
+            1
+        );
+    }
+
+    /// The ordinary pass settles its jobs in the transaction of its wakes: a
+    /// job owing group work is released to the group stage with its ordinary
+    /// pass recorded, and a finished one is deleted. The two stages claim
+    /// different rows, a handed-off job whose claim expires is reclaimed by the
+    /// group stage only, and a stale fence settles nothing.
+    /// Mutations: claim both stages' rows in one claim, drop the fence from the
+    /// settling update, settle outside the transaction of the wakes, insert
+    /// wakes without verifying the claim, or report a handoff whenever
+    /// `to_group` is non-empty → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn the_ordinary_pass_hands_a_job_to_the_group_stage_in_one_transaction() {
+        let pool = setup_pool().await;
+        sqlx::query("DELETE FROM push_match_queue")
+            .execute(&pool)
+            .await
+            .expect("drain matcher queue");
+        let community = make_community(&pool).await;
+        activate(&pool, community, &[91; 32], "install", &[92; 32], 1).await;
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), format!("h{i}"))
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign event");
+            insert_push_event(community, &event, None)
+                .await
+                .expect("insert event");
+            ids.push(event.id.as_bytes().to_vec());
+        }
+        let until = || Utc::now() + chrono::Duration::minutes(1);
+        let batch = claim_due_match_batch(&pool, MatchStage::Ordinary, 16, until())
+            .await
+            .expect("claim")
+            .expect("batch");
+        assert_eq!(batch.jobs.len(), 3);
+        assert!(
+            claim_due_match_batch(&pool, MatchStage::Group, 16, until())
+                .await
+                .expect("group claim")
+                .is_none(),
+            "nothing is handed off yet"
+        );
+        let state = |id: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (String, Option<bool>)>(
+                    "SELECT state, ordinary_done FROM push_match_queue WHERE event_id = $1",
+                )
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .expect("queue row")
+            }
+        };
+        // A stale fence settles nothing, and inserts no wake: a worker that
+        // lost its claim (the lease expired and another worker took the job)
+        // must not queue a wake for it. A wake for a job that is
+        // neither settled nor held is refused the same way.
+        let wake = |event_id: &[u8]| WakeRequest {
+            author: vec![91; 32],
+            installation_id: "install".into(),
+            lease_generation: 1,
+            event_id: event_id.to_vec(),
+            class: "default".into(),
+            expires_at: i64::MAX / 2,
+        };
+        let outbox_rows = || {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM push_wake_outbox WHERE community_id = $1",
+                )
+                .bind(community.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("outbox rows")
+            }
+        };
+        let stale = enqueue_wakes_settling(
+            &pool,
+            community,
+            &[wake(&ids[0]), wake(&ids[2])],
+            Some(&SettledJobs {
+                claim_id: Uuid::new_v4(),
+                to_group: &ids[..1],
+                finished: &ids[1..2],
+            }),
+        )
+        .await
+        .expect("stale settle");
+        assert_eq!(
+            stale.outcomes,
+            vec![EnqueueWakeOutcome::ClaimLost, EnqueueWakeOutcome::ClaimLost]
+        );
+        assert!(
+            !stale.handed_off,
+            "a committed transaction that released no job is not a handoff"
+        );
+        assert_eq!(outbox_rows().await, 0, "a stale claim queues no wake");
+        assert_eq!(state(ids[0].clone()).await, Some(("matching".into(), None)));
+        assert!(state(ids[1].clone()).await.is_some());
+        // The real fence: the first job is handed off, the second is done,
+        // and the third goes back as ordinary work. The wake of a job this
+        // claim holds is queued with it; one for a job it does not hold
+        // (here an event that was never claimed) is not.
+        let outcomes = enqueue_wakes_settling(
+            &pool,
+            community,
+            &[wake(&ids[0]), wake(&[7; 32])],
+            Some(&SettledJobs {
+                claim_id: batch.claim_id,
+                to_group: &ids[..1],
+                finished: &ids[1..2],
+            }),
+        )
+        .await
+        .expect("settle");
+        assert!(outcomes.handed_off, "the held job was released");
+        let outcomes = outcomes.outcomes;
+        assert!(matches!(outcomes[0], EnqueueWakeOutcome::Enqueued(_)));
+        assert_eq!(outcomes[1], EnqueueWakeOutcome::ClaimLost);
+        assert_eq!(outbox_rows().await, 1);
+        assert_eq!(
+            state(ids[0].clone()).await,
+            Some(("pending".into(), Some(true)))
+        );
+        assert_eq!(state(ids[1].clone()).await, None);
+        retry_match_batch(&pool, community, batch.claim_id, &ids[2..], Utc::now())
+            .await
+            .expect("retry the third");
+        // The ordinary stage claims only the ordinary job, never the released
+        // one; the group stage claims only the released job.
+        let ordinary = claim_due_match_batch(&pool, MatchStage::Ordinary, 16, until())
+            .await
+            .expect("ordinary claim")
+            .expect("ordinary job");
+        assert_eq!(ordinary.jobs.len(), 1);
+        assert_eq!(ordinary.jobs[0].event.event.id.as_bytes().to_vec(), ids[2]);
+        complete_match_batch(&pool, community, ordinary.claim_id, &ids[2..])
+            .await
+            .expect("complete the third");
+        let group = claim_due_match_batch(&pool, MatchStage::Group, 16, until())
+            .await
+            .expect("group claim")
+            .expect("handed-off job");
+        assert_eq!(group.jobs.len(), 1);
+        assert_eq!(group.jobs[0].event.event.id.as_bytes().to_vec(), ids[0]);
+        assert_eq!(group.jobs[0].attempt, 2);
+        // An expired group claim is reclaimed by the group stage only.
+        sqlx::query("UPDATE push_match_queue SET lease_until = now() - interval '1 second'")
+            .execute(&pool)
+            .await
+            .expect("expire claim");
+        assert!(
+            claim_due_match_batch(&pool, MatchStage::Ordinary, 16, until())
+                .await
+                .expect("ordinary claim")
+                .is_none(),
+            "an expired group claim is not ordinary work"
+        );
+        let again = claim_due_match_batch(&pool, MatchStage::Group, 16, until())
+            .await
+            .expect("group reclaim")
+            .expect("reclaimed");
+        assert_eq!(again.jobs[0].attempt, 3);
+        // A retry keeps the job in the group stage.
+        assert_eq!(
+            retry_match_batch(&pool, community, again.claim_id, &ids[..1], Utc::now())
+                .await
+                .expect("retry"),
+            1
+        );
+        assert_eq!(
+            state(ids[0].clone()).await,
+            Some(("pending".into(), Some(true)))
+        );
+        complete_match_batch(&pool, community, again.claim_id, &ids[..1])
+            .await
+            .expect("complete");
     }
 
     // Lease activation must wait for an enqueue transaction holding the shared gate lock.
@@ -3020,6 +3832,8 @@ mod postgres_tests {
                         endpoint_grant: "opaque-grant",
                         max_class: "default",
                         subscriptions: &serde_json::json!([]),
+                        skip_aware: false,
+                        groups: false,
                     },
                 )
                 .await
@@ -3079,5 +3893,45 @@ mod postgres_tests {
         .await
         .expect("count post-activation message jobs");
         assert_eq!(queued, 1);
+    }
+
+    /// Claim and send-time revalidation read the wake's event channel; a
+    /// stored home id is no channel.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn wake_reads_home_event_as_no_channel() {
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let author = [21; 32];
+        let event = [22; 32];
+        activate(&pool, community, &author, "install", &[23; 32], 1).await;
+        let id = enqueue_one(&pool, community, &author, &event, 1).await;
+        sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(event.as_slice())
+            .bind(crate::HOME_CHANNEL_ID)
+            .execute(&pool)
+            .await
+            .expect("store the home id");
+
+        let claim = claim_due_wakes(
+            &pool,
+            community,
+            1,
+            Utc::now() + chrono::Duration::minutes(1),
+        )
+        .await
+        .expect("claim")
+        .pop()
+        .expect("claimed job");
+        assert_eq!(claim.id, id);
+        assert_eq!(claim.channel_id, None);
+        match revalidate_wake_for_send(&pool, community, id, claim.claim_id)
+            .await
+            .expect("revalidate")
+        {
+            RevalidateWakeOutcome::Deliver(wake) => assert_eq!(wake.channel_id, None),
+            other => panic!("expected delivery, got {other:?}"),
+        }
     }
 }

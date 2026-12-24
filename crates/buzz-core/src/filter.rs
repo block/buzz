@@ -38,15 +38,18 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 /// bypasses the filter-level `#p` gate (e.g. a kindless `ids:[…]` lookup of
 /// a known event id) still cannot read another user's private event.
 pub fn reader_authorized_for_event(event: &nostr::Event, reader_pubkey_hex: &str) -> bool {
-    let kind = crate::kind::event_kind_u32(event);
-    if !crate::kind::RESULT_GATED_KINDS.contains(&kind) {
-        return true;
-    }
     let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
-    event
-        .tags
-        .filter(nostr::TagKind::SingleLetter(p))
-        .any(|t| t.content() == Some(reader_pubkey_hex))
+    reader_authorized_for_kind(event.kind.as_u16(), || {
+        event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(p))
+            .any(|t| t.content() == Some(reader_pubkey_hex))
+    })
+}
+
+/// Apply the same visibility gate to a signed event or its stored metadata.
+pub fn reader_authorized_for_kind(kind: u16, has_reader_tag: impl FnOnce() -> bool) -> bool {
+    !crate::kind::RESULT_GATED_KINDS.contains(&u32::from(kind)) || has_reader_tag()
 }
 
 /// The membership notice kinds (44100 added, 44101 removed). Only the relay
@@ -146,32 +149,44 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     }
 
     for (tag_key, tag_values) in f.generic_tags.iter() {
-        let tag_key_str = tag_key.to_string();
+        let tag_key_str = tag_key.as_str();
         if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
             continue;
         }
-        let has_match = tag_values.iter().any(|filter_val| {
-            ev.event
-                .tags
-                .iter()
-                .filter(|t| {
-                    t.kind().to_string() == tag_key_str
-                        && !is_workflow_owner_attribution(&ev.event, t)
-                })
-                .filter_map(|t| t.content())
-                .any(|event_val| event_val == filter_val.as_str())
-        });
+        // An empty value set matches nothing, so skip the tag walk.
+        if tag_values.is_empty() {
+            return false;
+        }
+        // Walk the event's few tags once and look each value up in the
+        // filter's set: a live subscription can name thousands of channels.
+        // Compare the raw tag name: `tag_key` is a single letter, which
+        // `Tag::kind()` round-trips unchanged, and formatting it per tag
+        // costs more than the lookup.
+        let has_match = ev
+            .event
+            .tags
+            .iter()
+            .filter(|t| {
+                t.as_slice().first().map(String::as_str) == Some(tag_key_str)
+                    && !is_workflow_owner_attribution(&ev.event, t)
+            })
+            .filter_map(|t| t.content())
+            .any(|event_val| tag_values.contains(event_val));
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
         if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev.event.tags.iter().any(|t| t.kind().to_string() == "h");
+            let event_has_h_tags = ev
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
                     let ch_str = ch_id.to_string();
-                    if !tag_values.iter().any(|v| v.as_str() == ch_str) {
+                    if !tag_values.contains(&ch_str) {
                         return false;
                     }
                 } else {
@@ -423,6 +438,26 @@ mod tests {
         );
 
         assert!(filters_match(&[filter], &stored));
+    }
+
+    #[test]
+    fn h_tag_filter_at_the_channel_cap_matches_only_its_channels() {
+        let channel = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let filter = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            (1..=2048).map(channel),
+        );
+        let matches = |n| {
+            filters_match(
+                std::slice::from_ref(&filter),
+                &stored_with_tag(Tag::parse(["h", &channel(n)]).unwrap()),
+            )
+        };
+
+        assert!(matches(1));
+        assert!(matches(1024));
+        assert!(matches(2048));
+        assert!(!matches(4096));
     }
 
     #[test]

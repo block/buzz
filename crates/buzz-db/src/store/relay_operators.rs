@@ -1,4 +1,5 @@
-//! Deployment-global relay operator/moderator roster persistence.
+//! Deployment-global relay operator/moderator roster persistence, on the
+//! control-plane store ([`crate::ControlPlane`]).
 //!
 //! Backs the `relay_operators` table from `migrations/0035_relay_operators.sql`.
 //!
@@ -90,7 +91,7 @@ pub struct RelayOperatorRecord {
 /// is rolled back with [`DbError::LastOperator`]. Grants and promotions to
 /// operator never remove an operator, so they take neither the roster lock nor
 /// the invariant check.
-pub async fn upsert(
+pub(crate) async fn upsert(
     pool: &PgPool,
     pubkey: &[u8],
     role: &str,
@@ -192,7 +193,7 @@ pub async fn upsert(
 /// [`DbError::LastOperator`]. The roster-wide lock (taken before the delete)
 /// serializes this against every other operator-removing mutation so two
 /// concurrent deletes of different operators cannot both race to zero.
-pub async fn remove(
+pub(crate) async fn remove(
     pool: &PgPool,
     pubkey: &[u8],
     actor: &[u8],
@@ -255,7 +256,7 @@ pub(crate) async fn remove_in_transaction(
 }
 
 /// Fetch one relay operator/moderator row by pubkey.
-pub async fn get(pool: &PgPool, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {
+pub(crate) async fn get(pool: &PgPool, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
@@ -283,7 +284,7 @@ pub async fn get(pool: &PgPool, pubkey: &[u8]) -> Result<Option<RelayOperatorRec
 }
 
 /// List all relay operator/moderator rows, ordered by creation time.
-pub async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
+pub(crate) async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
     let mut connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
@@ -310,7 +311,7 @@ pub async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
         .map_err(crate::error::DbError::from)
 }
 
-impl crate::Db {
+impl crate::ControlPlane {
     /// Fetch one relay operator/moderator row by pubkey (32-byte binary).
     #[datastore_span(name = "get_relay_operator", system = "postgresql")]
     pub async fn get_relay_operator(&self, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {

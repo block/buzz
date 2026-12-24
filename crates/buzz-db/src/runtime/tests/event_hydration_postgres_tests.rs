@@ -1,5 +1,6 @@
 //! Routing behavior for the timestamp-aware production hydration seam.
 use super::*;
+use crate::Scope;
 
 fn key(event: &nostr::Event) -> ([u8; 32], i64) {
     (event.id.to_bytes(), event.created_at.as_secs() as i64)
@@ -32,13 +33,13 @@ async fn hydration_bounded_route_fence_and_replica_error_fallback() {
     db.fence().force_open_for_tests(chrono::Utc::now());
     // Open content fence alone cannot route an unpinned by-key read.
     let found = db
-        .get_events_by_ids_at_routed("req_search_hydrate", community, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert_eq!(contents(&found), ["writer-only"]);
     db.set_replica_read_max_age_for_tests(Some(Duration::from_secs(30)));
     let found = db
-        .get_events_by_ids_at_routed("req_search_hydrate", community, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert_eq!(
@@ -52,7 +53,7 @@ async fn hydration_bounded_route_fence_and_replica_error_fallback() {
         .await
         .unwrap();
     let found = db
-        .get_events_by_ids_at_routed("req_search_hydrate", community, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(community), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert_eq!(
@@ -78,7 +79,7 @@ async fn hydration_replica_cancel_is_not_retried_on_writer() {
     let rows = event::query_events(&fx.replica, &query).await.unwrap();
     let hits: Vec<_> = rows.iter().map(|row| key(&row.event)).collect();
     let healthy = db
-        .get_events_by_ids_at_routed("req_search_hydrate", fx.cid, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(fx.cid), "req_search_hydrate", &hits)
         .await
         .unwrap();
     assert!(contents(&healthy).contains(&"replica-reply"));
@@ -88,7 +89,7 @@ async fn hydration_replica_cancel_is_not_retried_on_writer() {
         .await
         .unwrap();
     let error = db
-        .get_events_by_ids_at_routed("req_search_hydrate", fx.cid, &hits)
+        .get_events_by_ids_at_routed(Scope::Community(fx.cid), "req_search_hydrate", &hits)
         .await
         .unwrap_err();
     assert!(

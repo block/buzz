@@ -1,5 +1,6 @@
 //! Durable handoff for isolated media-storage accounting.
 
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{postgres::PgConnection, Connection};
@@ -116,8 +117,14 @@ impl Db {
     }
 
     /// Load the newest complete worker snapshot from the writer.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_storage_accounting_snapshot", system = "postgresql")]
-    pub async fn load_storage_accounting_snapshot(&self) -> Result<Option<StoredStorageSnapshot>> {
+    pub async fn load_storage_accounting_snapshot(
+        &self,
+        scope: Scope,
+    ) -> Result<Option<StoredStorageSnapshot>> {
+        scope.fleet_key()?;
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -140,8 +147,14 @@ impl Db {
 
     /// Load only the newest snapshot's commit time, so a poller can detect a
     /// new snapshot without decoding the full per-community payload.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "load_storage_accounting_completed_at", system = "postgresql")]
-    pub async fn load_storage_accounting_completed_at(&self) -> Result<Option<DateTime<Utc>>> {
+    pub async fn load_storage_accounting_completed_at(
+        &self,
+        scope: Scope,
+    ) -> Result<Option<DateTime<Utc>>> {
+        scope.fleet_key()?;
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -153,8 +166,14 @@ impl Db {
     }
 
     /// List every community with its host and whether it is still serving.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "storage_usage_communities", system = "postgresql")]
-    pub async fn storage_usage_communities(&self) -> Result<Vec<StorageUsageCommunity>> {
+    pub async fn storage_usage_communities(
+        &self,
+        scope: Scope,
+    ) -> Result<Vec<StorageUsageCommunity>> {
+        scope.fleet_key()?;
         let mut connection =
             observability::acquire_writer(&self.pool, observability::WriterOperation::Maintenance)
                 .await?;
@@ -209,7 +228,7 @@ mod postgres_tests {
             .await
             .expect("replace snapshot");
         let stored = second
-            .load_storage_accounting_snapshot()
+            .load_storage_accounting_snapshot(Scope::Fleet)
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
@@ -273,7 +292,7 @@ mod postgres_tests {
             .expect_err("worker that lost its lock session cannot publish");
 
         let stored = second
-            .load_storage_accounting_snapshot()
+            .load_storage_accounting_snapshot(Scope::Fleet)
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
@@ -355,7 +374,7 @@ mod postgres_tests {
         let db = Db::from_pool(pool.clone());
 
         assert_eq!(
-            db.load_storage_accounting_completed_at()
+            db.load_storage_accounting_completed_at(Scope::Fleet)
                 .await
                 .expect("load absent completed_at"),
             None
@@ -370,12 +389,12 @@ mod postgres_tests {
             .await
             .expect("save snapshot");
         let stored = db
-            .load_storage_accounting_snapshot()
+            .load_storage_accounting_snapshot(Scope::Fleet)
             .await
             .expect("load snapshot")
             .expect("snapshot exists");
         assert_eq!(
-            db.load_storage_accounting_completed_at()
+            db.load_storage_accounting_completed_at(Scope::Fleet)
                 .await
                 .expect("load completed_at"),
             Some(stored.completed_at)
@@ -405,7 +424,7 @@ mod postgres_tests {
             });
         }
         let mut communities = db
-            .storage_usage_communities()
+            .storage_usage_communities(Scope::Fleet)
             .await
             .expect("list communities");
         communities.retain(|community| expected.iter().any(|e| e.id == community.id));

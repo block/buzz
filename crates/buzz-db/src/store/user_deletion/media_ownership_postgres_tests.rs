@@ -1,5 +1,6 @@
 //! Same agent identity has independent ownership in each community.
 use super::*;
+use crate::Scope;
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -67,21 +68,23 @@ async fn community_ownership_controls_candidates_sharing_removal_and_fresh_retry
         .await
         .unwrap();
     }
-    let targets = db.user_media_targets(&alice).await.unwrap();
+    let targets = db.user_media_targets(Scope::Fleet, &alice).await.unwrap();
     assert_eq!(targets.agents, vec![(communities[0], agent.clone())]);
     assert_eq!(
-        db.user_media_candidates(&targets, "", 500).await.unwrap(),
+        db.user_media_candidates(Scope::Fleet, &targets, "", 500)
+            .await
+            .unwrap(),
         [0, 1, 3, 5, 6].map(|i| (hashes[i].clone(), [0, 1, 5].contains(&i)))
     );
     assert_eq!(
-        db.user_media_shared_hashes(&targets, &hashes)
+        db.user_media_shared_hashes(Scope::Fleet, &targets, &hashes)
             .await
             .unwrap(),
         [0, 1, 2, 4, 5].map(|i| hashes[i].clone())
     );
     for index in [0, 1] {
         assert_eq!(
-            db.remove_user_media_uploader(&targets, &hashes[index])
+            db.remove_user_media_uploader(Scope::Fleet, &targets, &hashes[index])
                 .await
                 .unwrap(),
             1
@@ -97,10 +100,13 @@ async fn community_ownership_controls_candidates_sharing_removal_and_fresh_retry
     // Ownership transfers between runs; the same pubkey list must not hide the changed community.
     sqlx::query("UPDATE users SET agent_owner_pubkey = CASE WHEN community_id = $1 THEN decode($2, 'hex') ELSE decode($3, 'hex') END WHERE pubkey = decode($4, 'hex')")
         .bind(communities[0]).bind(&bob).bind(&alice).bind(&agent).execute(&pool).await.unwrap();
-    let retry = db.user_media_targets(&alice).await.unwrap();
+    let retry = db.user_media_targets(Scope::Fleet, &alice).await.unwrap();
     assert_eq!(retry.pubkeys(), targets.pubkeys());
     assert_eq!(retry.agents, vec![(communities[1], agent.clone())]);
-    let candidates = db.user_media_candidates(&retry, "", 500).await.unwrap();
+    let candidates = db
+        .user_media_candidates(Scope::Fleet, &retry, "", 500)
+        .await
+        .unwrap();
     assert!(candidates.iter().any(|(hash, _)| hash == &hashes[2]));
     assert!(!candidates
         .iter()
@@ -113,7 +119,7 @@ async fn community_ownership_controls_candidates_sharing_removal_and_fresh_retry
         .await
         .unwrap();
     assert!(db
-        .user_media_targets(&alice)
+        .user_media_targets(Scope::Fleet, &alice)
         .await
         .unwrap()
         .agents

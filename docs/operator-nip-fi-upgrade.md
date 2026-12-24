@@ -2,7 +2,7 @@
 
 Use `buzz-admin nip-fi-policy` to enable, disable or inspect a community's
 stored requirement through the deployment operator API. The command needs the
-configured `RELAY_OPERATOR_API_ORIGIN` and an allowlisted operator signing key
+configured `RELAY_OPERATOR_API_ORIGIN` and a configured or Staff-granted operator signing key
 in a protected file. It sends one signed request and never retries automatically.
 
 Before rolling, close `BUZZ_NIP_FI_UPGRADES_ENABLED` on every old relay and

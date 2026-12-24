@@ -1,5 +1,6 @@
 pub(super) mod postgres_tests {
     use super::super::*;
+    use buzz_db::Scope;
 
     pub(in crate::api::invites::postgres_tests) async fn fixture(
     ) -> (Arc<AppState>, String, buzz_core::CommunityId, Keys) {
@@ -9,7 +10,7 @@ pub(super) mod postgres_tests {
             .expect("isolated PostgreSQL state");
         let community = state
             .db
-            .ensure_configured_community(&host)
+            .ensure_configured_community(Scope::Fleet, &host)
             .await
             .unwrap()
             .id;
@@ -17,7 +18,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .add_relay_member(
-                community,
+                Scope::Home(community),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -69,7 +70,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 claimant.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
                 None,
@@ -81,7 +82,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .timeout_community_member(
-                community,
+                Scope::Home(community),
                 timed_out.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
                 chrono::Utc::now() + chrono::Duration::hours(1),
@@ -115,7 +116,7 @@ pub(super) mod postgres_tests {
         }
         assert!(!state
             .db
-            .is_relay_member(community, &claimant.public_key().to_hex())
+            .is_relay_member(Scope::Home(community), &claimant.public_key().to_hex())
             .await
             .unwrap());
         let unrestricted = Keys::generate();
@@ -142,7 +143,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 owner.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
                 None,
@@ -165,13 +166,13 @@ pub(super) mod postgres_tests {
         assert_eq!(read_json(response).await["error"], "invite_restricted");
         assert!(!state
             .db
-            .is_relay_member(community, &agent.public_key().to_hex())
+            .is_relay_member(Scope::Home(community), &agent.public_key().to_hex())
             .await
             .unwrap());
         for key in [&agent, &owner] {
             assert!(state
                 .db
-                .get_user(community, key.public_key().as_bytes())
+                .get_user(Scope::Home(community), key.public_key().as_bytes())
                 .await
                 .unwrap()
                 .is_none());
@@ -179,7 +180,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .unban_community_member(
-                community,
+                Scope::Home(community),
                 owner.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
             )
@@ -198,7 +199,7 @@ pub(super) mod postgres_tests {
         assert!(state
             .db
             .is_agent_owner(
-                community,
+                Scope::Home(community),
                 agent.public_key().as_bytes(),
                 owner.public_key().as_bytes()
             )
@@ -219,7 +220,7 @@ pub(super) mod postgres_tests {
         assert!(!state
             .db
             .is_agent_owner(
-                community,
+                Scope::Home(community),
                 other_agent.public_key().as_bytes(),
                 owner.public_key().as_bytes()
             )
@@ -235,7 +236,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .ban_community_member(
-                community,
+                Scope::Home(community),
                 issuer.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
                 None,
@@ -246,7 +247,7 @@ pub(super) mod postgres_tests {
         state
             .db
             .unban_community_member(
-                community,
+                Scope::Home(community),
                 issuer.public_key().as_bytes(),
                 issuer.public_key().as_bytes(),
             )
@@ -332,7 +333,7 @@ pub(super) mod postgres_tests {
         let status = response.status();
         let membership = state
             .db
-            .is_relay_member(community, &claimant.public_key().to_hex())
+            .is_relay_member(Scope::Home(community), &claimant.public_key().to_hex())
             .await;
         sqlx::query("ALTER TABLE unavailable_restrictions RENAME TO community_bans")
             .execute(state.db.pool())

@@ -1,5 +1,6 @@
 use super::*;
 use crate::test_support::PausingProxy;
+use buzz_db::Scope;
 use std::{
     future::Future,
     sync::atomic::{AtomicUsize, Ordering},
@@ -241,7 +242,7 @@ async fn assert_aux_access_change(grant: bool) {
     let current = f
         .state
         .db
-        .get_accessible_channel_ids(f.community, &f.keys.public_key().to_bytes())
+        .get_accessible_channel_ids(Scope::User(f.community, f.keys.public_key()))
         .await
         .unwrap();
     assert!(
@@ -329,12 +330,6 @@ async fn thread_window_database_timeout_classification_uses_sqlstate() {
         let (status, body) = database_error("test", error.into());
         assert_eq!(status, expected, "{body:?}");
     }
-    let (status, body) = database_error("pool", buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut));
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        body.0,
-        json!({"error":"thread database timeout; retry window"})
-    );
 }
 
 #[tokio::test]
@@ -361,7 +356,7 @@ async fn thread_window_batch_discards_earlier_windows_after_revocation() {
             );
             f.state
                 .db
-                .insert_event(f.community, &root, Some(channel))
+                .insert_event(Scope::Channel(f.community, channel), &root)
                 .await
                 .unwrap();
             f.aux(7, &root, Some(channel)).await;

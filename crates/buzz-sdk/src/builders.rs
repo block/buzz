@@ -933,12 +933,17 @@ pub fn build_leave(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
 }
 
 /// Build a NIP-29 edit-metadata event for
-/// name/about/visibility/ttl/join_role/unlisted/auto_join (kind 9002).
+/// name/about/visibility/ttl/join_role/unlisted/admin_adds/auto_join
+/// (kind 9002).
 ///
 /// `ttl`: outer `None` leaves it unchanged; `Some(Some(secs))` sets the
 /// ephemeral timeout; `Some(None)` clears it (emits `["ttl", ""]`).
 /// `unlisted`: `None` leaves it unchanged; `Some(b)` emits
 /// `["unlisted", "true"|"false"]`.
+/// `admin_adds`: whether only owners and admins may add people, and nobody
+/// may join on their own. `None` leaves it unchanged; `Some(b)` emits
+/// `["admin_adds", "true"|"false"]`. Check the relay's NIP-11
+/// `buzz-admin-adds` extension first: a relay without it ignores the tag.
 ///
 /// `auto_join`: whether the relay joins new community members into the
 /// channel. Relay owner/admin only; accepted only on an open, unarchived
@@ -952,6 +957,7 @@ pub fn build_update_channel(
     ttl: Option<Option<i32>>,
     join_role: Option<buzz_core::channel::ChannelJoinRole>,
     unlisted: Option<bool>,
+    admin_adds: Option<bool>,
     auto_join: Option<bool>,
 ) -> Result<EventBuilder, SdkError> {
     if name.is_none()
@@ -960,10 +966,11 @@ pub fn build_update_channel(
         && ttl.is_none()
         && join_role.is_none()
         && unlisted.is_none()
+        && admin_adds.is_none()
         && auto_join.is_none()
     {
         return Err(SdkError::InvalidTag(
-            "at least one of name, about, visibility, ttl, join_role, unlisted, or auto_join must be provided"
+            "at least one of name, about, visibility, ttl, join_role, unlisted, admin_adds, or auto_join must be provided"
                 .into(),
         ));
     }
@@ -1007,6 +1014,12 @@ pub fn build_update_channel(
     if let Some(unlisted) = unlisted {
         tags.push(tag(&["unlisted", if unlisted { "true" } else { "false" }])?);
     }
+    if let Some(admin_adds) = admin_adds {
+        tags.push(tag(&[
+            "admin_adds",
+            if admin_adds { "true" } else { "false" },
+        ])?);
+    }
     if let Some(auto_join) = auto_join {
         tags.push(tag(&[
             "auto_join",
@@ -1044,6 +1057,12 @@ pub fn build_set_purpose(channel_id: Uuid, purpose: &str) -> Result<EventBuilder
 /// of channel listings for non-members; `false` emits nothing, and the
 /// channel is listed. Check the relay's NIP-11 `buzz-unlisted-channels`
 /// extension first: a relay without it ignores the tag.
+///
+/// `admin_adds`: `true` emits `["admin_adds", "true"]`, so only owners and
+/// admins may add people from the start; `false` emits nothing. Check the
+/// relay's NIP-11 `buzz-admin-adds` extension first: a relay without it
+/// ignores the tag.
+#[allow(clippy::too_many_arguments)]
 pub fn build_create_channel(
     channel_id: Uuid,
     name: &str,
@@ -1052,6 +1071,7 @@ pub fn build_create_channel(
     about: Option<&str>,
     ttl: Option<i32>,
     unlisted: bool,
+    admin_adds: bool,
 ) -> Result<EventBuilder, SdkError> {
     let name = buzz_core::channel::canonical_channel_name(name);
     if name.trim().is_empty() {
@@ -1073,7 +1093,159 @@ pub fn build_create_channel(
     if unlisted {
         tags.push(tag(&["unlisted", "true"])?);
     }
+    if admin_adds {
+        tags.push(tag(&["admin_adds", "true"])?);
+    }
     Ok(EventBuilder::new(Kind::Custom(9007), "").tags(tags))
+}
+
+/// Most people a group create may name beside its creator; the relay
+/// refuses more.
+pub const MAX_GROUP_INITIAL_MEMBERS: usize = 32;
+
+/// Build a create event (kind 9007) for a group: a named list of people
+/// (`channel_type = group`, NOSTR.md "Groups"). A group is always open, so
+/// the event says so. `admin_adds` works as for a channel, except that a group
+/// keeps it on unless told otherwise: `true` emits `["admin_adds", "true"]`,
+/// `false` emits `["admin_adds", "false"]`. `creator` is the signer, who
+/// becomes the owner; `members` are people added beside them.
+/// As the relay does, repeats and the creator are dropped from `members`
+/// before the [`MAX_GROUP_INITIAL_MEMBERS`] cap applies. The relay refuses
+/// the create if any of them, or the creator, is an agent. Check the relay's
+/// NIP-11 `buzz-groups` extension first: a relay without it refuses the type.
+pub fn build_create_group(
+    channel_id: Uuid,
+    name: &str,
+    about: Option<&str>,
+    creator: &str,
+    members: &[&str],
+    admin_adds: bool,
+) -> Result<EventBuilder, SdkError> {
+    if let Some(error) = buzz_core::channel::channel_name_error(name) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let creator = check_pubkey_hex(creator, "creator")?;
+    let mut people: Vec<String> = Vec::new();
+    for pubkey in members {
+        let pubkey = check_pubkey_hex(pubkey, "member")?;
+        if pubkey != creator && !people.contains(&pubkey) {
+            people.push(pubkey);
+        }
+    }
+    if people.len() > MAX_GROUP_INITIAL_MEMBERS {
+        return Err(SdkError::InvalidInput(format!(
+            "a group may start with at most {MAX_GROUP_INITIAL_MEMBERS} members besides its creator (got {})",
+            people.len()
+        )));
+    }
+    let mut extra = people
+        .iter()
+        .map(|pubkey| tag(&["p", pubkey]))
+        .collect::<Result<Vec<_>, _>>()?;
+    // A group without the tag keeps `admin_adds` on, so turning it off has to
+    // be said.
+    if !admin_adds {
+        extra.push(tag(&["admin_adds", "false"])?);
+    }
+    Ok(build_create_channel(
+        channel_id,
+        name,
+        Some(Visibility::Open),
+        Some(ChannelKind::Group),
+        about,
+        None,
+        false,
+        admin_adds,
+    )?
+    .tags(extra))
+}
+
+/// Longest group handle, in characters.
+pub const MAX_GROUP_HANDLE_LEN: usize = 64;
+
+/// Why `handle` is not a valid group handle, or `None` when it is: 1 to
+/// [`MAX_GROUP_HANDLE_LEN`] characters, each a lowercase ASCII letter, a
+/// digit or `-`. People mention a group as `@<handle>`.
+pub fn group_handle_error(handle: &str) -> Option<String> {
+    if handle.is_empty() || handle.len() > MAX_GROUP_HANDLE_LEN {
+        return Some(format!(
+            "group handle must be 1 to {MAX_GROUP_HANDLE_LEN} characters"
+        ));
+    }
+    if !handle
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Some(format!(
+            "group handle {handle:?} may use only lowercase letters, digits and -"
+        ));
+    }
+    None
+}
+
+/// The group-settings tags a kind:9007 or kind:9002 carries for a group:
+/// `["handle", <handle>]` and `["mentionable", "true"|"false"]`. `None`
+/// leaves a setting out. Only owners and admins may set them. Check the
+/// relay's NIP-11 `buzz-mentionable-groups` extension first: a relay without
+/// it does not honor them.
+pub fn group_settings_tags(
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<Vec<Tag>, SdkError> {
+    let mut tags = Vec::new();
+    if let Some(handle) = handle {
+        if let Some(error) = group_handle_error(handle) {
+            return Err(SdkError::InvalidTag(error));
+        }
+        tags.push(tag(&["handle", handle])?);
+    }
+    if let Some(mentionable) = mentionable {
+        tags.push(tag(&[
+            "mentionable",
+            if mentionable { "true" } else { "false" },
+        ])?);
+    }
+    Ok(tags)
+}
+
+/// Build an edit event (kind 9002) for a group: its name, description
+/// (`about`), handle and whether it is mentionable. `None` leaves a setting
+/// unchanged; at least one must be given. See [`group_settings_tags`].
+pub fn build_update_group(
+    channel_id: Uuid,
+    name: Option<&str>,
+    about: Option<&str>,
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<EventBuilder, SdkError> {
+    if name.is_none() && about.is_none() && handle.is_none() && mentionable.is_none() {
+        return Err(SdkError::InvalidTag(
+            "at least one of name, about, handle or mentionable must be provided".into(),
+        ));
+    }
+    if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let mut tags = vec![tag(&["h", &channel_id.to_string()])?];
+    if let Some(name) = name {
+        tags.push(tag(&[
+            "name",
+            buzz_core::channel::canonical_channel_name(name),
+        ])?);
+    }
+    if let Some(about) = about {
+        tags.push(tag(&["about", about])?);
+    }
+    tags.extend(group_settings_tags(handle, mentionable)?);
+    Ok(EventBuilder::new(Kind::Custom(9002), "").tags(tags))
+}
+
+/// The tag a message carries for each group it mentions: `["g", <group
+/// id>]`. The message text still writes the mention as `@<handle>`; the
+/// relay notifies the group's current members. Check the relay's NIP-11
+/// `buzz-mentionable-groups` extension first.
+pub fn group_mention_tag(group_id: Uuid) -> Result<Tag, SdkError> {
+    tag(&["g", &group_id.to_string()])
 }
 
 /// Build a NIP-29 join-request event (kind 9021).
@@ -2095,7 +2267,10 @@ fn dm_open(pubkeys: &[&str], include_history: bool) -> Result<EventBuilder, SdkE
 /// two or more people are refused with the exact message
 /// `needs-choice: history` and nothing changes. The client then asks whether
 /// they should see the DM's history and sends the add again, tagged `include`
-/// or untagged.
+/// or untagged. It also accepts `["history", "agents"]` on kind 41011: agents
+/// alone join this DM in place, and an add naming anyone else is refused with
+/// the exact message `invalid: only agents join this DM in place`, changing
+/// nothing.
 pub fn build_dm_add_member(
     channel_id: Uuid,
     pubkey: &str,
@@ -4019,6 +4194,15 @@ mod tests {
     }
 
     #[test]
+    fn add_member_with_writer_role() {
+        let cid = uuid();
+        let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
+        let ev = sign(build_add_member(cid, pubkey, Some(MemberRole::Writer)).unwrap());
+        assert!(has_tag(&ev, "role", "writer"));
+        assert_eq!("writer".parse::<MemberRole>(), Ok(MemberRole::Writer));
+    }
+
+    #[test]
     fn add_member_without_role() {
         let cid = uuid();
         let pubkey = "abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234abcd1234";
@@ -4126,6 +4310,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -4146,6 +4331,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -4155,7 +4341,17 @@ mod tests {
     #[test]
     fn update_channel_rejects_hash_only_name() {
         assert!(matches!(
-            build_update_channel(uuid(), Some("  ###  "), None, None, None, None, None, None),
+            build_update_channel(
+                uuid(),
+                Some("  ###  "),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -4173,6 +4369,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -4185,7 +4382,8 @@ mod tests {
     fn update_channel_clears_ttl() {
         let cid = uuid();
         let ev = sign(
-            build_update_channel(cid, None, None, None, Some(None), None, None, None).unwrap(),
+            build_update_channel(cid, None, None, None, Some(None), None, None, None, None)
+                .unwrap(),
         );
         assert!(has_tag(&ev, "ttl", ""));
     }
@@ -4194,7 +4392,17 @@ mod tests {
     fn update_channel_invalid_visibility_rejected() {
         let cid = uuid();
         assert!(matches!(
-            build_update_channel(cid, None, None, Some("secret"), None, None, None, None),
+            build_update_channel(
+                cid,
+                None,
+                None,
+                Some("secret"),
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -4213,6 +4421,7 @@ mod tests {
                 Some(ChannelJoinRole::Guest),
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
@@ -4227,12 +4436,14 @@ mod tests {
                 Some(ChannelJoinRole::Member),
                 None,
                 None,
+                None,
             )
             .unwrap(),
         );
         assert!(has_tag(&off, "join_role", "member"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4243,17 +4454,29 @@ mod tests {
     fn update_channel_unlisted_is_always_explicit() {
         let cid = uuid();
         let on = sign(
-            build_update_channel(cid, None, None, Some("open"), None, None, Some(true), None)
-                .unwrap(),
+            build_update_channel(
+                cid,
+                None,
+                None,
+                Some("open"),
+                None,
+                None,
+                Some(true),
+                None,
+                None,
+            )
+            .unwrap(),
         );
         assert!(has_tag(&on, "visibility", "open"));
         assert!(has_tag(&on, "unlisted", "true"));
         let off = sign(
-            build_update_channel(cid, None, None, None, None, None, Some(false), None).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, Some(false), None, None)
+                .unwrap(),
         );
         assert!(has_tag(&off, "unlisted", "false"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4261,18 +4484,48 @@ mod tests {
     }
 
     #[test]
+    fn update_channel_admin_adds_is_always_explicit() {
+        let cid = uuid();
+        let build = |admin_adds| {
+            sign(
+                build_update_channel(
+                    cid,
+                    Some("n"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    admin_adds,
+                    None,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(has_tag(&build(Some(true)), "admin_adds", "true"));
+        assert!(has_tag(&build(Some(false)), "admin_adds", "false"));
+        assert!(!build(None)
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "admin_adds"));
+    }
+
+    #[test]
     fn update_channel_auto_join_is_always_explicit() {
         let cid = uuid();
         let on = sign(
-            build_update_channel(cid, None, None, None, None, None, None, Some(true)).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, None, None, Some(true))
+                .unwrap(),
         );
         assert!(has_tag(&on, "auto_join", "true"));
         let off = sign(
-            build_update_channel(cid, None, None, None, None, None, None, Some(false)).unwrap(),
+            build_update_channel(cid, None, None, None, None, None, None, None, Some(false))
+                .unwrap(),
         );
         assert!(has_tag(&off, "auto_join", "false"));
-        let other =
-            sign(build_update_channel(cid, Some("n"), None, None, None, None, None, None).unwrap());
+        let other = sign(
+            build_update_channel(cid, Some("n"), None, None, None, None, None, None, None).unwrap(),
+        );
         assert!(!other
             .tags
             .iter()
@@ -4283,7 +4536,7 @@ mod tests {
     fn update_channel_no_fields_rejected() {
         let cid = uuid();
         assert!(matches!(
-            build_update_channel(cid, None, None, None, None, None, None, None),
+            build_update_channel(cid, None, None, None, None, None, None, None, None),
             Err(SdkError::InvalidTag(_))
         ));
     }
@@ -4316,6 +4569,7 @@ mod tests {
                 Some("General chat"),
                 None,
                 false,
+                false,
             )
             .unwrap(),
         );
@@ -4324,6 +4578,161 @@ mod tests {
         assert!(has_tag(&ev, "visibility", "open"));
         assert!(has_tag(&ev, "channel_type", "stream"));
         assert!(has_tag(&ev, "about", "General chat"));
+    }
+
+    /// A group create without admin-only adds says so, since a group with no
+    /// tag keeps `admin_adds` on. Mutation: drop the `["admin_adds", "false"]`
+    /// tag, or emit `true` regardless → RED.
+    #[test]
+    fn create_group_can_turn_admin_adds_off() {
+        let creator = "c".repeat(64);
+        let ev = sign(build_create_group(uuid(), "open-door", None, &creator, &[], false).unwrap());
+        let admin_adds: Vec<_> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "admin_adds")
+            .collect();
+        assert_eq!(admin_adds.len(), 1, "exactly one admin_adds tag");
+        assert!(has_tag(&ev, "admin_adds", "false"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+    }
+
+    #[test]
+    fn group_handles_are_lowercase_letters_digits_and_hyphens() {
+        for ok in ["design", "design-team", "a", "team-2", &"x".repeat(64)] {
+            assert_eq!(group_handle_error(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "Design",
+            "design team",
+            "design_team",
+            "@design",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(group_handle_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn group_settings_tags_are_explicit_and_validated() {
+        let tags = group_settings_tags(Some("design"), Some(false)).unwrap();
+        let pairs: Vec<(String, String)> = tags
+            .iter()
+            .map(|t| {
+                (
+                    t.kind().to_string(),
+                    t.content().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("handle".into(), "design".into()),
+                ("mentionable".into(), "false".into())
+            ]
+        );
+        assert!(group_settings_tags(None, None).unwrap().is_empty());
+        assert!(group_settings_tags(Some("Design"), None).is_err());
+    }
+
+    #[test]
+    fn update_group_sends_only_the_settings_given() {
+        let cid = uuid();
+        let ev = sign(build_update_group(cid, None, None, None, Some(true)).unwrap());
+        assert_eq!(ev.kind.as_u16(), 9002);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "mentionable", "true"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| matches!(t.kind().to_string().as_str(), "name" | "about" | "handle")));
+
+        let ev = sign(
+            build_update_group(cid, Some("# reviewers"), Some("d"), Some("reviewers"), None)
+                .unwrap(),
+        );
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "about", "d"));
+        assert!(has_tag(&ev, "handle", "reviewers"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "mentionable"));
+
+        assert!(build_update_group(cid, None, None, None, None).is_err());
+        assert!(build_update_group(cid, Some("##"), None, None, None).is_err());
+        assert!(build_update_group(cid, None, None, Some("no spaces"), None).is_err());
+    }
+
+    #[test]
+    fn group_mention_tag_names_the_group() {
+        let cid = uuid();
+        let tag = group_mention_tag(cid).unwrap();
+        assert_eq!(tag.kind().to_string(), "g");
+        assert_eq!(tag.content(), Some(cid.to_string().as_str()));
+    }
+
+    #[test]
+    fn create_group_is_open_with_admin_adds_and_its_members() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let member = "a".repeat(64);
+        let ev = sign(
+            build_create_group(
+                cid,
+                "# reviewers",
+                Some("Design reviewers"),
+                &creator,
+                &[&member, &member.to_ascii_uppercase(), &creator],
+                true,
+            )
+            .unwrap(),
+        );
+        assert_eq!(ev.kind.as_u16(), 9007);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "channel_type", "group"));
+        assert!(has_tag(&ev, "visibility", "open"));
+        assert!(has_tag(&ev, "admin_adds", "true"));
+        assert!(has_tag(&ev, "about", "Design reviewers"));
+        let p_tags: Vec<String> = ev
+            .tags
+            .iter()
+            .filter(|t| t.kind().to_string() == "p")
+            .filter_map(|t| t.content().map(str::to_string))
+            .collect();
+        assert_eq!(
+            p_tags,
+            vec![member],
+            "a repeated member is named once, and the creator not at all"
+        );
+        assert!(build_create_group(cid, "##", None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, &"g".repeat(256), None, &creator, &[], true).is_err());
+        assert!(build_create_group(cid, "g", None, &creator, &["not-hex"], true).is_err());
+        assert!(build_create_group(cid, "g", None, "not-hex", &[], true).is_err());
+    }
+
+    /// The cap counts people besides the creator, once each, as the relay's
+    /// `initial_members` does. Mutation: check the cap before removing
+    /// repeats and the creator → RED.
+    #[test]
+    fn create_group_caps_members_after_removing_repeats_and_the_creator() {
+        let cid = uuid();
+        let creator = "c".repeat(64);
+        let people: Vec<String> = (0..MAX_GROUP_INITIAL_MEMBERS)
+            .map(|i| format!("{i:064x}"))
+            .collect();
+        let mut members: Vec<&str> = people.iter().map(String::as_str).collect();
+        members.push(&people[0]);
+        members.push(&creator);
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_ok());
+        let one_more = "f".repeat(64);
+        members.push(&one_more);
+        assert!(build_create_group(cid, "g", None, &creator, &members, true).is_err());
     }
 
     #[test]
@@ -4337,6 +4746,7 @@ mod tests {
                 None::<ChannelKind>,
                 None,
                 None,
+                false,
                 false,
             )
             .unwrap(),
@@ -4356,6 +4766,7 @@ mod tests {
                 None,
                 None,
                 false,
+                false,
             )
             .unwrap(),
         );
@@ -4372,6 +4783,7 @@ mod tests {
                 None::<ChannelKind>,
                 None,
                 None,
+                false,
                 false,
             ),
             Err(SdkError::InvalidTag(_))
@@ -4390,6 +4802,7 @@ mod tests {
                     None,
                     None,
                     unlisted,
+                    false,
                 )
                 .unwrap(),
             )
@@ -4399,6 +4812,30 @@ mod tests {
             .tags
             .iter()
             .any(|t| t.kind().to_string() == "unlisted"));
+    }
+
+    #[test]
+    fn create_channel_admin_adds_emits_tag_only_when_set() {
+        let build = |admin_adds| {
+            sign(
+                build_create_channel(
+                    uuid(),
+                    "group",
+                    Some(Visibility::Open),
+                    Some(ChannelKind::Stream),
+                    None,
+                    None,
+                    false,
+                    admin_adds,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(has_tag(&build(true), "admin_adds", "true"));
+        assert!(!build(false)
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "admin_adds"));
     }
 
     #[test]
@@ -4412,6 +4849,7 @@ mod tests {
                 Some(ChannelKind::Stream),
                 None,
                 Some(3600),
+                false,
                 false,
             )
             .unwrap(),

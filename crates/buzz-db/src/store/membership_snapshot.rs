@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::{observability, Db, DbError, Result};
+use crate::{observability, Db, DbError, Result, Scope};
 
 /// Maximum memberships in a complete NIP-CL version-1 response.
 pub const MAX_CHANNELS: usize = 4096;
@@ -41,6 +41,7 @@ pub struct MembershipSnapshot {
 }
 
 // No events, rosters, profiles, other-member aggregates or replica routing.
+// A writer's row is not a membership here: a writer has no read authority.
 // Probe one additional row; never silently certify a capped set as complete.
 // Keep the lookup dependent on the viewer row to avoid a community-wide scan.
 // Probe two rows so an accidental loss of the tenant/key predicate cannot hide
@@ -59,6 +60,7 @@ const SNAPSHOT_SQL: &str = "SELECT cm.channel_id AS id, cm.role::text AS role,
         LIMIT 2
     ) c
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+      AND cm.role::text <> 'writer'
     ORDER BY cm.channel_id LIMIT $4";
 
 /// Validate the explicit type scope without silently dropping unknown types.
@@ -83,24 +85,30 @@ impl Db {
     /// Archive/visibility/role/deletion changes share the same statement cut.
     /// Hidden DMs are deliberately included; NIP-DV owns hiding separately.
     /// No full-roster or per-user projection cache is consulted or maintained.
+    ///
+    /// Scope: [`Scope::User`] naming the viewer. A cross-scope read: it reads
+    /// the viewer's `channel_members` rows in every channel.
     pub async fn membership_snapshot(
         &self,
-        community: CommunityId,
-        viewer: &nostr::PublicKey,
+        scope: Scope,
         types: &[String],
     ) -> Result<MembershipSnapshot> {
-        self.project_memberships(community, viewer, types, false)
+        let (community, viewer) = scope.user_key()?;
+        self.project_memberships(community, &viewer, types, false)
             .await
     }
 
     /// Project a subject's listed open memberships at one primary statement cut.
+    ///
+    /// Scope: [`Scope::User`] naming the subject. A cross-scope read: it reads
+    /// the subject's `channel_members` rows in every channel.
     pub async fn public_memberships(
         &self,
-        community: CommunityId,
-        subject: &nostr::PublicKey,
+        scope: Scope,
         types: &[String],
     ) -> Result<MembershipSnapshot> {
-        self.project_memberships(community, subject, types, true)
+        let (community, subject) = scope.user_key()?;
+        self.project_memberships(community, &subject, types, true)
             .await
     }
 

@@ -1205,6 +1205,11 @@ pub(crate) struct Detail {
     /// An admin feedback attachment read.
     pub(crate) feedback_id: Option<Uuid>,
     pub(crate) attachment_sha256: Option<String>,
+    /// A backfill control: the backfill its path names and the request ID
+    /// its body names. On a refused request they are the caller's unverified
+    /// claims.
+    pub(crate) backfill_id: Option<String>,
+    pub(crate) backfill_request_id: Option<Uuid>,
 }
 
 /// The access note of one HTTP request. [`http_access_log`] puts it in the
@@ -1441,6 +1446,8 @@ impl Drop for HttpLine {
             joined = d.joined,
             feedback_id = d.feedback_id.map(tracing::field::display),
             attachment_sha256 = d.attachment_sha256.as_deref(),
+            backfill_id = d.backfill_id.as_deref(),
+            backfill_request_id = d.backfill_request_id.map(tracing::field::display),
             filters = s.map(|s| s.filters),
             kinds = s.and_then(|s| s.kinds.as_deref()),
             kind_count = s.and_then(|s| s.kind_count),
@@ -2304,7 +2311,11 @@ pub(crate) mod tests {
             axum::http::StatusCode::OK,
             axum::http::StatusCode::NOT_FOUND,
         ] {
-            for path in ["/assets/app.js", "/invite/INVITECODE123"] {
+            for path in [
+                "/assets/app.js",
+                "/invite/INVITECODE123",
+                "/open/channel/4f1c2a9e-0000-4000-8000-000000000001",
+            ] {
                 let lines = layer_lines(state.clone(), status, get_req(path)).await;
                 assert!(lines.is_empty(), "{path} {status}: {lines:?}");
             }

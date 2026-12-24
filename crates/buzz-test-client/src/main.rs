@@ -25,6 +25,9 @@
 //! buzz-test-cli --channel my-channel --subscribe
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 use std::time::Duration;
 
 use buzz_test_client::{BuzzTestClient, RelayMessage};

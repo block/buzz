@@ -1,5 +1,6 @@
 //! Shared application state — Arc-wrapped, shared across all connections.
 
+use buzz_db::Scope;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -102,14 +103,6 @@ struct ProvenIdentity {
     nip_fi: Option<NipFiSession>,
 }
 
-impl ProvenIdentity {
-    fn matches(&self, issuer: &str, pubkey: &[u8], scope: buzz_auth::DenyScope) -> bool {
-        self.nip_fi
-            .as_ref()
-            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey, scope))
-    }
-}
-
 /// Per-socket lifecycle controls shared by the registry and the writer.
 #[derive(Clone)]
 pub(crate) struct CommunityConnectionControl {
@@ -126,6 +119,9 @@ pub(crate) struct CommunityConnectionControl {
     pubkey: Arc<std::sync::OnceLock<[u8; 32]>>,
     /// Owner of an admitted agent; revoking the owner closes this socket.
     owner: Arc<std::sync::OnceLock<[u8; 32]>>,
+    /// Owner proven by this session's own NIP-OA `auth` tag, never a stored
+    /// link or a NIP-FI token owner; members-only retention reads only this.
+    nip_oa_owner: Arc<std::sync::OnceLock<[u8; 32]>>,
     /// Shadow-mode observation of this socket; no enforce path reads it.
     nip_fi_shadow: Arc<std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>>,
     /// A shadow upgrade would-deny's line, owned by the connection task.
@@ -137,6 +133,12 @@ pub(crate) struct CommunityConnectionControl {
 }
 
 impl CommunityConnectionControl {
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let identity = self.proven_identity.read().ok()?;
+        let id = identity.as_ref()?;
+        Some(visit(id.nip_fi.as_ref()?, &id.pubkey))
+    }
+
     pub(crate) fn new(cancel: CancellationToken) -> Self {
         let (reason_tx, _reason_rx) = watch::channel(None);
         Self {
@@ -146,6 +148,7 @@ impl CommunityConnectionControl {
             terminal_frame_tx: Arc::new(std::sync::Mutex::new(None)),
             pubkey: Arc::default(),
             owner: Arc::default(),
+            nip_oa_owner: Arc::default(),
             nip_fi_shadow: Arc::default(),
             nip_fi_line: Arc::default(),
             nip_fi_enforce: Arc::default(),
@@ -232,6 +235,12 @@ impl CommunityConnectionControl {
         let _ = self.owner.set(owner);
     }
 
+    /// Record the owner this session proved with a NIP-OA `auth` tag. Bound
+    /// before the pubkey, so a scan that sees the pubkey sees this too.
+    pub(crate) fn bind_nip_oa_owner(&self, owner: [u8; 32]) {
+        let _ = self.nip_oa_owner.set(owner);
+    }
+
     fn matches_revocation(&self, pubkey: &[u8], unowned_only: bool) -> bool {
         let principal = self.pubkey.get().map(|k| &k[..]) == Some(pubkey);
         match self.owner.get() {
@@ -255,6 +264,16 @@ impl CommunityConnectionControl {
         if let Ok(mut slot) = self.proven_identity.write() {
             *slot = Some(ProvenIdentity { pubkey, nip_fi });
         }
+    }
+
+    /// The live grant for a virtual audio session, including its role.
+    pub(crate) fn virtual_grant(&self) -> Option<crate::nip_fi_virtual_trust::Grant> {
+        let identity = self.proven_identity.read().ok()?;
+        let identity = identity.as_ref()?;
+        crate::nip_fi_virtual_trust::Grant::from_session(
+            identity.nip_fi.as_ref()?,
+            &identity.pubkey,
+        )
     }
 
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
@@ -446,6 +465,8 @@ struct ConnEntry {
     backpressure_count: Arc<AtomicU8>,
     subscriptions: ConnectionSubscriptions,
     authenticated_pubkey: Arc<std::sync::RwLock<Option<Vec<u8>>>>,
+    /// Restriction of the credential that admitted this connection's subscriptions.
+    subscription_channel_scope: std::sync::RwLock<Option<Vec<Uuid>>>,
     /// NIP-FI session (issuer and agent owner) the connection was admitted
     /// under.  Written while holding the `authenticated_pubkey` write lock and
     /// read under its read lock, so `disconnect_nip_fi` never sees the pubkey
@@ -561,17 +582,27 @@ impl CommunityConnectionRegistry {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.value().1.with_nip_fi(&mut visit);
+        }
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a socket's NIP-FI
+    /// session and proven key; the same denial transition closes each match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
-            let matches = entry
-                .value()
-                .1
-                .proven_identity
-                .read()
-                .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey, scope)))
-                .unwrap_or(false);
-            if matches {
+            if entry.value().1.with_nip_fi(&matches).unwrap_or(false) {
                 let control = &entry.value().1;
                 control.disconnect_nip_fi();
                 closed += 1;
@@ -599,6 +630,39 @@ impl CommunityConnectionRegistry {
             }
         }
         closed
+    }
+
+    /// Authenticated principals of this registry's sockets in `community`,
+    /// each with its NIP-OA tag-proven owner and token owner. Root sockets
+    /// leave these unset.
+    fn live_principals(&self, community_id: CommunityId) -> Vec<LivePrincipal> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.value().0 == community_id)
+            .filter_map(|entry| {
+                let control = &entry.value().1;
+                let pubkey = control.pubkey.get()?;
+                let token_owner = control
+                    .proven_identity
+                    .read()
+                    .ok()
+                    .and_then(|identity| identity.as_ref()?.nip_fi.as_ref()?.owner());
+                Some(LivePrincipal {
+                    id: *entry.key(),
+                    pubkey: pubkey.to_vec(),
+                    nip_oa_owner: control.nip_oa_owner.get().copied(),
+                    token_owner,
+                })
+            })
+            .collect()
+    }
+
+    /// Revokes the access of each listed socket still registered.
+    fn revoke_connections(&self, ids: &[Uuid]) -> usize {
+        ids.iter()
+            .filter_map(|id| self.connections.get(id))
+            .map(|entry| entry.value().1.revoke_access())
+            .count()
     }
 
     /// Returns the distinct communities with live sockets on this pod.
@@ -654,6 +718,10 @@ const REDIS_BOOTSTRAP_DRIVER_TIMEOUT: std::time::Duration =
 /// handshake, and PING together.
 pub async fn verify_redis_command_path(redis_url: &str) -> anyhow::Result<()> {
     let ping = async {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "one-shot startup PING with its own driver timeouts, kept off the serving connection"
+        )]
         let client = redis::Client::open(redis_url)
             .map_err(|error| anyhow::anyhow!("{REDIS_BOOTSTRAP_FAILURE}: {error}"))?;
         let config = redis::AsyncConnectionConfig::new()
@@ -697,6 +765,18 @@ impl AdmissionOutcome {
             Self::CheckError => "check_error",
         }
     }
+}
+
+/// The [`Scope::User`] for a pubkey held as bytes.
+///
+/// Checks only that `pubkey` is 32 bytes and copies them unchanged, so the
+/// cache and database keys stay the same. It does not check that the bytes
+/// are a valid x-only key; authentication checks signatures before a caller
+/// gets here. Other lengths fail with `InvalidData`.
+pub(crate) fn user_scope(community: CommunityId, pubkey: &[u8]) -> Result<Scope, buzz_db::DbError> {
+    nostr::PublicKey::from_slice(pubkey)
+        .map(|pubkey| Scope::User(community, pubkey))
+        .map_err(|_| buzz_db::DbError::InvalidData("pubkey is not a valid key".into()))
 }
 
 fn record_admission_check(outcome: AdmissionOutcome) {
@@ -827,6 +907,22 @@ where
     (closed, failures)
 }
 
+/// A live socket's authenticated principal, the owner its own NIP-OA tag
+/// proved, and the owner its NIP-FI token asserted, if any.
+struct LivePrincipal {
+    id: Uuid,
+    pubkey: Vec<u8>,
+    nip_oa_owner: Option<[u8; 32]>,
+    token_owner: Option<[u8; 32]>,
+}
+
+/// A serialized fan-out frame as a WebSocket text message.
+fn fan_out_text(msg: &Arc<Bytes>) -> WsMessage {
+    let text = WsUtf8Bytes::try_from(Bytes::clone(msg.as_ref()))
+        .expect("relay fan-out frames are serialized UTF-8 JSON");
+    WsMessage::Text(text)
+}
+
 /// Tracks active Nostr WebSocket connections and provides message routing by connection ID.
 pub struct ConnectionManager {
     connections: DashMap<Uuid, ConnEntry>,
@@ -840,6 +936,15 @@ pub struct ConnectionManager {
     /// after the drain snapshot self-signal, so no upgrade-vs-shutdown
     /// interleaving can produce a connection that misses the restart close.
     draining: AtomicBool,
+}
+
+impl ConnEntry {
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let stored = self.authenticated_pubkey.read().ok()?;
+        let proven = stored.as_deref()?;
+        let session = self.nip_fi.read().ok()?;
+        Some(visit(session.as_ref()?, proven))
+    }
 }
 
 impl ConnectionManager {
@@ -886,6 +991,7 @@ impl ConnectionManager {
                 backpressure_count,
                 subscriptions,
                 authenticated_pubkey: Arc::new(std::sync::RwLock::new(None)),
+                subscription_channel_scope: std::sync::RwLock::new(None),
                 nip_fi: std::sync::RwLock::new(None),
                 admitted_owner: std::sync::OnceLock::new(),
                 admitted: AtomicBool::new(false),
@@ -976,6 +1082,31 @@ impl ConnectionManager {
         }
     }
 
+    /// Whether `conn_id` is an agent's socket (it was admitted with an owner);
+    /// `None` until AUTH has succeeded.
+    pub(crate) fn admitted_agent(&self, conn_id: Uuid) -> Option<bool> {
+        let entry = self.connections.get(&conn_id)?;
+        entry
+            .admitted
+            .load(Ordering::Acquire)
+            .then(|| entry.admitted_owner.get().is_some())
+    }
+
+    /// The live grant and handshake community for a virtual root session.
+    pub(crate) fn virtual_grant(
+        &self,
+        conn_id: Uuid,
+    ) -> Option<(CommunityId, crate::nip_fi_virtual_trust::Grant)> {
+        let entry = self.connections.get(&conn_id)?;
+        let proven = entry.authenticated_pubkey.read().ok()?;
+        let session = entry.nip_fi.read().ok()?;
+        let grant = crate::nip_fi_virtual_trust::Grant::from_session(
+            session.as_ref()?,
+            proven.as_deref()?,
+        )?;
+        Some((entry.community_id, grant))
+    }
+
     /// Mark `conn_id` admitted, once AUTH has succeeded.
     pub fn mark_admitted(&self, conn_id: Uuid) {
         if let Some(entry) = self.connections.get(&conn_id) {
@@ -1033,12 +1164,87 @@ impl ConnectionManager {
             .and_then(|entry| entry.authenticated_pubkey.read().ok()?.clone())
     }
 
+    pub(crate) fn set_subscription_channel_scope(&self, id: Uuid, channels: Option<Vec<Uuid>>) {
+        if let Some(entry) = self.connections.get(&id) {
+            *entry
+                .subscription_channel_scope
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = channels;
+        }
+    }
+
+    pub(crate) fn git_subscription_reader(
+        &self,
+        id: Uuid,
+    ) -> Option<buzz_db::git_visibility::Recipient> {
+        let entry = self.connections.get(&id)?;
+        let key = entry.authenticated_pubkey.read().ok()?;
+        let key = key.as_deref()?.try_into().ok()?;
+        let scope = entry.subscription_channel_scope.read().ok()?.clone();
+        Some(buzz_db::git_visibility::Recipient {
+            id,
+            pubkey: key,
+            channel_ids: scope,
+        })
+    }
+
     /// Cancel a single connection by ID. A no-op if the connection is not
     /// registered (already deregistered or never known).
     pub(crate) fn cancel_conn(&self, conn_id: Uuid) {
         if let Some(entry) = self.connections.get(&conn_id) {
             entry.cancel.cancel();
         }
+    }
+
+    /// The outbound data sender and cancellation token of a live connection,
+    /// for a frame that must wait for room off the fan-out path.
+    pub(crate) fn data_sender(
+        &self,
+        conn_id: Uuid,
+    ) -> Option<(mpsc::Sender<WsMessage>, CancellationToken)> {
+        self.connections
+            .get(&conn_id)
+            .map(|entry| (entry.tx.clone(), entry.cancel.clone()))
+    }
+
+    /// Authenticated principals of root sockets in `community`, each with its
+    /// NIP-OA tag-proven owner and token owner. Unauthenticated sockets are
+    /// skipped.
+    fn live_principals(&self, community: CommunityId) -> Vec<LivePrincipal> {
+        self.connections
+            .iter()
+            .filter(|entry| entry.community_id == community)
+            .filter_map(|entry| {
+                let pubkey = entry.authenticated_pubkey.read().ok()?.clone()?;
+                let token_owner = entry
+                    .nip_fi
+                    .read()
+                    .ok()
+                    .and_then(|session| session.as_ref()?.owner());
+                Some(LivePrincipal {
+                    id: *entry.key(),
+                    pubkey,
+                    nip_oa_owner: entry.community_control.nip_oa_owner.get().copied(),
+                    token_owner,
+                })
+            })
+            .collect()
+    }
+
+    /// Closes each listed connection still registered, sending `reason` in a
+    /// final `OK false` frame first, as [`Self::disconnect_pubkey`] does.
+    fn close_connections(&self, ids: &[Uuid], event_id: &str, reason: &str) -> usize {
+        let frame = crate::protocol::RelayMessage::ok(event_id, false, reason);
+        ids.iter()
+            .filter_map(|id| self.connections.get(id))
+            .map(|entry| {
+                let _ = entry
+                    .ctrl_tx
+                    .try_send(WsMessage::Text(frame.clone().into()));
+                entry.community_control.claim_removed();
+                entry.cancel.cancel();
+            })
+            .count()
     }
 
     /// Disconnect every live connection authenticated as `pubkey`, or
@@ -1121,23 +1327,41 @@ impl ConnectionManager {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.with_nip_fi(&mut visit);
+        }
+    }
+
+    /// Disconnects a single connection `conn_id` through the NIP-FI denial
+    /// transition (enqueuing the denial NOTICE and Policy close, then
+    /// cancelling the socket).
+    pub(crate) fn disconnect_nip_fi_conn(&self, conn_id: Uuid) -> bool {
+        let Some(entry) = self.connections.get(&conn_id) else {
+            return false;
+        };
+        entry
+            .community_control
+            .manager_disconnect_nip_fi(&entry.terminal_ctrl_tx);
+        true
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a connection's
+    /// NIP-FI session and proven key; the same denial transition closes each
+    /// match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
-            let matches = entry
-                .authenticated_pubkey
-                .read()
-                .ok()
-                .map(|stored| {
-                    stored.as_deref().is_some_and(|proven| {
-                        entry.nip_fi.read().is_ok_and(|session| {
-                            session
-                                .as_ref()
-                                .is_some_and(|s| s.matches(issuer, proven, pubkey, scope))
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if matches {
+            if entry.with_nip_fi(&matches).unwrap_or(false) {
                 // Winner-only enqueue on the terminal channel, then cancel.
                 entry
                     .community_control
@@ -1341,9 +1565,29 @@ impl ConnectionManager {
     /// The shared `Bytes` payload is cloned into the outbound WS message without
     /// copying the frame body. Callers must only pass valid UTF-8 bytes.
     pub fn send_to_text_bytes(&self, conn_id: Uuid, msg: Arc<Bytes>) -> bool {
-        let text = WsUtf8Bytes::try_from(Bytes::clone(msg.as_ref()))
-            .expect("relay fan-out frames are serialized UTF-8 JSON");
-        self.try_send_ws_message(conn_id, WsMessage::Text(text))
+        self.try_send_ws_message(conn_id, fan_out_text(&msg))
+    }
+
+    /// [`Self::send_to_text_bytes`] for a frame whose loss is handled by its
+    /// own subscription close rather than the connection's slow-client grace:
+    /// a full buffer neither counts toward nor trips the grace limit.
+    pub fn try_send_text_bytes_outside_grace(
+        &self,
+        conn_id: Uuid,
+        msg: Arc<Bytes>,
+    ) -> crate::subscription::FrameSend {
+        use crate::subscription::FrameSend;
+        let Some(entry) = self.connections.get(&conn_id) else {
+            return FrameSend::Closed;
+        };
+        match entry.tx.try_send(fan_out_text(&msg)) {
+            Ok(()) => {
+                entry.backpressure_count.store(0, Ordering::Relaxed);
+                FrameSend::Queued
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => FrameSend::Full,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => FrameSend::Closed,
+        }
     }
 
     fn try_send_ws_message(&self, conn_id: Uuid, msg: WsMessage) -> bool {
@@ -1446,6 +1690,9 @@ pub struct ChannelAccess {
     pub implicit: Vec<Uuid>,
     member: Arc<buzz_db::channel_members::ChannelSet>,
     open: Option<Arc<OpenChannels>>,
+    /// Whether this request read the member half itself, after it arrived,
+    /// rather than taking a cached entry.
+    member_read: bool,
 }
 
 impl ChannelAccess {
@@ -1502,6 +1749,18 @@ pub struct AppState {
     pub community_revalidator_cancel: CancellationToken,
     /// Cancels push claims and in-flight delivery on process shutdown.
     pub push_cancel: CancellationToken,
+    /// Cancels the NIP-SL scheduled-send release leader on graceful shutdown so
+    /// in-flight releases finish `commit() + deliver()` and the session lock is
+    /// released immediately instead of being held through drain.
+    pub scheduled_release_cancel: CancellationToken,
+    /// In-process wake signal for the scheduled-send release leader on this pod.
+    pub scheduled_release_wake: Arc<tokio::sync::Notify>,
+    /// Per-process monotonic-to-Postgres `clock_timestamp()` calibration anchor
+    /// refreshed every 60 s when NIP-FI deferred actions are enabled, freezing
+    /// session admission times at WS upgrade / HTTP admission with <= 70 ms
+    /// constant early bias instead of growing with session age.
+    storage_clock_anchor:
+        Arc<std::sync::RwLock<Option<buzz_db::scheduled_send::StorageClockAnchor>>>,
     /// Test/telemetry counter for archive disconnect publication attempts.
     pub community_disconnect_publish_attempts: Arc<AtomicU64>,
     /// Semaphore limiting total concurrent connections.
@@ -1544,6 +1803,12 @@ pub struct AppState {
     /// cross-community non-interference violation. Entries expire after 60
     /// seconds via moka's TTL eviction — bounded regardless of subscriber health.
     pub local_event_ids: Arc<moka::sync::Cache<(CommunityId, [u8; 32]), ()>>,
+    /// The echo record for the addressed topics, kept apart from
+    /// [`Self::local_event_ids`]: one event is published to its channel's
+    /// topic and to an addressed topic, and each of the two echoes must be
+    /// suppressed on its own. A shared record would let the first echo consume
+    /// the mark and hand the second to local subscribers again.
+    pub(crate) local_addressed_event_ids: Arc<moka::sync::Cache<(CommunityId, [u8; 32]), ()>>,
     /// All active memberships per community and user, shared by channel checks.
     pub(crate) membership_cache: Arc<crate::membership_cache::MembershipCache>,
     /// Member channels cache: (community_id, pubkey_bytes) → the channels the
@@ -1588,6 +1853,14 @@ pub struct AppState {
     pub audio_rooms: Arc<AudioRoomManager>,
     /// Set to `true` on SIGTERM — readiness probe returns 503.
     pub shutting_down: Arc<AtomicBool>,
+    /// `true` while a required automatic backfill is incomplete — readiness
+    /// probe returns 503. Set before the health listener binds and cleared
+    /// once by [`crate::backfill::Backfills`]; never set in manual mode.
+    pub backfills_incomplete: Arc<AtomicBool>,
+    /// This build's backfill definitions, shared by the worker and the
+    /// operator API. Set by `main.rs` before the state is shared; empty
+    /// otherwise.
+    pub backfills: Arc<crate::backfill::Catalog>,
     /// Cached shared-dependency evaluation behind the diagnostic `/_status`
     /// endpoint, owned by [`crate::readiness::run_dependency_sampler`]. Never
     /// consulted by a Kubernetes probe, and never evaluated by a request.
@@ -1620,6 +1893,9 @@ pub struct AppState {
     /// Per-uploader sliding-window rate limiter for media upload starts.
     /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
     pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Background shadow media-read evaluations this relay runs at once.
+    /// A read that finds none free skips its evaluation (`reason="skipped"`).
+    pub media_shadow_permits: Arc<tokio::sync::Semaphore>,
     /// Per-claimer fixed-window rate limiter for invite claim attempts
     /// (`POST /api/invites/claim`). Entries expire after the claim window and
     /// the cache has a hard capacity because pre-membership callers can cheaply
@@ -1680,6 +1956,13 @@ pub struct AppState {
     pub tenant_host_cache: Arc<crate::host_cache::HostCache>,
     /// Lets concurrent misses on [`Self::tenant_host_cache`] share one read.
     pub(crate) tenant_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
+    /// Lets concurrent host-policy fills share one read. Kept apart from
+    /// [`Self::tenant_host_reads`]: a routing read holds that gate while it
+    /// waits on the serving pool, and a policy fill must not wait behind it.
+    pub(crate) policy_host_reads: Arc<crate::shared_reads::SharedReads<String>>,
+    /// Lets concurrent identical author lookups on the bridge `/query` path
+    /// share one read (see [`crate::shared_lookups`]).
+    pub(crate) shared_lookups: Arc<crate::shared_lookups::SharedLookups>,
 
     /// Runtime conformance tracer. Production binds [`crate::conformance::NoopTracer`]
     /// (zero cost). Conformance tests bind [`crate::conformance::JsonlTracer`] to
@@ -1687,6 +1970,10 @@ pub struct AppState {
     /// See `crates/buzz-conformance/` and `crate::conformance` for the
     /// schema, emitter helpers, and the independent checker.
     pub tracer: Arc<dyn buzz_conformance::Tracer>,
+    /// The Git land's conformance trace (`buzz_conformance::git_land`).
+    pub land_tracer: Arc<dyn buzz_conformance::git_land::LandTracer>,
+    /// The NIP-FI allowlist conformance trace (`buzz_conformance::nip_fi`).
+    pub fi_tracer: Arc<dyn buzz_conformance::nip_fi::FiTracer>,
 
     /// Inter-relay mesh handle, set once by `main.rs` after `mesh_boot` (never
     /// a constructor parameter, so `AppState::new` call sites are untouched).
@@ -1738,16 +2025,37 @@ pub struct AppState {
     /// atomic jti-reservation + deny-entry insertion happens inside `verify()`.
     pub nip_fi_command_verifier:
         Option<Arc<buzz_auth::CommandVerifier<Arc<buzz_auth::ProductionJwksSource>>>>,
-    /// Shared NIP-FI command `(iss, jti)` replay claim — the cross-pod fence
-    /// on top of the verifier's per-pod reservation.  Redis `SET NX EX`, like
-    /// `nip98_replay`; callers fail closed on error.
+    /// Shared NIP-FI command `(mode, iss, jti)` replay claim and durable deny
+    /// store backed by PostgreSQL (`nip_fi_command_replays` and
+    /// `nip_fi_disconnects`); callers fail closed on error.
     pub nip_fi_command_replay: Arc<dyn CommandReplayGuard>,
     /// Detached cross-pod NIP-FI disconnect publishes.  Spawning through it
     /// lets tests wait for every publish to finish; nothing waits on it in
     /// production.
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
+    /// Detached read-state signal sends (`api::buzz_v1::signal`). Spawning
+    /// through it lets tests wait for every send to finish and then count
+    /// what arrived; nothing waits on it in production.
+    pub read_state_signal_tasks: tokio_util::task::TaskTracker,
+    /// The read-state signals this process is about to send, one per person,
+    /// each by the content it will carry (`api::buzz_v1::signal`).
+    pub(crate) read_state_signals_pending: Arc<DashMap<(CommunityId, nostr::PublicKey), String>>,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+    pub(crate) nip_fi_candidate_lookups: Arc<crate::nip_fi_core::CandidateLookups>,
+    /// Shared across all tenants and ingress adapters. Candidate lookups
+    /// must leave writer capacity for authenticated traffic.
+    pub(crate) nip_fi_candidate_reads: Arc<tokio::sync::Semaphore>,
+    /// Zero-TTL per-community batcher coalescing concurrent live virtual-grant
+    /// checks across audio frames and participants into one fresh DB query.
+    pub(crate) nip_fi_virtual_grant_batcher: Arc<crate::nip_fi_virtual_trust::VirtualGrantBatcher>,
+    /// Wakes the virtual trust poller for a prompt rescan after a missed
+    /// revocation notification (subscription reconnect or broadcast lag).
+    pub(crate) nip_fi_virtual_rescan: Arc<tokio::sync::Notify>,
+
+    /// The process feature flags. Declared defaults until `main.rs` installs
+    /// the provider chosen at startup.
+    pub feature_flags: Arc<crate::settings::provider::FeatureFlags>,
 }
 
 impl AppState {
@@ -1757,10 +2065,23 @@ impl AppState {
         crate::nip_fi_policy::required_dependencies_ready(self)
     }
 
-    /// The NIP-FI community source admission resolves against.
+    /// The NIP-FI community source admission resolves against: the JWT
+    /// source, with the virtual-only fallback.
     pub(crate) fn nip_fi_communities(&self) -> crate::nip_fi_core::Communities<'_> {
+        crate::nip_fi_core::Communities::Relay(self)
+    }
+
+    /// The JWT community source alone.
+    pub(crate) fn nip_fi_jwt_communities(&self) -> crate::nip_fi_core::Communities<'_> {
         use crate::nip_fi_config::CommunitySource;
         use crate::nip_fi_core::Communities;
+        if self.config.nip_fi.is_virtual_only() || self.config.nip_fi.mode.is_off() {
+            // Off also deliberately skips the database resolver, even with
+            // issuers configured. Explicit virtual evidence still resolves.
+            // Empty static map: every JWT lookup is a confirmed unmapped miss
+            // (never grants JWT access, never masquerades as a resolver outage).
+            return Communities::Env(&self.config.nip_fi.communities);
+        }
         match (self.config.nip_fi.source, &self.nip_fi_resolver) {
             (CommunitySource::Env, _) => Communities::Env(&self.config.nip_fi.communities),
             (CommunitySource::Database, Some(resolver)) => Communities::Database(resolver),
@@ -1851,15 +2172,21 @@ impl AppState {
         );
         let nip98_replay: Arc<dyn Nip98ReplayGuard> =
             Arc::new(RedisNip98ReplayGuard::new(redis_pool.clone()));
-        let nip_fi_command_replay =
-            crate::api::nip_fi::command_replay_guard(redis_pool.clone(), config.nip_fi.mode);
+        let nip_fi_command_replay = crate::api::nip_fi::command_replay_guard(
+            db.clone(),
+            config.nip_fi.mode,
+            config.nip_fi.max_connection_lifetime_secs,
+            config.nip_fi.max_retained_disconnect_records_per_issuer,
+        );
         let gif_http_client = crate::api::gifs::build_gif_http_client();
         let admission_rate_limiter = Arc::new(RedisRateLimiter::new(redis_pool.clone()));
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
-        let shared_read_wait =
-            db.pool().options().get_acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
+        // At most a quarter of the writer pool for pre-admission lookups,
+        // with one slot even on a single-connection development relay.
+        let candidate_slots = (db.pool_stats().max / 4).max(1) as usize;
+        let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
             db,
@@ -1875,6 +2202,9 @@ impl AppState {
             community_connections: Arc::new(CommunityConnectionRegistry::new()),
             community_revalidator_cancel: CancellationToken::new(),
             push_cancel: CancellationToken::new(),
+            scheduled_release_cancel: CancellationToken::new(),
+            scheduled_release_wake: Arc::new(tokio::sync::Notify::new()),
+            storage_clock_anchor: Arc::new(std::sync::RwLock::new(None)),
             community_disconnect_publish_attempts: Arc::new(AtomicU64::new(0)),
             conn_semaphore: Arc::new(Semaphore::new(max_connections)),
             handler_semaphore: Arc::new(Semaphore::new(max_concurrent_handlers)),
@@ -1886,6 +2216,12 @@ impl AppState {
             huddle_liveness_generation: Uuid::new_v4(),
 
             local_event_ids: Arc::new(
+                moka::sync::Cache::builder()
+                    .max_capacity(10_000)
+                    .time_to_live(std::time::Duration::from_secs(60))
+                    .build(),
+            ),
+            local_addressed_event_ids: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(10_000)
                     .time_to_live(std::time::Duration::from_secs(60))
@@ -1934,6 +2270,8 @@ impl AppState {
             git_pack_cache,
             audio_rooms: Arc::new(AudioRoomManager::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            backfills_incomplete: Arc::new(AtomicBool::new(false)),
+            backfills: Arc::new(crate::backfill::Catalog::empty()),
             dependency_diagnostics: Arc::new(crate::readiness::DependencyDiagnostics::default()),
             dependency_sampler_cancel: CancellationToken::new(),
             dependency_completion_publisher_cancel: CancellationToken::new(),
@@ -1944,6 +2282,9 @@ impl AppState {
             admission_rate_limiter,
             observer_rate_limiter: Arc::new(DashMap::new()),
             media_upload_rate_limiter: Arc::new(DashMap::new()),
+            media_shadow_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::media_access::SHADOW_EVALUATIONS,
+            )),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(crate::api::invites::CLAIM_RATE_CACHE_CAPACITY)
@@ -1984,11 +2325,18 @@ impl AppState {
                 10_000,
                 shared_read_wait,
             )),
+            policy_host_reads: Arc::new(crate::shared_reads::SharedReads::new(
+                10_000,
+                shared_read_wait,
+            )),
+            shared_lookups: Arc::new(crate::shared_lookups::SharedLookups::new(shared_read_wait)),
             // Default to NoopTracer: production builds pay zero cost.
             // Conformance tests overwrite this with a JsonlTracer after
             // construction (see test helpers in
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
+            land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
+            fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
             nip_fi_policy,
@@ -2002,7 +2350,19 @@ impl AppState {
             nip_fi_command_verifier: None,
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signal_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signals_pending: Arc::default(),
             nip_fi_shadow_sessions: Arc::default(),
+            nip_fi_candidate_lookups: Arc::new(crate::nip_fi_core::CandidateLookups::new(
+                shared_read_wait,
+            )),
+            nip_fi_candidate_reads: Arc::new(tokio::sync::Semaphore::new(candidate_slots)),
+            nip_fi_virtual_grant_batcher: Arc::default(),
+            nip_fi_virtual_rescan: Arc::default(),
+            feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
+                "static",
+                Arc::new(crate::settings::flags::StaticEvaluator),
+            )),
         };
         (
             state,
@@ -2019,6 +2379,7 @@ impl AppState {
     pub fn begin_shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.push_cancel.cancel();
+        self.scheduled_release_cancel.cancel();
         self.db.cancel_push_enqueue();
     }
 
@@ -2071,6 +2432,16 @@ impl AppState {
             .insert((community, event_id.to_bytes()), ());
     }
 
+    /// [`Self::mark_local_event`] for the addressed-topic copy of an event.
+    pub(crate) fn mark_local_addressed_event(
+        &self,
+        community: CommunityId,
+        event_id: &nostr::EventId,
+    ) {
+        self.local_addressed_event_ids
+            .insert((community, event_id.to_bytes()), ());
+    }
+
     /// Check the user's complete active-membership snapshot, cached for at
     /// most 10 seconds from its query's connection checkout. Concurrent
     /// channel checks share a bounded load; oversized users and timed-out waiters
@@ -2081,6 +2452,7 @@ impl AppState {
         channel_id: Uuid,
         pubkey: &[u8],
     ) -> Result<bool, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
         self.membership_cache
             .contains(
                 (community_id, pubkey.to_vec()),
@@ -2089,8 +2461,7 @@ impl AppState {
                     // Database futures are large in debug builds. Allocate
                     // only on a miss, without inflating every caller's stack.
                     Box::pin(self.db.get_active_membership_ids_read_at(
-                        community_id,
-                        pubkey,
+                        user,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
                     .await
@@ -2098,7 +2469,11 @@ impl AppState {
                 async {
                     // Keep the fallback query out of every caller's future
                     // layout, and allocate it only when a point check is needed.
-                    Box::pin(self.db.is_member(community_id, channel_id, pubkey)).await
+                    Box::pin(
+                        self.db
+                            .is_member(Scope::Channel(community_id, channel_id), pubkey),
+                    )
+                    .await
                 },
             )
             .await
@@ -2120,7 +2495,7 @@ impl AppState {
                 pubkeys,
                 |pubkeys| async move {
                     Box::pin(self.db.get_active_membership_ids_bulk_read_at(
-                        community_id,
+                        Scope::Community(community_id),
                         &pubkeys,
                         (crate::membership_cache::MAX_MEMBERSHIPS + 1) as u32,
                     ))
@@ -2128,8 +2503,7 @@ impl AppState {
                 },
                 |pubkeys| async move {
                     let pairs = Box::pin(self.db.membership_pairs(
-                        community_id,
-                        &[channel_id],
+                        Scope::Channels(community_id, [channel_id].to_vec()),
                         &pubkeys,
                     ))
                     .await?;
@@ -2147,7 +2521,8 @@ impl AppState {
     ) -> Result<bool, buzz_db::DbError> {
         self.community_active
             .get(community_id, || {
-                self.db.is_community_active_read_at(community_id)
+                self.db
+                    .is_community_active_read_at(Scope::Home(community_id))
             })
             .await
     }
@@ -2165,7 +2540,7 @@ impl AppState {
         self.restriction_cache
             .get((community_id, pubkey.to_vec()), || {
                 self.db
-                    .moderation_restriction_state_read_at(community_id, pubkey)
+                    .moderation_restriction_state_read_at(Scope::Home(community_id), pubkey)
             })
             .await
     }
@@ -2409,6 +2784,64 @@ impl AppState {
         }
     }
 
+    /// [`Self::revoke_live_access`] that awaits each cross-pod publish, for a
+    /// caller that must report whether every pod was told. A failed publish or
+    /// agent lookup does not stop the rest: every local socket still closes,
+    /// and the first error is returned so the caller can retry.
+    pub async fn revoke_live_access_awaited(
+        &self,
+        tenant: &TenantContext,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let mut first_err = self
+            .disconnect_pubkey_clusterwide_awaited(tenant, pubkey, event_id, reason)
+            .await
+            .err();
+        match self
+            .db
+            .list_agents_for_owner(Scope::Home(tenant.community()), pubkey)
+            .await
+        {
+            Ok(agents) => {
+                for agent in &agents {
+                    if let Err(e) = self
+                        .disconnect_pubkey_clusterwide_awaited(tenant, agent, event_id, reason)
+                        .await
+                    {
+                        first_err.get_or_insert(e);
+                    }
+                }
+            }
+            Err(e) => {
+                first_err.get_or_insert(format!("owned-agent lookup failed: {e}"));
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
+    async fn disconnect_pubkey_clusterwide_awaited(
+        &self,
+        tenant: &TenantContext,
+        pubkey: &[u8],
+        event_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        self.disconnect_pubkey_local(tenant.community(), pubkey, event_id, reason, false);
+        let command = ConnControl::DisconnectPubkey {
+            pubkey: pubkey.to_vec(),
+            event_id: event_id.to_string(),
+            reason: reason.to_string(),
+            unowned_only: false,
+        };
+        self.pubsub
+            .publish_conn_control(tenant, &command)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("conn-control publish failed: {e}"))
+    }
+
     async fn disconnect_owned_agents(
         &self,
         tenant: &TenantContext,
@@ -2418,7 +2851,7 @@ impl AppState {
     ) -> Result<usize, String> {
         let agents = self
             .db
-            .list_agents_for_owner(tenant.community(), owner)
+            .list_agents_for_owner(Scope::Home(tenant.community()), owner)
             .await
             .map_err(|e| e.to_string())?;
         Ok(agents
@@ -2530,7 +2963,7 @@ impl AppState {
     ) -> anyhow::Result<usize> {
         let closed = self
             .db
-            .with_community_archive_fence(tenant.community(), archived_at, || {
+            .with_community_archive_fence(Scope::Home(tenant.community()), archived_at, || {
                 self.community_connections
                     .disconnect_archived_community(tenant.community())
             })
@@ -2547,6 +2980,67 @@ impl AppState {
             )
             .await?;
         Ok(closed)
+    }
+
+    /// Sample Postgres `clock_timestamp()` and update this process's
+    /// monotonic-to-storage clock calibration anchor. Best-effort: failures
+    /// leave any existing anchor intact and admission falls back to
+    /// in-transaction monotonic back-projection once an anchor expires.
+    ///
+    /// Measures round-trip time (`mono_after - mono_before`) and skips
+    /// replacing a still-fresh anchor when a slow sample (> 50 ms RTT) would
+    /// needlessly widen the early bias.
+    pub async fn refresh_storage_clock_anchor(&self) {
+        const MAX_CALIBRATION_RTT: std::time::Duration = std::time::Duration::from_millis(50);
+        let mono_before = std::time::Instant::now();
+        match self.db.storage_clock_now().await {
+            Ok(storage_time) => {
+                let mono_after = std::time::Instant::now();
+                let rtt = mono_after.saturating_duration_since(mono_before);
+                let mut guard = self
+                    .storage_clock_anchor
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let current_is_fresh = guard.is_some_and(|existing| {
+                    mono_after.saturating_duration_since(existing.mono_after)
+                        < buzz_db::scheduled_send::STORAGE_CLOCK_ANCHOR_MAX_AGE / 2
+                });
+                if rtt > MAX_CALIBRATION_RTT && current_is_fresh {
+                    tracing::debug!(
+                        rtt_ms = rtt.as_millis(),
+                        "skipping slow NIP-FI storage clock calibration sample while anchor is fresh"
+                    );
+                    return;
+                }
+                *guard = Some(buzz_db::scheduled_send::StorageClockAnchor {
+                    storage_time,
+                    mono_after,
+                });
+            }
+            Err(e) => {
+                tracing::warn!("NIP-FI storage clock calibration failed: {e}");
+            }
+        }
+    }
+
+    /// Project a local monotonic admission instant onto Postgres's storage
+    /// clock using this process's calibrated anchor, if fresh (`<= 120 s`).
+    /// Never touches the database (~20 ns RwLock read).
+    pub fn project_storage_admission_time(
+        &self,
+        admitted_at_mono: std::time::Instant,
+    ) -> Option<(i64, i32)> {
+        let anchor = *self
+            .storage_clock_anchor
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        anchor.and_then(|a| a.project_admission_time(admitted_at_mono))
+    }
+
+    /// Wake the scheduled-send release leader on this pod immediately (no-op if
+    /// another pod holds leadership; that leader picks up work on its 5 s poll).
+    pub fn notify_scheduled_send_wake(&self) {
+        self.scheduled_release_wake.notify_one();
     }
 
     /// Consumes cross-pod connection-control commands until the broadcast closes.
@@ -2640,7 +3134,7 @@ impl AppState {
         match archived_at {
             Some(archived_at) => {
                 self.db
-                    .with_community_archive_fence(community_id, archived_at, || {
+                    .with_community_archive_fence(Scope::Home(community_id), archived_at, || {
                         self.community_connections
                             .disconnect_archived_community(community_id)
                     })
@@ -2668,7 +3162,7 @@ impl AppState {
         community_id: CommunityId,
     ) -> Result<Option<usize>, buzz_db::DbError> {
         self.db
-            .with_inactive_community_fence(community_id, |archived_at| {
+            .with_inactive_community_fence(Scope::Home(community_id), |archived_at| {
                 if archived_at.is_some() {
                     self.community_connections
                         .disconnect_archived_community(community_id)
@@ -2680,7 +3174,8 @@ impl AppState {
             .await
     }
 
-    /// Revalidate lifecycle and effective FI policy for every locally bound community.
+    /// Revalidate lifecycle, effective FI policy and members-only admission
+    /// for every locally bound community.
     ///
     /// Reads the writer by immutable ID, independent of host-cache/pubsub delivery.
     /// Failed reads retain sockets until a later sweep; late registrations are
@@ -2689,58 +3184,66 @@ impl AppState {
         let (closed, failures) = revalidate_registered_communities(
             &self.community_connections,
             |community_id| async move {
-                let mode = self.config.nip_fi.mode;
-                if mode.evaluates() {
-                    let policy = match tokio::time::timeout(
-                        crate::nip_fi_policy::POLICY_READ_BUDGET,
-                        self.db.community_auth_policy(community_id),
-                    )
-                    .await
-                    {
-                        Ok(Ok(policy)) => policy,
-                        Ok(Err(error)) => {
+                let policy = match tokio::time::timeout(
+                    crate::nip_fi_policy::POLICY_READ_BUDGET,
+                    self.db.community_auth_policy(Scope::Home(community_id)),
+                )
+                .await
+                {
+                    Ok(Ok(policy)) => policy,
+                    Ok(Err(error)) => {
+                        if self.config.nip_fi.mode.evaluates() {
                             metrics::counter!(
                                 "buzz_community_auth_policy_checks_total",
                                 "outcome" => "error",
                             ).increment(1);
-                            return Err(error);
                         }
-                        Err(_) => {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        if self.config.nip_fi.mode.evaluates() {
                             metrics::counter!(
                                 "buzz_community_auth_policy_checks_total",
                                 "outcome" => "timeout",
                             ).increment(1);
-                            tracing::warn!(%community_id, "community policy read timed out; retaining sockets until next tick");
-                            return Ok(0);
                         }
-                    };
-                    let required = policy.as_ref().is_some_and(|policy| {
-                        self.config
+                        tracing::warn!(%community_id, "community policy read timed out; retaining sockets until next tick");
+                        return Ok(0);
+                    }
+                };
+                if let Some(policy) = policy {
+                    let mut closed = 0;
+                    if self.config.nip_fi.mode.evaluates() {
+                        let required = self
+                            .config
                             .nip_fi
                             .effective_mode(policy.community_id, policy.requires_nip_fi)
-                            .enforces()
-                    });
-                    let outcome = if required {
-                        "required"
-                    } else if policy.is_some() {
-                        "optional"
-                    } else {
-                        "inactive"
-                    };
-                    metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => outcome).increment(1);
-                    if policy.is_some() {
-                        let closed = if required {
-                            self.community_connections.disconnect_auth_policy(community_id)
-                        } else {
-                            0
-                        };
+                            .enforces();
+                        let outcome = if required { "required" } else { "optional" };
+                        metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => outcome).increment(1);
+                        if required {
+                            closed = self.community_connections.disconnect_auth_policy(community_id);
+                        }
                         // Counts cancellation requests, not transport retirement or fleet completion.
                         metrics::counter!("buzz_community_auth_policy_disconnects_total").increment(closed as u64);
-                        return Ok(closed);
                     }
-                } else if self.db.is_community_active(community_id).await? {
-                    // Off and repair mode retain their existing lifecycle-only behavior.
-                    return Ok(0);
+                    if policy.members_only(self.config.require_relay_membership) {
+                        // Bounded like the policy read, so one slow roster
+                        // read cannot stall the sequential sweep.
+                        match tokio::time::timeout(
+                            crate::nip_fi_policy::POLICY_READ_BUDGET,
+                            self.disconnect_non_members(community_id),
+                        )
+                        .await
+                        {
+                            Ok(dropped) => closed += dropped?,
+                            Err(_) => tracing::warn!(%community_id, "members-only roster read timed out; retaining sockets until next tick"),
+                        }
+                    }
+                    return Ok(closed);
+                }
+                if self.config.nip_fi.mode.evaluates() {
+                    metrics::counter!("buzz_community_auth_policy_checks_total", "outcome" => "inactive").increment(1);
                 }
                 // Recheck inactive rows under the existing archive/deletion fence.
                 self.disconnect_if_inactive(community_id)
@@ -2753,6 +3256,63 @@ impl AppState {
             tracing::warn!(%community_id, %error, "community lifecycle or auth policy revalidation failed; retaining its sockets until next tick");
         }
         closed
+    }
+
+    /// Close this pod's sockets in a members-only community whose principal
+    /// is not on the roster and was not admitted through an owner who is.
+    /// One roster read covers every live principal.
+    pub(crate) async fn disconnect_non_members(
+        &self,
+        community_id: CommunityId,
+    ) -> Result<usize, buzz_db::DbError> {
+        let sockets = self.conn_manager.live_principals(community_id);
+        let audio = self.community_connections.live_principals(community_id);
+        if sockets.is_empty() && audio.is_empty() {
+            return Ok(0);
+        }
+        let mut keys: Vec<String> = sockets
+            .iter()
+            .chain(&audio)
+            .flat_map(|live| {
+                std::iter::once(hex::encode(&live.pubkey))
+                    .chain(live.nip_oa_owner.map(hex::encode))
+                    .chain(live.token_owner.map(hex::encode))
+            })
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let members = self
+            .db
+            .relay_members_among_writer(buzz_db::Scope::Home(community_id), &keys)
+            .await?;
+        let is_member = |key: &[u8]| members.contains(&hex::encode(key));
+        // Each socket keeps access only as a fresh AUTH would grant it
+        // (`check_membership`): as a member, through its NIP-FI token's
+        // owner, or, with NIP-OA auth on, through the owner its tag proved.
+        let allow_nip_oa = self.config.allow_nip_oa_auth;
+        let denied = |live: &Vec<LivePrincipal>| -> Vec<Uuid> {
+            live.iter()
+                .filter(|live| {
+                    let via_owner = match live.token_owner {
+                        Some(token_owner) => is_member(&token_owner),
+                        None => {
+                            allow_nip_oa && live.nip_oa_owner.is_some_and(|owner| is_member(&owner))
+                        }
+                    };
+                    !is_member(&live.pubkey) && !via_owner
+                })
+                .map(|live| live.id)
+                .collect()
+        };
+        // No client event triggered this close; label the `OK` like a ban.
+        let event_id = "0".repeat(64);
+        Ok(self.conn_manager.close_connections(
+            &denied(&sockets),
+            &event_id,
+            "restricted: not a member of this community",
+        ) + self
+            .community_connections
+            .revoke_connections(&denied(&audio)))
     }
 
     /// Get accessible channel IDs with a 10-second cache. Falls back to DB on miss.
@@ -2782,16 +3342,18 @@ impl AppState {
         community_id: CommunityId,
         pubkey: &[u8],
     ) -> Result<ChannelAccess, buzz_db::DbError> {
-        let member = self
+        let user = user_scope(community_id, pubkey)?;
+        let (member, member_read) = self
             .member_channels(
                 (community_id, pubkey.to_vec()),
-                self.db.get_member_channels_read_at(community_id, pubkey),
+                self.db.get_member_channels_read_at(user),
             )
             .await?;
         let open = self
             .open_channels(
                 community_id,
-                self.db.get_listed_open_channels_read_at(community_id),
+                self.db
+                    .get_listed_open_channels_read_at(Scope::Home(community_id)),
             )
             .await?;
         let mut implicit = member.implicit.clone();
@@ -2800,11 +3362,95 @@ impl AppState {
             implicit,
             member,
             open: Some(open),
+            member_read,
         })
     }
 
+    /// Whether `channel_id` is in the reader's implicit channel set: what
+    /// `get_channel_access_cached(..).implicit.contains(&channel_id)` answers,
+    /// from the same two cached halves but without building the set. The
+    /// member half is checked first, and the listed-open half is read only for
+    /// a channel it does not hold. A fan-out gate asks this once per reader per
+    /// event, so it must not clone and merge every channel the reader has.
+    pub async fn can_read_channel_cached(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+        channel_id: Uuid,
+    ) -> Result<bool, buzz_db::DbError> {
+        let user = user_scope(community_id, pubkey)?;
+        let (member, _) = self
+            .member_channels(
+                (community_id, pubkey.to_vec()),
+                self.db.get_member_channels_read_at(user),
+            )
+            .await?;
+        if member.implicit.contains(&channel_id) {
+            return Ok(true);
+        }
+        let open = self
+            .open_channels(
+                community_id,
+                self.db
+                    .get_listed_open_channels_read_at(Scope::Home(community_id)),
+            )
+            .await?;
+        Ok(open.ids.contains(&channel_id))
+    }
+
+    /// Re-reads `access`'s member half from the database, skipping the cached
+    /// entry, and rebuilds its implicit set. The open half is kept. A member
+    /// half this request already read itself (a cache miss) is kept as is.
+    ///
+    /// For a request that must see the reader's own just-accepted membership
+    /// write (a strong read), such as a system channel it just created. Its
+    /// own writes are member rows, so a fresh member half finds them even on a
+    /// pod that has not yet received the write's invalidation. The read is
+    /// the reader's own: it never waits on another request's read, which may
+    /// have begun before the write. It also drops a membership this pod still
+    /// caches after a removal elsewhere.
+    pub async fn refresh_member_channels(
+        &self,
+        community_id: CommunityId,
+        pubkey: &[u8],
+        access: &mut ChannelAccess,
+    ) -> Result<(), buzz_db::DbError> {
+        if access.member_read {
+            return Ok(());
+        }
+        let user = user_scope(community_id, pubkey)?;
+        self.refresh_member_channels_from(
+            (community_id, pubkey.to_vec()),
+            self.db.get_member_channels_read_at(user),
+            access,
+        )
+        .await
+    }
+
+    /// [`Self::refresh_member_channels`] with the member half from `read`.
+    async fn refresh_member_channels_from(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+        access: &mut ChannelAccess,
+    ) -> Result<(), buzz_db::DbError> {
+        access.member = self.read_member_channels(key, read).await?;
+        access.member_read = true;
+        access.implicit = access.member.implicit.clone();
+        if let Some(open) = &access.open {
+            buzz_db::channel_members::merge_channel_ids(&mut access.implicit, &open.ids);
+        }
+        Ok(())
+    }
+
     /// The member half for `key` from [`Self::member_channels_cache`] while it
-    /// is younger than [`MEMBER_CHANNELS_MAX_AGE`], else from `read`.
+    /// is younger than [`MEMBER_CHANNELS_MAX_AGE`], else from `read`, and
+    /// whether it came from `read`.
     ///
     /// A read answers its own request, but is cached only if no invalidation
     /// for its key ran while it read. Otherwise a read that saw a membership
@@ -2819,16 +3465,46 @@ impl AppState {
                 buzz_db::DbError,
             >,
         >,
-    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
+    ) -> Result<(Arc<buzz_db::channel_members::ChannelSet>, bool), buzz_db::DbError> {
         if let Some(cached) = self
             .member_channels_cache
             .get(&key)
             .filter(|member| member.read_at.elapsed() < MEMBER_CHANNELS_MAX_AGE)
         {
             metrics::counter!("buzz_accessible_channels_cache_hits_total").increment(1);
-            return Ok(cached.set);
+            return Ok((cached.set, false));
         }
         metrics::counter!("buzz_accessible_channels_cache_misses_total").increment(1);
+        Ok((self.read_member_channels(key, read).await?, true))
+    }
+
+    /// [`Self::member_channels`] without whether it read.
+    #[cfg(test)]
+    async fn member_channels_set(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
+        Ok(self.member_channels(key, read).await?.0)
+    }
+
+    /// Reads the member half for `key` and caches it if no invalidation for
+    /// `key` ran while it read (see [`Self::member_channels`]).
+    async fn read_member_channels(
+        &self,
+        key: (CommunityId, Vec<u8>),
+        read: impl std::future::Future<
+            Output = Result<
+                buzz_db::ReadAt<buzz_db::channel_members::ChannelSet>,
+                buzz_db::DbError,
+            >,
+        >,
+    ) -> Result<Arc<buzz_db::channel_members::ChannelSet>, buzz_db::DbError> {
         let load = self.member_channels_loads.begin(&key);
         let read = read.await?;
         let member = MemberChannels {
@@ -2984,7 +3660,7 @@ impl AppState {
             Some(row) => row.visibility.clone(),
             None => {
                 self.db
-                    .get_channel(community_id, channel_id)
+                    .get_channel(Scope::Channel(community_id, channel_id))
                     .await?
                     .visibility
             }
@@ -3055,8 +3731,9 @@ type NipFiComponents = (
 fn build_nip_fi_components(config: &crate::config::Config) -> NipFiComponents {
     use buzz_auth::{FederatedAssertionVerifier, HttpJwksFetcher, ProductionJwksSource};
 
-    if !config.nip_fi.mode.evaluates() {
+    if !config.nip_fi.mode.evaluates() || config.nip_fi.is_virtual_only() {
         // Off: no enforcement. DenyProtected: verifier never consulted (always 503).
+        // Virtual-only: explicit BUZZ_NIP_FI_ISSUERS=[]; no external JWT issuers or JWKS.
         return (None, None);
     }
 
@@ -3124,12 +3801,12 @@ async fn log_audit_entry(audit: &buzz_audit::AuditService, entry: buzz_audit::Ne
 /// Admission refusal (`AccessDenied`) is terminal: a quiescing or fenced
 /// community refuses for good.
 fn is_retryable_append_failure(error: &buzz_audit::AuditError) -> bool {
-    let database_error = match error {
-        buzz_audit::AuditError::Database(sqlx::Error::Database(e))
-        | buzz_audit::AuditError::Admission(buzz_db::DbError::Sqlx(sqlx::Error::Database(e))) => e,
-        _ => return false,
-    };
-    matches!(database_error.code().as_deref(), Some("55P03" | "57014"))
+    match error {
+        buzz_audit::AuditError::Database(e) | buzz_audit::AuditError::Admission(e) => {
+            e.is_lock_timeout() || e.is_statement_cancelled()
+        }
+        _ => false,
+    }
 }
 
 impl std::fmt::Debug for AppState {
@@ -3148,9 +3825,38 @@ pub(crate) mod tests {
     use std::collections::HashMap;
     use tokio::sync::Mutex;
 
+    /// The cache key conversion keeps all 32 bytes and checks only length.
     #[test]
-    fn fi_components_exist_only_in_evaluating_modes() {
+    fn user_scope_keeps_the_pubkey_bytes_and_rejects_other_lengths() {
+        let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let keys = nostr::Keys::generate();
+        let bytes = keys.public_key().to_bytes();
+        match user_scope(community, &bytes).expect("32 bytes") {
+            Scope::User(got_community, pubkey) => {
+                assert_eq!(got_community, community);
+                assert_eq!(pubkey.to_bytes(), bytes);
+            }
+            other => panic!("expected a user scope, got {other:?}"),
+        }
+
+        for len in [0, 31, 33] {
+            let err = user_scope(community, &[1u8; 33][..len]).expect_err("wrong length");
+            assert!(matches!(err, buzz_db::DbError::InvalidData(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn fi_components_exist_only_in_evaluating_modes_with_external_issuers() {
         let mut config = crate::config::Config::for_test();
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        for mode in [buzz_auth::NipFiMode::Shadow, buzz_auth::NipFiMode::Enforce] {
+            config.nip_fi.mode = mode;
+            let (verifier, jwks) = build_nip_fi_components(&config);
+            assert!(
+                verifier.is_none() && jwks.is_none(),
+                "virtual-only {mode:?}"
+            );
+        }
         config.nip_fi.jwks_configs = vec![buzz_auth::IssuerJwksConfig {
             issuer: "https://issuer.example".to_owned(),
             contract: buzz_auth::JwksSourceContract::new(
@@ -3160,6 +3866,21 @@ pub(crate) mod tests {
             )
             .expect("valid test contract"),
         }];
+        let keys = &config.nip_fi.jwks_configs[0];
+        config.nip_fi.registry.insert(
+            buzz_auth::IssuerPolicy::new(
+                keys.issuer.clone(),
+                vec!["https://community.example".to_owned()],
+                buzz_auth::TokenClass::DedicatedNipFi,
+                buzz_auth::FreshnessClass::OfflineJwt,
+                vec![jsonwebtoken::Algorithm::ES256],
+                30,
+                3600,
+                None,
+                keys.contract.clone(),
+            )
+            .expect("valid external issuer"),
+        );
         for source in [
             crate::nip_fi_config::CommunitySource::Env,
             crate::nip_fi_config::CommunitySource::Database,
@@ -3840,7 +4561,10 @@ pub(crate) mod tests {
         build_test_state(config, pool).await
     }
 
-    async fn build_test_state(config: crate::config::Config, pool: sqlx::PgPool) -> Arc<AppState> {
+    pub(crate) async fn build_test_state(
+        config: crate::config::Config,
+        pool: sqlx::PgPool,
+    ) -> Arc<AppState> {
         let db = buzz_db::Db::from_pool(pool.clone());
         let redis_pool = buzz_pubsub::redis_connection(&config.redis_url).expect("redis pool");
         let pubsub = Arc::new(
@@ -3848,9 +4572,9 @@ pub(crate) mod tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -3964,7 +4688,7 @@ pub(crate) mod tests {
             detail: serde_json::json!({"test": "lock-timeout-retry"}),
         };
 
-        // Mirrors buzz_audit::service::AUDIT_LOCK_NAMESPACE.
+        // Mirrors buzz_db::audit_log::AUDIT_LOCK_NAMESPACE.
         let lock_key = format!("buzz_audit:{community_id}");
         let mut holder = observer.acquire().await.expect("acquire lock holder");
         match held {
@@ -3985,7 +4709,7 @@ pub(crate) mod tests {
         }
         .expect("hold lock");
 
-        let audit = Arc::new(AuditService::new(audit_pool));
+        let audit = Arc::new(AuditService::new(buzz_db::AuditLog::from_pool(audit_pool)));
         let worker = tokio::spawn({
             let audit = Arc::clone(&audit);
             async move { log_audit_entry(&audit, entry).await }
@@ -4142,7 +4866,7 @@ pub(crate) mod tests {
             let host = format!("pool-wait-{}.local", Uuid::new_v4());
             let community = state
                 .db
-                .ensure_configured_community(&host)
+                .ensure_configured_community(Scope::Fleet, &host)
                 .await
                 .unwrap()
                 .id;
@@ -4198,7 +4922,9 @@ pub(crate) mod tests {
                     reader
                         .open_channels(
                             community,
-                            reader.db.get_listed_open_channels_read_at(community),
+                            reader
+                                .db
+                                .get_listed_open_channels_read_at(Scope::Home(community)),
                         )
                         .await
                 }
@@ -4262,7 +4988,12 @@ pub(crate) mod tests {
             let community = |label: &str| {
                 let db = state.db.clone();
                 let host = format!("{label}-{}.local", Uuid::new_v4());
-                async move { db.ensure_configured_community(&host).await.unwrap().id }
+                async move {
+                    db.ensure_configured_community(Scope::Fleet, &host)
+                        .await
+                        .unwrap()
+                        .id
+                }
             };
 
             let applied = community("archive-applied").await;
@@ -4318,7 +5049,10 @@ pub(crate) mod tests {
             let admin = sqlx::PgPool::connect(&database_url).await.unwrap();
             let community = state
                 .db
-                .ensure_configured_community(&format!("open-set-sf-{}.local", Uuid::new_v4()))
+                .ensure_configured_community(
+                    Scope::Fleet,
+                    &format!("open-set-sf-{}.local", Uuid::new_v4()),
+                )
                 .await
                 .unwrap()
                 .id;
@@ -4357,7 +5091,9 @@ pub(crate) mod tests {
                             state
                                 .open_channels(
                                     community,
-                                    state.db.get_listed_open_channels_read_at(community),
+                                    state
+                                        .db
+                                        .get_listed_open_channels_read_at(Scope::Home(community)),
                                 )
                                 .await
                         })
@@ -4457,7 +5193,10 @@ pub(crate) mod tests {
             let pool = sqlx::PgPool::connect(&database_url).await.unwrap();
             let community = writer_pod
                 .db
-                .ensure_configured_community(&format!("open-set-{}.local", Uuid::new_v4()))
+                .ensure_configured_community(
+                    Scope::Fleet,
+                    &format!("open-set-{}.local", Uuid::new_v4()),
+                )
                 .await
                 .unwrap()
                 .id;
@@ -4483,8 +5222,7 @@ pub(crate) mod tests {
                 writer_pod
                     .db
                     .create_channel_with_id(
-                        community,
-                        channel,
+                        Scope::Channel(community, channel),
                         &format!("open-set-{channel}"),
                         ChannelType::Stream,
                         ChannelVisibility::Open,
@@ -4828,6 +5566,107 @@ pub(crate) mod tests {
 
     mod member_channel_invalidation_tests;
 
+    /// A lookup reports whether it read the member half itself: a miss reads,
+    /// a fresh hit does not. A strong read relies on this to skip a second
+    /// member read on a cold cache.
+    /// Mutation: report a miss as a hit in `member_channels` → RED.
+    #[tokio::test]
+    async fn a_member_lookup_reports_whether_it_read() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let key = (
+            CommunityId::from_uuid(Uuid::from_u128(0xAAAD)),
+            vec![8u8; 32],
+        );
+        let (_, read) = state
+            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .await
+            .expect("read");
+        assert!(read, "a miss reads");
+        let (_, read) = state
+            .member_channels(key, async { panic!("a fresh hit must not read") })
+            .await
+            .expect("hit");
+        assert!(!read, "a hit does not read");
+    }
+
+    /// A strong read's member refresh skips a member half its request already
+    /// read, and otherwise reads. The database is unreachable, so a read
+    /// fails.
+    /// Mutation: drop the `member_read` check in `refresh_member_channels` →
+    /// RED.
+    #[tokio::test]
+    async fn a_member_refresh_skips_a_half_its_request_read() {
+        let state =
+            test_state_with_unreachable_database_url("postgres://buzz@127.0.0.1:1/buzz").await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAE));
+        let pubkey = nostr::Keys::generate().public_key().to_bytes().to_vec();
+        let mut read_here = ChannelAccess {
+            member_read: true,
+            ..Default::default()
+        };
+        state
+            .refresh_member_channels(community, &pubkey, &mut read_here)
+            .await
+            .expect("a member half this request read is kept");
+        let mut cached = ChannelAccess::default();
+        assert!(
+            state
+                .refresh_member_channels(community, &pubkey, &mut cached)
+                .await
+                .is_err(),
+            "a cached member half is read again"
+        );
+    }
+
+    /// A strong read's member refresh that straddles a membership
+    /// invalidation answers its own request but is not cached, and it marks
+    /// the half as read by this request.
+    /// Mutation: publish without the fence in `read_member_channels`, or
+    /// insert into the cache directly in `refresh_member_channels_from` → RED.
+    #[tokio::test]
+    async fn a_member_refresh_that_straddles_an_invalidation_is_not_cached() {
+        use buzz_db::channel_members::ChannelSet;
+        let state = test_state().await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAF));
+        let pubkey = vec![9u8; 32];
+        let key = (community, pubkey.clone());
+        let stale = ChannelSet {
+            implicit: Vec::new(),
+            named_only: vec![(Uuid::from_u128(2), "system".to_owned())],
+        };
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let refresh = {
+            let state = state.clone();
+            let key = key.clone();
+            let stale = stale.clone();
+            tokio::spawn(async move {
+                let mut access = ChannelAccess::default();
+                state
+                    .refresh_member_channels_from(
+                        key,
+                        async move {
+                            held.await.ok();
+                            Ok(read_now(stale))
+                        },
+                        &mut access,
+                    )
+                    .await
+                    .map(|()| access)
+            })
+        };
+        until_loading(&state.member_channels_loads, &key).await;
+        state.invalidate_membership_local(community, Uuid::from_u128(2), &pubkey);
+        release.send(()).expect("the refresh is waiting");
+        let access = refresh.await.expect("join").expect("read");
+        assert_eq!(*access.member, stale, "the refresh answers its request");
+        assert!(access.member_read);
+        assert!(
+            state.member_channels_cache.get(&key).is_none(),
+            "a refresh that straddles an invalidation is not cached"
+        );
+    }
+
     /// Overlapping member reads for one key share a load token, so the first
     /// to finish is cached even while a later miss is still reading. Main
     /// cached every completed read; a newer miss must not stop an older one
@@ -4852,7 +5691,7 @@ pub(crate) mod tests {
             let first = first.clone();
             tokio::spawn(async move {
                 state
-                    .member_channels(key, async move {
+                    .member_channels_set(key, async move {
                         held_a.await.ok();
                         Ok(read_now(first))
                     })
@@ -4866,7 +5705,7 @@ pub(crate) mod tests {
             let key = key.clone();
             tokio::spawn(async move {
                 state
-                    .member_channels(key, async move {
+                    .member_channels_set(key, async move {
                         started_b.send(()).ok();
                         std::future::pending::<()>().await;
                         Ok(read_now(ChannelSet::default()))
@@ -4888,7 +5727,7 @@ pub(crate) mod tests {
         );
         b.abort();
         let served = state
-            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .member_channels_set(key.clone(), async { Ok(read_now(ChannelSet::default())) })
             .await
             .expect("read");
         assert_eq!(*served, first, "the next lookup is a hit on A's set");
@@ -4918,11 +5757,11 @@ pub(crate) mod tests {
                 .expect("the monotonic clock is older than the max age"),
         };
         state
-            .member_channels(key.clone(), async { Ok(aged) })
+            .member_channels_set(key.clone(), async { Ok(aged) })
             .await
             .expect("read");
         let next = state
-            .member_channels(key.clone(), async { Ok(read_now(ChannelSet::default())) })
+            .member_channels_set(key.clone(), async { Ok(read_now(ChannelSet::default())) })
             .await
             .expect("read");
         assert_eq!(
@@ -4931,7 +5770,7 @@ pub(crate) mod tests {
             "a snapshot past its age at publication is read again"
         );
         let again = state
-            .member_channels(key, async { Ok(read_now(old)) })
+            .member_channels_set(key, async { Ok(read_now(old)) })
             .await
             .expect("read");
         assert_eq!(
@@ -5030,6 +5869,67 @@ pub(crate) mod tests {
         assert_eq!(ids, vec![both, open]);
     }
 
+    /// The fan-out gate's membership question answers exactly what the merged
+    /// implicit set would, from the two cached halves, and reads the open half
+    /// only for a channel the member half lacks. The database is unreachable,
+    /// so a read of an absent half fails.
+    /// Mutation: build `implicit` from both halves again (or read the open
+    /// half first) → RED on the member-only case.
+    #[tokio::test]
+    async fn can_read_channel_cached_checks_the_halves_without_merging() {
+        let state =
+            test_state_with_unreachable_database_url("postgres://buzz@127.0.0.1:1/buzz").await;
+        let community = CommunityId::from_uuid(Uuid::from_u128(0xAAAA));
+        let [member, open, neither] = [1, 2, 3].map(Uuid::from_u128);
+        let reader = vec![7u8; 32];
+
+        // Member half only: a member channel is readable without the open half.
+        state.seed_member_channels(
+            (community, reader.clone()),
+            buzz_db::channel_members::ChannelSet {
+                implicit: vec![member],
+                named_only: Vec::new(),
+            },
+        );
+        assert!(state
+            .can_read_channel_cached(community, &reader, member)
+            .await
+            .expect("the member half answers"),);
+        // A channel the member half lacks needs the open half, which is absent
+        // and cannot be read: the question fails rather than answering false.
+        assert!(
+            state
+                .can_read_channel_cached(community, &reader, open)
+                .await
+                .is_err(),
+            "an unreadable open half is an error, not a denial"
+        );
+
+        // Both halves cached: the union, nothing else.
+        state.open_channels_cache.insert(
+            community,
+            Arc::new(OpenChannels {
+                ids: vec![open],
+                named_only: vec![(neither, "system".to_string())],
+                read_at: Instant::now(),
+            }),
+        );
+        for (channel, expected) in [(member, true), (open, true), (neither, false)] {
+            let direct = state
+                .can_read_channel_cached(community, &reader, channel)
+                .await
+                .expect("both halves are cached");
+            let merged = state
+                .get_channel_access_cached(community, &reader)
+                .await
+                .expect("both halves are cached")
+                .implicit
+                .contains(&channel);
+            assert_eq!(direct, expected, "{channel}");
+            assert_eq!(direct, merged, "same answer as the merged set: {channel}");
+        }
+    }
+
     /// Misses that arrive while a read of the community's open set is in
     /// flight wait for it and share its set. The database is unreachable, so
     /// any read of a waiter's own fails. (The leaderless case is
@@ -5049,7 +5949,9 @@ pub(crate) mod tests {
                         state
                             .open_channels(
                                 community,
-                                state.db.get_listed_open_channels_read_at(community),
+                                state
+                                    .db
+                                    .get_listed_open_channels_read_at(Scope::Home(community)),
                             )
                             .await
                     })
@@ -5493,7 +6395,7 @@ pub(crate) mod tests {
         }
         assert_eq!(not_run_count(Ok(false)).await, 1, "inactive arm");
         assert_eq!(
-            not_run_count(Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut))).await,
+            not_run_count(Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut))).await,
             1,
             "check-error arm"
         );
@@ -5544,7 +6446,7 @@ pub(crate) mod tests {
                         Uuid::new_v4(),
                         community,
                         CommunityConnectionControl::new(error_cancel.clone()),
-                        || async { Err(buzz_db::DbError::Sqlx(sqlx::Error::PoolTimedOut)) },
+                        || async { Err(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)) },
                         move |_| async move { started.store(true, Ordering::SeqCst) },
                         || async {},
                     )

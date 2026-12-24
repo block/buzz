@@ -1,6 +1,6 @@
 //! App-owned follow-up work for a newly inserted `events` row.
 //!
-//! Three pieces of work follow every durable event insert:
+//! Four pieces of work follow every durable event insert:
 //!
 //! - **Push match enqueue.** Eligible event IDs and signed timestamps are staged
 //!   in memory. Commit submits them to a bounded best-effort worker using a
@@ -9,8 +9,11 @@
 //! - **Search outbox.** A searchable event queues a durable `search_outbox`
 //!   row in the same transaction when search indexing is enabled (see
 //!   [`crate::search_outbox`]).
+//! - **Reminder due item.** A reminder (`kind:30300`) with a `not_before` queues
+//!   a due item in the generic outbox in the same transaction (see
+//!   [`crate::reminder`]).
 //! - **Channel TTL refresh.** A channel-scoped event pushes its ephemeral
-//!   channel's `ttl_deadline` forward. [`AdmittedTx`] records the channel and
+//!   channel's `ttl_deadline` forward. [`CommunityTx`] records the channel and
 //!   runs the refresh as the last statement before COMMIT (see
 //!   [`refresh_channel_ttls`]). A refresh failure is logged and counted, and
 //!   the event still commits.
@@ -27,7 +30,7 @@ use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use crate::{AdmittedTx, DbError, Result};
+use crate::{CommunityTx, DbError, Result};
 
 /// Event kinds that wake push subscribers. Keep identical to the relay's
 /// validated NIP-PL descriptor.
@@ -44,9 +47,10 @@ const SQLSTATE_LOCK_NOT_AVAILABLE: &str = "55P03";
 /// Call only when the INSERT affected a row, after releasing any savepoint
 /// that may roll it back. `created_at` must be the signed timestamp bound by
 /// the INSERT, not receipt time. Stages push work for after commit, queues the
-/// search outbox row, and records TTL work.
+/// search outbox row and a reminder's due item, records TTL work, and tells the channel's activity row an
+/// event exists.
 pub(crate) async fn after_admitted_insert(
-    tx: &mut AdmittedTx,
+    tx: &mut CommunityTx,
     event_id: &[u8],
     created_at: DateTime<Utc>,
     kind: i32,
@@ -54,7 +58,31 @@ pub(crate) async fn after_admitted_insert(
 ) -> Result<()> {
     tx.record_push_event(event_id, created_at, kind);
     crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
+    if kind == buzz_core::kind::KIND_EVENT_REMINDER as i32 {
+        crate::reminder::enqueue_due_in_transaction(tx, event_id, created_at, channel_id).await?;
+    }
     tx.record_channel_event(channel_id, kind);
+    crate::store::activity::seen(tx, created_at, channel_id);
+    Ok(())
+}
+
+/// Follow-up for historical imported event rows inserted in an admitted
+/// channel-import batch transaction.
+///
+/// Enqueues `search_outbox` rows in a single batch statement so full-text
+/// search indexes imported history, while deliberately skipping
+/// push-notification wakes, live channel activity bumps, and ephemeral TTL
+/// refreshes.
+pub(crate) async fn after_admitted_import_insert(
+    tx: &mut CommunityTx,
+    event_ids: &[Vec<u8>],
+    created_ats: &[DateTime<Utc>],
+    _channel_id: Option<Uuid>,
+) -> Result<()> {
+    if event_ids.is_empty() {
+        return Ok(());
+    }
+    crate::search_outbox::enqueue_events_in_transaction(tx, event_ids, created_ats).await?;
     Ok(())
 }
 
@@ -64,7 +92,7 @@ pub(crate) fn ttl_refresh_channel(channel_id: Option<Uuid>, kind: i32) -> Option
 }
 
 /// Refresh the TTL deadline of every channel that received an event in this
-/// transaction. [`AdmittedTx::commit`] calls this as its last work before
+/// transaction. [`CommunityTx::commit`] calls this as its last work before
 /// COMMIT, which keeps the deferred-trigger timing from migration 0024: the
 /// deadline is computed at commit. An ephemeral channel's row lock, taken by
 /// the UPDATE, is held through the remaining refreshes and the COMMIT round
@@ -115,7 +143,7 @@ pub(crate) async fn refresh_channel_ttls(
                 )
                 .increment(1);
                 tracing::warn!(
-                    %error,
+                    error_kind = %error.kind(),
                     channel_id = %channel,
                     reason,
                     "channel TTL refresh failed; event committed without refreshing the deadline"
@@ -156,8 +184,8 @@ async fn refresh_channel_ttl(
 }
 
 fn sqlstate(error: &DbError) -> Option<String> {
-    match error {
-        DbError::Sqlx(sqlx::Error::Database(database_error)) => {
+    match error.driver() {
+        Some(sqlx::Error::Database(database_error)) => {
             database_error.code().map(|code| code.into_owned())
         }
         _ => None,

@@ -37,6 +37,7 @@ impl PolicySource for Source {
                 community_id: uuid::Uuid::nil(),
                 requires_nip_fi: required,
                 policy_generation: i64::from(required),
+                require_relay_membership: false,
             }))
         }
         .boxed()
@@ -372,7 +373,9 @@ async fn off_routes_ignore_stored_policy_and_unavailable_fi_dependencies() {
             "Off changed legacy response for {method} {path}"
         );
     }
-    assert_eq!(source.calls.load(Ordering::SeqCst), 0);
+    // Off reads the policy only for the members-only setting, once, and the
+    // shared host cache then serves both routers.
+    assert_eq!(source.calls.load(Ordering::SeqCst), 1);
     assert_eq!(unavailable.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -456,10 +459,11 @@ async fn discovery_is_host_specific_compatible_uncached_and_consistent() {
                 assert_eq!(docs[0], docs[1]);
             }
         }
-        // Serving hosts share a policy snapshot; unmapped results are not cached.
+        // Serving hosts share a policy snapshot; unmapped results are not
+        // cached. Off reads it only for the members-only setting.
         assert_eq!(
             source.calls.load(Ordering::SeqCst),
-            if global.is_off() { 0 } else { 4 }
+            if global.is_off() { 2 } else { 4 }
         );
     }
 }
@@ -600,6 +604,7 @@ impl PolicySource for PausedSource {
                 community_id: uuid::Uuid::nil(),
                 requires_nip_fi: false,
                 policy_generation: 0,
+                require_relay_membership: false,
             }))
         }
         .boxed()

@@ -1,6 +1,9 @@
 //! User-specific submission and inventory preparation over the shared deletion tables.
 use crate::Db;
 use sqlx::PgPool;
+/// Which deletion stage handles each event kind; shared by every stage.
+#[macro_use]
+pub mod event_kinds;
 /// Bounded cleanup of one human's community account records.
 pub mod account_batches;
 mod agent_ownership;
@@ -9,8 +12,10 @@ pub mod content_batches;
 mod discovery;
 mod inventory;
 mod media;
-/// Standalone, offline profile cleanup with read-only preview.
+/// Profile cleanup with read-only preview and bounded delete batches.
 pub mod profile_batches;
+/// What user deletion does with every relay table; shared by every stage.
+pub mod table_registry;
 pub use agent_ownership::UserDeletionTargets;
 mod requests;
 pub use discovery::normalize_user_deletion_pubkey;
@@ -37,7 +42,7 @@ impl Db {
     /// Access user-specific deletion request preparation using the writer pool.
     pub fn user_deletion_store(&self) -> UserDeletionStore {
         UserDeletionStore {
-            pool: self.pool().clone(),
+            pool: self.pool.clone(),
             account_snapshot_signer: None,
         }
     }
@@ -57,4 +62,44 @@ impl UserDeletionStore {
         self.account_snapshot_signer = Some(signer);
         self
     }
+}
+
+/// Verify the worker still owns this running stage for the approved target.
+/// Hold the parent lock through the batch commit.
+async fn validate_cleanup_stage(
+    tx: &mut sqlx::PgConnection,
+    lease: &crate::entity_deletion::EntityLease,
+    stage_id: uuid::Uuid,
+    stage: &str,
+    community: Option<uuid::Uuid>,
+    target: &str,
+) -> crate::Result<()> {
+    use crate::store::entity_deletion::{lock_owned, validate_approved_inventory};
+    let request = lock_owned(tx, lease).await?;
+    validate_approved_inventory(tx, &request).await?;
+    let inputs =
+        UserDeletionInventory::read(&request)?.non_owner_inputs(&request.target, community)?;
+    if request.status != "running" || normalize_user_deletion_pubkey(&request.target)? != target {
+        return Err(crate::DbError::DeletionSafety(format!(
+            "{stage} target or status changed"
+        )));
+    }
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM entity_deletion_stage_history
+         WHERE id=$1 AND request_id=$2 AND stage=$5 AND is_current
+         AND status='running' AND target_community_id=$3 AND metadata_json->'inputs'=$4)",
+    )
+    .bind(stage_id)
+    .bind(lease.request_id)
+    .bind(community)
+    .bind(inputs)
+    .bind(stage)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !matches {
+        return Err(crate::DbError::DeletionSafety(format!(
+            "{stage} is not current or outside approved scope"
+        )));
+    }
+    Ok(())
 }

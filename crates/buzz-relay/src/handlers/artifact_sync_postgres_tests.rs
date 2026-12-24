@@ -1,6 +1,7 @@
 //! Postgres- and Redis-backed tests for NIP-AR Sync over the real REQ
 //! handler, ingest pipeline, fan-out and pub/sub link.
 
+use buzz_db::Scope;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ async fn fixture() -> Fixture {
     let host = format!("artifact-sync-{}.local", Uuid::new_v4().simple());
     let community = state
         .db
-        .ensure_configured_community(&host)
+        .ensure_configured_community(Scope::Fleet, &host)
         .await
         .expect("ensure community")
         .id;

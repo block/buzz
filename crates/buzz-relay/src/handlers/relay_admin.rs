@@ -1,4 +1,5 @@
-//! NIP-43 relay membership admin command handler (kinds 9030–9032).
+//! NIP-43 relay membership and Buzz community admin command handler (kinds
+//! 9030–9034).
 //!
 //! These events are processed directly — they mutate the `relay_members` table
 //! and return without being stored as regular Nostr events.
@@ -11,18 +12,21 @@
 //! | 9031 | Remove member   | admin or owner       |
 //! | 9032 | Change role     | owner only           |
 //! | 9033 | Set workspace profile (icon) | admin or owner; on an open relay whose community has no admin/owner row at all, any authenticated sender (see [`may_set_workspace_profile`]) |
+//! | 9034 | Set grant (such as maintainer) | owner for an admin or member target; admin for a member target |
 
+use buzz_db::Scope;
 use std::sync::Arc;
 
 use nostr::Event;
 use tracing::{info, warn};
 
+use buzz_core::community::CommunityGrant;
 use buzz_core::kind::{
     RELAY_ADMIN_ADD_MEMBER, RELAY_ADMIN_CHANGE_ROLE, RELAY_ADMIN_REMOVE_MEMBER,
-    RELAY_ADMIN_SET_WORKSPACE_PROFILE,
+    RELAY_ADMIN_SET_GRANT, RELAY_ADMIN_SET_WORKSPACE_PROFILE,
 };
 use buzz_core::tenant::TenantContext;
-use buzz_db::relay_members::RemoveResult;
+use buzz_db::relay_members::{GrantResult, RemoveResult};
 
 use crate::handlers::side_effects::{
     auto_join_default_channels, fan_out_nip43_membership_list, publish_nip43_member_added,
@@ -44,6 +48,33 @@ fn extract_p_tag_hex(event: &Event) -> Option<String> {
         }
     }
     None
+}
+
+/// The `["grant", <name>, "true"|"false"]` tag of a kind:9034.
+fn extract_grant_change(event: &Event) -> Result<(CommunityGrant, bool), String> {
+    let mut tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.as_slice().first().map(String::as_str) == Some("grant"));
+    let (Some(tag), None) = (tags.next(), tags.next()) else {
+        return Err("kind:9034 requires exactly one grant tag".to_string());
+    };
+    match tag.as_slice() {
+        [_, name, value] => {
+            let grant = name.parse::<CommunityGrant>()?;
+            let enabled = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                other => {
+                    return Err(format!(
+                        "invalid grant value: {other} (must be \"true\" or \"false\")"
+                    ))
+                }
+            };
+            Ok((grant, enabled))
+        }
+        _ => Err("grant tag must be [\"grant\", <name>, \"true\"|\"false\"]".to_string()),
+    }
 }
 
 /// Extract the value of the first tag with the given name.
@@ -137,16 +168,20 @@ pub(super) enum RelayAdminError {
     /// Sender is under a durable community ban — `blocked:` / HTTP 403. The
     /// source says whether its own row or its owner's decided it.
     Banned(crate::handlers::auth::BanSource),
-    /// Legacy command rejection — `invalid:` / HTTP 400. This is whatever
-    /// [`execute_relay_admin_command`] returned as a `String`, which is mostly
-    /// validation and authorization but also still includes that function's own
-    /// DB failures. Categorizing those is deliberately out of scope for the ban
-    /// fix, so this arm claims no stronger invariant than "the command body said
-    /// no".
+    /// Legacy command rejection — `invalid:` / HTTP 400. Includes validation,
+    /// authorization and legacy database errors.
     Rejected(String),
     /// Admission could not be decided because the restriction lookup failed —
     /// `error:` / HTTP 500.
     Internal(String),
+    /// Grant persistence failed — `error:` / HTTP 500.
+    GrantWriteFailed,
+}
+
+impl From<String> for RelayAdminError {
+    fn from(reason: String) -> Self {
+        Self::Rejected(reason)
+    }
 }
 
 /// Decide whether a durable restriction state admits a relay-admin command.
@@ -168,6 +203,180 @@ fn admits_relay_admin_command(
         ));
     }
     Ok(())
+}
+
+/// Maps a grant write's outcome to the command result. A ban first seen under
+/// the write's locks is refused as `blocked:`, like the admission check.
+fn grant_outcome_result(outcome: GrantResult) -> Result<(), RelayAdminError> {
+    match outcome {
+        GrantResult::Changed | GrantResult::Unchanged => Ok(()),
+        GrantResult::ActorBanned { own_banned } => Err(RelayAdminError::Banned(if own_banned {
+            crate::handlers::auth::BanSource::Own
+        } else {
+            crate::handlers::auth::BanSource::Owner
+        })),
+        GrantResult::ActorNotAllowed => Err("actor not authorized: must be admin or owner"
+            .to_string()
+            .into()),
+        GrantResult::NotFound => Err("target is not a member of this community"
+            .to_string()
+            .into()),
+        GrantResult::RoleNotAllowed => {
+            Err("actor not authorized: cannot change this member's grants"
+                .to_string()
+                .into())
+        }
+    }
+}
+
+/// A member write that failed after validation.
+#[derive(Debug)]
+pub(crate) enum MemberWriteError {
+    /// The database write failed; nothing changed.
+    Database(buzz_db::DbError),
+    /// The row is gone, but closing live access failed. Retrying the removal
+    /// retries the revoke.
+    RevokeIncomplete(String),
+}
+
+/// Whose authority a removal uses: an admin removes only members; an owner
+/// (or the deployment operator) removes anyone but an owner.
+#[derive(Clone, Copy)]
+pub(crate) enum RemoveAs {
+    Owner,
+    Admin,
+}
+
+/// Add `target_hex` as `role`, the effect of a kind:9030 add. Idempotent: an
+/// existing member keeps its role. Announces kind:8000 only on insert, then
+/// resumes default-channel joins and republishes the kind:13534 roster.
+/// Returns whether a row was inserted.
+pub(crate) async fn add_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    role: &str,
+    actor_hex: &str,
+) -> Result<bool, buzz_db::DbError> {
+    let write = state
+        .db
+        .add_relay_member_with_default_channels(
+            Scope::Home(tenant.community()),
+            target_hex,
+            role,
+            actor_hex,
+            &state.relay_keypair,
+        )
+        .await?;
+    let was_inserted = write.outcome;
+
+    info!(
+        sender = %actor_hex,
+        target_pubkey = %target_hex,
+        role = %role,
+        was_inserted,
+        "relay member add attempted"
+    );
+
+    // Only publish NIP-43 announcements when the row was actually inserted —
+    // skip on no-op re-adds to avoid spurious kind:8000 events.
+    if was_inserted {
+        if let Err(e) = publish_nip43_member_added(tenant, state, target_hex).await {
+            warn!(error = %e, "failed to publish NIP-43 member added event");
+        }
+    }
+    // A no-op re-add also resumes unfinished work from the original actor.
+    auto_join_default_channels(tenant, state, target_hex, None).await;
+    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+    Ok(was_inserted)
+}
+
+/// Remove `target_hex`, the effect of a kind:9031 remove. Only a `Removed`
+/// outcome has side effects: it closes the member's and their agents' live
+/// sessions, announces kind:8001 and republishes the kind:13534 roster.
+/// `cause_id` names the removal in the disconnect; `await_publish` is
+/// [`revoke_member_access`]'s.
+pub(crate) async fn remove_member(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    remove_as: RemoveAs,
+    actor_hex: &str,
+    cause_id: &str,
+    await_publish: bool,
+) -> Result<RemoveResult, MemberWriteError> {
+    // Both deletes are atomic and conditional, so a target promoted between a
+    // role read and the delete cannot slip through; neither removes an owner.
+    let write = match remove_as {
+        RemoveAs::Admin => {
+            state
+                .db
+                .remove_relay_member_if_role(
+                    Scope::Home(tenant.community()),
+                    target_hex,
+                    "member",
+                    &state.relay_keypair,
+                )
+                .await
+        }
+        RemoveAs::Owner => {
+            state
+                .db
+                .remove_relay_member(
+                    Scope::Home(tenant.community()),
+                    target_hex,
+                    &state.relay_keypair,
+                )
+                .await
+        }
+    }
+    .map_err(MemberWriteError::Database)?;
+    if !matches!(write.outcome, RemoveResult::Removed) {
+        return Ok(write.outcome);
+    }
+
+    info!(
+        sender = %actor_hex,
+        target_pubkey = %target_hex,
+        cause_id,
+        "relay member removed"
+    );
+
+    // Removal ends access now: close the member's and their agents'
+    // live sessions (agents hold membership through their owner).
+    let revoked = revoke_member_access(tenant, state, target_hex, cause_id, await_publish).await;
+
+    if let Err(e) = publish_nip43_member_removed(tenant, state, target_hex).await {
+        warn!(error = %e, "failed to publish NIP-43 member removed event");
+    }
+    fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+    revoked.map(|()| RemoveResult::Removed)
+}
+
+/// Close `target_hex`'s and their agents' live sessions in this community.
+/// With `await_publish`, a failed cross-pod publish is an error too, so the
+/// caller learns that another pod may still hold a session.
+pub(crate) async fn revoke_member_access(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    target_hex: &str,
+    cause_id: &str,
+    await_publish: bool,
+) -> Result<(), MemberWriteError> {
+    let target = hex::decode(target_hex)
+        .map_err(|e| MemberWriteError::RevokeIncomplete(format!("invalid target pubkey: {e}")))?;
+    let reason = "restricted: you were removed from this relay";
+    if await_publish {
+        state
+            .revoke_live_access_awaited(tenant, &target, cause_id, reason)
+            .await
+    } else {
+        state
+            .revoke_live_access(tenant, &target, cause_id, reason)
+            .await
+            .map(|_| ())
+    }
+    .map_err(MemberWriteError::RevokeIncomplete)
 }
 
 /// Validate and execute a relay admin command (kinds 9030–9033).
@@ -200,7 +409,7 @@ pub(super) async fn handle_relay_admin_event(
     crate::nip_fi_test_hooks::before_command_ban_check(tenant.community()).await;
     let restriction = state
         .db
-        .moderation_restriction_state(tenant.community(), &event.pubkey.to_bytes())
+        .moderation_restriction_state(Scope::Home(tenant.community()), &event.pubkey.to_bytes())
         .await
         // Fail closed: a DB blip must never admit a banned admin.
         .map_err(|e| {
@@ -208,9 +417,7 @@ pub(super) async fn handle_relay_admin_event(
         })?;
     admits_relay_admin_command(&restriction)?;
 
-    execute_relay_admin_command(tenant, state, event)
-        .await
-        .map_err(RelayAdminError::Rejected)
+    execute_relay_admin_command(tenant, state, event).await
 }
 
 /// Execute an already-admitted relay admin command.
@@ -222,15 +429,12 @@ pub(super) async fn handle_relay_admin_event(
 /// 4. Enforces the permission matrix.
 /// 5. Applies the change via the DB.
 ///
-/// Returns `Ok(())` on success.  Returns `Err(msg)` — where `msg` is the
-/// legacy rejection reason — on any failure. This body does not distinguish
-/// validation failures from execution DB failures; both surface as `Err(msg)`
-/// and are categorised by the caller as [`RelayAdminError::Rejected`].
+/// String errors retain the legacy rejection response.
 async fn execute_relay_admin_command(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     event: &Event,
-) -> Result<(), String> {
+) -> Result<(), RelayAdminError> {
     let kind = event.kind.as_u16() as u32;
     let sender_hex = event.pubkey.to_hex();
 
@@ -244,16 +448,16 @@ async fn execute_relay_admin_command(
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         if (event_ts - now).abs() > 120 {
-            return Err(format!(
+            return Err(RelayAdminError::Rejected(format!(
                 "event timestamp out of range: created_at={event_ts}, now={now}, delta={}s (max ±120s)",
                 event_ts - now
-            ));
+            )));
         }
     }
 
     let sender_member = state
         .db
-        .get_relay_member(tenant.community(), &sender_hex)
+        .get_relay_member(Scope::Home(tenant.community()), &sender_hex)
         .await
         .map_err(|e| format!("database error: {e}"))?;
 
@@ -267,21 +471,20 @@ async fn execute_relay_admin_command(
     if kind == RELAY_ADMIN_SET_WORKSPACE_PROFILE {
         // Steward detection only matters on open relays (closed relays gate on
         // the sender's own role either way), so skip the extra query there.
-        let community_has_steward = if state.config.require_relay_membership {
+        let members_only = crate::members_only::for_tenant(state, tenant).await?;
+        let community_has_steward = if members_only {
             true
         } else {
             state
                 .db
-                .has_admin_or_owner(tenant.community())
+                .has_admin_or_owner(Scope::Home(tenant.community()))
                 .await
                 .map_err(|e| format!("database error: {e}"))?
         };
-        if !may_set_workspace_profile(
-            sender_role,
-            state.config.require_relay_membership,
-            community_has_steward,
-        ) {
-            return Err("actor not authorized: must be admin or owner".to_string());
+        if !may_set_workspace_profile(sender_role, members_only, community_has_steward) {
+            return Err("actor not authorized: must be admin or owner"
+                .to_string()
+                .into());
         }
         if sender_role != "admin" && sender_role != "owner" {
             // Rosterless-open-relay admit: 9033 writes no audit row and
@@ -300,7 +503,7 @@ async fn execute_relay_admin_command(
         state
             .db
             .set_community_icon(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 (!icon.is_empty()).then_some(icon.as_str()),
             )
             .await
@@ -319,7 +522,9 @@ async fn execute_relay_admin_command(
         k if k == RELAY_ADMIN_ADD_MEMBER => {
             // Sender must be admin or owner.
             if sender_role != "admin" && sender_role != "owner" {
-                return Err("actor not authorized: must be admin or owner".to_string());
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
             }
 
             // Default role is "member" when no role tag is present.
@@ -327,140 +532,85 @@ async fn execute_relay_admin_command(
 
             // Owners can add admins or members; admins can only add members.
             if role == "owner" {
-                return Err("invalid role: use kind:9032 to promote to owner".to_string());
+                return Err("invalid role: use kind:9032 to promote to owner"
+                    .to_string()
+                    .into());
             }
             if role == "admin" && sender_role != "owner" {
-                return Err("actor not authorized: only owner can grant admin role".to_string());
+                return Err("actor not authorized: only owner can grant admin role"
+                    .to_string()
+                    .into());
             }
             if role != "admin" && role != "member" {
-                return Err(format!("invalid role: {role}"));
+                return Err(format!("invalid role: {role}").into());
             }
 
-            // Note: idempotent — if target already exists at any role, this is a
-            // silent no-op. The existing role is NOT overwritten. Use kind:9032
-            // to change an existing member's role.
-            let write = state
-                .db
-                .add_relay_member_with_default_channels(
-                    tenant.community(),
-                    &target_hex,
-                    &role,
-                    &sender_hex,
-                    &state.relay_keypair,
-                )
+            add_member(tenant, state, &target_hex, &role, &sender_hex)
                 .await
                 .map_err(|e| format!("database error: {e}"))?;
-            let was_inserted = write.outcome;
-
-            info!(
-                sender = %sender_hex,
-                target_pubkey = %target_hex,
-                role = %role,
-                was_inserted,
-                "relay member add attempted"
-            );
-
-            // Only publish NIP-43 announcements when the row was actually inserted —
-            // skip on no-op re-adds to avoid spurious kind:8000 events.
-            if was_inserted {
-                if let Err(e) = publish_nip43_member_added(tenant, state, &target_hex).await {
-                    warn!(error = %e, "failed to publish NIP-43 member added event");
-                }
-            }
-            // A no-op re-add also resumes unfinished work from the original actor.
-            auto_join_default_channels(tenant, state, &target_hex, None).await;
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 
         // kind:9031 — Remove relay member
         k if k == RELAY_ADMIN_REMOVE_MEMBER => {
             // Sender must be admin or owner.
             if sender_role != "admin" && sender_role != "owner" {
-                return Err("actor not authorized: must be admin or owner".to_string());
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
             }
 
             // Cannot remove yourself.
             if target_hex == sender_hex {
-                return Err("cannot remove yourself".to_string());
+                return Err("cannot remove yourself".to_string().into());
             }
 
-            // Dispatch removal by sender role:
-            // - Admins: atomic conditional delete, only removes 'member' targets.
-            //   This eliminates the TOCTOU race where the target could be promoted
-            //   between a prior role read and the delete.
-            // - Owners: can remove admins and members, not other owners.
-            let write = if sender_role == "admin" {
-                state
-                    .db
-                    .remove_relay_member_if_role(
-                        tenant.community(),
-                        &target_hex,
-                        "member",
-                        &state.relay_keypair,
-                    )
-                    .await
-                    .map_err(|e| format!("database error: {e}"))?
+            let remove_as = if sender_role == "admin" {
+                RemoveAs::Admin
             } else {
-                // Owner path — atomic delete that refuses to remove other owners.
-                state
-                    .db
-                    .remove_relay_member(tenant.community(), &target_hex, &state.relay_keypair)
-                    .await
-                    .map_err(|e| format!("database error: {e}"))?
+                RemoveAs::Owner
             };
-
-            match write.outcome {
+            let outcome = remove_member(
+                tenant,
+                state,
+                &target_hex,
+                remove_as,
+                &sender_hex,
+                &event.id.to_hex(),
+                false,
+            )
+            .await
+            .map_err(|e| match e {
+                MemberWriteError::Database(e) => format!("database error: {e}"),
+                MemberWriteError::RevokeIncomplete(e) => {
+                    format!("error: member removed but live revoke incomplete: {e}")
+                }
+            })?;
+            match outcome {
                 RemoveResult::Removed => {}
                 RemoveResult::IsOwner => {
-                    return Err("cannot remove the relay owner".to_string());
+                    return Err("cannot remove the relay owner".to_string().into());
                 }
                 RemoveResult::NotFound => {
-                    return Err(format!("member not found: {target_hex}"));
+                    return Err(format!("member not found: {target_hex}").into());
                 }
                 RemoveResult::RoleMismatch => {
-                    return Err("actor not authorized: admins can only remove members".to_string());
+                    return Err("actor not authorized: admins can only remove members"
+                        .to_string()
+                        .into());
                 }
             }
-
-            info!(
-                sender = %sender_hex,
-                target_pubkey = %target_hex,
-                "relay member removed"
-            );
-
-            // Removal ends access now: close the member's and their agents'
-            // live sessions (agents hold membership through their owner).
-            let revoked = match hex::decode(&target_hex) {
-                Ok(target_bytes) => state
-                    .revoke_live_access(
-                        tenant,
-                        &target_bytes,
-                        &event.id.to_hex(),
-                        "restricted: you were removed from this relay",
-                    )
-                    .await
-                    .map(|_| ()),
-                Err(e) => Err(format!("invalid target pubkey: {e}")),
-            };
-
-            if let Err(e) = publish_nip43_member_removed(tenant, state, &target_hex).await {
-                warn!(error = %e, "failed to publish NIP-43 member removed event");
-            }
-            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
-            revoked
-                .map_err(|e| format!("error: member removed but live revoke incomplete: {e}"))?;
         }
 
         // kind:9032 — Change relay member role
         k if k == RELAY_ADMIN_CHANGE_ROLE => {
             // Only owners may change roles.
             if sender_role != "owner" {
-                return Err("actor not authorized: must be owner".to_string());
+                return Err("actor not authorized: must be owner".to_string().into());
             }
 
             // Cannot change your own role.
             if target_hex == sender_hex {
-                return Err("cannot change your own role".to_string());
+                return Err("cannot change your own role".to_string().into());
             }
 
             let new_role =
@@ -470,16 +620,16 @@ async fn execute_relay_admin_command(
             // Transferring ownership is a high-risk operation that could permanently
             // lock out the current owner. Use RELAY_OWNER_PUBKEY config to change ownership.
             if new_role == "owner" {
-                return Err("cannot set role to owner".to_string());
+                return Err("cannot set role to owner".to_string().into());
             }
             if new_role != "admin" && new_role != "member" {
-                return Err(format!("invalid role: {new_role}"));
+                return Err(format!("invalid role: {new_role}").into());
             }
 
             let write = state
                 .db
                 .update_relay_member_role(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &target_hex,
                     &new_role,
                     &state.relay_keypair,
@@ -491,14 +641,14 @@ async fn execute_relay_admin_command(
                 // Distinguish "owner (protected)" from "doesn't exist"
                 let exists = state
                     .db
-                    .get_relay_member(tenant.community(), &target_hex)
+                    .get_relay_member(Scope::Home(tenant.community()), &target_hex)
                     .await
                     .map_err(|e| format!("database error: {e}"))?;
-                return Err(if exists.is_some() {
+                return Err(RelayAdminError::Rejected(if exists.is_some() {
                     "cannot change the relay owner's role".to_string()
                 } else {
                     format!("member not found: {target_hex}")
-                });
+                }));
             }
 
             info!(
@@ -511,8 +661,42 @@ async fn execute_relay_admin_command(
             fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
         }
 
+        // kind:9034 — Grant or revoke a community grant on an existing member.
+        k if k == RELAY_ADMIN_SET_GRANT => {
+            let (grant, enabled) = extract_grant_change(event)?;
+            if sender_role != "admin" && sender_role != "owner" {
+                return Err("actor not authorized: must be admin or owner"
+                    .to_string()
+                    .into());
+            }
+            let write = state
+                .db
+                .set_relay_member_grant(
+                    tenant.community(),
+                    &sender_hex,
+                    &target_hex,
+                    grant,
+                    enabled,
+                    &state.relay_keypair,
+                )
+                .await
+                .map_err(|error| {
+                    warn!(%error, "failed to set community grant");
+                    RelayAdminError::GrantWriteFailed
+                })?;
+            grant_outcome_result(write.outcome)?;
+            info!(
+                sender = %sender_hex,
+                target_pubkey = %target_hex,
+                grant = grant.as_str(),
+                enabled,
+                "community grant changed"
+            );
+            fan_out_nip43_membership_list(tenant, state, write.snapshot).await;
+        }
+
         other => {
-            return Err(format!("unexpected relay admin kind: {other}"));
+            return Err(format!("unexpected relay admin kind: {other}").into());
         }
     }
 
@@ -522,6 +706,7 @@ async fn execute_relay_admin_command(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+    use buzz_db::Scope;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
     /// The vulnerability this file's ban gate closes: `ingest_event` exempts
@@ -558,6 +743,28 @@ mod postgres_tests {
         assert!(
             admits_relay_admin_command(&timed_out).is_ok(),
             "a timed-out admin must still administer the roster"
+        );
+    }
+
+    /// A ban that lands between admission and the grant write's locked
+    /// recheck must still reach the client as `blocked:`, naming whose row
+    /// decided it, not as a role denial.
+    #[test]
+    fn a_ban_seen_by_the_grant_write_is_refused_as_banned() {
+        use crate::handlers::auth::BanSource;
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorBanned { own_banned: true }),
+            Err(RelayAdminError::Banned(BanSource::Own))
+        );
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorBanned { own_banned: false }),
+            Err(RelayAdminError::Banned(BanSource::Owner))
+        );
+        assert_eq!(
+            grant_outcome_result(GrantResult::ActorNotAllowed),
+            Err(RelayAdminError::Rejected(
+                "actor not authorized: must be admin or owner".to_string()
+            ))
         );
     }
 
@@ -759,7 +966,7 @@ mod postgres_tests {
             .expect("requires reachable Postgres");
         let db = buzz_db::Db::from_pool(pool.clone());
         let record = db
-            .ensure_configured_community(host)
+            .ensure_configured_community(Scope::Fleet, host)
             .await
             .expect("ensure community");
         let tenant = TenantContext::resolved(record.id, host);
@@ -771,9 +978,9 @@ mod postgres_tests {
                 .await
                 .expect("pubsub manager"),
         );
-        let audit = buzz_audit::AuditService::new(pool.clone());
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
-        let search = buzz_search::SearchService::new(pool.clone());
+        let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
+        let auth = buzz_auth::AuthService::new();
+        let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
             buzz_workflow::WorkflowConfig::default(),
@@ -812,7 +1019,7 @@ mod postgres_tests {
     async fn stored_icon(state: &Arc<AppState>, tenant: &TenantContext) -> Option<String> {
         state
             .db
-            .get_community_icon(tenant.community())
+            .get_community_icon(Scope::Home(tenant.community()))
             .await
             .expect("read icon")
     }
@@ -846,7 +1053,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -895,7 +1102,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &member.public_key().to_hex(),
                 "member",
                 None,
@@ -907,7 +1114,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &admin.public_key().to_hex(),
                 "admin",
                 None,
@@ -962,7 +1169,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1027,7 +1234,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1040,14 +1247,17 @@ mod postgres_tests {
         for keys in [&member, &agent] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 member.public_key().as_bytes(),
             )
@@ -1075,7 +1285,7 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .get_relay_member(community, &hex)
+                    .get_relay_member(Scope::Home(community), &hex)
                     .await
                     .expect("read member")
                     .is_some()
@@ -1123,7 +1333,7 @@ mod postgres_tests {
         state
             .db
             .add_relay_member(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owner.public_key().to_hex(),
                 "owner",
                 None,
@@ -1148,7 +1358,7 @@ mod postgres_tests {
                     roles.push(
                         state
                             .db
-                            .get_member_role(community, channel_id, &pubkey)
+                            .get_member_role(Scope::Channel(community, channel_id), &pubkey)
                             .await
                             .expect("member role"),
                     );
@@ -1163,12 +1373,17 @@ mod postgres_tests {
             async move {
                 state
                     .db
-                    .count_events(&buzz_db::EventQuery {
-                        kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
-                        p_tag_hex: Some(target_hex),
-                        global_only: true,
-                        ..buzz_db::EventQuery::for_community(community)
-                    })
+                    .count_events(
+                        Scope::Home(community),
+                        &buzz_db::EventQuery {
+                            kinds: Some(vec![
+                                buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32,
+                            ]),
+                            p_tag_hex: Some(target_hex),
+                            global_only: true,
+                            ..buzz_db::EventQuery::for_community(community)
+                        },
+                    )
                     .await
                     .expect("count 44100")
             }
@@ -1212,21 +1427,28 @@ mod postgres_tests {
         for keys in [&owner, &refusing, &owned] {
             state
                 .db
-                .ensure_user(tenant.community(), &keys.public_key().to_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    &keys.public_key().to_bytes(),
+                )
                 .await
                 .expect("user row");
         }
         for (agent, policy) in [(&refusing, "nobody"), (&owned, "owner_only")] {
             state
                 .db
-                .set_channel_add_policy(tenant.community(), &agent.public_key().to_bytes(), policy)
+                .set_channel_add_policy(
+                    Scope::Home(tenant.community()),
+                    &agent.public_key().to_bytes(),
+                    policy,
+                )
                 .await
                 .expect("agent policy");
         }
         state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 &owned.public_key().to_bytes(),
                 &owner.public_key().to_bytes(),
             )
@@ -1246,7 +1468,10 @@ mod postgres_tests {
             assert!(
                 state
                     .db
-                    .get_relay_member(tenant.community(), &agent.public_key().to_hex())
+                    .get_relay_member(
+                        Scope::Home(tenant.community()),
+                        &agent.public_key().to_hex()
+                    )
                     .await
                     .expect("relay member")
                     .is_some(),
@@ -1317,7 +1542,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     "member",
                     None,
@@ -1330,14 +1555,17 @@ mod postgres_tests {
         for keys in [&member, &agent] {
             state
                 .db
-                .ensure_user(tenant.community(), keys.public_key().as_bytes())
+                .ensure_user(
+                    Scope::Home(tenant.community()),
+                    keys.public_key().as_bytes(),
+                )
                 .await
                 .expect("ensure user");
         }
         assert!(state
             .db
             .set_agent_owner(
-                tenant.community(),
+                Scope::Home(tenant.community()),
                 agent.public_key().as_bytes(),
                 member.public_key().as_bytes(),
             )
@@ -1410,6 +1638,7 @@ mod postgres_tests {
             pubkey: f.member.public_key(),
             scopes: vec![buzz_auth::Scope::ChannelsRead],
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
+            issuer: None,
         };
         crate::handlers::ingest::ingest_event(&f.state, &f.tenant, signed_leave(&f.member), auth)
             .await
@@ -1447,7 +1676,10 @@ mod postgres_tests {
         assert!(
             !f.state
                 .db
-                .is_relay_member_writer(f.tenant.community(), &f.member.public_key().to_hex())
+                .is_relay_member_writer(
+                    Scope::Home(f.tenant.community()),
+                    &f.member.public_key().to_hex()
+                )
                 .await
                 .expect("membership read"),
             "the membership row is gone"
@@ -1455,7 +1687,10 @@ mod postgres_tests {
         assert!(
             f.state
                 .db
-                .get_relay_member(f.tenant.community(), &f.agent.public_key().to_hex())
+                .get_relay_member(
+                    Scope::Home(f.tenant.community()),
+                    &f.agent.public_key().to_hex()
+                )
                 .await
                 .expect("agent membership read")
                 .is_none(),
@@ -1483,7 +1718,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,
@@ -1536,7 +1771,10 @@ mod postgres_tests {
         assert!(
             state
                 .db
-                .moderation_restriction_state(tenant.community(), target.public_key().as_bytes())
+                .moderation_restriction_state(
+                    Scope::Home(tenant.community()),
+                    target.public_key().as_bytes()
+                )
                 .await
                 .expect("restriction read")
                 .banned,
@@ -1560,7 +1798,7 @@ mod postgres_tests {
             state
                 .db
                 .add_relay_member(
-                    tenant.community(),
+                    Scope::Home(tenant.community()),
                     &keys.public_key().to_hex(),
                     role,
                     None,

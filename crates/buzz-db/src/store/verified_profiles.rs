@@ -5,7 +5,7 @@
 //! retracted: on a relay that enforces NIP-FI, a key cannot post without a
 //! fresh issuer assertion, so a stale name labels only past activity.
 
-use crate::{AdmittedTx, Db, DbError, Result};
+use crate::{CommunityTx, Db, DbError, Result, Scope};
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
@@ -50,12 +50,13 @@ pub struct ProfileAdmission<'a> {
     pub label: &'a str,
     /// Unchanged-name refresh interval from the enabled policy.
     pub refresh_seconds: i64,
-    /// Whether the relay requires an explicit `relay_members` row to connect.
+    /// Whether the deployment requires an explicit `relay_members` row to
+    /// connect. A members-only community requires it regardless.
     /// Open relays treat enforced NIP-FI admission as eligibility instead.
     pub membership_required: bool,
 }
 
-async fn lock_profile(tx: &mut AdmittedTx, pubkey: &str) -> Result<()> {
+async fn lock_profile(tx: &mut CommunityTx, pubkey: &str) -> Result<()> {
     let key = format!("profile:{}:{pubkey}", tx.community().as_uuid());
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 30382))")
         .bind(key)
@@ -73,14 +74,23 @@ impl Db {
     /// only when the issuer, names or label changed or the refresh interval
     /// passed, so the latest verification from any issuer wins. Returns the
     /// new event for delivery, or `None` when nothing was written.
+    ///
+    /// Scope: [`Scope::Home`], for the same community as `input.community`.
     pub async fn publish_verified_profile(
         &self,
+        scope: Scope,
         input: ProfileAdmission<'_>,
         keys: &Keys,
     ) -> Result<Option<Event>> {
+        let community = scope.home_key()?;
+        if community != input.community {
+            return Err(DbError::InvalidData(
+                "profile admission community does not match its scope".into(),
+            ));
+        }
         let mut tx = crate::begin_community_write_transaction(
             &self.pool,
-            input.community,
+            community,
             crate::observability::WriterOperation::Authorization,
         )
         .await?;
@@ -96,6 +106,9 @@ impl Db {
                     SELECT 1 FROM relay_members
                     WHERE community_id = $1 AND pubkey = $2
                 ) AS member,
+                COALESCE((
+                    SELECT require_relay_membership FROM communities WHERE id = $1
+                ), true) AS members_only,
                 EXISTS (
                     SELECT 1 FROM community_bans
                     WHERE community_id = $1 AND pubkey = decode($2, 'hex')
@@ -108,7 +121,8 @@ impl Db {
         .fetch_one(tx.conn())
         .await?;
         if access.try_get::<bool, _>("banned")?
-            || (input.membership_required && !access.try_get::<bool, _>("member")?)
+            || ((input.membership_required || access.try_get::<bool, _>("members_only")?)
+                && !access.try_get::<bool, _>("member")?)
         {
             return Ok(None);
         }
@@ -175,10 +189,10 @@ impl Db {
         let event = profile_event(keys, &input, old.as_ref())?;
         let stored = self
             .replace_parameterized_event_in_transaction(
+                Scope::Home(tx.community()),
                 &mut tx,
                 &event,
                 input.pubkey,
-                None,
                 crate::replaceable::ParameterizedReplacePrecondition::Unconditional,
             )
             .await?;

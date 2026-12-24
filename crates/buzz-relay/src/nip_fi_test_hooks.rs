@@ -174,6 +174,11 @@ make_hook!(search_query_hook, before_search_query);
 // flight prevents pairing bookkeeping from being reached.
 make_hook!(audio_auth_verify_hook, before_auth_verify);
 
+// `after_virtual_verify`: fires in HTTP admission after a virtual-issuer event
+// verified and its `verified` trace step was recorded, immediately before the
+// grant and stored-owner recheck. Removing a grant here must still refuse.
+make_hook!(virtual_verify_hook, after_virtual_verify);
+
 // ── Audio B1 hooks ─────────────────────────────────────────────────────────
 // `before_membership_check`: fires between NIP-42 pairing and the membership
 // DB read inside `check_membership_for_admission`. Arms expiry here → proves
@@ -205,6 +210,27 @@ make_hook!(audio_membership_check_hook, before_membership_check);
 // immediately before the relay membership lookup. Closing the pool here makes
 // that lookup fail with the tenant already bound.
 make_hook!(git_membership_hook, before_git_membership);
+// `before_git_swap`: fires in the governed land after the decision, under the
+// land's locks, immediately before the row swap. An assertion that lapses
+// here was live at the door and must still refuse the swap.
+make_hook!(git_swap_hook, before_git_swap);
+// `before_git_cache_advance`: fires when a write's load advances a cache at
+// the chain bound, under the advance's lease, before its CAS. Moving the
+// pointer here makes that CAS lose.
+make_hook!(git_cache_advance_hook, before_git_cache_advance);
+// `after_git_read_picked`: fires when a read door has picked what it shows:
+// a Git door before its decision, a state door under its decision's locks,
+// before it commits.
+make_hook!(git_read_picked_hook, after_git_read_picked);
+// `after_git_read_held`: fires when a Git door's read is decided, under its
+// decision's locks, before it is recorded and commits.
+make_hook!(git_read_held_hook, after_git_read_held);
+// `after_git_read_decided`: fires when a read is decided and committed,
+// before the door serves what it picked.
+make_hook!(git_read_decided_hook, after_git_read_decided);
+
+// Park a governance enable after admission and before its repository sweep.
+make_hook!(git_governance_sweep_hook, before_git_governance_sweep);
 // `before_auto_join_channel`: fires in the admission auto-join before each
 // default channel's effect permit. Cancelling the socket here proves that
 // channel is not joined.
@@ -225,6 +251,9 @@ make_hook!(group_state_read_hook, after_group_state_read);
 // shared membership check passes, immediately before the fresh ban reread.
 // A ban or closed pool here makes only the reread refuse.
 make_hook!(http_ban_recheck_hook, before_http_ban_recheck);
+
+// After preview selection, before repeating membership and ban checks.
+make_hook!(preview_recheck_hook, before_preview_recheck);
 // `before_write_ban_check`: fires in ingest's write-restriction gates (plain
 // and cached) immediately before the restriction read.
 // `before_command_ban_check`: fires in the moderation and relay-admin command

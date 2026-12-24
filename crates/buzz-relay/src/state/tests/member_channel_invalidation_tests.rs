@@ -116,12 +116,12 @@ async fn check_routes(replacement: Replacement) {
             let loading_peer = (community, vec![3; 32]);
             let loading_neighbor = (neighbor, vec![3; 32]);
             let (release_peer, peer_released) = tokio::sync::oneshot::channel();
-            let mut peer = Box::pin(state.member_channels(
+            let mut peer = Box::pin(state.member_channels_set(
                 loading_peer.clone(),
                 held_read(peer_released, channels.clone()),
             ));
             let (release_neighbor, neighbor_released) = tokio::sync::oneshot::channel();
-            let mut other_community = Box::pin(state.member_channels(
+            let mut other_community = Box::pin(state.member_channels_set(
                 loading_neighbor.clone(),
                 held_read(neighbor_released, channels.clone()),
             ));
@@ -130,7 +130,7 @@ async fn check_routes(replacement: Replacement) {
 
             let (release_old, old_released) = tokio::sync::oneshot::channel();
             let mut old = Box::pin(
-                state.member_channels(key.clone(), held_read(old_released, stale.clone())),
+                state.member_channels_set(key.clone(), held_read(old_released, stale.clone())),
             );
             assert!(futures_util::poll!(old.as_mut()).is_pending());
             route.apply(&state, community, stream, &reader);
@@ -148,14 +148,14 @@ async fn check_routes(replacement: Replacement) {
 
             if matches!(replacement, Replacement::Completed) {
                 let answer = state
-                    .member_channels(key.clone(), async { Ok(read_now(fresh.clone())) })
+                    .member_channels_set(key.clone(), async { Ok(read_now(fresh.clone())) })
                     .await
                     .unwrap();
                 assert_eq!(*answer, *fresh, "{context}");
             }
             let (release_new, new_released) = tokio::sync::oneshot::channel();
             let mut new = Box::pin(
-                state.member_channels(key.clone(), held_read(new_released, fresh.clone())),
+                state.member_channels_set(key.clone(), held_read(new_released, fresh.clone())),
             );
             if matches!(replacement, Replacement::Reading) {
                 assert!(futures_util::poll!(new.as_mut()).is_pending());
@@ -187,7 +187,7 @@ async fn check_routes(replacement: Replacement) {
                 "{context}: new snapshot is cached"
             );
             let hit = state
-                .member_channels(key.clone(), async { panic!("a fresh hit must not read") })
+                .member_channels_set(key.clone(), async { panic!("a fresh hit must not read") })
                 .await
                 .unwrap();
             assert_eq!(*hit, *fresh, "{context}");

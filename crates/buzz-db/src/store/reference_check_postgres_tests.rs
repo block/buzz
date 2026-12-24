@@ -17,7 +17,7 @@ use crate::relay_admin_actions::{
     DirectActionInput, DirectClaim,
 };
 use crate::user::{ensure_user, set_agent_owner};
-use crate::{CommunityId, Db};
+use crate::{CommunityId, Db, Scope};
 
 async fn setup() -> (Db, CommunityId) {
     let pool = PgPool::connect(&crate::test_support::database_url())
@@ -29,10 +29,13 @@ async fn setup() -> (Db, CommunityId) {
 }
 
 async fn new_community(db: &Db) -> CommunityId {
-    db.ensure_configured_community(&format!("reference-check-{}.example", Uuid::new_v4()))
-        .await
-        .expect("create community")
-        .id
+    db.ensure_configured_community(
+        Scope::Fleet,
+        &format!("reference-check-{}.example", Uuid::new_v4()),
+    )
+    .await
+    .expect("create community")
+    .id
 }
 
 async fn new_channel(db: &Db, community: CommunityId) -> Uuid {
@@ -88,7 +91,7 @@ async fn insert_auto_membership_rejects_missing_channel_without_foreign_key() {
 
     for missing in [Uuid::new_v4(), elsewhere] {
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("begin join");
         let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[missing])
@@ -110,7 +113,7 @@ async fn insert_auto_membership_rejects_missing_channel_without_foreign_key() {
     let channel = new_channel(&db, community).await;
     for _ in 0..2 {
         let mut tx = db
-            .begin_event_write_transaction(community)
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
             .await
             .expect("begin join");
         let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[channel])
@@ -151,7 +154,7 @@ async fn lock_channel_archived_at_distinguishes_missing_from_not_archived() {
     let elsewhere = new_channel(&db, other).await;
 
     let mut tx = db
-        .begin_event_write_transaction(community)
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
         .await
         .expect("begin");
     assert_eq!(

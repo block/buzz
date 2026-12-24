@@ -1,5 +1,5 @@
 //! Bounded account-table cleanup for one community, shared by CLI and workflow.
-//! Deletion assumes relay and external writers are stopped.
+//! Deletion assumes no concurrent writes to the target data.
 
 use super::{normalize_user_deletion_pubkey, ExecutionMode, UserDeletionStore};
 use crate::{DbError, Result};
@@ -11,14 +11,34 @@ use uuid::Uuid;
 
 mod community_memberships;
 mod memberships;
+mod mentions;
 mod operations;
 mod ownership;
 mod scope;
+pub(super) use operations::remains;
 use operations::{Operation, GLOBAL_OPERATIONS, OPERATIONS};
 pub use scope::{AccountCommunityScope, AccountScope};
 
 #[cfg(test)]
 mod postgres_tests;
+
+/// Every table community account cleanup changes, from [`OPERATIONS`], for
+/// the table registry's check. `user_mentions` is deleted outside
+/// `OPERATIONS`, by `mentions::delete_user_mentions`; keep it listed by hand.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    OPERATIONS
+        .iter()
+        .map(|op| op.table)
+        .chain(["user_mentions"])
+        .collect()
+}
+
+/// Every table the global account command changes, from [`GLOBAL_OPERATIONS`].
+#[cfg(test)]
+pub(super) fn global_cleaned_tables() -> Vec<&'static str> {
+    GLOBAL_OPERATIONS.iter().map(|op| op.table).collect()
+}
 
 /// Scope and output bounds for the offline account command.
 pub struct AccountBatchOptions {
@@ -76,8 +96,6 @@ pub struct AccountBatchSummary {
     pub batches: u32,
     /// False if the invocation limit stopped before all supported operations.
     pub supported_scope_exhausted: bool,
-    /// Always false: profile, shared-state, device and access verification remain.
-    pub account_erasure_complete: bool,
 }
 
 impl UserDeletionStore {
@@ -119,7 +137,6 @@ impl UserDeletionStore {
             items: 0,
             batches: 0,
             supported_scope_exhausted: true,
-            account_erasure_complete: false,
         };
         if delete {
             let mut start_tx = self.pool.begin().await?;
@@ -149,6 +166,13 @@ impl UserDeletionStore {
                     if let Some((lease, id)) = stage {
                         validate_stage(&mut tx, lease, id, options).await?;
                     }
+                    if let Some(community) = options.community {
+                        crate::deletion::guard_community_write(
+                            &mut tx,
+                            crate::CommunityId::from_uuid(community),
+                        )
+                        .await?;
+                    }
                     ownership::recheck(&mut tx, options, true).await?;
                     if op.table == "relay_operators" {
                         crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
@@ -164,11 +188,17 @@ impl UserDeletionStore {
                         break;
                     }
                     batch(writer, options, op, &keys, &summary)?;
-                    mutate(&mut tx, options, op, &keys).await?;
-                    if let Some((lease, id)) = stage {
-                        validate_stage(&mut tx, lease, id, options).await?;
+                    if op.table == "event_mentions" && options.community.is_some() {
+                        // These rows are channel data: their index rows are
+                        // cleaned up by queued items, not here.
+                        self.mutate_mentions(tx, options, op, &keys, stage).await?;
+                    } else {
+                        mutate(&mut tx, options, op, &keys).await?;
+                        if let Some((lease, id)) = stage {
+                            validate_stage(&mut tx, lease, id, options).await?;
+                        }
+                        tx.commit().await?;
                     }
-                    tx.commit().await?;
                     summary.items += keys.len() as u32;
                     summary.batches += 1;
                     line(
@@ -181,10 +211,17 @@ impl UserDeletionStore {
                     break;
                 }
             }
+            // The user's own index rows go last, in transactions of that
+            // user's own.
+            if summary.supported_scope_exhausted {
+                self.delete_user_mentions(options, writer, stage, &mut summary)
+                    .await?;
+            }
             // Independent absence checks; never infer completion from counters.
             if summary.supported_scope_exhausted {
                 let mut verify_tx = self.pool.begin().await?;
                 timeouts(&mut verify_tx).await?;
+                Self::verify_user_mentions(&mut verify_tx, options).await?;
                 for op in operations {
                     if !select(&mut verify_tx, options, op, None, false, &summary)
                         .await?
@@ -223,6 +260,9 @@ impl UserDeletionStore {
                 if !summary.supported_scope_exhausted {
                     break;
                 }
+            }
+            if summary.supported_scope_exhausted {
+                Self::preview_user_mentions(&mut tx, options, writer, &mut summary).await?;
             }
             tx.commit().await?;
         }
@@ -286,8 +326,7 @@ async fn start(
                 "historical superseded signed membership snapshots"]},
         "unsupported":["profile cleanup","remaining workflow handlers",
             "device ownership attribution",
-            "repository and config-backed authority revocation","cache and live-session invalidation"],
-        "account_erasure_complete":false}),
+            "repository and config-backed authority revocation","cache and live-session invalidation"]}),
     )
 }
 
@@ -307,6 +346,7 @@ async fn select(
     let limit = u32::from(batch_size).min(options.max_items.saturating_sub(summary.items).max(1));
     let lock = if lock { " FOR UPDATE" } else { "" };
     let (order, after) = op.pagination();
+    // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
     let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}) ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
     // All interpolated fragments come exclusively from OPERATIONS.
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -351,6 +391,7 @@ async fn mutate(
     }
     let verb = match op.update {
         Some(update) => update.to_owned(),
+        // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
         None => format!("DELETE FROM {}", op.table),
     };
     let sql = format!(
@@ -411,33 +452,15 @@ async fn validate_stage(
     stage_id: Uuid,
     options: &Options,
 ) -> Result<()> {
-    use crate::store::entity_deletion::{lock_owned, validate_approved_inventory};
-    let request = lock_owned(tx, lease).await?;
-    validate_approved_inventory(tx, &request).await?;
-    let inputs =
-        super::UserDeletionInventory::read(&request)?.inputs(&request.target, options.community)?;
-    if request.status != "running"
-        || normalize_user_deletion_pubkey(&request.target)? != options.target
-    {
-        return Err(invalid("account stage target or status changed"));
-    }
-    let matches: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM entity_deletion_stage_history
-         WHERE id=$1 AND request_id=$2 AND stage='purge_account' AND is_current
-         AND status='running' AND target_community_id=$3 AND metadata_json->'inputs'=$4)",
+    super::validate_cleanup_stage(
+        tx,
+        lease,
+        stage_id,
+        "purge_account",
+        options.community,
+        &options.target,
     )
-    .bind(stage_id)
-    .bind(lease.request_id)
-    .bind(options.community)
-    .bind(inputs)
-    .fetch_one(&mut *tx)
-    .await?;
-    if !matches {
-        return Err(invalid(
-            "account stage is not current or outside approved scope",
-        ));
-    }
-    Ok(())
+    .await
 }
 
 async fn timeouts(conn: &mut PgConnection) -> Result<()> {

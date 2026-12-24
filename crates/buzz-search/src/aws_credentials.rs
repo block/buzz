@@ -176,7 +176,12 @@ impl<P: ProvideCredentials> CachedCredentials<P> {
             None => MIN_LOAD_INTERVAL,
         };
         state.next_load = Some(Instant::now() + wait);
-        valid.ok_or(error)
+        // The reload can take seconds: the old set may have expired while it
+        // ran, and an expired set would only fail at the cluster.
+        let now = SystemTime::now();
+        valid
+            .filter(|credentials| credentials.expiry().is_none_or(|expiry| now < expiry))
+            .ok_or(error)
     }
 }
 
@@ -282,6 +287,47 @@ mod tests {
         assert_eq!(access_key(&cached).await, None);
         assert_eq!(access_key(&cached).await, None);
         assert_eq!(cached.source.loads.load(Ordering::SeqCst), 1);
+    }
+
+    /// Loads credentials that expire shortly after, then fails every reload
+    /// only once those have expired, as a slow failing reload would.
+    #[derive(Debug, Default)]
+    struct FailsAfterExpiry {
+        expiry: std::sync::Mutex<Option<SystemTime>>,
+    }
+
+    impl ProvideCredentials for FailsAfterExpiry {
+        fn provide_credentials<'a>(&'a self) -> future::ProvideCredentials<'a>
+        where
+            Self: 'a,
+        {
+            future::ProvideCredentials::new(async move {
+                let loaded = *self.expiry.lock().expect("expiry lock");
+                let Some(expiry) = loaded else {
+                    let expiry = SystemTime::now() + Duration::from_millis(200);
+                    *self.expiry.lock().expect("expiry lock") = Some(expiry);
+                    return Ok(Credentials::new(
+                        "access",
+                        "secret",
+                        None,
+                        Some(expiry),
+                        "test",
+                    ));
+                };
+                while SystemTime::now() < expiry {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(CredentialsError::not_loaded("source is down"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_that_expire_during_a_failed_reload_are_not_returned() {
+        let cached = CachedCredentials::new(FailsAfterExpiry::default());
+        assert_eq!(access_key(&cached).await.as_deref(), Some("access"));
+        reload_is_due(&cached).await;
+        assert_eq!(access_key(&cached).await, None);
     }
 
     /// Never answers, counting the loads.

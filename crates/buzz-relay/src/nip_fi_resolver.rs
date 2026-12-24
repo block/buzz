@@ -30,6 +30,7 @@
 //! number; a "not found" read while the sequence moved is not cached.
 //! Snapshot reads are lock-free.
 
+use buzz_db::Scope;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -98,17 +99,29 @@ impl Default for ResolverBounds {
     }
 }
 
+#[cfg(test)]
+impl ResolverBounds {
+    /// [`Self::from_snapshot`] over the process environment.
+    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+        Self::from_snapshot(&*crate::config::load_env()?, db_pool_size)
+    }
+}
+
 impl ResolverBounds {
     /// Read the tunable bounds from the environment, defaulting unset ones,
     /// and keep `max_inflight` below `db_pool_size` (at least 1).
-    pub fn from_env(db_pool_size: u32) -> Result<Self, ConfigError> {
+    pub fn from_snapshot(
+        env: &crate::settings::registry::EnvSnapshot,
+        db_pool_size: u32,
+    ) -> Result<Self, ConfigError> {
         let d = Self::default();
         let bounded = |name: &str, max: u64, default: usize| -> Result<usize, ConfigError> {
-            Ok(crate::nip_fi_config::parse_u64_bounded(name, 1, max)?
+            Ok(crate::nip_fi_config::parse_u64_bounded(env, name, 1, max)?
                 .map_or(default, |v| v as usize))
         };
         let below_interval = REFRESH_INTERVAL.as_millis() as u64 - 1;
         let refresh_timeout = crate::nip_fi_config::parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS",
             1,
             below_interval,
@@ -160,7 +173,7 @@ pub trait BindingSource: Send + Sync + 'static {
 impl BindingSource for buzz_db::Db {
     fn load<'a>(&'a self, registry: &'a [String], max_rows: usize) -> BoxFuture<'a, SnapshotRows> {
         async move {
-            self.load_nip_fi_binding_snapshot(registry, max_rows)
+            self.load_nip_fi_binding_snapshot(Scope::Fleet, registry, max_rows)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -173,7 +186,7 @@ impl BindingSource for buzz_db::Db {
         registry: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<String>, String>> {
         async move {
-            self.lookup_nip_fi_admission_binding(host, registry)
+            self.lookup_nip_fi_admission_binding(Scope::Fleet, host, registry)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -598,6 +611,8 @@ impl DatabaseResolver {
     /// pending map) even if every waiter goes away.
     fn spawn_lookup(self: &Arc<Self>, host: String) -> PendingLookup {
         let this = Arc::clone(self);
+        // Only the caller creating this flight supplies a deadline.
+        let deadline = buzz_db::current_request_deadline();
         let task = tokio::spawn(async move {
             // Leaves the pending map even if the lookup panics, so the host
             // is not stuck behind a dead entry.
@@ -613,7 +628,7 @@ impl DatabaseResolver {
             }
             let _leave = Leave(&this, &host);
             let sequence = this.sequence.load(Ordering::Acquire);
-            let outcome = this.lookup_once(&host).await;
+            let outcome = this.lookup_once(&host, deadline).await;
             if matches!(outcome, Ok(None)) {
                 this.store_negative(&host, sequence);
             }
@@ -624,7 +639,7 @@ impl DatabaseResolver {
             .shared()
     }
 
-    async fn lookup_once(&self, host: &str) -> MissOutcome {
+    async fn lookup_once(&self, host: &str, deadline: Option<tokio::time::Instant>) -> MissOutcome {
         let permit = match tokio::time::timeout(
             self.bounds.permit_wait,
             Arc::clone(&self.permits).acquire_owned(),
@@ -640,11 +655,13 @@ impl DatabaseResolver {
         // Every waiter on this lookup shares this deadline origin.
         let read_started = self.clock.now();
         let timer = std::time::Instant::now();
-        let read = tokio::time::timeout(
-            self.bounds.lookup_timeout,
-            self.source.lookup(host, &self.registry),
-        )
-        .await;
+        let cutoff = tokio::time::Instant::now() + self.bounds.lookup_timeout;
+        let lookup = self.source.lookup(host, &self.registry);
+        let read = match deadline {
+            Some(end) if end <= tokio::time::Instant::now() => return Err(()),
+            Some(end) => buzz_db::with_request_deadline(end.min(cutoff), lookup).await,
+            None => tokio::time::timeout_at(cutoff, lookup).await,
+        };
         drop(permit);
         metrics::histogram!("buzz_nip_fi_resolver_lookup_duration_seconds")
             .record(timer.elapsed().as_secs_f64());

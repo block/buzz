@@ -6,6 +6,7 @@ use buzz_core::{
     TenantContext,
 };
 use buzz_db::membership_snapshot::{valid_public_types, valid_types, MAX_RESPONSE_BYTES};
+use buzz_db::Scope;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -137,12 +138,12 @@ pub(super) async fn query(
         if public {
             state
                 .db
-                .public_memberships(tenant.community(), &subject, &types)
+                .public_memberships(Scope::User(tenant.community(), subject), &types)
                 .await
         } else {
             state
                 .db
-                .membership_snapshot(tenant.community(), viewer, &types)
+                .membership_snapshot(Scope::User(tenant.community(), *viewer), &types)
                 .await
         }
     })

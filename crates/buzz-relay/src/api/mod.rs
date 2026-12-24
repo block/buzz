@@ -13,12 +13,13 @@ pub mod media_access;
 pub mod mesh_demo;
 pub mod nip05;
 pub mod nip_fi;
+pub(crate) mod nip_fi_allowlist;
 pub mod operator;
 pub mod profiles;
 pub mod workflows;
 
 // Re-export imeta helpers used by ingest pipeline.
-pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs};
+pub use crate::handlers::imeta::{validate_imeta_tags, verify_imeta_blobs, ImetaBlobError};
 
 use axum::{http::StatusCode, response::Json};
 
@@ -56,13 +57,17 @@ pub(crate) fn db_read_error(
     read_error(context, e.is_statement_cancelled(), e.kind())
 }
 
-/// [`db_read_error`] for a search: a search cancelled by the search pool's
-/// statement timeout gets the same 503 `query timed out`.
+/// [`db_read_error`] for a search: a search that ran out of time (the
+/// Postgres statement timeout or an OpenSearch timeout) gets the same 503
+/// `query timed out`.
 pub(crate) fn search_read_error(
     context: &str,
     e: &buzz_search::SearchError,
 ) -> (StatusCode, Json<serde_json::Value>) {
-    read_error(context, e.is_statement_cancelled(), e.kind())
+    if let buzz_search::SearchError::Unsupported(message) = e {
+        return api_error(StatusCode::BAD_REQUEST, message);
+    }
+    read_error(context, e.is_timeout(), e.kind())
 }
 
 /// Only the error kind is logged: DB error text can repeat a bound value.
@@ -116,6 +121,7 @@ pub mod relay_members {
     };
     use buzz_auth::DenialClass;
     use buzz_core::{tenant::CommunityId, TenantContext};
+    use buzz_db::Scope;
     use tracing::{debug, info};
 
     use crate::access::AuthReason;
@@ -202,15 +208,18 @@ pub mod relay_members {
     /// assertion; when present it is the only owner considered.
     pub async fn check_relay_membership(
         state: &AppState,
-        community: CommunityId,
+        tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::for_tenant(state, tenant).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
-            community,
+            tenant.community(),
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -231,6 +240,9 @@ pub mod relay_members {
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
     ) -> Result<MembershipDecision, String> {
+        if !crate::members_only::authoritative(state, community).await? {
+            return Ok(MembershipDecision::OpenRelay);
+        }
         check_membership(
             state,
             community,
@@ -250,9 +262,15 @@ pub mod relay_members {
         writer: bool,
     ) -> buzz_db::Result<bool> {
         if writer {
-            state.db.is_relay_member_writer(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member_writer(Scope::Home(community), pubkey_hex)
+                .await
         } else {
-            state.db.is_relay_member(community, pubkey_hex).await
+            state
+                .db
+                .is_relay_member(Scope::Home(community), pubkey_hex)
+                .await
         }
     }
 
@@ -265,10 +283,6 @@ pub mod relay_members {
         token_owner: Option<nostr::PublicKey>,
         writer: bool,
     ) -> Result<MembershipDecision, String> {
-        if !state.config.require_relay_membership {
-            return Ok(MembershipDecision::OpenRelay);
-        }
-
         let pubkey_hex = hex::encode(pubkey_bytes);
         let is_member = read_membership(state, community, &pubkey_hex, writer)
             .await
@@ -331,22 +345,20 @@ pub mod relay_members {
 
     /// Enforce relay membership for a pubkey, with NIP-OA agent delegation fallback.
     ///
-    /// Returns `Ok(Some(owner_pubkey))` when the agent is not a direct member but
-    /// its NIP-OA owner *is* — access is granted via delegation.
+    /// On open relays (`require_relay_membership = false`) no membership check
+    /// is performed; the ban check and owner recording still run.
     ///
-    /// On open relays (`require_relay_membership = false`), returns `Ok(None)`
-    /// immediately — no membership check is performed. Callers that need NIP-OA
-    /// owner extraction on open relays should call [`extract_nip_oa_owner`] directly.
-    ///
-    /// Returns `Ok(None)` when the caller is a direct member (closed relay) or when
-    /// no NIP-OA tag is present/applicable (open relay without auth tag).
+    /// Returns `Ok(Some(owner))` when the request proved an agent owner: a
+    /// verified NIP-FI agent token, membership through the owner, or a valid
+    /// NIP-OA tag on a direct member. That owner is recorded before return.
+    /// Returns `Ok(None)` when the request proved no owner.
     pub(crate) async fn enforce_relay_membership(
         state: &AppState,
         tenant: &TenantContext,
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         enforce_membership(
             state,
@@ -366,7 +378,7 @@ pub mod relay_members {
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
         let result = admit_member(
             state,
@@ -402,12 +414,14 @@ pub mod relay_members {
         pubkey_bytes: &[u8],
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
-        token_owner: Option<nostr::PublicKey>,
+        token_owner: Option<crate::nip_fi_http::TokenOwner>,
     ) -> Result<Option<nostr::PublicKey>, Refused> {
+        let grant = token_owner.and_then(|proof| proof.grant);
+        let token_owner = token_owner.map(|proof| proof.key);
         let community = tenant.community();
         let owner = match check_relay_membership(
             state,
-            community,
+            tenant,
             pubkey_bytes,
             auth_tag_header,
             signed_auth_created_at,
@@ -462,7 +476,14 @@ pub mod relay_members {
                     None,
                 ));
             };
-            match link_agent_owner(state, tenant, &agent, &recorded).await {
+            match link_owner(state, tenant, &agent, &recorded, grant).await {
+                OwnerLink::Revoked => {
+                    return Err((
+                        AuthReason::Restricted,
+                        super::api_error(StatusCode::FORBIDDEN, "restricted: authorization denied"),
+                        Some("virtual_grant"),
+                    ))
+                }
                 OwnerLink::Linked => {}
                 // A different stored owner is a permanent mismatch, not
                 // storage trouble; routes map it by its reason.
@@ -485,7 +506,7 @@ pub mod relay_members {
                 }
             }
         }
-        Ok(owner)
+        Ok(recorded)
     }
 
     /// Refuse a community-banned principal (own ban or its agent owner's) on
@@ -598,6 +619,8 @@ pub mod relay_members {
         Linked,
         /// The agent already has a different stored owner.
         Conflict,
+        /// The virtual grant could not authorize this association.
+        Revoked,
         /// The link could not be read or written.
         Unavailable,
     }
@@ -614,7 +637,7 @@ pub mod relay_members {
     ) -> Option<OwnerLink> {
         match state
             .db
-            .get_agent_channel_policy(community, agent.as_bytes())
+            .get_agent_channel_policy(Scope::Home(community), agent.as_bytes())
             .await
         {
             Ok(Some((_, Some(stored)))) if stored.as_slice() == owner.as_bytes() => {
@@ -637,6 +660,35 @@ pub mod relay_members {
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
     ) -> OwnerLink {
+        link_owner(state, tenant, agent, owner, None).await
+    }
+
+    /// An existing association needs no write. A new one must commit under
+    /// the same virtual grant that authenticated the delegating owner.
+    pub(crate) async fn link_admission_owner(
+        state: &AppState,
+        tenant: &TenantContext,
+        agent: &nostr::PublicKey,
+        owner: &nostr::PublicKey,
+        assertion: Option<&buzz_auth::VerifiedAssertion>,
+    ) -> OwnerLink {
+        let grant = match assertion.filter(|a| a.is_virtual_issuer()) {
+            Some(a) => match crate::nip_fi_core::captured_grant(a) {
+                Some(grant) if a.owner() == Some(*owner) => Some(grant),
+                _ => return OwnerLink::Revoked,
+            },
+            None => None,
+        };
+        link_owner(state, tenant, agent, owner, grant).await
+    }
+
+    async fn link_owner(
+        state: &AppState,
+        tenant: &TenantContext,
+        agent: &nostr::PublicKey,
+        owner: &nostr::PublicKey,
+        grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
+    ) -> OwnerLink {
         let owner_key = (
             tenant.community(),
             agent.to_bytes().to_vec(),
@@ -647,7 +699,7 @@ pub mod relay_members {
         }
         let link = match stored_owner_link(state, tenant.community(), agent, owner).await {
             Some(link) => link,
-            None => write_agent_owner(state, tenant, agent, owner).await,
+            None => write_agent_owner(state, tenant, agent, owner, grant).await,
         };
         if link == OwnerLink::Linked {
             state
@@ -666,11 +718,12 @@ pub mod relay_members {
         tenant: &TenantContext,
         agent: &nostr::PublicKey,
         owner: &nostr::PublicKey,
+        grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
     ) -> OwnerLink {
         for (role, pubkey) in [("agent", agent), ("owner", owner)] {
             match state
                 .db
-                .ensure_user_for_authorization(tenant.community(), pubkey.as_bytes())
+                .ensure_user_for_authorization(Scope::Home(tenant.community()), pubkey.as_bytes())
                 .await
             {
                 Ok(true) => {
@@ -687,15 +740,23 @@ pub mod relay_members {
                 }
             }
         }
-        match state
-            .db
-            .set_agent_owner_for_authorization(
-                tenant.community(),
-                agent.as_bytes(),
-                owner.as_bytes(),
-            )
-            .await
-        {
+        let scope = Scope::Home(tenant.community());
+        let result = match grant {
+            Some(grant) => {
+                state
+                    .db
+                    .set_agent_owner_for_virtual_grant(scope, agent.as_bytes(), grant)
+                    .await
+            }
+            None => {
+                state
+                    .db
+                    .set_agent_owner_for_authorization(scope, agent.as_bytes(), owner.as_bytes())
+                    .await
+            }
+        };
+        match result {
+            Err(buzz_db::DbError::AccessDenied(_)) if grant.is_some() => OwnerLink::Revoked,
             Ok(true) => {
                 // The owner was just recorded. Sockets this agent opened
                 // without it would only be found by an owner-to-agent lookup
@@ -838,7 +899,7 @@ mod db_read_error_tests {
             sqlx::Error::PoolClosed,
             sqlx::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         ] {
-            let (status, body) = db_read_error("ctx", &buzz_db::DbError::Sqlx(error));
+            let (status, body) = db_read_error("ctx", &buzz_db::DbError::from(error));
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
             assert_eq!(body.0["error"], DATABASE_UNAVAILABLE);
         }
@@ -848,7 +909,7 @@ mod db_read_error_tests {
     fn non_cancel_search_error_stays_generic_500() {
         let (status, body) = search_read_error(
             "ctx",
-            &buzz_search::SearchError::Db(sqlx::Error::PoolTimedOut),
+            &buzz_search::SearchError::Db(buzz_db::DbError::from(sqlx::Error::PoolTimedOut)),
         );
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body.0["error"], "internal server error");

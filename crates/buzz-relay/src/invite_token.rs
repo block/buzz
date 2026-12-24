@@ -27,7 +27,7 @@
 //! ## Security properties (and non-properties)
 //!
 //! - Codes are **multi-use until expiry** — there is no server-side "used"
-//!   bit. Default expiry is deliberately short ([`DEFAULT_INVITE_TTL_SECS`]).
+//!   bit. Expiry defaults to [`DEFAULT_INVITE_TTL_SECS`].
 //! - Codes are **community-scoped**: a code minted for community A fails
 //!   verification when presented to community B, even on the same deployment.
 //! - Codes are **role-capped at `member`** at mint time (enforced by the mint
@@ -48,7 +48,7 @@ use buzz_core::tenant::CommunityId;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Default invite lifetime: 72 hours.
+/// Default invite lifetime: 30 days.
 pub use buzz_core::invite::DEFAULT_INVITE_TTL_SECS;
 
 /// Maximum invite lifetime a mint request may ask for: 30 days.

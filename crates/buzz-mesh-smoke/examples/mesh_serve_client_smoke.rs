@@ -24,6 +24,10 @@
 //!   # or point at any local .gguf / hf model ref (e.g. the on-hardware 35B):
 //!   MESH_SMOKE_MODEL=/path/to/model.gguf \
 //!     cargo run -p buzz-relay --example mesh_serve_client_smoke
+
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use mesh_llm_sdk::{client, serve, MeshDiscoveryMode};

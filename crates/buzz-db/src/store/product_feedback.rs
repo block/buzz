@@ -3,6 +3,7 @@
 //! Feedback retains its source [`CommunityId`] as provenance, but is not a
 //! community moderation concern and is never inserted into the events table.
 
+use crate::Scope;
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -136,18 +137,28 @@ pub async fn list(pool: &PgPool, limit: i64) -> Result<Vec<ProductFeedbackRecord
 
 impl Db {
     /// Sidecar an accepted product-feedback event, idempotent by event id.
+    ///
+    /// Scope: [`Scope::Home`].
     #[datastore_span(name = "insert_product_feedback", system = "postgresql")]
     pub async fn insert_product_feedback(
         &self,
-        community: CommunityId,
+        scope: Scope,
         feedback: NewProductFeedback<'_>,
     ) -> Result<Uuid> {
+        let community = scope.home_key()?;
         insert(&self.pool, community, feedback).await
     }
 
     /// List product feedback across the deployment, newest first.
+    ///
+    /// Scope: [`Scope::Fleet`].
     #[datastore_span(name = "list_product_feedback", system = "postgresql")]
-    pub async fn list_product_feedback(&self, limit: i64) -> Result<Vec<ProductFeedbackRecord>> {
+    pub async fn list_product_feedback(
+        &self,
+        scope: Scope,
+        limit: i64,
+    ) -> Result<Vec<ProductFeedbackRecord>> {
+        scope.fleet_key()?;
         list(&self.pool, limit).await
     }
 }
@@ -236,7 +247,10 @@ mod postgres_tests {
 
     async fn new_community(pool: &PgPool) -> CommunityId {
         Db::from_pool(pool.clone())
-            .ensure_configured_community(&format!("feedback-{}.example", Uuid::new_v4()))
+            .ensure_configured_community(
+                Scope::Fleet,
+                &format!("feedback-{}.example", Uuid::new_v4()),
+            )
             .await
             .expect("create community")
             .id

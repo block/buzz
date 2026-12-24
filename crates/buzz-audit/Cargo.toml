@@ -11,7 +11,6 @@ description = "Hash-chain audit log for Buzz"
 buzz-core = { workspace = true }
 buzz-db = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
-sqlx        = { workspace = true }
 tokio       = { workspace = true }
 serde       = { workspace = true }
 serde_json  = { workspace = true }
@@ -22,3 +21,9 @@ metrics     = { workspace = true }
 thiserror   = { workspace = true }
 sha2         = { workspace = true }
 hex          = { workspace = true }
+
+[dev-dependencies]
+buzz-db = { workspace = true, features = ["test-support"] }
+# Tests build driver errors and seed rows directly. Production code reaches
+# the database only through buzz-db.
+sqlx = { workspace = true }
