@@ -5918,3 +5918,248 @@ async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() 
     assert!(!f.listed(&ch_root).await);
     assert!(!f.listed(&quiet_root).await);
 }
+
+/// Live DM member expansion caps `(member, thread)` pairs at `MAX_STAGED_PEOPLE`
+/// (1,024) in `(root, pubkey)` order and reports truncation, even when a DM has
+/// more than 1,024 members (agents do not count toward the 9-person DM limit).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_live_member_expansion_caps_pairs_and_reports_truncation() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let mut author = [0u8; 32];
+    author[31] = 1;
+    // Replace the fixture's DM members with deterministic pubkeys 1..=600,
+    // plus one writer-role member and one removed member.
+    sqlx::query("DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .expect("clear dm members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(1, 600) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed 600 members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) VALUES \
+         ($1, $2, decode(lpad(to_hex(9001), 64, '0'), 'hex'), 'writer', NULL), \
+         ($1, $2, decode(lpad(to_hex(9002), 64, '0'), 'hex'), 'member', clock_timestamp())",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed writer and removed");
+
+    let root_a = [0x10u8; 32];
+    let root_b = [0x20u8; 32];
+
+    // 600 members x 1 root = 600 <= 1,024: no truncation, writer/removed excluded.
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a])
+            .await
+            .expect("apply 1 root");
+    assert!(!truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    assert_eq!(count_a, 600);
+
+    // 600 members x 2 roots = 1,200 > 1,024: truncated; root_a gets all 600,
+    // root_b gets the lowest 424 pubkeys.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    assert_eq!((count_a, count_b), (600, 424));
+
+    // 1,025 members x 2 roots: root_a caps at 1,024 lowest pubkeys (1,025th
+    // excluded), root_b keeps only the explicit author row, and truncation fires.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(601, 1025) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed up to 1025 members");
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots on 1025-member dm");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    let has_1025: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3 \
+           AND actor = decode(lpad(to_hex(1025), 64, '0'), 'hex'))",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("check 1025th member");
+    assert_eq!((count_a, count_b, has_1025), (1024, 1, false));
+}
+
+/// The backfill groups DM replies by `(channel_id, root_id)` before expanding
+/// members, and fails with a clear error when a window's DM `(member, thread)`
+/// pairs exceed its bound.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_backfill_groups_by_root_and_errors_on_pair_overflow() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let third = Keys::generate();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(third.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("add third dm member");
+    let _ = f.list().await;
+
+    // 4 replies on one DM root across 3 members = 3 (member, thread) pairs
+    // once grouped by root (12 if expanded per reply).
+    let root_1 = f.post(&f.other, "dm root 1", 10).await;
+    for offset in [20, 30, 40, 50] {
+        f.reply(&f.other, &root_1, &format!("reply {offset}"), offset)
+            .await;
+    }
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/maintenance/backfill-activity.sql");
+    let run_backfill = |max_pairs: &str| {
+        let mut cmd = tokio::process::Command::new("psql");
+        cmd.env(
+            "PGOPTIONS",
+            format!("-c buzz.backfill_max_dm_pairs={max_pairs}"),
+        )
+        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
+        .arg(&script)
+        .arg("--dbname")
+        .arg(crate::test_support::database_url());
+        cmd.output()
+    };
+
+    // Fits within a 3-pair limit because replies are grouped by root first.
+    let ok = run_backfill("3").await.expect("run backfill");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "0|0");
+    assert!(f.row(&root_1.id.to_hex()).await.unread);
+
+    // Adding a second DM root in the same window yields 6 pairs > 3: must
+    // fail fast with a clear overflow error.
+    let root_2 = f.post(&f.other, "dm root 2", 60).await;
+    f.reply(&f.other, &root_2, "reply on root 2", 70).await;
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+    let overflow = run_backfill("3").await.expect("run overflowing backfill");
+    assert!(!overflow.status.success(), "expected overflow error");
+    let stderr = String::from_utf8_lossy(&overflow.stderr);
+    assert!(
+        stderr.contains("exceeds 3 DM (member, thread) pairs"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // Raising the bound to 6 lets the rerun complete cleanly.
+    let ok_six = run_backfill("6").await.expect("run backfill at limit 6");
+    assert!(
+        ok_six.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_six.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok_six.stdout).trim(), "0|0");
+    assert!(f.row(&root_1.id.to_hex()).await.unread);
+    assert!(f.row(&root_2.id.to_hex()).await.unread);
+}

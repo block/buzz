@@ -129,7 +129,9 @@ not this API.
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
-    is still unread and still counted: a mention gets through a mute.
+    is still unread and still counted: a mention gets through a mute. Muting a
+    conversation does not mute its threads; in a muted DM, thread replies that
+    earn attention still make their thread unread and count in `totals.thread`.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
   you follow is `default`.
 - **`follow`** is `"followed"` on a thread you follow, and on a mention of you
@@ -1073,8 +1075,11 @@ These are accepted. Each is rare, and the counters above watch the first two.
   one, so it moves its author's read position to it.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
-- At most 64 people tagged by one message, and 1,024 people per channel per
-  write interval, are marked part of a thread.
+- At most 64 people tagged by one message, and 1,024 `(person, thread)` pairs
+  per channel per write interval (and at most 1,024 DM `(member, thread)` pairs
+  per write interval, ordered by thread root then member), are marked part of a
+  thread; excess pairs are dropped and truncation is counted in
+  `buzz_db_activity_people_writes_dropped_total`.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
@@ -1135,7 +1140,9 @@ skips the rest.
    For messages of the last 30 days it fills the arrival time and thread root
    of mention rows, and makes people part of the threads they replied in, were
    replied to in, were tagged in, or whose DM they are a member of. It works in windows of at most one hour
-   and 5,000 messages that each commit, respects community deletion, never
+   and 5,000 messages that each commit (grouping DM replies by thread root and
+   bounding DM `(member, thread)` pairs per window at 50,000, failing with an
+   error on overflow), respects community deletion, never
    moves a read position or an engagement time backward, and ends with a
    validation query that returns `0|0`. Stop and rerun it freely until
    clients use the API, and never after: a rerun would undo a person's move

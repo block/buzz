@@ -34,7 +34,14 @@ CREATE TEMP TABLE activity_backfill_people (
     root_id BYTEA NOT NULL,
     engaged_at TIMESTAMPTZ NOT NULL,
     read_at TIMESTAMPTZ,
-    read_id BYTEA
+    read_id BYTEA,
+    PRIMARY KEY (actor, channel_id, root_id)
+) ON COMMIT PRESERVE ROWS;
+CREATE TEMP TABLE activity_backfill_dm_threads (
+    channel_id UUID NOT NULL,
+    root_id BYTEA NOT NULL,
+    engaged_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (channel_id, root_id)
 ) ON COMMIT PRESERVE ROWS;
 
 DO $backfill$
@@ -43,6 +50,13 @@ DECLARE
     step CONSTANT interval := interval '1 hour';
     step_rows CONSTANT int := 5000;
     tagged_per_reply CONSTANT int := 64;
+    -- Bound DM (member, thread) pairs per window so an agent-heavy DM cannot
+    -- turn one window into an unbounded cross-product. Override with
+    -- `SET buzz.backfill_max_dm_pairs = '...'` if a legitimate window needs it.
+    dm_pairs_per_window CONSTANT int := COALESCE(
+        NULLIF(current_setting('buzz.backfill_max_dm_pairs', true), '')::int,
+        50000
+    );
     cut timestamptz;
     lower timestamptz;
     upper timestamptz;
@@ -51,7 +65,13 @@ DECLARE
     from_at timestamptz;
     to_at timestamptz;
     active boolean;
+    dm_pairs bigint;
+    dm_members bigint;
+    dm_ch record;
 BEGIN
+    IF dm_pairs_per_window < 1 THEN
+        RAISE EXCEPTION 'buzz.backfill_max_dm_pairs must be >= 1, got %', dm_pairs_per_window;
+    END IF;
     SELECT b.lower, b.upper INTO lower, upper FROM activity_backfill_bounds b;
     SELECT COALESCE(array_agg(c.id ORDER BY c.id), '{}') INTO communities FROM communities c;
     COMMIT;
@@ -95,9 +115,11 @@ BEGIN
                 AND m.received_at IS NULL;
 
             -- One row per (person, thread) a reply in the window pulls in.
-            -- Only the author has read the reply.
+            -- Only the author has read the reply. DM replies that earn
+            -- attention are first grouped by (channel_id, root_id) so a busy
+            -- thread expands its DM members once per root, not once per reply.
             DELETE FROM activity_backfill_people;
-            INSERT INTO activity_backfill_people
+            DELETE FROM activity_backfill_dm_threads;
             WITH replies AS (
                 SELECT tm.channel_id, tm.root_event_id AS root_id, e.id, e.pubkey,
                     e.received_at, tm.parent_event_id, tm.parent_event_created_at,
@@ -115,6 +137,14 @@ BEGIN
                     AND tm.depth >= 1 AND octet_length(tm.root_event_id) = 32
                     AND tm.root_event_id <> tm.event_id
                     AND e.kind = ANY(eligible) AND e.deleted_at IS NULL
+            ), saved_dm_threads AS (
+                INSERT INTO activity_backfill_dm_threads (channel_id, root_id, engaged_at)
+                SELECT r.channel_id, r.root_id, max(r.received_at)
+                FROM replies r
+                JOIN channels c ON c.community_id = community AND c.id = r.channel_id
+                    AND c.channel_type = 'dm'
+                WHERE r.earns
+                GROUP BY r.channel_id, r.root_id
             ), people AS (
                 SELECT r.pubkey AS actor, r.channel_id, r.root_id,
                     r.received_at AS engaged_at, r.received_at AS read_at, r.id AS read_id
@@ -137,18 +167,8 @@ BEGIN
                         AND m.pubkey_hex <> encode(r.pubkey, 'hex')
                     ORDER BY m.pubkey_hex LIMIT tagged_per_reply) m
                 WHERE r.earns
-                UNION ALL
-                -- In a DM, every current non-writer member becomes part of a
-                -- thread that gets a reply earning attention.
-                SELECT cm.pubkey, r.channel_id, r.root_id, r.received_at, NULL, NULL
-                FROM replies r
-                JOIN channels c ON c.community_id = community AND c.id = r.channel_id
-                    AND c.channel_type = 'dm'
-                JOIN channel_members cm ON cm.community_id = community
-                    AND cm.channel_id = r.channel_id
-                    AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
-                WHERE r.earns
             )
+            INSERT INTO activity_backfill_people
             SELECT p.actor, p.channel_id, p.root_id, max(p.engaged_at), max(p.read_at),
                 (array_agg(p.read_id ORDER BY p.read_at DESC NULLS LAST))[1]
             FROM people p
@@ -158,6 +178,44 @@ BEGIN
             HAVING max(p.read_at) IS NOT NULL OR EXISTS (SELECT 1 FROM channel_members cm
                 WHERE cm.community_id = community AND cm.channel_id = p.channel_id
                     AND cm.pubkey = p.actor AND cm.removed_at IS NULL);
+
+            -- Bound total DM (member, thread) pairs in this window before
+            -- expanding them; fail fast with a clear error on overflow.
+            dm_pairs := 0;
+            FOR dm_ch IN
+                SELECT d.channel_id, count(*) AS threads
+                FROM activity_backfill_dm_threads d
+                GROUP BY d.channel_id
+                ORDER BY d.channel_id
+            LOOP
+                SELECT count(*) INTO dm_members
+                FROM (
+                    SELECT 1 FROM channel_members cm
+                    WHERE cm.community_id = community AND cm.channel_id = dm_ch.channel_id
+                        AND cm.removed_at IS NULL AND cm.role <> 'writer'
+                    LIMIT ((dm_pairs_per_window - dm_pairs) / dm_ch.threads) + 1
+                ) s;
+                dm_pairs := dm_pairs + dm_ch.threads * dm_members;
+                IF dm_pairs > dm_pairs_per_window THEN
+                    RAISE EXCEPTION
+                        'activity backfill window [%, %) in community % exceeds % DM (member, thread) pairs',
+                        from_at, to_at, community, dm_pairs_per_window;
+                END IF;
+            END LOOP;
+
+            IF dm_pairs > 0 THEN
+                -- In a DM, every current non-writer member becomes part of a
+                -- thread that gets a reply earning attention.
+                INSERT INTO activity_backfill_people (actor, channel_id, root_id, engaged_at)
+                SELECT cm.pubkey, d.channel_id, d.root_id, d.engaged_at
+                FROM activity_backfill_dm_threads d
+                JOIN channel_members cm ON cm.community_id = community
+                    AND cm.channel_id = d.channel_id
+                    AND cm.removed_at IS NULL AND cm.role <> 'writer'
+                WHERE octet_length(cm.pubkey) = 32
+                ON CONFLICT (actor, channel_id, root_id) DO UPDATE SET
+                    engaged_at = GREATEST(activity_backfill_people.engaged_at, EXCLUDED.engaged_at);
+            END IF;
 
             -- Keep only what would change a row, so a rerun writes nothing.
             DELETE FROM activity_backfill_people p USING personal_read_frontiers f
