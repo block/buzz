@@ -222,7 +222,10 @@ pub enum RunCause {
 }
 
 impl RunCause {
-    fn source(&self) -> &'static str {
+    /// The name of this kind of cause. It never identifies the actor.
+    ///
+    /// These strings are stored and returned by the run history, so keep them stable.
+    pub fn source(&self) -> &'static str {
         match self {
             Self::Event(_) => "event",
             Self::Schedule => "schedule",
