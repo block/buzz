@@ -100,9 +100,9 @@ const fn parse<const N: usize>(list: &str) -> [i32; N] {
     kinds
 }
 
-/// Shared records that deliberately survive a member's deletion: repository
+/// Shared records that survive deletion include key revocations (4612), repository
 /// announcements and state (30617/30618) and canvas revisions (40100).
-pub const RETAINED: &[i32] = &[30617, 30618, 40100];
+pub const RETAINED: &[i32] = &[4612, 30617, 30618, 40100];
 
 /// Kinds users can publish and the relay stores, but no stage deletes yet.
 /// They survive deletion and do not block it. Moving one into a stage is a

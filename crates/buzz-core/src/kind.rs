@@ -149,6 +149,9 @@ pub const KIND_EMOJI_ENTRY: u32 = 30180;
 /// d=`<agent pubkey>:<role>:<group id>`). See `docs/nips/NIP-OA.md`.
 pub const KIND_AGENT_ROLE_GRANT: u32 = 30181;
 
+/// Provisional owner-signed, permanent agent key revocation (NIP-KR).
+pub const KIND_AGENT_KEY_REVOCATION: u32 = 4612;
+
 /// Kinds whose stored events are readable only by their author.
 ///
 /// The relay must never reveal the existence, count, tags, content, schedule,
@@ -815,6 +818,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_MANAGED_AGENT,
     KIND_TEAM_CATALOG,
     KIND_PRIVATE_MANAGED_AGENT,
+    KIND_AGENT_KEY_REVOCATION,
     KIND_AGENT_ROLE_GRANT,
     KIND_REPORT,
     KIND_PRODUCT_FEEDBACK,

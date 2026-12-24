@@ -408,6 +408,8 @@ pub struct Config {
     /// `BUZZ_GROUPS_ENABLED=false` the relay refuses group creates but keeps
     /// enforcing every group rule on groups that already exist.
     pub groups_enabled: bool,
+    /// Operator-pinned serving slots, independent of intake.
+    pub key_revocation: Option<crate::handlers::agent_key_revocation::Fleet>,
 
     /// Whether messages may mention groups (NOSTR.md, Mentionable groups).
     /// Defaults to false. While it is off the relay refuses to turn a
@@ -1199,6 +1201,12 @@ impl Config {
             media_max_concurrent_uploads_per_pubkey,
             media_uploads_per_minute,
             audit_enabled,
+            key_revocation: crate::handlers::agent_key_revocation::Fleet::parse(
+                &env.get(&settings::KEY_REVOCATION_REPLICA).map_err(get)?,
+                &env.get(&settings::KEY_REVOCATION_ROSTER).map_err(get)?,
+                env.get(&settings::ACCEPT_AGENT_KEY_REVOCATIONS)
+                    .map_err(get)?,
+            )?,
             groups_enabled,
             mentionable_groups,
             workflow_agent_mentions,

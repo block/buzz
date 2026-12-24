@@ -448,6 +448,7 @@ fn undeletable_by_request(kind: u32) -> bool {
         KIND_VERIFIED_PROFILE
             | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
             | buzz_core::kind::KIND_SCHEDULE_STATUS
+            | buzz_core::kind::KIND_AGENT_KEY_REVOCATION
             | buzz_core::kind::KIND_AGENT_ROLE_GRANT
     )
 }

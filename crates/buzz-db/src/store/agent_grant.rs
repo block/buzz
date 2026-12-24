@@ -184,6 +184,8 @@ pub(super) async fn lock_agent_admin_grants(
            AND fi.event_id = role_grant.id \
          JOIN communities co ON co.id = agent.community_id \
          WHERE agent.community_id = $1 AND agent.pubkey = ANY($3) \
+           AND NOT EXISTS (SELECT 1 FROM agent_key_revocations revoked \
+             WHERE revoked.community_id = $1 AND revoked.agent_pubkey = agent.pubkey) \
            AND NOT EXISTS (SELECT 1 FROM community_bans ban \
              WHERE ban.community_id = agent.community_id AND ban.pubkey = agent.agent_owner_pubkey \
                AND ban.banned AND (ban.ban_expires_at IS NULL OR ban.ban_expires_at > now())) \
@@ -333,6 +335,11 @@ async fn refusal_before_write(
 ) -> Result<Option<GrantRefusal>> {
     let active = grant.retires.is_none();
     if active {
+        let community = tx.community();
+        crate::relay_invite::lock_admission_shared(tx.conn(), community).await?;
+        if super::agent_key_revocation::revoked(tx, grant.agent_pubkey).await? {
+            return Ok(Some(GrantRefusal::Disconnected));
+        }
         if let Some(refusal) = signer_refusal(tx, grant.agent_pubkey, owner).await? {
             return Ok(Some(refusal));
         }

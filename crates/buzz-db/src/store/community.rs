@@ -366,6 +366,8 @@ impl Db {
             SELECT c.id, c.host FROM communities c
             JOIN relay_members rm ON rm.community_id = c.id
             WHERE rm.pubkey = $1 AND c.archived_at IS NULL
+              AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                              WHERE r.community_id = c.id AND encode(r.agent_pubkey, 'hex') = rm.pubkey)
               AND NOT EXISTS (
                   SELECT 1 FROM community_deletion_requests request
                   WHERE request.community_id = c.id AND request.stage <> 'aborted'

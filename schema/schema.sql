@@ -89,6 +89,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/moderation_actions.sql
 \i tables/public/moderation_reports.sql
 \i tables/public/community_bans.sql
+\i tables/public/agent_key_revocations.sql
 \i tables/public/community_nip_fi_issuers.sql
 \i tables/public/_operator_global_tables.sql
 \i tables/public/git_repo_names.sql

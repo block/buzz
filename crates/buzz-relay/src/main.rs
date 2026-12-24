@@ -1427,6 +1427,11 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             }
         });
     }
+    if state.config.key_revocation.is_some() {
+        tokio::spawn(buzz_relay::handlers::agent_key_revocation::run(
+            state.clone(),
+        ));
+    }
     let scheduled_release_worker =
         if buzz_relay::handlers::scheduled_release::relay_can_run_send_later(&state) {
             Some(tokio::spawn(buzz_relay::handlers::scheduled_release::run(

@@ -5995,6 +5995,7 @@ pub(crate) mod tests {
         let pubkey = vec![5u8; 32];
         let host = "shared-read.local".to_owned();
         let muted = buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: false,
             own_banned: false,
             muted_until: Some(chrono::Utc::now() + chrono::Duration::hours(1)),

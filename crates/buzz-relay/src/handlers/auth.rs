@@ -102,6 +102,7 @@ pub(crate) async fn community_ban_verdict(
     });
     match owner {
         Some(owner) => BanVerdict {
+            revoked: false,
             outcome: principal_ban_outcome(state, community, &owner, cached).await,
             source: BanSource::Owner,
         },
@@ -133,12 +134,14 @@ impl BanSource {
 /// A ban decision with the row that decided it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BanVerdict {
+    revoked: bool,
     pub(crate) outcome: BanOutcome,
     pub(crate) source: BanSource,
 }
 
 impl BanVerdict {
     pub(crate) const CLEAR: Self = Self {
+        revoked: false,
         outcome: BanOutcome::Clear,
         source: BanSource::Own,
     };
@@ -181,6 +184,7 @@ async fn principal_ban_verdict(
             .moderation_restriction_state(Scope::Home(community), key.as_bytes())
             .await
     };
+    let revoked = restriction.as_ref().is_ok_and(|r| r.agent_key_revoked);
     let (outcome, source) = match restriction {
         Ok(r) if r.banned && !r.own_banned => (BanOutcome::Banned, BanSource::Owner),
         Ok(r) if r.banned => (BanOutcome::Banned, BanSource::Own),
@@ -190,7 +194,11 @@ async fn principal_ban_verdict(
             (BanOutcome::DbError, BanSource::Own)
         }
     };
-    BanVerdict { outcome, source }
+    BanVerdict {
+        outcome,
+        source,
+        revoked,
+    }
 }
 
 /// Shadow only: the refusal enforce's token-owner rules would give `agent`,
@@ -284,6 +292,11 @@ pub(crate) struct AdmissionDenial {
 pub(crate) fn ban_verdict_denial(verdict: BanVerdict) -> Option<AdmissionDenial> {
     let denial = ban_admission_denial(verdict.outcome)?;
     Some(AdmissionDenial {
+        reason: if verdict.revoked {
+            "blocked: agent key revoked"
+        } else {
+            denial.reason
+        },
         owner_reason: verdict.owner_reason(),
         ..denial
     })
@@ -681,17 +694,15 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     false,
                 )
                 .await;
-                let outcome = verdict.outcome;
-
-                if let Some((metric_reason, deny_reason, auth_outcome)) = ban_denial(outcome) {
+                if let Some(denial) = ban_verdict_denial(verdict) {
                     record_enforce_refusal(
                         &conn.community_control,
-                        ban_verdict_denial(verdict).as_ref(),
+                        Some(&denial),
                         conn.nip_fi_assertion.as_ref(),
                     );
-                    metrics::counter!("buzz_auth_failures_total", "reason" => metric_reason)
+                    metrics::counter!("buzz_auth_failures_total", "reason" => denial.metric)
                         .increment(1);
-                    if !attempt.reject(&conn, auth_outcome) {
+                    if !attempt.reject(&conn, denial.outcome) {
                         return;
                     }
                     // Decision 4: banned ⇒ OK false + immediate WebSocket close.
@@ -704,15 +715,11 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                     // NOTICE instead: a ban is `authorization denied`, a failed
                     // lookup is `authorization unavailable`.
                     if conn.nip_fi_assertion.is_some() {
-                        let class = match outcome {
-                            BanOutcome::DbError => buzz_auth::DenialClass::AuthorizationUnavailable,
-                            _ => buzz_auth::DenialClass::AuthorizationDenied,
-                        };
-                        deny_nip_fi_auth(&conn, class);
+                        deny_nip_fi_auth(&conn, denial.class);
                         return;
                     }
                     let _ = conn.ctrl_tx.try_send(WsMessage::Text(
-                        RelayMessage::ok(&event_id_hex, false, deny_reason).into(),
+                        RelayMessage::ok(&event_id_hex, false, denial.reason).into(),
                     ));
                     conn.cancel.cancel();
                     return;
@@ -2097,7 +2104,11 @@ mod tests {
     #[test]
     fn ban_verdict_owner_reason_follows_the_deciding_row() {
         use super::{BanSource, BanVerdict};
-        let verdict = |outcome, source| BanVerdict { outcome, source };
+        let verdict = |outcome, source| BanVerdict {
+            outcome,
+            source,
+            revoked: false,
+        };
         assert_eq!(
             verdict(BanOutcome::Banned, BanSource::Owner).owner_reason(),
             Some("owner_banned")

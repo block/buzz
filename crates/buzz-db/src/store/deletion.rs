@@ -117,6 +117,7 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "channel_import_jobs",
     "channel_members",
     "channels",
+    "agent_key_revocations",
     "community_bans",
     "community_nip_fi_issuers",
     "event_mentions",
@@ -259,6 +260,7 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "git_repo_names",
     "archived_identities",
     "audit_log",
+    "agent_key_revocations",
     "community_bans",
     "community_nip_fi_issuers",
     "pubkey_allowlist",
@@ -11533,6 +11535,32 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     /// Once a community is fenced for deletion it takes no new grant, and
     /// the purge removes its grants and keeps another community's.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_key_revocations_are_fenced_and_purged() {
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let scope = crate::WriteScope::Community(request.community_id);
+        let mut tx = db.begin_event_write_transaction(scope).await.unwrap();
+        sqlx::query(
+            "INSERT INTO agent_key_revocations
+            (community_id,agent_pubkey,owner_pubkey,revocation_event_id,reason,required_replicas,epoch)
+            VALUES ($1,$2,$3,$4,'retired',ARRAY['one'],1)",
+        )
+        .bind(request.community_id.as_uuid())
+        .bind([1u8; 32].as_slice())
+        .bind([2u8; 32].as_slice())
+        .bind([3u8; 32].as_slice())
+        .execute(tx.conn())
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        assert!(db.begin_event_write_transaction(scope).await.is_err());
+        let deleted = store.purge_postgres(&token).await.unwrap();
+        assert_eq!(deleted.get("agent_key_revocations"), Some(&1));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn git_grants_are_fenced_and_purged() {

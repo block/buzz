@@ -1486,6 +1486,8 @@ pub async fn author_admitted(
          SELECT (NOT $5 OR EXISTS ( \
                     SELECT 1 FROM pubkey_allowlist a \
                     WHERE a.community_id = $1 AND a.pubkey = $2)) \
+            AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r \
+                    WHERE r.community_id=$1 AND r.agent_pubkey IN (SELECT pubkey FROM principals)) \
             AND NOT EXISTS ( \
                     SELECT 1 FROM community_bans b \
                     WHERE b.community_id = $1 AND b.pubkey IN (SELECT pubkey FROM principals) \

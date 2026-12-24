@@ -636,6 +636,7 @@ mod tests {
     #[test]
     fn banned_admin_cannot_reach_an_unban_command() {
         let banned = buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: true,
             own_banned: true,
             muted_until: None,
@@ -648,6 +649,7 @@ mod tests {
         // A timeout remains a write restriction rather than an authentication
         // ban, so an authorized moderator can still lift it.
         let timed_out = buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: false,
             own_banned: false,
             muted_until: Some(Utc::now() + Duration::minutes(5)),
