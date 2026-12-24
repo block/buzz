@@ -66,8 +66,6 @@ DECLARE
     to_at timestamptz;
     active boolean;
     dm_pairs bigint;
-    dm_members bigint;
-    dm_ch record;
 BEGIN
     IF dm_pairs_per_window < 1 THEN
         RAISE EXCEPTION 'buzz.backfill_max_dm_pairs must be >= 1, got %', dm_pairs_per_window;
@@ -179,33 +177,11 @@ BEGIN
                 WHERE cm.community_id = community AND cm.channel_id = p.channel_id
                     AND cm.pubkey = p.actor AND cm.removed_at IS NULL);
 
-            -- Bound total DM (member, thread) pairs in this window before
-            -- expanding them; fail fast with a clear error on overflow.
-            dm_pairs := 0;
-            FOR dm_ch IN
-                SELECT d.channel_id, count(*) AS threads
-                FROM activity_backfill_dm_threads d
-                GROUP BY d.channel_id
-                ORDER BY d.channel_id
-            LOOP
-                SELECT count(*) INTO dm_members
-                FROM (
-                    SELECT 1 FROM channel_members cm
-                    WHERE cm.community_id = community AND cm.channel_id = dm_ch.channel_id
-                        AND cm.removed_at IS NULL AND cm.role <> 'writer'
-                    LIMIT ((dm_pairs_per_window - dm_pairs) / dm_ch.threads) + 1
-                ) s;
-                dm_pairs := dm_pairs + dm_ch.threads * dm_members;
-                IF dm_pairs > dm_pairs_per_window THEN
-                    RAISE EXCEPTION
-                        'activity backfill window [%, %) in community % exceeds % DM (member, thread) pairs',
-                        from_at, to_at, community, dm_pairs_per_window;
-                END IF;
-            END LOOP;
-
-            IF dm_pairs > 0 THEN
-                -- In a DM, every current non-writer member becomes part of a
-                -- thread that gets a reply earning attention.
+            -- In a DM, every current non-writer member becomes part of a thread
+            -- that gets a reply earning attention. Bound total DM (member,
+            -- thread) pairs per window in one statement so the check and insert
+            -- share a single Read Committed snapshot; fail fast on overflow.
+            IF EXISTS (SELECT 1 FROM activity_backfill_dm_threads) THEN
                 INSERT INTO activity_backfill_people (actor, channel_id, root_id, engaged_at)
                 SELECT cm.pubkey, d.channel_id, d.root_id, d.engaged_at
                 FROM activity_backfill_dm_threads d
@@ -213,8 +189,16 @@ BEGIN
                     AND cm.channel_id = d.channel_id
                     AND cm.removed_at IS NULL AND cm.role <> 'writer'
                 WHERE octet_length(cm.pubkey) = 32
+                LIMIT dm_pairs_per_window::bigint + 1
                 ON CONFLICT (actor, channel_id, root_id) DO UPDATE SET
                     engaged_at = GREATEST(activity_backfill_people.engaged_at, EXCLUDED.engaged_at);
+                GET DIAGNOSTICS dm_pairs = ROW_COUNT;
+                IF dm_pairs > dm_pairs_per_window THEN
+                    RAISE EXCEPTION
+                        'activity backfill window [%, %) in community % exceeds % DM (member, thread) pairs',
+                        from_at, to_at, community, dm_pairs_per_window
+                        USING HINT = 'raise buzz.backfill_max_dm_pairs and rerun';
+                END IF;
             END IF;
 
             -- Keep only what would change a row, so a rerun writes nothing.
