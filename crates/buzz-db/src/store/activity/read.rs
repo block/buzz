@@ -121,6 +121,22 @@ fn unread_from_others_sql(at: &str, pubkey: &str) -> String {
     )
 }
 
+/// Whether an unread conversation or thread row has an unread message from a
+/// person (or is manually marked unread, or the relay cannot prove otherwise).
+/// Returns `NULL` when `$19` (`BUZZ_V1_HUMAN_UNREAD_SINCE`) is unset; the
+/// caller ANDs this with `unread` so read and muted rows always return `false`
+/// without evaluating `unread` twice.
+fn unread_from_person_sql() -> String {
+    format!(
+        "CASE WHEN $19::timestamptz IS NULL THEN NULL::bool
+            ELSE (COALESCE(f.marked_unread, false)
+                OR h.seen_at IS NULL
+                OR {POSITION} < $19::timestamptz
+                OR {POSITION} < COALESCE(h.person_known_from, '-infinity')
+                OR COALESCE(h.person_received_at > {POSITION}, false)) END"
+    )
+}
+
 // scope-lint: manual: cm on community_id = $1; c, h, e, x join on it; f, o, and tm and t in read_in_thread, bind community_id = $1
 /// The person's joined conversations, one row each. A conversation sorts by
 /// the arrival of the message it shows, so a reply inside a thread does not
@@ -140,6 +156,7 @@ fn conversations_sql() -> String {
                 COALESCE(f.state, 'default') <> 'muted' AND (COALESCE(f.marked_unread, false)
                     OR (e.id IS NOT NULL AND {others}
                         AND NOT {read_in_thread})) AS unread,
+                {from_person} AS unread_from_person,
                 COALESCE(f.state, 'default') AS state, {counted} AS counted, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -156,6 +173,7 @@ fn conversations_sql() -> String {
                 AND c.deleted_at IS NULL AND {legacy}
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         others = unread_from_others_sql("head_received_at", "head_pubkey"),
+        from_person = unread_from_person_sql(),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         read_in_thread = HEAD_READ_IN_THREAD,
@@ -194,6 +212,7 @@ fn threads_sql() -> String {
         f.state <> 'muted' AND (f.marked_unread
             OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
                 AND e.id IS NOT NULL AND {others})) AS unread,
+        {from_person} AS unread_from_person,
         f.state, {counted} AS counted, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
@@ -209,6 +228,7 @@ fn threads_sql() -> String {
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         others = unread_from_others_sql("activity_at", "activity_pubkey"),
+        from_person = unread_from_person_sql(),
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
         counted = COUNTED,
@@ -232,6 +252,7 @@ fn mentions_sql() -> String {
         e.created_at AS preview_created_at, left(e.content, $9) AS preview_text,
         m.read_at IS NULL AND m.received_at > GREATEST(COALESCE(f.through_timestamp, '-infinity'),
             COALESCE($4::timestamptz, 'infinity')) AS unread,
+        NULL::bool AS unread_from_person,
         COALESCE(f.state, 'default') AS state, false AS anchored,
         NULL::timestamptz AS read_through_at, NULL::bytea AS read_through_id,
         NULL::bytea AS unread_from_id
@@ -407,6 +428,7 @@ struct Binds<'a> {
     kinds: Vec<&'static str>,
     cursor: Option<(DateTime<Utc>, i32, &'a str)>,
     since: Option<Since>,
+    human_unread_since: Option<DateTime<Utc>>,
 }
 
 /// Where a `since` read resumes: the person's sequence when the client last
@@ -453,6 +475,7 @@ impl Binds<'_> {
             .bind(scope.channels)
             .bind(scope.roots)
             .bind(scope.limit)
+            .bind(self.human_unread_since)
     }
 }
 
@@ -540,6 +563,10 @@ fn row(row: &PgRow) -> Result<Row> {
     } else {
         None
     };
+    let unread: bool = row.try_get("unread")?;
+    let unread_from_person = row
+        .try_get::<Option<bool>, _>("unread_from_person")?
+        .map(|from_person| unread && from_person);
     Ok(Row {
         kind,
         id: row.try_get("id")?,
@@ -547,7 +574,8 @@ fn row(row: &PgRow) -> Result<Row> {
         root_id: hex("root_id")?,
         at: sort_at.timestamp(),
         preview,
-        unread: row.try_get("unread")?,
+        unread,
+        unread_from_person,
         state,
         follow,
         anchor,
@@ -694,6 +722,7 @@ impl Db {
         community: CommunityId,
         actor: &nostr::PublicKey,
         retention_seconds: u32,
+        human_unread_since: Option<DateTime<Utc>>,
         query: &Query,
     ) -> Result<Page> {
         if let Some(what) = invalid(query) {
@@ -733,7 +762,7 @@ impl Db {
             }
         );
         if first {
-            self.start_and_repair(community, &actor_bytes, named.as_ref())
+            self.start_and_repair(community, &actor_bytes, named.as_ref(), human_unread_since)
                 .await?;
         }
 
@@ -807,6 +836,7 @@ impl Db {
             kinds: query.kinds.iter().map(|kind| kind.as_str()).collect(),
             cursor,
             since,
+            human_unread_since,
         };
         let conversations = conversations_sql();
         let threads = threads_sql();
@@ -946,10 +976,13 @@ impl Db {
         community: CommunityId,
         actor: &[u8; 32],
         named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+        human_unread_since: Option<DateTime<Utc>>,
     ) -> Result<()> {
         self.start_account(community, actor).await?;
         let started = std::time::Instant::now();
-        let (wanting, stopped) = self.find_wanting(community, actor, named).await;
+        let (wanting, stopped) = self
+            .find_wanting(community, actor, named, human_unread_since)
+            .await;
         let outcome = stopped.as_ref().map_or(Freshness::Checked, Freshness::of);
         metrics::histogram!("buzz_db_activity_freshness_check_seconds", "outcome" => outcome.label())
             .record(started.elapsed().as_secs_f64());
@@ -975,6 +1008,7 @@ impl Db {
         community: CommunityId,
         actor: &[u8; 32],
         named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+        human_unread_since: Option<DateTime<Utc>>,
     ) -> (fill::Wanting, Option<DbError>) {
         let mut wanting = fill::Wanting::default();
         let stopped = async {
@@ -993,11 +1027,14 @@ impl Db {
             #[cfg(test)]
             super::test_hooks::before(super::test_hooks::Query::Channels, community, &mut tx)
                 .await?;
-            wanting.channels = fill::wanting_channels(&mut tx, community, actor, channels).await?;
+            wanting.channels =
+                fill::wanting_channels(&mut tx, community, actor, channels, human_unread_since)
+                    .await?;
             #[cfg(test)]
             super::test_hooks::before(super::test_hooks::Query::Threads, community, &mut tx)
                 .await?;
-            wanting.threads = fill::wanting_threads(&mut tx, community, actor, roots).await?;
+            wanting.threads =
+                fill::wanting_threads(&mut tx, community, actor, roots, human_unread_since).await?;
             Ok::<_, DbError>(())
         }
         .await

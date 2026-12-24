@@ -21,6 +21,9 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "human_unread_postgres_tests.rs"]
+mod human_unread;
+
 struct Fixture {
     db: Db,
     pool: PgPool,
@@ -190,6 +193,7 @@ impl Fixture {
                 self.community,
                 &self.me.public_key(),
                 DEFAULT_RETENTION_SECONDS,
+                None,
                 query,
             )
             .await
@@ -630,6 +634,7 @@ async fn activity_threads_and_mentions_follow_the_thread_position() {
             f.community,
             &f.me.public_key(),
             DEFAULT_RETENTION_SECONDS,
+            None,
             &Query {
                 kinds: RowKind::ALL.to_vec(),
                 ..all()
@@ -2815,10 +2820,10 @@ async fn activity_read_finds_a_lost_message_signed_in_the_heads_second() {
     // The rebuild clears the check: the next read finds nothing to repair.
     let mut conn = f.pool.acquire().await.expect("connection");
     let me = f.me.public_key().to_bytes();
-    let channels = super::fill::wanting_channels(&mut conn, f.community, &me, None)
+    let channels = super::fill::wanting_channels(&mut conn, f.community, &me, None, None)
         .await
         .expect("wanting channels");
-    let threads = super::fill::wanting_threads(&mut conn, f.community, &me, None)
+    let threads = super::fill::wanting_threads(&mut conn, f.community, &me, None, None)
         .await
         .expect("wanting threads");
     assert!(channels.is_empty() && threads.is_empty());
@@ -2917,6 +2922,7 @@ async fn activity_lists_only_current_memberships_of_one_community() {
             elsewhere,
             &f.me.public_key(),
             DEFAULT_RETENTION_SECONDS,
+            None,
             &all(),
         )
         .await
@@ -3323,6 +3329,7 @@ async fn activity_read_serves_stored_rows_when_the_freshness_check_times_out() {
             f.community,
             &f.me.public_key(),
             DEFAULT_RETENTION_SECONDS,
+            None,
             &all(),
         )
         .await;
@@ -3340,6 +3347,7 @@ async fn activity_read_serves_stored_rows_when_the_freshness_check_times_out() {
             f.community,
             &f.me.public_key(),
             DEFAULT_RETENTION_SECONDS,
+            None,
             &all(),
         )
         .await;
@@ -5510,8 +5518,8 @@ async fn activity_a_row_an_older_relay_cleared_is_repaired_once() {
     let me = f.me.public_key().to_bytes();
     let wanting = async || {
         let mut conn = f.pool.acquire().await.expect("connection");
-        let channels = fill::wanting_channels(&mut conn, f.community, &me, None).await;
-        let threads = fill::wanting_threads(&mut conn, f.community, &me, None).await;
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None, None).await;
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None, None).await;
         (
             channels.expect("channels").len(),
             threads.expect("threads").len(),
@@ -5661,10 +5669,10 @@ async fn activity_a_read_repairs_the_first_missed_reply_behind_a_scheduled_one()
     let me = f.me.public_key().to_bytes();
     let wanting = async || {
         let mut conn = f.pool.acquire().await.expect("connection");
-        let channels = fill::wanting_channels(&mut conn, f.community, &me, None)
+        let channels = fill::wanting_channels(&mut conn, f.community, &me, None, None)
             .await
             .expect("wanting channels");
-        let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+        let threads = fill::wanting_threads(&mut conn, f.community, &me, None, None)
             .await
             .expect("wanting threads");
         (channels.len(), threads.len())
@@ -5795,7 +5803,7 @@ async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
     assert_eq!(f.newest(Some(&root2)).await, (hex(&sched2), hex(&earlier)));
 
     let mut conn = f.pool.acquire().await.expect("connection");
-    let threads = fill::wanting_threads(&mut conn, f.community, &me, None)
+    let threads = fill::wanting_threads(&mut conn, f.community, &me, None, None)
         .await
         .expect("wanting threads");
     assert!(threads.is_empty());

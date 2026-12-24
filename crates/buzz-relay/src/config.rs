@@ -221,6 +221,11 @@ pub struct Config {
     pub live_mentions_enabled: bool,
     /// Author-time unread tracking duration, independent of NIP-RS retention.
     pub buzz_v1_retention_seconds: u32,
+    /// UTC RFC 3339 cutover timestamp (`BUZZ_V1_HUMAN_UNREAD_SINCE`) after
+    /// which every relay node maintains `person_*` on `channel_heads` and
+    /// `thread_heads`. When set (with `buzz_v1_enabled`), `/buzz/v1/me/activity`
+    /// rows emit `unread_from_person`. Unset omits the field.
+    pub buzz_v1_human_unread_since: Option<chrono::DateTime<chrono::Utc>>,
     /// Comma-separated list of allowed CORS origins.
     /// If empty, permissive CORS is used (dev mode).
     /// Example: "tauri://localhost,http://localhost:3000"
@@ -1119,6 +1124,41 @@ impl Config {
                 })?,
                 _ => buzz_db::personal_read::DEFAULT_RETENTION_SECONDS,
             };
+        let buzz_v1_human_unread_since =
+            match env.get(&settings::V1_HUMAN_UNREAD_SINCE).map_err(get)? {
+                Ok(v) if buzz_v1_enabled => {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            chrono::DateTime::parse_from_rfc3339(trimmed)
+                                .ok()
+                                .filter(|time| time.offset().local_minus_utc() == 0)
+                                .map(|time| time.with_timezone(&chrono::Utc))
+                                .ok_or_else(|| {
+                                    ConfigError::InvalidValue(
+                                        "BUZZ_V1_HUMAN_UNREAD_SINCE must be a UTC RFC3339 timestamp"
+                                            .into(),
+                                    )
+                                })?,
+                        )
+                    }
+                }
+                Ok(v) if !v.trim().is_empty() => {
+                    warn!(
+                        "BUZZ_V1_HUMAN_UNREAD_SINCE is ignored because BUZZ_V1_ENABLED is \
+                         not true"
+                    );
+                    None
+                }
+                Err(std::env::VarError::NotUnicode(_)) if buzz_v1_enabled => {
+                    return Err(ConfigError::InvalidValue(
+                        "BUZZ_V1_HUMAN_UNREAD_SINCE must be valid Unicode".into(),
+                    ));
+                }
+                _ => None,
+            };
 
         let nip_fi = crate::nip_fi_config::NipFiRelayConfig::from_snapshot(env)?;
         let nip_fi_provision_binding = crate::nip_fi_config::parse_provision_binding(env)?;
@@ -1168,6 +1208,7 @@ impl Config {
                 .map_err(get)?,
             live_mentions_enabled: env.get(&settings::LIVE_MENTIONS_ENABLED).map_err(get)?,
             buzz_v1_retention_seconds,
+            buzz_v1_human_unread_since,
             cors_origins,
             relay_private_key,
             uds_path,
@@ -2312,6 +2353,55 @@ mod tests {
         }
         let enabled = enabled.map(|result| result.expect("config parses"));
         assert_eq!(enabled, [false, false, false, true]);
+    }
+
+    #[test]
+    fn human_unread_since_requires_v1_and_utc_rfc3339() {
+        let _guards = env_guards();
+        const KEYS: [&str; 2] = ["BUZZ_V1_ENABLED", "BUZZ_V1_HUMAN_UNREAD_SINCE"];
+        let previous = KEYS.map(std::env::var_os);
+
+        set_or_remove(KEYS[0], None::<&str>);
+        set_or_remove(KEYS[1], Some("not-a-timestamp"));
+        let disabled = Config::from_env().map(|c| c.buzz_v1_human_unread_since);
+
+        set_or_remove(KEYS[0], Some("true"));
+        set_or_remove(KEYS[1], Some(""));
+        let empty = Config::from_env().map(|c| c.buzz_v1_human_unread_since);
+
+        set_or_remove(KEYS[1], Some("2026-12-24T00:00:00Z"));
+        let valid = Config::from_env().map(|c| c.buzz_v1_human_unread_since);
+
+        set_or_remove(KEYS[1], Some("2026-12-24T00:00:00+02:00"));
+        let non_utc = Config::from_env();
+
+        set_or_remove(KEYS[1], Some("not-a-timestamp"));
+        let invalid = Config::from_env();
+
+        for (key, value) in KEYS.into_iter().zip(previous) {
+            set_or_remove(key, value);
+        }
+
+        assert_eq!(disabled.expect("disabled ignores it"), None);
+        assert_eq!(empty.expect("empty disables it"), None);
+        assert_eq!(
+            valid.expect("utc rfc3339 parses"),
+            Some(
+                chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+                    .expect("valid")
+                    .with_timezone(&chrono::Utc)
+            )
+        );
+        assert!(matches!(
+            non_utc,
+            Err(ConfigError::InvalidValue(ref message))
+                if message.contains("BUZZ_V1_HUMAN_UNREAD_SINCE")
+        ));
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue(ref message))
+                if message.contains("BUZZ_V1_HUMAN_UNREAD_SINCE")
+        ));
     }
 
     #[test]

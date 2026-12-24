@@ -395,6 +395,7 @@ async fn a_release_does_not_read_the_conversation_for_its_author() {
                 b.f.tenant.community(),
                 &b.author.public_key(),
                 buzz_db::personal_read::DEFAULT_RETENTION_SECONDS,
+                None,
                 &buzz_db::activity::Query {
                     kinds: buzz_db::activity::RowKind::LIST.to_vec(),
                     select: buzz_db::activity::Select::Page {

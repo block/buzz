@@ -210,6 +210,7 @@ Read once at startup.
 | `BUZZ_V1_ENABLED` | `false` | Serve the Buzz v1 protocol (exactly true). |
 | `BUZZ_V1_RETENTION_SECONDS` | `not set` | Personal read retention in seconds; read only when v1 is enabled. |
 | `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` | `false` | Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled. |
+| `BUZZ_V1_HUMAN_UNREAD_SINCE` | `not set` | UTC RFC 3339 cutover time to emit unread_from_person on /buzz/v1/me/activity rows; unset omits it; read only when v1 is enabled. |
 | `BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED` | `false` | Publish membership snapshots (exactly true). |
 | `BUZZ_MEMBERSHIP_PUBLIC_ENABLED` | `false` | Make membership public (exactly true). |
 

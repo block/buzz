@@ -9,7 +9,10 @@ use nostr::Event;
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::model::PREVIEW_CHARS;
+use super::{
+    attention::is_person_sql,
+    model::{LATE_ARRIVAL, PREVIEW_CHARS},
+};
 use crate::{
     observability,
     store::{event::ThreadMetadataParams, personal_read::ELIGIBLE_KINDS},
@@ -45,6 +48,11 @@ const PENDING_CHANNELS: usize = 8192;
 const MAX_STAGED_EDITS: usize = 32;
 const MAX_STAGED_THREADS: usize = 256;
 const MAX_STAGED_PEOPLE: usize = 1024;
+/// Most distinct authors held per channel or thread between writes, so a burst
+/// of agents after a person in one 25 ms window never drops the person
+/// candidate before SQL checks `users.agent_owner_pubkey`. Past it, the row is
+/// marked unverified (`seen_at = NULL`) so the next read rebuilds it.
+const MAX_STAGED_AUTHORS: usize = 16;
 /// Most people one message pulls into its thread by tagging them.
 const MAX_TAGGED: usize = 64;
 /// Most thread rows one community's round marks unverified. Past it, a
@@ -90,17 +98,38 @@ fn keep_newer(slot: &mut Option<Message>, message: Message) {
     }
 }
 
-/// A row's newest message, and the newest by anyone other than its author. The
-/// first decides unread for everyone but its author, and the second decides it
-/// for the author. Messages can be added in any order.
+/// Parallel arrays of distinct-author candidates for [`live_person_sql`].
+struct CandidateBatch {
+    ids: Vec<Vec<u8>>,
+    created_ats: Vec<DateTime<Utc>>,
+    received_ats: Vec<DateTime<Utc>>,
+    pubkeys: Vec<Vec<u8>>,
+}
+
+/// A row's newest message, the newest by anyone other than its author, and
+/// one newest candidate per distinct author in this batch (capped at
+/// [`MAX_STAGED_AUTHORS`]) so SQL can pick the newest live person message.
+/// Messages can be added in any order.
 #[derive(Debug, Default)]
 struct Newest {
     head: Option<Message>,
     other: Option<Message>,
+    authors: BTreeMap<Id, Message>,
+    overflowed: bool,
 }
 
 impl Newest {
     fn add(&mut self, message: Message) {
+        if let Some(slot) = self.authors.get_mut(&message.pubkey) {
+            if message.newer_than(slot) {
+                *slot = message.clone();
+            }
+        } else if self.authors.len() < MAX_STAGED_AUTHORS {
+            self.authors.insert(message.pubkey, message.clone());
+        } else {
+            metrics::counter!(SHARED_DROPPED).increment(1);
+            self.overflowed = true;
+        }
         let Some(head) = &self.head else {
             self.head = Some(message);
             return;
@@ -117,8 +146,48 @@ impl Newest {
     }
 
     fn merge(&mut self, newer: Newest) {
-        for message in [newer.other, newer.head].into_iter().flatten() {
+        self.overflowed |= newer.overflowed;
+        let mut seen_head = false;
+        let mut seen_other = false;
+        for message in newer.authors.into_values() {
+            if newer.head.as_ref().is_some_and(|h| h.id == message.id) {
+                seen_head = true;
+            }
+            if newer.other.as_ref().is_some_and(|o| o.id == message.id) {
+                seen_other = true;
+            }
             self.add(message);
+        }
+        if !seen_other {
+            if let Some(message) = newer.other {
+                self.add(message);
+            }
+        }
+        if !seen_head {
+            if let Some(message) = newer.head {
+                self.add(message);
+            }
+        }
+    }
+
+    /// Parallel arrays of distinct-author candidates for [`live_person_sql`].
+    fn candidates(&self) -> CandidateBatch {
+        let len = self.authors.len();
+        let mut ids = Vec::with_capacity(len);
+        let mut created_ats = Vec::with_capacity(len);
+        let mut received_ats = Vec::with_capacity(len);
+        let mut pubkeys = Vec::with_capacity(len);
+        for message in self.authors.values() {
+            ids.push(message.id.to_vec());
+            created_ats.push(message.created_at);
+            received_ats.push(message.received_at);
+            pubkeys.push(message.pubkey.to_vec());
+        }
+        CandidateBatch {
+            ids,
+            created_ats,
+            received_ats,
+            pubkeys,
         }
     }
 
@@ -749,11 +818,18 @@ pub(super) async fn write_late_for_test(
         pubkey: event.pubkey.to_bytes(),
         text: preview_text(&event.content),
     };
+    let pair = |head: Option<(&Event, DateTime<Utc>)>, other: Option<(&Event, DateTime<Utc>)>| {
+        let mut newest = Newest::default();
+        if let Some((event, received)) = other {
+            newest.add(message(event, received));
+        }
+        if let Some((event, received)) = head {
+            newest.add(message(event, received));
+        }
+        newest
+    };
     let staged = Staged {
-        head: Newest {
-            head: late.head.map(|(event, received)| message(event, received)),
-            other: late.other.map(|(event, received)| message(event, received)),
-        },
+        head: pair(late.head, late.other),
         edits: late
             .edit
             .map(|(edit, target)| StagedEdit {
@@ -767,10 +843,7 @@ pub(super) async fn write_late_for_test(
         threads: late
             .reply
             .map(|(root, reply, received)| {
-                let newest = Newest {
-                    head: Some(message(reply, received)),
-                    other: late.other.map(|(event, received)| message(event, received)),
-                };
+                let newest = pair(Some((reply, received)), late.other);
                 (root, StagedThread { seen: None, newest })
             })
             .into_iter()
@@ -843,19 +916,17 @@ pub(super) async fn admitted_writes_for_test(
         pubkey: event.pubkey.to_bytes(),
         text: preview_text(&event.content),
     };
+    let mut head_newest = Newest::default();
+    head_newest.add(message(head));
+    let mut reply_newest = Newest::default();
+    reply_newest.add(message(reply));
     let staged = Staged {
-        head: Newest {
-            head: Some(message(head)),
-            other: None,
-        },
+        head: head_newest,
         threads: BTreeMap::from([(
             root,
             StagedThread {
                 seen: None,
-                newest: Newest {
-                    head: Some(message(reply)),
-                    other: None,
-                },
+                newest: reply_newest,
             },
         )]),
         ..Staged::default()
@@ -1140,6 +1211,24 @@ fn other_sql(newer: &str, at: &str, id: &str, pubkey: &str) -> String {
     )
 }
 
+/// "Newer wins" for `person_*` (the newest attention-earning message by a
+/// person). Later arrival wins and, within one arrival time, the lower id.
+const PERSON: &str = "((EXCLUDED.person_received_at, h.person_id) \
+    > (COALESCE(h.person_received_at, '-infinity'), EXCLUDED.person_id) \
+    OR (EXCLUDED.person_id IS NOT NULL AND h.person_id IS NULL))";
+
+/// How a fill updates `person_known_from`: full history clears the floor, a
+/// rebuild with no gap past `seen_at` keeps the existing floor, and a rebuild
+/// over an unverified or gapped row records the bounded scan floor.
+fn person_known_from_sql() -> String {
+    format!(
+        "(CASE WHEN EXCLUDED.person_known_from IS NULL THEN NULL \
+               WHEN EXCLUDED.person_known_from - {LATE_ARRIVAL} <= h.seen_at \
+                   THEN h.person_known_from \
+               ELSE EXCLUDED.person_known_from END)"
+    )
+}
+
 /// "Newer wins" for every part of a channel row, shared by ingest and fill,
 /// so their order never matters. Later arrival wins and, within one arrival
 /// time, the lower id; of two edits the later, then the higher id, as in the
@@ -1148,7 +1237,7 @@ fn other_sql(newer: &str, at: &str, id: &str, pubkey: &str) -> String {
 ///
 /// Every assignment is spelled out, not generated, so the event-floor source
 /// policy can read the `SET` list and see that it never touches `events`.
-pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
+pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str, from_fill: bool) -> String {
     const HEAD: &str = "((EXCLUDED.head_received_at, h.head_id) \
         > (COALESCE(h.head_received_at, '-infinity'), EXCLUDED.head_id) \
         OR (EXCLUDED.head_id IS NOT NULL AND h.head_id IS NULL))";
@@ -1158,6 +1247,26 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
     let text = format!("({HEAD} OR {EDIT})");
     let other = other_sql(HEAD, "head_received_at", "head_id", "head_pubkey");
+    let (known_set, updated_extra, where_extra) = if from_fill {
+        let known = person_known_from_sql();
+        let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
+        // Becoming verified (`seen_at` NULL -> non-NULL) can only change
+        // `unread_from_person` when the head is ahead of the newest person
+        // message (an agent-led row); when the head itself is a person's,
+        // `unread_from_person` was already true for every unread viewer.
+        let verified_changed = format!(
+            "(h.seen_at IS NULL AND {seen_first} IS NOT NULL \
+             AND h.head_received_at IS NOT NULL \
+             AND (h.person_received_at IS NULL OR h.person_received_at < h.head_received_at))"
+        );
+        (
+            format!("person_known_from = {known}, "),
+            format!(" OR {known_changed} OR {verified_changed}"),
+            format!(" OR {known_changed}"),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
     format!(
         "ON CONFLICT (community_id, channel_id) DO UPDATE SET \
             seen_at = {seen}, \
@@ -1178,19 +1287,41 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
             other_received_at = CASE {other} WHEN 1 THEN h.head_received_at \
                 WHEN 2 THEN EXCLUDED.head_received_at WHEN 3 THEN EXCLUDED.other_received_at \
                 ELSE h.other_received_at END, \
-            updated_at = CASE WHEN {text} OR {other} > 0 \
+            person_id = CASE WHEN {PERSON} THEN EXCLUDED.person_id ELSE h.person_id END, \
+            person_created_at = CASE WHEN {PERSON} \
+                THEN EXCLUDED.person_created_at ELSE h.person_created_at END, \
+            person_received_at = CASE WHEN {PERSON} \
+                THEN EXCLUDED.person_received_at ELSE h.person_received_at END, \
+            {known_set}\
+            updated_at = CASE WHEN {text} OR {other} > 0 OR {PERSON}{updated_extra} \
                 THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {text} OR {other} > 0"
+         WHERE {seen_changed} OR {text} OR {other} > 0 OR {PERSON}{where_extra}"
     )
 }
 
 /// The same for a thread row.
-pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
+pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str, from_fill: bool) -> String {
     const ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
         > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
         OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
     let other = other_sql(ACTIVITY, "activity_at", "activity_id", "activity_pubkey");
+    let (known_set, updated_extra, where_extra) = if from_fill {
+        let known = person_known_from_sql();
+        let known_changed = format!("({known} IS DISTINCT FROM h.person_known_from)");
+        let verified_changed = format!(
+            "(h.seen_at IS NULL AND {seen_first} IS NOT NULL \
+             AND h.activity_at IS NOT NULL \
+             AND (h.person_received_at IS NULL OR h.person_received_at < h.activity_at))"
+        );
+        (
+            format!("person_known_from = {known}, "),
+            format!(" OR {known_changed} OR {verified_changed}"),
+            format!(" OR {known_changed}"),
+        )
+    } else {
+        (String::new(), String::new(), String::new())
+    };
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
             seen_at = {seen}, \
@@ -1212,9 +1343,15 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
             other_received_at = CASE {other} WHEN 1 THEN h.activity_at \
                 WHEN 2 THEN EXCLUDED.activity_at WHEN 3 THEN EXCLUDED.other_received_at \
                 ELSE h.other_received_at END, \
-            updated_at = CASE WHEN {ACTIVITY} OR {other} > 0 \
+            person_id = CASE WHEN {PERSON} THEN EXCLUDED.person_id ELSE h.person_id END, \
+            person_created_at = CASE WHEN {PERSON} \
+                THEN EXCLUDED.person_created_at ELSE h.person_created_at END, \
+            person_received_at = CASE WHEN {PERSON} \
+                THEN EXCLUDED.person_received_at ELSE h.person_received_at END, \
+            {known_set}\
+            updated_at = CASE WHEN {ACTIVITY} OR {other} > 0 OR {PERSON}{updated_extra} \
                 THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {ACTIVITY} OR {other} > 0"
+         WHERE {seen_changed} OR {ACTIVITY} OR {other} > 0 OR {PERSON}{where_extra}"
     )
 }
 
@@ -1238,6 +1375,23 @@ const LIVE_PAIR: &str = "
             CASE WHEN p.id IS NOT NULL THEN a.created_at END AS other_created_at,
             CASE WHEN p.id IS NOT NULL THEN a.received_at END AS other_received_at
     ) live";
+
+/// The newest live person candidate among this batch's distinct authors
+/// (`$15..$18`), using the shared [`is_person_sql`] predicate.
+fn live_person_sql() -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+            SELECT e.id, e.created_at, cand.received_at
+            FROM unnest($15::bytea[], $16::timestamptz[], $17::timestamptz[], $18::bytea[])
+                AS cand(id, created_at, received_at, pubkey)
+            JOIN events e ON e.community_id = $1 AND e.created_at = cand.created_at
+                AND e.id = cand.id AND e.deleted_at IS NULL
+            WHERE {is_person}
+            ORDER BY cand.received_at DESC, e.id LIMIT 1
+        ) person ON true",
+        is_person = is_person_sql("$1", "cand.pubkey"),
+    )
+}
 /// The staged edit (`$6` at `$5`) is a live message.
 const EDIT_LIVE: &str = "WHERE community_id = $1 AND created_at = $5 AND id = $6 \
     AND deleted_at IS NULL";
@@ -1248,27 +1402,32 @@ async fn apply_one(
     channel: Uuid,
     staged: &Staged,
 ) -> Result<()> {
+    let live_person = live_person_sql();
     if staged.head.head.is_some() || staged.seen.is_some() {
         // An edit may have reached another relay before the winning message
         // reached this row. Look it up once, after choosing the live winner.
-        // scope-lint: manual: inserts community_id $1; LIVE_PAIR and edit bind community_id = $1; conflict on community_id, channel_id
+        // scope-lint: manual: inserts community_id $1; LIVE_PAIR, live_person and edit bind community_id = $1; conflict on community_id, channel_id
         let sql = format!(
             "INSERT INTO channel_heads AS h (community_id, channel_id, head_id,
                 head_created_at, head_received_at, head_pubkey, head_text, head_edit_at,
-                head_edit_id, other_id, other_created_at, other_received_at, seen_at, updated_at)
+                head_edit_id, other_id, other_created_at, other_received_at,
+                person_id, person_created_at, person_received_at, seen_at, updated_at)
              SELECT $1, $2, live.id, live.created_at, live.received_at, live.pubkey,
                 COALESCE(left(edit.content, $14), live.text), edit.created_at, edit.id,
-                live.other_id, live.other_created_at, live.other_received_at, NULL, clock_timestamp()
+                live.other_id, live.other_created_at, live.other_received_at,
+                person.id, person.created_at, person.received_at, NULL, clock_timestamp()
              {LIVE_PAIR}
+             {live_person}
              LEFT JOIN LATERAL (
                 SELECT content, created_at, id FROM events
                 WHERE community_id = $1 AND channel_id = $2 AND kind = 40003
                     AND live.id IS NOT NULL AND deleted_at IS NULL AND {target} = live.id
                 ORDER BY created_at DESC, id DESC LIMIT 1
              ) edit ON true {merge}",
-            merge = channel_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz"),
+            merge = channel_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz", false),
             target = crate::store::media::MEDIA_EDIT_TARGET_SQL,
         );
+        let candidates = staged.head.candidates();
         let query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(channel);
@@ -1277,6 +1436,10 @@ async fn apply_one(
             .bind_pair(query)
             .bind(staged.seen)
             .bind(PREVIEW_CHARS as i32)
+            .bind(&candidates.ids)
+            .bind(&candidates.created_ats)
+            .bind(&candidates.received_ats)
+            .bind(&candidates.pubkeys)
             .execute(&mut *conn)
             .await?;
     }
@@ -1309,16 +1472,21 @@ async fn apply_one(
         if thread.newest.head.is_none() && thread.seen.is_none() {
             continue;
         }
-        // scope-lint: manual: inserts community_id $1; LIVE_PAIR binds community_id = $1; conflict on community_id, root_id
+        // scope-lint: manual: inserts community_id $1; LIVE_PAIR and live_person bind community_id = $1; conflict on community_id, root_id
         let sql = format!(
             "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,
-                other_id, other_created_at, other_received_at, seen_at, updated_at)
+                other_id, other_created_at, other_received_at,
+                person_id, person_created_at, person_received_at, seen_at, updated_at)
              SELECT $1, $2, $14, live.received_at, live.id, live.created_at, live.pubkey, live.text,
-                live.other_id, live.other_created_at, live.other_received_at, NULL, clock_timestamp()
-             {LIVE_PAIR} {merge}",
-            merge = thread_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz"),
+                live.other_id, live.other_created_at, live.other_received_at,
+                person.id, person.created_at, person.received_at, NULL, clock_timestamp()
+             {LIVE_PAIR}
+             {live_person}
+             {merge}",
+            merge = thread_merge_sql(&not_future("$13::timestamptz"), "NULL::timestamptz", false),
         );
+        let candidates = thread.newest.candidates();
         let query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(community.as_uuid())
             .bind(root.as_slice());
@@ -1327,10 +1495,24 @@ async fn apply_one(
             .bind_pair(query)
             .bind(thread.seen)
             .bind(channel)
+            .bind(&candidates.ids)
+            .bind(&candidates.created_ats)
+            .bind(&candidates.received_ats)
+            .bind(&candidates.pubkeys)
             .execute(&mut *conn)
             .await?;
+        if thread.newest.overflowed {
+            sqlx::query(
+                "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
+                 WHERE community_id = $1 AND root_id = $2 AND seen_at IS NOT NULL",
+            )
+            .bind(community.as_uuid())
+            .bind(root.as_slice())
+            .execute(&mut *conn)
+            .await?;
+        }
     }
-    if staged.distrust {
+    if staged.distrust || staged.head.overflowed {
         sqlx::query(
             "UPDATE channel_heads SET seen_at = NULL, updated_at = clock_timestamp() \
              WHERE community_id = $1 AND channel_id = $2 AND seen_at IS NOT NULL",
@@ -1490,7 +1672,37 @@ mod tests {
             first.merge(rest);
             let ids = [&first.head, &first.other].map(|m| m.as_ref().map(|m| m.id[0]));
             assert_eq!(ids, [Some(7), Some(5)], "added {order:?}");
+            assert_eq!(first.authors.len(), 3, "added {order:?}");
+            assert!(!first.overflowed, "added {order:?}");
         }
+    }
+
+    #[test]
+    fn newest_caps_distinct_authors_and_marks_overflow_across_merge() {
+        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let make = |author: u8, seconds: i64| Message {
+            id: [author; 32],
+            created_at: at,
+            received_at: at + chrono::Duration::seconds(seconds),
+            pubkey: [author; 32],
+            text: String::new(),
+        };
+        let mut first = Newest::default();
+        for author in 1..=(MAX_STAGED_AUTHORS as u8) {
+            first.add(make(author, i64::from(author)));
+        }
+        assert_eq!(first.authors.len(), MAX_STAGED_AUTHORS);
+        assert!(!first.overflowed);
+
+        let mut second = Newest::default();
+        second.add(make((MAX_STAGED_AUTHORS + 1) as u8, 100));
+        first.merge(second);
+        assert_eq!(first.authors.len(), MAX_STAGED_AUTHORS);
+        assert!(first.overflowed);
+        assert_eq!(
+            first.head.as_ref().map(|m| m.id[0]),
+            Some((MAX_STAGED_AUTHORS + 1) as u8)
+        );
     }
 
     /// Three chunks' worth of channels, in channel order.

@@ -21,5 +21,14 @@ CREATE TABLE thread_heads (
     other_id BYTEA,
     other_created_at TIMESTAMPTZ,
     other_received_at TIMESTAMPTZ,
+    -- The newest attention-earning reply by a person (an author with no
+    -- users.agent_owner_pubkey): its id, author time and relay arrival.
+    -- `person_known_from` is the bounded scan floor when a repair rebuild hit
+    -- FILL_SCAN without reading full history; NULL means no gap since
+    -- BUZZ_V1_HUMAN_UNREAD_SINCE. No CHECK, as in migration 20261223233913.
+    person_id BYTEA,
+    person_created_at TIMESTAMPTZ,
+    person_received_at TIMESTAMPTZ,
+    person_known_from TIMESTAMPTZ,
     PRIMARY KEY (community_id, root_id)
 );

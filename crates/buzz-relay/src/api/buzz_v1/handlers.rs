@@ -183,19 +183,23 @@ enum Shape {
 /// The most a row's read anchor adds to its serialized row: both ids and the
 /// longest `at`.
 const ANCHOR_BYTES: usize = 196;
+/// The most `unread_from_person` adds to a serialized row
+/// (`,"unread_from_person":false`).
+const HUMAN_UNREAD_BYTES: usize = 28;
 /// The most `unread_mentions` adds to a response: each quoted id and its
 /// comma, and the object around them.
 const UNREAD_MENTIONS_BYTES: usize = activity::MAX_UNREAD_MENTIONS * 67 + 64;
 
 impl Shape {
     /// The response limit. A `since` read has room for every changed row's
-    /// read anchor and the unread mentions on top of the usual limit, so a
-    /// delta does not start over only because it carries them.
+    /// read anchor, `unread_from_person` field, and the unread mentions on top
+    /// of the usual limit, so a delta does not start over only because it
+    /// carries them.
     fn limit(self) -> usize {
         match self {
             Shape::Since => {
                 auth::MAX_RESPONSE_BYTES
-                    + activity::MAX_SINCE_ROWS * ANCHOR_BYTES
+                    + activity::MAX_SINCE_ROWS * (ANCHOR_BYTES + HUMAN_UNREAD_BYTES)
                     + UNREAD_MENTIONS_BYTES
             }
             Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
@@ -299,6 +303,7 @@ async fn read(
             principal.tenant.community(),
             &principal.actor,
             state.config.buzz_v1_retention_seconds,
+            state.config.buzz_v1_human_unread_since,
             query,
         )
         .await
@@ -605,6 +610,7 @@ mod tests {
                 text: text.to_owned(),
             }),
             unread: true,
+            unread_from_person: None,
             state: "default",
             follow: None,
             anchor: None,
@@ -723,11 +729,16 @@ mod tests {
             ..plain.clone()
         };
         assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
+        let with_human = Row {
+            unread_from_person: Some(false),
+            ..anchored.clone()
+        };
+        assert!(row_bytes(&with_human) <= row_bytes(&anchored) + HUMAN_UNREAD_BYTES);
 
-        // A `since` read returns every row, each with the largest anchor, and
-        // as many unread mentions as it names.
+        // A `since` read returns every row, each with the largest anchor,
+        // `unread_from_person`, and as many unread mentions as it names.
         let since = Shape::Since.limit();
-        let fullest = Page {
+        let mut fullest = Page {
             unread_mentions: Some(UnreadMentions {
                 ids: vec!["ab".repeat(32); activity::MAX_UNREAD_MENTIONS],
                 after: i64::MIN,
@@ -740,6 +751,9 @@ mod tests {
             }),
             ..page(&text, Some(&largest))
         };
+        for row in &mut fullest.rows {
+            row.unread_from_person = Some(false);
+        }
         let bytes = body(fullest, &filter, Shape::Since, since).unwrap_or_else(|_| panic!("body"));
         let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
         assert_eq!(parsed["reset"], json!(false));
