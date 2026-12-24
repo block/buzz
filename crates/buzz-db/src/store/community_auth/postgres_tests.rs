@@ -1096,7 +1096,14 @@ async fn lease_fill_does_not_queue_behind_serving_or_upgrade_reads() {
             })
         })
         .collect();
-    tokio::task::yield_now().await;
+    // Other tests share this process-wide count, so it is only a lower bound.
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while crate::observability::writer_tenant_resolution_waiters() < 16 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("binding reads queue on the serving pool");
 
     let lease = tokio::time::timeout(
         std::time::Duration::from_millis(500),
