@@ -910,6 +910,15 @@ impl AudioRoomManager {
             .map(|room| room.clone())
     }
 
+    /// The community and channel of every room this relay has a peer in.
+    pub fn occupied(&self) -> Vec<(CommunityId, Uuid)> {
+        self.rooms
+            .iter()
+            .filter(|entry| !entry.value().is_empty())
+            .map(|entry| *entry.key())
+            .collect()
+    }
+
     /// Look up a room for a mesh datagram that carries only a channel UUID.
     ///
     /// The current mesh media envelope does not carry a community identifier.
