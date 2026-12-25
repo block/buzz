@@ -2793,6 +2793,21 @@ impl Db {
         soft_delete_channel_capturing_members(&self.pool, community_id, channel_id).await
     }
 
+    /// Restart an ephemeral channel's TTL, as an event stored in it does.
+    /// Does nothing to a permanent, archived or deleted channel.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "renew_channel_ttl", system = "postgresql")]
+    pub async fn renew_channel_ttl(&self, scope: Scope) -> Result<()> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Channel(community_id, channel_id))
+            .await?;
+        crate::store::event_follow_up::refresh_channel_ttl(tx.conn(), community_id, channel_id)
+            .await?;
+        tx.commit().await
+    }
+
     /// Archive ephemeral channels whose TTL deadline has passed.
     ///
     /// Scope: [`Scope::Fleet`]: a sweep across communities.
