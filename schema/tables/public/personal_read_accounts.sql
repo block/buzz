@@ -12,6 +12,11 @@ CREATE TABLE personal_read_accounts (
     -- row, increments seq and stamps the frontier row it changed, so seq
     -- order is commit order. It is the personal half of the activity marker.
     seq BIGINT NOT NULL DEFAULT 0,
+    -- The seq of the actor's newest forced reset: an activity `since` read
+    -- whose marker counter is below it rebuilds the list. A write that
+    -- changes what kind of row a conversation is sets it, in its own
+    -- transaction, together with seq.
+    reset_seq BIGINT NOT NULL DEFAULT 0,
     -- The person's first mark or unread; a carryover, a set_state or a
     -- set_follow of any kind leaves it open, and a carryover after it changes
     -- nothing. NULL: still open.

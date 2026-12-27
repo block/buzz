@@ -535,7 +535,7 @@ impl SearchIndex {
             if status == PAYLOAD_TOO_LARGE {
                 return Ok(BulkResponse::PayloadTooLarge);
             }
-            checked(response).await.map(BulkResponse::Body)
+            checked("bulk", response).await.map(BulkResponse::Body)
         };
         // The request timeout starts only once the request is signed, and
         // SigV4 signing can first wait on a credential refresh: bound the
@@ -676,7 +676,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("search", response).await?;
         // A partly failed search is an error, not fewer hits. Serverless
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
@@ -741,7 +741,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_scan", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine("community purge scan timed out".into()));
         }
@@ -779,7 +779,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("count", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine("index document count timed out".into()));
         }
@@ -813,7 +813,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_count", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine(
                 "community purge count timed out".into(),
@@ -869,7 +869,7 @@ impl SearchIndex {
             if response.status_code().as_u16() == 404 {
                 return Ok(None);
             }
-            checked(response).await.map(Some)
+            checked("visibility_search", response).await.map(Some)
         };
         let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
@@ -1295,7 +1295,10 @@ mod tests {
 
         // HTTP error path: sentinel is replaced with fixed "unknown".
         let err = index.preflight().await.expect_err("400");
-        assert_eq!(err.kind(), "opensearch rejected: HTTP 400: unknown");
+        assert_eq!(
+            err.kind(),
+            "opensearch rejected: alias_get: HTTP 400: unknown"
+        );
         assert!(!err.kind().contains(sentinel));
 
         // Bulk item error path: sentinel is replaced with fixed "unknown".

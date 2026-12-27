@@ -15,3 +15,4 @@
 \i tables/public/webhook_gateway_message_groups.sql
 \i tables/public/webhook_gateway_user_proofs.sql
 \i tables/public/webhook_gateway_agent_bindings.sql
+\i tables/public/webhook_gateway_channel_name_bindings.sql
