@@ -1167,6 +1167,12 @@ pub static V1_READ_STATE_SIGNAL_ENABLED: Startup<bool> = startup(
     Parse::Lenient(false, exactly_true),
     "Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled.",
 );
+pub static V1_HUMAN_UNREAD_SINCE: Startup<Result<String, std::env::VarError>> = startup(
+    "BUZZ_V1_HUMAN_UNREAD_SINCE",
+    V1,
+    Parse::Custom(Ok),
+    "UTC RFC 3339 cutover time to emit unread_from_person on /buzz/v1/me/activity rows; unset omits it; read only when v1 is enabled.",
+);
 pub static MEMBERSHIP_SNAPSHOT_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED",
     V1,
@@ -1902,6 +1908,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
     &V1_READ_STATE_SIGNAL_ENABLED,
+    &V1_HUMAN_UNREAD_SINCE,
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,

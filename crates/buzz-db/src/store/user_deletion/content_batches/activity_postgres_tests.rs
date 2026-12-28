@@ -136,6 +136,99 @@ async fn account_deletion_forgets_messages_behind_the_newest() {
     assert_eq!(cached(&db, community).await, his);
 }
 
+/// Deleting a person's account clears `person_*` and marks `seen_at = NULL` on
+/// channel and thread rows where an agent posted after her, without erasing the
+/// agent's preview.
+///
+/// Mutations: drop either `person_id` UPDATE from `forget_activity_previews` -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_forgets_person_messages_behind_an_agent_head() {
+    let (db, community, channel, alice, owner) = setup().await;
+    let agent = nostr::Keys::generate();
+    sqlx::query(
+        "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) \
+         VALUES ($1, $2, $3) ON CONFLICT (community_id, pubkey) DO UPDATE \
+         SET agent_owner_pubkey = EXCLUDED.agent_owner_pubkey",
+    )
+    .bind(community.as_uuid())
+    .bind(agent.public_key().to_bytes().as_slice())
+    .bind(owner.public_key().to_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("register agent");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(community.as_uuid())
+    .bind(channel)
+    .bind(agent.public_key().to_bytes().as_slice())
+    .execute(db.pool())
+    .await
+    .expect("join agent");
+
+    activity::set_writer_enabled(true);
+    let question = message(&db, community, channel, &alice, "alice asks", None).await;
+    let thread = Some((&question, &question, 1));
+    message(&db, community, channel, &alice, "alice replies", thread).await;
+    message(&db, community, channel, &agent, "agent replies", thread).await;
+    message(&db, community, channel, &agent, "agent follows up", None).await;
+    activity::flush().await;
+
+    let named_person = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM channel_heads \
+                    WHERE community_id = $1 AND person_id IS NOT NULL) \
+                + (SELECT count(*) FROM thread_heads \
+                    WHERE community_id = $1 AND person_id IS NOT NULL)",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("count rows with person_id")
+    };
+    let verified = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM channel_heads \
+                    WHERE community_id = $1 AND seen_at IS NOT NULL) \
+                + (SELECT count(*) FROM thread_heads \
+                    WHERE community_id = $1 AND seen_at IS NOT NULL)",
+        )
+        .bind(community.as_uuid())
+        .fetch_one(db.pool())
+        .await
+        .expect("count verified rows")
+    };
+    sqlx::query("UPDATE channel_heads SET seen_at = now() WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("mark channel head verified");
+    sqlx::query("UPDATE thread_heads SET seen_at = now() WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("mark thread head verified");
+    assert_eq!(named_person().await, 2);
+    assert_eq!(verified().await, 2);
+    let agent_previews = cached(&db, community).await;
+    assert_eq!(agent_previews.len(), 2);
+
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(community, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("delete alice's messages");
+    assert_eq!(named_person().await, 0);
+    assert_eq!(verified().await, 0);
+    assert_eq!(cached(&db, community).await, agent_previews);
+}
+
 /// A message the trusted relay signed for her keeps the relay's key in its
 /// preview. Only the batch that erases the message clears that preview; the
 /// last step looks for her key.

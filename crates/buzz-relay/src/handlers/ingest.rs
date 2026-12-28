@@ -3005,7 +3005,7 @@ async fn ingest_scheduled_message(
 /// Maximum allowed drift between an ordinary event's `created_at` and server
 /// time, in seconds (±15 minutes). NIP-SL requires `RELEASE_WINDOW <=` this.
 /// Activity repair relies on this bound to find a message whose hand-off to
-/// its writer was lost (`LATE_ARRIVAL` in buzz-db's activity fill); keep the
+/// its writer was lost (`LATE_ARRIVAL` in buzz-db's activity model); keep the
 /// two in step.
 pub(crate) const MAX_TIMESTAMP_DRIFT_SECS: i64 = 900;
 

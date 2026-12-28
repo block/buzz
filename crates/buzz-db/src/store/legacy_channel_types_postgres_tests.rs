@@ -141,6 +141,7 @@ async fn reads_that_name_no_channel_leave_out_a_type_added_later() {
             community,
             &reader.public_key(),
             crate::store::personal_read::DEFAULT_RETENTION_SECONDS,
+            None,
             &crate::store::activity::Query {
                 kinds: crate::store::activity::RowKind::LIST.to_vec(),
                 select: crate::store::activity::Select::Page {
@@ -248,6 +249,7 @@ async fn activity_lists_only_legacy_types(
             community,
             &reader.public_key(),
             crate::store::personal_read::DEFAULT_RETENTION_SECONDS,
+            None,
             &query,
         )
         .await
