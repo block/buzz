@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
+use buzz_outbox::Handler;
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::json;
 use uuid::Uuid;
@@ -266,23 +267,29 @@ async fn an_operator_kick_stores_no_notice_in_a_group() {
     .await;
 
     for channel in [group, stream] {
-        let row = buzz_db::relay_admin_actions::OutboxRecord {
+        let item = buzz_outbox::ClaimedItem {
+            community: tenant.community(),
+            channel_id: Some(channel),
             id: Uuid::new_v4(),
-            action_id: Uuid::new_v4(),
-            task_type: "system_message".into(),
+            kind: super::admin_outbox_worker::KIND.to_owned(),
             payload: json!({
+                "action_id": Uuid::new_v4().to_string(),
+                "task_type": "system_message",
                 "community_id": tenant.community().as_uuid().to_string(),
                 "channel_id": channel.to_string(),
                 "target": member.public_key().to_hex(),
             }),
-            state: "leased".into(),
-            dedup_key: None,
-            error_message: None,
-            attempt_count: 0,
-            claim_token: Uuid::new_v4(),
+            attempt: 1,
+            max_attempts: 5,
             created_at: chrono::Utc::now(),
+            claim_id: Uuid::new_v4(),
         };
-        super::admin_outbox_worker::deliver_one(&state, &row).await;
+        assert_eq!(
+            super::admin_outbox_worker::handler(&state)
+                .handle(&item)
+                .await,
+            buzz_outbox::Outcome::Done
+        );
     }
 
     assert!(
