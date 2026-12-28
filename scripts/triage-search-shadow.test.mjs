@@ -94,6 +94,29 @@ test("a new message found on retry in the same index is confirmed lag", () => {
   }
 });
 
+test("lag is not confirmed while a field the search filters by is out of date", () => {
+  const judged = (list, stale_fields, fields) => {
+    const found = message({
+      index: { status: "present", stale_fields },
+      outbox: { pending: true },
+    });
+    return triage([line({ [list]: id(1), ...fields })], () => answered([found])).messages[0];
+  };
+  const agent = ["author_is_agent", "author_owner"];
+  const from = judged("pg_unindexed_ids", agent, { filters: "from" });
+  assert.equal(from.cause, "unresolved");
+  // Only the field the search reads is named.
+  assert.match(from.reason, /author_is_agent/);
+  assert.doesNotMatch(from.reason, /author_owner/);
+  assert.equal(judged("pg_unindexed_ids", ["kind"], {}).cause, "unresolved");
+  // A field the search does not filter by could not have hidden the message.
+  assert.equal(judged("pg_unindexed_ids", agent, { filters: "authors" }).cause, "confirmed_lag");
+  assert.equal(judged("pg_unindexed_ids", ["channel"], {}).cause, "confirmed_lag");
+  // The check saw a late one pass the filters just after the search, so what
+  // is out of date now did not hide it then.
+  assert.equal(judged("pg_late_ids", agent, { filters: "from" }).cause, "confirmed_lag");
+});
+
 test("the freshness target decides what is still lag", () => {
   const received = (secs) => message({ postgres: { received_at: at(-secs) } });
   assert.equal(causeOf("pg_unindexed_ids", received(120)), "confirmed_lag");

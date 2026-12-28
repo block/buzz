@@ -776,7 +776,7 @@ the shadow line put the id in, and has an entry for each id:
 
 | Cause | Meaning |
 | --- | --- |
-| `confirmed_lag` | New at the search, and now in the same index with no edit stored or deleted since. |
+| `confirmed_lag` | New at the search, and now in the same index with no edit stored or deleted since. One from `pg_unindexed_ids` also has no field out of date that the search filters by. |
 | `missing` | Not indexed at the search, and either still absent or too old then to be lag. One repaired since still counts. |
 | `parked` | An index update failed and is parked. |
 | `stale_filter_field` | The index held an out-of-date field that the search filters by. The reason names the ones still out of date. |

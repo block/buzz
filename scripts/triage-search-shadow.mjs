@@ -199,6 +199,8 @@ export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
   if (!entry.lookup) return { cause: "not_sampled", reason: "over the sample size" };
 
   const stale = found?.index.stale_fields ?? [];
+  const could = filterFields(entry);
+  const filtering = stale.filter((field) => could.has(field));
   // The search-time check already settled this one. The lookup only adds
   // which fields are still out of date.
   if (entry.list === "filter_mismatch") {
@@ -269,11 +271,14 @@ export function cause(entry, found, lookup, freshness = FRESHNESS_SECS) {
       return unresolved("an old message edited just before: lag, or a gap the edit repaired");
     }
     if (old) return unresolved("too old at the search to be lag");
+    // Being indexed may not have been enough to be found. The check saw a late
+    // one pass the filters, so a field out of date now did not hide that one.
+    if (entry.list === "unindexed" && filtering.length) {
+      return unresolved(`in the index now, but still out of date: ${filtering.join(", ")}`);
+    }
     return { cause: "confirmed_lag", reason: "new at the search, and in the index now" };
   }
   if (entry.list === "unchecked") {
-    const could = filterFields(entry);
-    const filtering = stale.filter((field) => could.has(field));
     if (filtering.length) {
       return { cause: "stale_filter_field", reason: `out of date: ${filtering.join(", ")}` };
     }
