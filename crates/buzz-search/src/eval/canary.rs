@@ -66,6 +66,19 @@ pub(super) fn canary_texts() -> Result<HashSet<String>, EvalError> {
     Ok(messages.iter().map(|m| normalized(&m.text)).collect())
 }
 
+/// The messages of a [`Canary::Seeded`] that the filter and newest checks
+/// expect. The fixture says which: a posted text can differ in case.
+pub(super) fn filter_messages(
+    seeded: &BTreeMap<String, Vec<EvalMessage>>,
+) -> Result<Vec<&EvalMessage>, EvalError> {
+    let fixture = canary_messages()?;
+    let expected = fixture.iter().filter(|m| m.text.contains(FILTER_WORD));
+    Ok(expected
+        .filter_map(|m| seeded.get(&m.key))
+        .flatten()
+        .collect())
+}
+
 /// The canary as posted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Canary {

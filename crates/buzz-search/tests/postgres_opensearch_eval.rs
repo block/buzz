@@ -600,6 +600,31 @@ async fn a_saved_report_runs_no_probe_of_the_canary() {
     world.close().await;
 }
 
+/// Finding the canary ignores case and spacing, so its checks must too.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_canary_posted_in_other_case_and_spacing_passes() {
+    let world = World::new().await;
+    world
+        .post_canary_as(|text| {
+            let (first, rest) = text.split_at(1);
+            format!("{}{}", first.to_uppercase(), rest.replace(' ', "  "))
+        })
+        .await;
+    world.index_all().await;
+
+    let report = world.invariants().await;
+    for engine in BOTH {
+        assert_eq!(
+            report.canary[&engine],
+            Outcome::Pass,
+            "{:?}",
+            report.problems
+        );
+    }
+    world.close().await;
+}
+
 /// A stand-in for OpenSearch that calls `before` with the number of each
 /// search, counted from 0, and then answers it with every message of `hits`.
 async fn fake_opensearch<F, Fut>(hits: &[([u8; 32], i64)], before: F) -> SearchIndex

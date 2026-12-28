@@ -10,7 +10,7 @@ use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::canary::{Canary, FILTER_WORD, PAIR_QUERY};
+use super::canary::{filter_messages, Canary, FILTER_WORD, PAIR_QUERY};
 use super::probes::{EventId, Rarity, MIN_CANDIDATES};
 use super::run::ProbeOptions;
 use super::{text, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE};
@@ -301,11 +301,7 @@ impl Evaluator<'_> {
                 return Ok(());
             }
         };
-        let filter_messages: Vec<&EvalMessage> = seeded
-            .values()
-            .flatten()
-            .filter(|message| message.text.contains(FILTER_WORD))
-            .collect();
+        let filter_messages = filter_messages(&seeded)?;
         for &engine in engines {
             let mut add = |invariant, about, finding| {
                 checks.add(invariant, Source::Canary, engine, about, finding);
