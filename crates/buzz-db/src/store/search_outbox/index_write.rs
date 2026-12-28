@@ -114,8 +114,8 @@ pub struct IndexWrite {
 
 impl IndexWrite {
     /// Queue `follow_ups`, park a `search_outbox` row for each of `refused`,
-    /// and commit, releasing the locks. Call once the index holds what this
-    /// write could write.
+    /// clear the parked rows `written` settles, and commit, releasing the
+    /// locks. Call once the index holds what this write could write.
     ///
     /// `refused` holds one request per document an index refused for good,
     /// tagged with the generation that refused it. Its parked row is the
@@ -126,7 +126,17 @@ impl IndexWrite {
     /// has a parked row adds none: a deferred item that is refused again on
     /// each retry keeps one row. The partition locks this write holds keep two
     /// writes of one event from both inserting it.
-    pub async fn finish(mut self, follow_ups: &[FollowUp], refused: &[IndexRequest]) -> Result<()> {
+    ///
+    /// `written` holds each `(generation, event)` the index now holds at this
+    /// write's version. A parked row for the same event and generation is
+    /// deleted, as the legacy indexer does on success, so a refusal a later
+    /// write fixed no longer holds `promote` until the parked retry runs.
+    pub async fn finish(
+        mut self,
+        follow_ups: &[FollowUp],
+        refused: &[IndexRequest],
+        written: &[(i64, [u8; 32])],
+    ) -> Result<()> {
         for follow_up in follow_ups {
             let payload = follow_up.request.payload();
             outbox::enqueue_in_transaction(
@@ -163,6 +173,23 @@ impl IndexWrite {
             .bind(&event_ids)
             .bind(&created)
             .bind(&generations)
+            .execute(self.tx.conn())
+            .await?;
+        }
+        if !written.is_empty() {
+            let generations: Vec<i64> = written.iter().map(|(generation, _)| *generation).collect();
+            let event_ids: Vec<&[u8]> = written.iter().map(|(_, event)| event.as_slice()).collect();
+            sqlx::query(
+                "DELETE FROM search_outbox o \
+                 USING unnest($2::bigint[], $3::bytea[]) AS w(generation, event_id) \
+                 WHERE o.community_id = $1 \
+                   AND o.parked_at IS NOT NULL \
+                   AND o.generation = w.generation \
+                   AND o.event_id = w.event_id",
+            )
+            .bind(self.tx.community().as_uuid())
+            .bind(&generations)
+            .bind(&event_ids)
             .execute(self.tx.conn())
             .await?;
         }

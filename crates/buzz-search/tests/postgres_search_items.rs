@@ -724,10 +724,11 @@ async fn a_malformed_payload_fails() {
 /// The `active` index holds the event and `building` refuses it for good: the
 /// refusal is not hidden behind the success, the item fails. No follow-up is
 /// queued, since retrying at once cannot help; a parked legacy row tagged with
-/// `building` records the refusal, so `promote` refuses to promote it.
+/// `building` records the refusal, so `promote` refuses to promote it. A later
+/// item that `building` writes clears that row, as the legacy indexer does.
 ///
-/// Mutation: park nothing for a refusal, or tag the row with `active` or no
-/// generation -> RED.
+/// Mutation: park nothing for a refusal, tag the row with `active` or no
+/// generation, or keep the parked row after a successful write -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_refusal_by_building_fails_the_item_though_active_holds() {
@@ -747,12 +748,14 @@ async fn a_refusal_by_building_fails_the_item_though_active_holds() {
         f.parked().await,
         vec![(event.id.to_bytes().to_vec(), Some(3))]
     );
-    let readiness =
-        f.db.search_outbox_store()
-            .promote_readiness(3)
-            .await
-            .expect("promote readiness");
-    assert_eq!(readiness.building_parked, 1);
+    assert_eq!(f.building_parked().await, 1);
+
+    f.engine.set(3, Behavior::Healthy);
+    let again = f.queue(Fixture::request(&event, None)).await;
+    f.tick().await;
+    assert_eq!(f.state(again).await, None);
+    assert!(f.parked().await.is_empty());
+    assert_eq!(f.building_parked().await, 0);
 }
 
 /// `active` refuses the document for good while `building` is down: the item

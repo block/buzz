@@ -521,8 +521,14 @@ async fn write_community<B: IndexBackend>(
     let results = write_targets(targets, community, &write, &entries, deadline).await;
     let (outcomes, follow_ups, refused) = settle(targets, &entries, &results);
 
+    let written: Vec<(i64, [u8; 32])> = results
+        .iter()
+        .filter(|(_, written)| **written == Written::Yes)
+        .map(|(key, _)| *key)
+        .collect();
+
     let any_follow_up = !follow_ups.is_empty();
-    if let Err(error) = write.finish(&follow_ups, &refused).await {
+    if let Err(error) = write.finish(&follow_ups, &refused, &written).await {
         // Rolled back: no follow-up or parked row exists, so nothing may end.
         warn!(%community, error = %error.kind(), "search index write could not finish; deferring items");
         return reply_all(entries, |entry| defer(&entry.call.item));
