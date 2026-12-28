@@ -457,7 +457,8 @@ again.
     is on every device, including the one that sent it. If you already list
     every row the message affects, skip the `since` check for this message.
     If any of them is not listed, read `since` about a second later to find
-    it, unless the message is tagged `["audience","agents"]`.
+    it, unless the message is tagged `["audience","agents"]`: a thread that
+    one adds to your list can wait for the next normal sync.
     An older relay may still advance your read position. The next normal
     sync picks up that change.
   - For other messages of yours, mark the row read if this client sent it.
