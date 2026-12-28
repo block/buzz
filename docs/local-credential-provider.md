@@ -321,20 +321,21 @@ provider gets NIP-FI evidence from `federated_identity` and never mints its own.
 Kinds an identity uses for everyday work are signed without a prompt. They
 split in two by who is asking.
 
-**Quiet kinds** are signed for every token: typing and presence, read state and
-user status, the identity's own lists (mute, pin, bookmark, emoji, follow
-sets), DM open and hide, archive requests, agent memory (`30174`) and observer
-frames.
+**Quiet kinds** are signed for every token: typing and presence, read state,
+the identity's own lists (mute, pin, bookmark and emoji lists, follow sets),
+DM hide, agent memory (`30174`) and observer frames.
 
-**Posting kinds** publish content others read as the identity's own words, or
-start work under its name: messages and their edits (including channel
-pin commands, schedules and reminders), reactions, threads and forum posts,
-shared notes, git patches, pull requests, issues and status events, workflow
-triggers, jobs, canvases and artifacts. They are signed for an `agent` token.
-For an `owner` token they are signed only when the pairing carries the
-[posting grant](#posting-as-the-owner); without it the provider answers
-`denied`, and its `message` SHOULD name the kind and say how to get the kind
-signed: post as an agent identity, or pair again with the grant.
+**Posting kinds** publish content others read as the identity's own words,
+change what others see of a conversation, or start work under its name:
+messages and their edits (including channel pin commands, schedules and
+reminders), reactions, threads and forum posts, shared notes, user status,
+emoji sets, git patches, pull requests, issues and status events, archive
+requests (including an admin archiving someone else's conversation), DM open,
+workflow triggers, jobs, canvases and artifacts. They are signed for an
+`agent` token. For an `owner` token they are signed only when the pairing
+carries the [posting grant](#posting-as-the-owner); without it the provider
+answers `denied`, and its `message` SHOULD name the kind and say how to get the
+kind signed: post as an agent identity, or pair again with the grant.
 
 The provider keeps the exact table, keyed by the constants in
 `crates/buzz-core/src/kind.rs`.
@@ -472,6 +473,9 @@ an access control list is the planned Windows transport.
   the human by accident. It does not stop an agent or process running as the
   same OS user: that process can read the paired tokens, or ask for a new
   pairing with the grant and hope the human approves it. The sandbox or
-  separate-OS-user guidance above is still the real guard.
+  separate-OS-user guidance above is still the real guard. The grant also
+  covers signed posting events only: an `owner` token without it still signs
+  auth proofs, and those authorize HTTP actions such as a git push or creating
+  an invite, so an ungranted token is not read-only.
 - **Approval fatigue.** The provider prompts only for sensitive operations,
   never for every signature, so prompts stay meaningful.
