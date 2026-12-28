@@ -194,17 +194,20 @@ pub async fn create_channel(
     .await
     .map_err(|e| name_or_handle_taken(e, Some(name), handle.as_deref()))?;
 
-    sqlx::query(
+    sqlx::query(concat!(
         r#"
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
         VALUES ($1, $2, $3, 'owner', $4)
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
             sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            "#,
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+        r#",
             removed_at = NULL,
             removed_by = NULL,
             role = EXCLUDED.role
         "#,
-    )
+    ))
     .bind(community_id.as_uuid())
     .bind(id)
     .bind(created_by)
@@ -491,17 +494,20 @@ async fn insert_initial_channel_members(
     let community_id = tx.community();
 
     // Bootstrap the creator as owner.
-    sqlx::query(
+    sqlx::query(concat!(
         r#"
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
         VALUES ($1, $2, $3, 'owner', $4)
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
             sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            "#,
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+        r#",
             removed_at = NULL,
             removed_by = NULL,
             role = EXCLUDED.role
         "#,
-    )
+    ))
     .bind(community_id.as_uuid())
     .bind(channel_id)
     .bind(created_by)
@@ -2019,7 +2025,7 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
         "UPDATE channels SET archived_at = NOW() \
          WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL AND archived_at IS NULL"
     } else {
-        "UPDATE channels SET archived_at = NULL, \
+        "UPDATE channels SET archived_at = NULL, unarchived_at = clock_timestamp(), \
              ttl_deadline = CASE \
                  WHEN ttl_seconds IS NOT NULL THEN NOW() + (ttl_seconds || ' seconds')::interval \
                  ELSE ttl_deadline \

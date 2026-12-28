@@ -551,7 +551,7 @@ async fn accessory_write_revocation_is_terminal_before_persistence() {
         .unwrap();
     // Exercise the same per-item function the batch handler uses after admission.
     let result = super::handlers::write_intent(&state, &headers, &principal, &intent).await;
-    assert_eq!(result, (json!({"status":"blocked"}), false));
+    assert_eq!(result, (json!({"status":"blocked"}), false, false));
     // The message's author gets a row of their own from the background
     // writer; only the denied actor's matters here.
     let persisted: i64 = sqlx::query_scalar(
@@ -640,6 +640,8 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
+                    expected.push("buzz-v1-carry-state");
+                    expected.push("buzz-v1-follow-sync");
                 }
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
@@ -892,7 +894,7 @@ async fn accessory_signed_kind9005_deletion_clears_another_readers_unread_count(
 /// A reply for agents only earns no attention, end to end: signed messages
 /// go in through `POST /events` (ingest, thread metadata, mentions and the
 /// background writer), and the person reads `/buzz/v1` over HTTP. The thread
-/// row moves to the quiet reply, and the quiet tag is no mention.
+/// row stays on the answer, and the quiet tag is no mention.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn accessory_a_reply_for_agents_only_earns_no_attention() {
@@ -930,7 +932,7 @@ async fn accessory_a_reply_for_agents_only_earns_no_attention() {
             .unwrap_or_else(|| panic!("thread row: {page}"))
     };
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
-    assert_eq!(thread(&page)["preview"]["text"], "agent status", "{page}");
+    assert_eq!(thread(&page)["preview"]["text"], "an answer", "{page}");
     // The answer tagged me; the quiet reply did too, and is no mention.
     assert_eq!(page["totals"]["mention"], 1, "{page}");
     assert_eq!(f.unread_mentions().await, [answer.id.to_hex()]);
@@ -998,6 +1000,126 @@ async fn accessory_set_follow_round_trip() {
         (&json!(false), &json!("muted"))
     );
     assert!(row.get("follow").is_none(), "{page}");
+}
+
+/// `buzz-v1-follow-sync` over the wire: a dated follow of a message with no
+/// reply is answered with what the thread is now, and read back by
+/// `GET /me/follows`, whose `next` continues; an older choice changes nothing
+/// and says so.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_dated_follows_read_back() {
+    let f = Accessory::new().await;
+    f.join(&f.other).await;
+    let root = f.post("no reply yet", 10, false).await;
+    let empty = f.get("/buzz/v1/me/follows").await;
+    assert_eq!(
+        empty,
+        json!({"follows":[],"next":0,"more":false,"reset":false})
+    );
+    let target = json!({"channel_id": f.channel, "root_id": root});
+    let follow = |follow: &str, at: u64| json!({"type":"set_follow","target":target,"follow":follow,"at":at});
+    let stands = |follow: &str, at: u64| json!([{"channel_id": f.channel, "root_id": root, "follow": follow, "at": at}]);
+    let (older, newer) = (f.base, f.base + 20);
+    let result = f.write(json!([follow("unfollowed", newer)])).await;
+    assert_eq!(result["rows"], json!([]), "{result}");
+    assert_eq!(result["follows"], stands("unfollowed", newer), "{result}");
+    let result = f.write(json!([follow("followed", older)])).await;
+    assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(result["follows"], stands("unfollowed", newer), "{result}");
+
+    let page = f.get("/buzz/v1/me/follows").await;
+    assert_eq!(page["follows"], stands("unfollowed", newer), "{page}");
+    let next = page["next"].as_i64().expect("next");
+    let path = format!("/buzz/v1/me/follows?after={next}&limit=1");
+    assert_eq!(f.get(&path).await["follows"], json!([]));
+    sqlx::query(
+        "UPDATE channel_members SET sync_modified_at = sync_modified_at - interval '1 hour' \
+         WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(f.state.db.pool())
+    .await
+    .expect("age membership");
+    let activity = f.get("/buzz/v1/me/activity").await;
+    assert!(activity.get("follow_changes").is_none(), "{activity}");
+    let m0 = activity["marker"].as_str().expect("marker");
+    let result = f.write(json!([follow("followed", newer + 1)])).await;
+    assert_eq!(result["follows"], stands("followed", newer + 1), "{result}");
+    let s1 = f.get(&format!("/buzz/v1/me/activity?since={m0}")).await;
+    assert_eq!(s1["follow_changes"]["changed"], json!(true), "{s1}");
+    assert_eq!(s1["follow_changes"]["after"], json!(next), "{s1}");
+    assert_eq!(f.get(&path).await["follows"], stands("followed", newer + 1));
+    assert_eq!(
+        f.get("/buzz/v1/me/follows?after=999999").await["reset"],
+        true
+    );
+
+    // Other writes carry no follows, leave `follow_changes.changed` false, and
+    // a bad query is refused.
+    let m1 = s1["marker"].as_str().expect("m1");
+    let mark = json!({"type":"mark_through","target":{"channel_id": f.channel},"message_id":root});
+    assert!(f.write(json!([mark])).await.get("follows").is_none());
+    let s2 = f.get(&format!("/buzz/v1/me/activity?since={m1}")).await;
+    assert_eq!(s2["follow_changes"]["changed"], json!(false), "{s2}");
+    assert!(
+        s2["follow_changes"]["next"].as_i64() > s2["follow_changes"]["after"].as_i64(),
+        "{s2}"
+    );
+    for query in ["after=-1", "limit=0", "limit=501", "roots=a"] {
+        let path = format!("/buzz/v1/me/follows?{query}");
+        let auth = proof(&f.actor, &f.host, &path, "GET", None);
+        let (status, _) = request(f.state.clone(), &f.host, &path, "GET", Some(&auth), b"").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+}
+
+/// Reading a reply broadcast to the channel in its thread reads the
+/// conversation it heads, and the write returns the conversation row too.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_a_thread_read_returns_the_conversation_it_read() {
+    let f = Accessory::new().await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "topic")
+        .tag(h.clone())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&root, &f.other).await;
+    let also = EventBuilder::new(Kind::Custom(9), "also to channel")
+        .tag(h)
+        .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+        .tag(Tag::parse(["broadcast", "1"]).unwrap())
+        .sign_with_keys(&f.other)
+        .unwrap();
+    f.publish(&also, &f.other).await;
+    let channel = f.channel.to_string();
+    let conversation = |body: &Value| {
+        body["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == channel).cloned())
+    };
+    let list = f.get("/buzz/v1/me/activity").await;
+    assert_eq!(
+        conversation(&list).expect("listed")["unread"],
+        true,
+        "{list}"
+    );
+
+    let target = json!({"channel_id": f.channel, "root_id": root.id.to_hex()});
+    let result = f
+        .write(json!([{"type":"mark_through","target":target,"message_id":also.id.to_hex()}]))
+        .await;
+    assert_eq!(
+        result["outcomes"],
+        json!([{"status":"applied"}]),
+        "{result}"
+    );
+    let row = conversation(&result).expect("conversation returned");
+    assert_eq!(row["preview"]["id"], also.id.to_hex(), "{result}");
+    assert_eq!(row["unread"], false, "{result}");
 }
 
 /// In a DM an unfollow is `invalid` over the wire: it would be stored as a
@@ -1564,6 +1686,36 @@ impl Accessory {
     }
 }
 
+/// An unread mention is released only to a current member of its channel,
+/// though no row of the page is in it: the person may have been removed since
+/// the read. Mutation: recheck only the rows' channels → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_unread_mentions_are_released_only_to_a_member() {
+    use buzz_db::activity::{Page, UnreadMentions};
+    let f = Accessory::new().await;
+    let principal = super::auth::Principal {
+        tenant: buzz_core::TenantContext::resolved(f.community, &f.host),
+        actor: f.other.public_key(),
+        signed_at: None,
+        token_owner: None,
+    };
+    let release = async || {
+        let page = Page {
+            unread_mentions: Some(UnreadMentions {
+                ids: vec!["ab".repeat(32)],
+                after: 0,
+                channels: [f.channel].into(),
+            }),
+            ..Page::default()
+        };
+        super::handlers::release(&f.state, &Default::default(), &principal, page).await
+    };
+    assert!(release().await.is_err(), "not a member");
+    f.join(&f.other).await;
+    assert!(release().await.is_ok(), "a member");
+}
+
 /// With the signal flag off, as on every relay until the whole fleet runs the
 /// signal code, a committed write publishes nothing, even to a connection that
 /// subscribed to it. Mutation: skip the flag check in `signal::spawn` → RED.
@@ -1578,6 +1730,7 @@ async fn accessory_write_signals_no_one_until_the_operator_turns_it_on() {
     let mark = json!({"type":"mark_through","target":target,"message_id":message});
     let result = f.write(json!([mark])).await;
     assert_eq!(result["outcomes"], json!([{"status":"applied"}]));
+    assert!(result.get("signal").is_none(), "none to skip: {result}");
     assert!(f.signals(&mut phone).await.is_empty(), "the flag is off");
 }
 
@@ -1601,8 +1754,8 @@ fn assert_restricted(refused: Result<(), String>, why: &str) {
 /// take the kind out of `P_GATED_KINDS` → RED (the other person subscribes to
 /// it), or out of `RESULT_GATED_KINDS`
 /// → RED (an `ids` REQ skips the `#p` check); drop the WebSocket relay-only
-/// reject → RED (the forged signal is accepted); drop the nonce → RED (two
-/// requests in one second send the same event twice).
+/// reject → RED (the forged signal is accepted); send other content than the
+/// response named → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn accessory_write_signals_the_writers_own_connections() {
@@ -1629,6 +1782,7 @@ async fn accessory_write_signals_the_writers_own_connections() {
     let message = f.post("hello", 1, false).await;
     let result = f.write(json!([{"type":"mark_read","target":target}])).await;
     assert_eq!(result["outcomes"], json!([{"status":"invalid"}]));
+    assert!(result.get("signal").is_none(), "{result}");
     assert!(f.signals(&mut phone).await.is_empty(), "nothing committed");
 
     let mark = json!({"type":"mark_through","target":target,"message_id":message});
@@ -1637,26 +1791,27 @@ async fn accessory_write_signals_the_writers_own_connections() {
         result["outcomes"],
         json!([{"status":"applied"},{"status":"applied"}])
     );
-    // A second request straight after, almost always in the same second,
-    // that changes something too.
-    f.write(json!([{"type":"mark_unread","target":target}]))
+    f.signals_sent().await;
+    // A second request that changes something, once the first one's signal
+    // is out, almost always in the same second.
+    let unread = f
+        .write(json!([{"type":"mark_unread","target":target}]))
         .await;
     let relay = f.state.relay_keypair.public_key().to_hex();
     let me = f.actor.public_key().to_hex();
     f.signals_sent().await;
     for live in [&mut phone, &mut laptop] {
         let events = live.delivered();
-        assert_eq!(events.len(), 2, "one signal per request: {events:?}");
+        // Each names the content the request's response did.
+        let contents: Vec<&Value> = events.iter().map(|event| &event["content"]).collect();
+        assert_eq!(contents, [&result["signal"], &unread["signal"]]);
         for signal in &events {
             assert_eq!(
                 (&signal["kind"], &signal["pubkey"], &signal["tags"]),
                 (&json!(24260), &json!(relay), &json!([["p", me]])),
             );
         }
-        assert_ne!(
-            events[0]["id"], events[1]["id"],
-            "a repeat would be dropped"
-        );
+        assert_ne!(contents[0], contents[1], "a repeat would be dropped");
     }
     assert!(quiet.delivered().is_empty(), "no REQ, no signal");
     assert!(other.delivered().is_empty(), "not theirs");
@@ -1666,7 +1821,13 @@ async fn accessory_write_signals_the_writers_own_connections() {
         .tag(Tag::public_key(f.other.public_key()))
         .sign_with_keys(&f.actor)
         .unwrap();
+    let (recorder, metrics) = crate::metrics::readiness_test_recorder();
+    let counting = metrics::set_default_local_recorder(&recorder);
     crate::handlers::event::handle_event(forged.clone(), phone.conn.clone(), f.state.clone()).await;
+    drop(counting);
+    let refused = "buzz_events_rejected_total{transport=\"ws\",reason=\"restricted\"} 1";
+    let scrape = metrics.render();
+    assert!(scrape.contains(refused), "{scrape}");
     let ack = phone.next().await;
     assert_eq!((&ack[0], &ack[2]), (&json!("OK"), &json!(false)), "{ack}");
     assert!(ack[3].as_str().unwrap().contains("relay-only"), "{ack}");
@@ -1677,6 +1838,39 @@ async fn accessory_write_signals_the_writers_own_connections() {
         f.signals(&mut other).await.is_empty(),
         "a forged signal reaches no one"
     );
+}
+
+/// Writes of one person close together share one signal, sent after the last.
+/// Only the first is told a content, and joining it changes that content, so
+/// the first writer still reads for the second's change. Another person's
+/// write is not joined to it. Mutations: keep the first content on a join →
+/// RED; hand the join its content → RED; key the pending signal by community
+/// alone → RED.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_writes_close_together_share_one_signal() {
+    let f = Accessory::with_signal(true).await;
+    let [mut mine, mut theirs] = [&f.actor, &f.other].map(|person| Live::open(&f, person));
+    mine.subscribe(&f, &f.actor).await.expect("my signal");
+    theirs.subscribe(&f, &f.other).await.expect("their signal");
+    let tenant = buzz_core::TenantContext::resolved(f.community, &f.host);
+    let spawn = |person: &Keys| super::signal::spawn(&f.state, &tenant, person.public_key());
+
+    let first = spawn(&f.actor).expect("a signal of its own");
+    let other = spawn(&f.other).expect("another person's own signal");
+    assert_eq!(spawn(&f.actor), None, "joined the pending signal");
+
+    let signals = f.signals(&mut mine).await;
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_ne!(signals[0]["content"], first, "it covers another write too");
+    let signals = f.signals(&mut theirs).await;
+    assert_eq!(signals.len(), 1, "{signals:?}");
+    assert_eq!(signals[0]["content"], other);
+
+    // Once it is out, the next write starts its own.
+    let next = spawn(&f.actor).expect("a new signal");
+    assert_eq!(f.signals(&mut mine).await[0]["content"], next);
+    assert!(f.state.read_state_signals_pending.is_empty());
 }
 
 /// A request signals only when something changed: a repeated `mark_through`,
@@ -1790,4 +1984,959 @@ async fn accessory_legacy_mention_read_and_retry() {
         ));
     }
     assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
+}
+
+/// HTTP contract for `carry_state`: applies on an unset channel, yields to
+/// explicit `set_state` mute/unmute without signalling, rejects invalid state
+/// without advancing `seq`, and returns `blocked` for an inaccessible channel.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn accessory_carry_state_guards_explicit_mutes_and_signals_only_changes() {
+    let f = Accessory::with_signal(true).await;
+    let mut phone = Live::open(&f, &f.actor);
+    phone.subscribe(&f, &f.actor).await.expect("my own signal");
+    f.get("/buzz/v1/me/activity?kinds=channel").await;
+    let target = json!({ "channel_id": f.channel });
+    let carry = |state: &str| json!({"type":"carry_state","target":target,"state":state});
+    let set = |state: &str| json!({"type":"set_state","target":target,"state":state});
+
+    // Fresh channel: carry_state(muted) applies and signals once.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Repeat carry_state(muted): applied, no-op, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("muted"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Explicit set_state(default) unmutes and signals once.
+    let res = f.write(json!([set("default")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 1);
+
+    // Late carry_state(muted) after set_state(default): applied, no-op, stays default, zero signals.
+    let res = f.write(json!([carry("muted")])).await;
+    assert_eq!(res["outcomes"], json!([{"status":"applied"}]));
+    assert_eq!(res["rows"][0]["state"], json!("default"));
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+
+    // Invalid state and inaccessible channel return invalid/blocked without advancing seq.
+    let seq = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT seq FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(f.actor.public_key().to_bytes().as_slice())
+        .fetch_one(f.state.db.pool())
+        .await
+        .unwrap()
+    };
+    let before = seq().await;
+    let res = f
+        .write(json!([
+            carry("loud"),
+            {"type":"carry_state","target":{"channel_id":uuid::Uuid::new_v4()},"state":"muted"}
+        ]))
+        .await;
+    assert_eq!(
+        res["outcomes"],
+        json!([{"status":"invalid"}, {"status":"blocked"}])
+    );
+    assert_eq!(res["rows"], json!([]));
+    assert_eq!(seq().await, before);
+    assert_eq!(f.signals(&mut phone).await.len(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_are_bound_to_signer_installation_and_current_state() {
+    use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+    let mut room = Accessory::new().await;
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
+    // A node draining existing leases still handles their signed lookups.
+    config.push_lease_v2_advertised = false;
+    let author = room.actor.public_key().to_bytes();
+    let pool = room.state.db.pool();
+    let mention = room.post("mention", 1, true).await;
+    let plain = room.post("newer", 2, false).await;
+    let unseen = room.post("never woke", 3, true).await;
+    let version = |generation| LeaseVersion {
+        source_event_id: &[1; 32],
+        source_created_at: 1,
+        generation,
+        expires_at: i64::MAX / 2,
+    };
+    let lease = ActiveLease {
+        endpoint_hash: &[42; 32],
+        endpoint_grant: "grant",
+        max_class: "default",
+        subscriptions: &json!([{"filter":{"kinds":[9],"#h":[room.channel]},"class":"default"}]),
+        skip_aware: true,
+        groups: false,
+    };
+    let outcome =
+        push::replace_active_lease(pool, room.community, &author, "phone", version(1), lease)
+            .await
+            .unwrap();
+    assert_eq!(outcome, ReplaceLeaseOutcome::Accepted);
+    for id in [&mention, &plain] {
+        let wake = push::NewWake {
+            lease_generation: 1,
+            event_id: &hex::decode(id).unwrap(),
+            class: "default",
+            expires_at: i64::MAX / 2,
+        };
+        push::enqueue_wake(pool, room.community, &author, "phone", wake)
+            .await
+            .unwrap();
+    }
+    let path = "/buzz/v1/push/eligible";
+    assert_eq!(
+        request(room.state.clone(), &room.host, path, "POST", None, b"{}")
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let body = |installation: &str| {
+        serde_json::to_vec(
+            &json!({"installation_id":installation,"event_ids":[unseen,plain,mention]}),
+        )
+        .unwrap()
+    };
+    let lookup = |key: &Keys, bytes: Vec<u8>| {
+        let auth = proof(key, &room.host, path, "POST", Some(&bytes));
+        let host = &room.host;
+        let state = room.state.clone();
+        async move {
+            let (status, result) = request(state, host, path, "POST", Some(&auth), &bytes).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            result
+        }
+    };
+    let empty = json!({"eligible_event_ids":[]});
+    // Queued work alone does not authorize a preview.
+    assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+    let deadline = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let claims = push::claim_due_wakes(pool, room.community, 2, deadline)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 2);
+    // Claiming a batch precedes individual sends.
+    assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+    for claim in claims {
+        assert!(
+            push::complete_wake(pool, room.community, claim.id, claim.claim_id)
+                .await
+                .unwrap()
+        );
+    }
+    let ids = [hex::decode(&plain).unwrap()];
+    let scope = Scope::User(room.community, room.actor.public_key());
+    assert_eq!(
+        room.state
+            .db
+            .push_preview_candidates(scope, "phone", &ids)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[plain,mention]})
+    );
+    assert_eq!(lookup(&room.other, body("phone")).await, empty);
+    assert_eq!(lookup(&room.actor, body("other")).await, empty);
+    // Force expiry between the two reads without racing a wall clock.
+    let reader = Scope::User(room.community, room.actor.public_key());
+    assert!(room
+        .state
+        .db
+        .push_author_admitted(
+            reader.clone(),
+            crate::push_runtime::push_admission(&room.state),
+        )
+        .await
+        .unwrap());
+    let set_expiry = |expires: i64| {
+        sqlx::query(
+        "UPDATE push_leases SET expires_at=$3 WHERE community_id=$1 AND author=$2 AND installation_id='phone'"
+    ).bind(room.community.as_uuid()).bind(author.as_slice()).bind(expires).execute(pool)
+    };
+    assert_eq!(set_expiry(2).await.unwrap().rows_affected(), 1);
+    assert!(room
+        .state
+        .db
+        .push_preview_candidates(reader, "phone", &ids)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        set_expiry(version(1).expires_at)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        lookup(&room.actor, body("phone")).await,
+        json!({"eligible_event_ids":[plain,mention]})
+    );
+    let wrong = proof(&room.actor, &room.host, path, "POST", Some(&body("other")));
+    assert_eq!(
+        request(
+            room.state.clone(),
+            &room.host,
+            path,
+            "POST",
+            Some(&wrong),
+            &body("phone")
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        push::revoke_lease(
+            pool,
+            room.community,
+            &author,
+            "phone",
+            LeaseVersion {
+                source_event_id: &[2; 32],
+                source_created_at: 2,
+                ..version(2)
+            }
+        )
+        .await
+        .unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    assert_eq!(lookup(&room.actor, body("phone")).await, empty);
+}
+
+/// Exercise the full request limit with 16 MiB of bodies and over 1 MiB of
+/// tags. Only an exact mention admits a listed-channel nonmember. The agents-only
+/// exception also recognizes upper-case tags, but ignores workflow attribution.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_project_reader_facts_for_a_full_batch() {
+    use buzz_db::push::{self, ActiveLease, LeaseVersion, ReplaceLeaseOutcome};
+    let mut room = Accessory::new().await;
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
+    let reader = room.actor.public_key();
+    let author = reader.to_bytes();
+    let pool = room.state.db.pool();
+    let expires_at = chrono::Utc::now().timestamp() + 1800;
+    let lease = ActiveLease {
+        endpoint_hash: &[42; 32],
+        endpoint_grant: "grant",
+        max_class: "default",
+        subscriptions: &json!([{"filter":{"kinds":[9],"#h":[room.channel]},"class":"default"}]),
+        skip_aware: true,
+        groups: false,
+    };
+    assert_eq!(
+        push::replace_active_lease(
+            pool,
+            room.community,
+            &author,
+            "phone",
+            LeaseVersion {
+                source_event_id: &[1; 32],
+                source_created_at: 1,
+                generation: 1,
+                expires_at
+            },
+            lease
+        )
+        .await
+        .unwrap(),
+        ReplaceLeaseOutcome::Accepted
+    );
+    let content = " ".repeat(256 * 1024);
+    let padding = "x".repeat(16 * 1024);
+    let mut wakes = Vec::new();
+    for index in 0..64 {
+        let mut tags = vec![
+            Tag::parse(["h", &room.channel.to_string()]).unwrap(),
+            Tag::parse(["padding", &padding]).unwrap(),
+            Tag::parse(["audience", "agents"]).unwrap(),
+        ];
+        match index % 4 {
+            0 => tags.push(Tag::public_key(reader)),
+            1 => tags.push(Tag::parse(["p", &reader.to_hex().to_uppercase()]).unwrap()),
+            2 if index == 2 => {} // Plain agents-only reply without a mention.
+            2 => {
+                // Distinct relay hints keep the owner tags separate. Put the
+                // workflow marker last to exercise the whole tag list.
+                for hint in 0..64 {
+                    let relay = format!("wss://relay-{hint}.example");
+                    tags.push(Tag::parse(["p", &reader.to_hex(), &relay, "owner"]).unwrap());
+                }
+                tags.push(Tag::parse(["buzz:workflow", "true"]).unwrap());
+            }
+            _ => {
+                tags.push(Tag::public_key(reader));
+                tags.push(Tag::parse(["thread-title", "1"]).unwrap());
+            }
+        }
+        // A real reply remains a mention even with a title tag. A malformed
+        // reply target leaves the event a top-level title, as at ingest.
+        if index == 4 {
+            tags.push(Tag::parse(["thread-title", "1"]).unwrap());
+            tags.push(Tag::parse(["e", &"AB".repeat(32), "", "reply"]).unwrap());
+        } else if index == 3 {
+            tags.push(Tag::parse(["e", "bad", "", "reply"]).unwrap());
+        }
+        let event = EventBuilder::new(Kind::Custom(9), content.clone())
+            .tags(tags)
+            .custom_created_at(nostr::Timestamp::from(room.base + index))
+            .sign_with_keys(&room.other)
+            .unwrap();
+        room.state
+            .db
+            .insert_event(Scope::Channel(room.community, room.channel), &event)
+            .await
+            .unwrap();
+        wakes.push(push::WakeRequest {
+            author: author.to_vec(),
+            installation_id: "phone".into(),
+            lease_generation: 1,
+            event_id: event.id.as_bytes().to_vec(),
+            class: "default".into(),
+            expires_at,
+        });
+    }
+    push::enqueue_wakes(pool, room.community, &wakes)
+        .await
+        .unwrap();
+    let claims = push::claim_due_wakes(
+        pool,
+        room.community,
+        64,
+        chrono::Utc::now() + chrono::Duration::minutes(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(claims.len(), 64);
+    for claim in claims {
+        assert!(
+            push::complete_wake(pool, room.community, claim.id, claim.claim_id)
+                .await
+                .unwrap()
+        );
+    }
+    let ids: Vec<_> = wakes.into_iter().map(|wake| wake.event_id).collect();
+    let rows = room
+        .state
+        .db
+        .push_preview_candidates(Scope::User(room.community, reader), "phone", &ids)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 64);
+    for (index, row) in rows.iter().enumerate() {
+        assert_eq!(row.id, ids[index]);
+        assert_eq!(row.mentioned, matches!(index % 4, 0 | 3));
+        assert_eq!(row.tagged, index % 4 != 2);
+        assert_eq!(row.reader_tag, index != 2 && index % 4 != 1);
+        assert_eq!(row.title, index % 4 == 3);
+        assert!(row.agents_only);
+    }
+    let path = "/buzz/v1/push/eligible";
+    let candidates: Vec<_> = ids.iter().map(hex::encode).collect();
+    let bytes =
+        serde_json::to_vec(&json!({"installation_id":"phone", "event_ids":candidates})).unwrap();
+    // Identical completed wakes must reach the handler in both modes.
+    // With suppression on, only direct mentions (including uppercase keys)
+    // qualify. In particular, a tagged agents-only title stays quiet.
+    let mentions: Vec<_> = candidates
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|chunk| &chunk[..2])
+        .cloned()
+        .collect();
+    for (enabled, expected) in [(true, &mentions), (false, &candidates)] {
+        Arc::make_mut(&mut Arc::make_mut(&mut room.state).config).push_skip_agents_only_enabled =
+            enabled;
+        let auth = proof(&room.actor, &room.host, path, "POST", Some(&bytes));
+        let (status, result) = request(
+            room.state.clone(),
+            &room.host,
+            path,
+            "POST",
+            Some(&auth),
+            &bytes,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result, json!({"eligible_event_ids":expected}));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_release_the_writer_under_table_locks() {
+    check_preview_locks("0").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_report_unavailable_when_postgres_cancels_first() {
+    check_preview_locks("250ms").await;
+}
+
+async fn check_preview_locks(statement_timeout: &'static str) {
+    use tokio::time::{timeout, Duration};
+    let mut room = Accessory::new().await;
+    let pool = room.state.db.pool().clone();
+    assert_preview_test_database(&pool).await;
+    let writer = preview_writer(&pool, statement_timeout).await;
+    sqlx::query(
+        "INSERT INTO pubkey_allowlist (community_id,pubkey) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+    )
+    .bind(room.community.as_uuid())
+    .bind(room.actor.public_key().to_bytes().as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let _ = room
+        .state
+        .db
+        .add_relay_member(
+            Scope::Home(room.community),
+            &room.actor.public_key().to_hex(),
+            "member",
+            None,
+            &nostr::Keys::generate(),
+        )
+        .await
+        .unwrap();
+    const HOST: &str = "LOCK TABLE communities IN ACCESS EXCLUSIVE MODE";
+    const BANS: &str = "LOCK TABLE community_bans IN ACCESS EXCLUSIVE MODE";
+    let mut failures = Vec::new();
+    for (lock_sql, cold) in [
+        (HOST, false),
+        (BANS, true),
+        (BANS, false),
+        ("LOCK TABLE relay_members IN ACCESS EXCLUSIVE MODE", false),
+        (
+            "LOCK TABLE pubkey_allowlist IN ACCESS EXCLUSIVE MODE",
+            false,
+        ),
+        ("LOCK TABLE events IN ACCESS EXCLUSIVE MODE", false),
+    ] {
+        let state = Arc::make_mut(&mut room.state);
+        state.db = buzz_db::Db::from_pool(writer.clone());
+        let config = Arc::make_mut(&mut state.config);
+        config.push_enabled = true;
+        config.pubkey_allowlist_enabled = true;
+        config.require_relay_membership = true;
+        let path = "/buzz/v1/push/eligible";
+        let body =
+            serde_json::to_vec(&json!({"installation_id":"phone","event_ids":["ab".repeat(32)]}))
+                .unwrap();
+        if lock_sql == HOST {
+            let unknown = "unmapped.example.invalid";
+            let auth = proof(&room.actor, unknown, path, "POST", Some(&body));
+            assert_eq!(
+                request(
+                    room.state.clone(),
+                    unknown,
+                    path,
+                    "POST",
+                    Some(&auth),
+                    &body
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND
+            );
+        }
+        let lookup = || {
+            let auth = proof(&room.actor, &room.host, path, "POST", Some(&body));
+            let state = room.state.clone();
+            let host = &room.host;
+            let bytes = &body;
+            async move {
+                request(state, host, path, "POST", Some(&auth), bytes)
+                    .await
+                    .0
+            }
+        };
+        assert_eq!(lookup().await, StatusCode::OK);
+        if lock_sql == HOST {
+            room.state.tenant_host_cache.invalidate(&room.host);
+        }
+        if cold {
+            // Force shared admission to read bans before the explicit check.
+            room.state.invalidate_restrictions_local(room.community);
+        }
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query(lock_sql).execute(&mut *lock).await.unwrap();
+        let response = timeout(Duration::from_secs(4), lookup())
+            .await
+            .unwrap_or_else(|_| panic!("request exceeded its deadline under {lock_sql}"));
+        if response != StatusCode::SERVICE_UNAVAILABLE {
+            failures.push(format!("{lock_sql} (cold={cold}) returned {response}"));
+        }
+        timeout(
+            Duration::from_secs(1),
+            sqlx::query("SELECT 1").execute(&writer),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("writer still busy after HTTP timeout under {lock_sql} (cold={cold})")
+        })
+        .unwrap();
+        lock.rollback().await.unwrap();
+        assert_eq!(lookup().await, StatusCode::OK, "retry after {lock_sql}");
+    }
+    // A later borrower must get the configured session timeout back.
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SHOW statement_timeout")
+            .fetch_one(&writer)
+            .await
+            .unwrap(),
+        statement_timeout
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+    writer.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_recheck_a_delegated_owners_ban_after_selection() {
+    use std::time::Duration;
+    let mut room = Accessory::new().await;
+    let pool = room.state.db.pool().clone();
+    assert_preview_test_database(&pool).await;
+    let writer = preview_writer(&pool, "0").await;
+    Arc::make_mut(&mut room.state).db = buzz_db::Db::from_pool(writer.clone());
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
+    config.pubkey_allowlist_enabled = false;
+    config.require_relay_membership = true;
+    config.allow_nip_oa_auth = true;
+    let owner = room.actor.public_key();
+    let agent = Keys::generate();
+    let _ = room
+        .state
+        .db
+        .add_relay_member(
+            Scope::Home(room.community),
+            &owner.to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&room.actor, &agent.public_key(), "").unwrap();
+    let path = "/buzz/v1/push/eligible";
+    let body =
+        serde_json::to_vec(&json!({"installation_id":"phone","event_ids":["ab".repeat(32)]}))
+            .unwrap();
+    let lookup = || {
+        let auth = proof(&agent, &room.host, path, "POST", Some(&body));
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", &room.host)
+            .header("authorization", auth)
+            .header("x-auth-tag", tag.as_str())
+            .body(Body::from(body.clone()))
+            .unwrap();
+        crate::router::build_router(room.state.clone()).oneshot(req)
+    };
+    assert_eq!(lookup().await.unwrap().status(), StatusCode::OK);
+    // Consume most of the budget before the last read. A fresh two seconds
+    // for that read would strand the sole writer after the HTTP timeout.
+    let (arrived, release) = crate::nip_fi_test_hooks::preview_recheck_hook::arm(room.community);
+    let pending = tokio::spawn(lookup());
+    tokio::time::timeout(Duration::from_secs(3), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE community_bans IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1250)).await;
+    release.notify_one();
+    let response = tokio::time::timeout(Duration::from_millis(1400), pending)
+        .await
+        .expect("the final check restarted the request budget")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::timeout(
+        Duration::from_millis(800),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await
+    .expect("the final check held the writer")
+    .unwrap();
+    lock.rollback().await.unwrap();
+    assert_eq!(lookup().await.unwrap().status(), StatusCode::OK);
+    let (arrived, release) = crate::nip_fi_test_hooks::preview_recheck_hook::arm(room.community);
+    let pending = tokio::spawn(lookup());
+    tokio::time::timeout(std::time::Duration::from_secs(3), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    room.state
+        .db
+        .ban_community_member(
+            Scope::Home(room.community),
+            owner.as_bytes(),
+            owner.as_bytes(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    room.state.invalidate_restrictions_local(room.community);
+    release.notify_one();
+    assert_eq!(
+        pending.await.unwrap().unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(lookup().await.unwrap().status(), StatusCode::FORBIDDEN);
+}
+
+async fn assert_preview_test_database(pool: &sqlx::PgPool) {
+    // Only lock the database allocated to this test attempt.
+    let identity = [
+        "NEXTEST_RUN_ID",
+        "NEXTEST_BINARY_ID",
+        "NEXTEST_TEST_NAME",
+        "NEXTEST_ATTEMPT_ID",
+    ]
+    .map(|key| std::env::var(key).expect("run with scripts/postgres-test-run.sh"))
+    .join(":");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        database,
+        format!(
+            "buzz_nt_{}",
+            &hex::encode(Sha256::digest(identity.as_bytes()))[..24]
+        )
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_release_the_writer_when_first_owner_link_is_blocked() {
+    for statement_timeout in ["0", "250ms"] {
+        check_first_owner_lock(statement_timeout, None).await;
+    }
+}
+
+async fn preview_writer(pool: &sqlx::PgPool, statement_timeout: &'static str) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |conn, _| {
+            Box::pin(async move {
+                sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                    .bind(statement_timeout)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_invite_revocation_after_owner_update() {
+    check_first_owner_lock("0", Some(OwnerWrite::InviteRevocation)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_search_enqueue_after_invite_revocation() {
+    check_first_owner_lock("0", Some(OwnerWrite::SearchEnqueue)).await;
+}
+
+enum OwnerWrite {
+    InviteRevocation,
+    SearchEnqueue,
+}
+
+async fn wait_for_owner_write(lock: &mut sqlx::PgConnection, statement: &str) {
+    use tokio::time::{sleep, timeout, Duration};
+    timeout(Duration::from_millis(700), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+             AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no blocked write for {statement}"));
+}
+
+async fn check_first_owner_lock(statement_timeout: &'static str, second: Option<OwnerWrite>) {
+    use tokio::time::{sleep, timeout, Duration};
+    let mut room = Accessory::new().await;
+    let pool = room.state.db.pool().clone();
+    assert_preview_test_database(&pool).await;
+    let writer = preview_writer(&pool, statement_timeout).await;
+    Arc::make_mut(&mut room.state).db = buzz_db::Db::from_pool(writer.clone());
+    let config = Arc::make_mut(&mut Arc::make_mut(&mut room.state).config);
+    config.push_enabled = true;
+    config.pubkey_allowlist_enabled = false;
+    config.require_relay_membership = true;
+    config.allow_nip_oa_auth = true;
+    let owner = room.actor.public_key();
+    let agent = Keys::generate();
+    let _ = room
+        .state
+        .db
+        .add_relay_member(
+            Scope::Home(room.community),
+            &owner.to_hex(),
+            "member",
+            None,
+            &Keys::generate(),
+        )
+        .await
+        .unwrap();
+    let tag = buzz_sdk::nip_oa::compute_auth_tag(&room.actor, &agent.public_key(), "").unwrap();
+    let path = "/buzz/v1/push/eligible";
+    let body =
+        serde_json::to_vec(&json!({"installation_id":"phone","event_ids":["ab".repeat(32)]}))
+            .unwrap();
+    room.state
+        .db
+        .ensure_user_for_authorization(Scope::Home(room.community), agent.public_key().as_bytes())
+        .await
+        .unwrap();
+    let lookup = || {
+        let auth = proof(&agent, &room.host, path, "POST", Some(&body));
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", &room.host)
+            .header("authorization", auth)
+            .header("x-auth-tag", tag.as_str())
+            .body(Body::from(body.clone()))
+            .unwrap();
+        crate::router::build_router(room.state.clone()).oneshot(req)
+    };
+
+    let mut lock = pool.begin().await.unwrap();
+    if let Some(second) = second {
+        let (first_sql, second_sql) = match second {
+            OwnerWrite::InviteRevocation => {
+                // A table lock on users can delay an earlier upsert. Pause
+                // only the owner UPDATE, after its statement budget is set.
+                sqlx::raw_sql(
+                    "CREATE FUNCTION pause_owner_link() RETURNS trigger AS $$ BEGIN
+                         PERFORM pg_advisory_xact_lock(10564, 1);
+                         RETURN NEW; END $$ LANGUAGE plpgsql;
+                     CREATE TRIGGER pause_owner_link BEFORE UPDATE OF agent_owner_pubkey ON users
+                         FOR EACH ROW EXECUTE FUNCTION pause_owner_link();",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                (
+                    "SELECT pg_advisory_xact_lock(10564, 1)",
+                    "LOCK TABLE relay_invites IN SHARE MODE",
+                )
+            }
+            // Spend the invite budget before testing the search refresh.
+            OwnerWrite::SearchEnqueue => (
+                "LOCK TABLE relay_invites IN SHARE MODE",
+                "LOCK TABLE search_outbox IN SHARE MODE",
+            ),
+        };
+        room.state.db.enable_search_outbox().await.unwrap();
+        sqlx::query(second_sql).execute(&mut *lock).await.unwrap();
+        let mut first = pool.begin().await.unwrap();
+        sqlx::query(first_sql).execute(&mut *first).await.unwrap();
+        let pending = tokio::spawn(lookup());
+        wait_for_owner_write(&mut first, first_sql).await;
+        sleep(Duration::from_millis(1100)).await;
+        first.rollback().await.unwrap();
+        wait_for_owner_write(&mut lock, second_sql).await;
+        assert!(!sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('invite-admission:' || $1::text, 0))"
+        ).bind(room.community.as_uuid()).fetch_one(&mut *lock).await.unwrap());
+        let response = timeout(Duration::from_millis(1200), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    } else {
+        sqlx::query("SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2 FOR UPDATE")
+            .bind(room.community.as_uuid())
+            .bind(agent.public_key().to_bytes().as_slice())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(4), lookup())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let reused = timeout(
+        Duration::from_millis(750),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await;
+    let released = sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended('invite-admission:' || $1::text, 0))",
+    )
+    .bind(room.community.as_uuid())
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    assert!(
+        matches!(reused, Ok(Ok(_))) && released,
+        "writer {reused:?}, admission released {released}"
+    );
+    lock.rollback().await.unwrap();
+    let stored_owner = || async {
+        sqlx::query_scalar::<_, Option<Vec<u8>>>(
+            "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2",
+        )
+        .bind(room.community.as_uuid())
+        .bind(agent.public_key().to_bytes().as_slice())
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(stored_owner().await, None);
+    assert_eq!(lookup().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        stored_owner().await.as_deref(),
+        Some(owner.as_bytes().as_slice())
+    );
+    writer.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_lifecycle_read_after_advisory_wait() {
+    use tokio::time::{sleep, timeout, Duration, Instant};
+    let room = Accessory::new().await;
+    let pool = room.state.db.pool();
+    assert_preview_test_database(pool).await;
+    let writer = preview_writer(pool, "0").await;
+    let db = buzz_db::Db::from_pool(writer.clone());
+    let community = room.community;
+    let key = buzz_db::deletion::community_deletion_lock_key(community);
+    let mut first = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(&key)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let mut second = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE communities IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *second)
+        .await
+        .unwrap();
+    let pending = tokio::spawn(async move {
+        buzz_db::with_request_deadline(
+            Instant::now() + Duration::from_secs(2),
+            db.ensure_user_for_authorization(
+                Scope::Home(community),
+                Keys::generate().public_key().as_bytes(),
+            ),
+        )
+        .await
+    });
+    sleep(Duration::from_millis(1250)).await;
+    assert!(!pending.is_finished());
+    first.rollback().await.unwrap();
+    assert!(!matches!(pending.await.unwrap(), Ok(Ok(_))));
+    timeout(
+        Duration::from_millis(750),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await
+    .expect("lifecycle read held writer")
+    .unwrap();
+    assert!(sqlx::query_scalar::<_, bool>(
+        "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))"
+    )
+    .bind(key)
+    .fetch_one(&mut *second)
+    .await
+    .unwrap());
+    second.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn eligible_pushes_bound_cold_issuer_lookup() {
+    use crate::nip_fi_resolver::{DatabaseResolver, ResolverBounds};
+    use tokio::time::{timeout, Duration, Instant};
+    let room = Accessory::new().await;
+    let pool = room.state.db.pool();
+    assert_preview_test_database(pool).await;
+    let writer = preview_writer(pool, "0").await;
+    let db = buzz_db::Db::from_pool(writer.clone());
+    const ISS: &str = "https://app.builderlab.xyz/api/goose";
+    let host = "preview.communities.buzz.xyz";
+    let policy = buzz_auth::ProvisionBindingPolicy::parse(
+        &json!({"host_suffix":"communities.buzz.xyz","authorized_issuers":[ISS]}).to_string(),
+        &json!([{"issuer":ISS,"command_audiences":["https://communities.buzz.xyz"],"token_class":"nip-fi+jwt"}]).to_string()
+    ).unwrap();
+    db.ensure_configured_community_with_nip_fi_issuers(Scope::Fleet, host, &[ISS.to_owned()])
+        .await
+        .unwrap();
+    let resolver = Arc::new(DatabaseResolver::new(
+        Arc::new(db),
+        policy,
+        vec![ISS.to_owned()],
+        ResolverBounds::default(),
+    ));
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE community_nip_fi_issuers IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let start = Instant::now();
+    assert!(
+        buzz_db::with_request_deadline(start + Duration::from_secs(2), resolver.resolve(host))
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    timeout(
+        Duration::from_millis(750),
+        sqlx::query("SELECT 1").execute(&writer),
+    )
+    .await
+    .expect("issuer lookup held writer")
+    .unwrap();
+    lock.rollback().await.unwrap();
+    assert!(resolver.resolve(host).await.is_ok());
 }

@@ -11,7 +11,9 @@ rules.
 - **Clients load what they draw.** Fetching and decoding a 5 MB photo to fill
   a 360 px tile wastes network, memory and battery, and slows scrolling. A
   client asks for the variant that fits its drawn size and fetches the
-  original only when someone zooms or downloads.
+  original only for zoom or download. A viewer may preload the selected
+  photo's original for zoom while respecting the user's data-saving
+  preferences.
 - **The variant name says how an image is used.** Small, frequently drawn
   copies (thumbnails, emoji, timeline images) are worth keeping on disk for
   a long time. Large copies are opened on demand and can be evicted soon
@@ -188,6 +190,15 @@ other tag.
   their widths. Use emoji for custom emoji and the thumbnail for avatars.
 - **Read the content type, not the URL.** A variant URL can return the
   original's bytes, for example a GIF from `.emoji.webp`.
+- **Avoid downloading the same image twice.** Medium and large can already be
+  the original ([rules for every variant](#rules-for-every-variant)). When a
+  client can tell that the copy it has, or is still downloading, is the
+  original or has as many pixels, it should reuse that copy instead of loading
+  the original or a larger variant. How it tells is up to the client: the
+  bytes may match the hash in the URL, or the image may not be the size a
+  resized variant would be. This is best effort; when unsure, load the file
+  the view needs. The sender's `imeta` is only a hint: it may save a download,
+  but never justify loading the original where a variant would do.
 - **Fall back to the original** when a variant returns 404. Relays without
   variants still serve the thumbnail and the original. For emoji, a client
   may show a placeholder instead.

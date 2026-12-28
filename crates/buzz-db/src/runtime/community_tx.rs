@@ -282,6 +282,13 @@ impl CommunityTx {
         self.activity.entry(channel).or_default()
     }
 
+    /// What this transaction contributes so far, to every channel's rows.
+    pub(crate) fn staged_activity(
+        &mut self,
+    ) -> impl Iterator<Item = &mut crate::store::activity::Staged> {
+        self.activity.values_mut()
+    }
+
     /// Remember when an event inserted on this transaction arrived.
     pub(crate) fn record_arrival(&mut self, arrival: Arrival) {
         if self.arrivals.len() < MAX_ARRIVALS {
