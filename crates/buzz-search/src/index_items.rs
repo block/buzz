@@ -32,7 +32,10 @@
 //! transient reason (failed, still settling, or not writable by this build)
 //! gets an item tagged with it, queued in the transaction that holds the locks.
 //! A failing `building` index never holds up `active`, a refusal is never
-//! hidden behind another generation's success, and no write is lost.
+//! hidden behind another generation's success, and no write is lost. Items of
+//! one flush share one follow-up per generation and event. An item that no
+//! generation this build can write decides (its tag, or `active` for an
+//! untagged one) defers before the write takes locks or reads events.
 //!
 //! The handler answers inside its worker's deadline: a call waits for its
 //! flush for at most [`Config::with_lease`]'s share of the lease and defers
@@ -438,6 +441,10 @@ async fn flush<B: IndexBackend>(core: &Arc<Core<B>>, calls: Vec<Call>) {
                     defer(&entry.call.item)
                 });
             }
+            // Nothing could decide this item: defer it before any lock or read.
+            _ if !decidable(&targets, &entry.request) => {
+                let _ = entry.call.reply.send(defer(&entry.call.item));
+            }
             _ => by_community
                 .entry(entry.call.item.community)
                 .or_default()
@@ -473,6 +480,19 @@ fn reply_all(entries: Vec<Entry>, outcome: impl Fn(&Entry) -> Outcome) {
         let outcome = outcome(&entry);
         let _ = entry.call.reply.send(outcome);
     }
+}
+
+/// Whether a target this build can write decides `request`: its tagged
+/// generation, or `active` for an untagged one. An item no target decides
+/// can only defer, so it defers before the write takes locks and reads events.
+fn decidable<T>(targets: &[GenerationTarget<T>], request: &IndexRequest) -> bool {
+    targets.iter().any(|target| {
+        target.target.is_some()
+            && match request.generation {
+                Some(tag) => target.generation.generation == tag,
+                None => target.generation.state == IndexState::Active,
+            }
+    })
 }
 
 /// How one target ended for one event.
@@ -695,7 +715,10 @@ fn settle<T>(
             .unwrap_or(Written::No)
     };
     let mut outcomes = Vec::with_capacity(entries.len());
-    let mut follow_ups = Vec::new();
+    let mut follow_ups: Vec<FollowUp> = Vec::new();
+    // One follow-up per generation and event in this flush: two items for one
+    // event would queue the same write twice. Later edits queue their own.
+    let mut followed: BTreeSet<(Option<i64>, [u8; 32])> = BTreeSet::new();
     let mut refusals = Vec::new();
     for entry in entries {
         let event = &entry.request.event_id;
@@ -738,10 +761,14 @@ fn settle<T>(
                     // new (`IndexWrite::finish` skips a parked duplicate).
                     defer(&entry.call.item)
                 } else {
-                    follow_ups.extend(missed.into_iter().map(|request| FollowUp {
-                        channel_id: entry.call.item.channel_id,
-                        request,
-                    }));
+                    for request in missed {
+                        if followed.insert((request.generation, request.event_id)) {
+                            follow_ups.push(FollowUp {
+                                channel_id: entry.call.item.channel_id,
+                                request,
+                            });
+                        }
+                    }
                     if refusals.len() > before {
                         refused()
                     } else {
@@ -789,6 +816,79 @@ mod tests {
             let delay = defer_after(&item(age)).as_secs_f64();
             assert!(delay >= low && delay <= high, "{age:?}: {delay}");
         }
+    }
+
+    fn target(generation: i64, state: IndexState, writable: bool) -> GenerationTarget<()> {
+        GenerationTarget {
+            generation: IndexGeneration {
+                generation,
+                index_name: format!("messages-{generation}"),
+                write_alias: format!("messages-{generation}-write"),
+                mapping_version: 1,
+                state,
+                created_age: None,
+                promoted_age: None,
+            },
+            target: writable.then_some(()),
+        }
+    }
+
+    fn request(generation: Option<i64>) -> IndexRequest {
+        IndexRequest {
+            event_id: [1; 32],
+            event_created_at: chrono::DateTime::UNIX_EPOCH,
+            generation,
+        }
+    }
+
+    /// Mutation: let an item through whose deciding generation has no client
+    /// (it would take locks and read events only to defer) -> RED.
+    #[test]
+    fn only_an_item_a_writable_target_decides_reaches_the_write() {
+        let active_unwritable = [
+            target(2, IndexState::Active, false),
+            target(3, IndexState::Building, true),
+        ];
+        assert!(!decidable(&active_unwritable, &request(None)));
+        assert!(!decidable(&active_unwritable, &request(Some(2))));
+        assert!(decidable(&active_unwritable, &request(Some(3))));
+        assert!(!decidable(&active_unwritable, &request(Some(4))));
+        let building_unwritable = [
+            target(2, IndexState::Active, true),
+            target(3, IndexState::Building, false),
+        ];
+        assert!(decidable(&building_unwritable, &request(None)));
+        assert!(!decidable(&building_unwritable, &request(Some(3))));
+        assert!(!decidable(&[], &request(None)));
+    }
+
+    /// Two items for one event in one flush, `active` written and `building`
+    /// missed: one follow-up tagged with `building`, not one per item.
+    ///
+    /// Mutation: queue a follow-up per item -> RED.
+    #[test]
+    fn items_for_one_event_share_one_follow_up_per_generation() {
+        let targets = [
+            target(2, IndexState::Active, true),
+            target(3, IndexState::Building, true),
+        ];
+        let entry = || Entry {
+            call: Call {
+                item: item(Duration::ZERO),
+                reply: oneshot::channel().0,
+                deadline: Instant::now(),
+            },
+            request: request(None),
+        };
+        let entries = [entry(), entry()];
+        let results = Results::from([((2, [1; 32]), Written::Yes), ((3, [1; 32]), Written::No)]);
+
+        let (outcomes, follow_ups, refused) = settle(&targets, &entries, &results);
+
+        assert_eq!(outcomes, vec![Outcome::Done, Outcome::Done]);
+        assert_eq!(follow_ups.len(), 1);
+        assert_eq!(follow_ups[0].request, request(Some(3)));
+        assert!(refused.is_empty());
     }
 
     #[test]

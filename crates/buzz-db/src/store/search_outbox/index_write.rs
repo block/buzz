@@ -113,7 +113,7 @@ pub struct IndexWrite {
 }
 
 impl IndexWrite {
-    /// Queue `follow_ups`, park a `search_outbox` row for each of `refused`,
+    /// Queue `follow_ups` (one statement per [`outbox::MAX_BATCH`]), park a `search_outbox` row for each of `refused`,
     /// clear the parked rows `written` settles, and commit, releasing the
     /// locks. Call once the index holds what this write could write.
     ///
@@ -137,21 +137,26 @@ impl IndexWrite {
         refused: &[IndexRequest],
         written: &[(i64, [u8; 32])],
     ) -> Result<()> {
-        for follow_up in follow_ups {
-            let payload = follow_up.request.payload();
-            outbox::enqueue_in_transaction(
-                &mut self.tx,
-                &NewOutboxItem {
-                    channel_id: follow_up.channel_id,
-                    kind: INDEX_ITEM_KIND,
-                    dedup_key: None,
-                    payload: &payload,
-                    max_attempts: INDEX_ITEM_MAX_ATTEMPTS,
-                    run_after: Duration::ZERO,
-                    expires_after: None,
-                },
-            )
-            .await?;
+        let payloads: Vec<serde_json::Value> = follow_ups
+            .iter()
+            .map(|follow_up| follow_up.request.payload())
+            .collect();
+        let items: Vec<NewOutboxItem<'_>> = follow_ups
+            .iter()
+            .zip(&payloads)
+            .map(|(follow_up, payload)| NewOutboxItem {
+                channel_id: follow_up.channel_id,
+                kind: INDEX_ITEM_KIND,
+                dedup_key: None,
+                payload,
+                max_attempts: INDEX_ITEM_MAX_ATTEMPTS,
+                run_after: Duration::ZERO,
+                expires_after: None,
+            })
+            .collect();
+        let batch = usize::try_from(outbox::MAX_BATCH).unwrap_or(1);
+        for chunk in items.chunks(batch) {
+            outbox::enqueue_batch_in_transaction(&mut self.tx, chunk).await?;
         }
         if !refused.is_empty() {
             let event_ids: Vec<&[u8]> = refused.iter().map(|r| r.event_id.as_slice()).collect();

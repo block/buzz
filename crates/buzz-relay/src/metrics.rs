@@ -564,8 +564,9 @@ pub struct DbPoolMetricsInput {
     pub search: buzz_db::DbPoolStats,
     /// Optional dedicated primary search pool utilization.
     pub search_primary: Option<buzz_db::DbPoolStats>,
-    /// Optional search indexer pool utilization (configured with OpenSearch;
-    /// empty unless this relay holds the indexer lease).
+    /// Optional search indexer pool utilization (configured with OpenSearch):
+    /// the legacy indexer's pool, empty unless this relay holds the indexer
+    /// lease, combined with the `search.index` outbox handler's pool.
     pub search_indexer: Option<buzz_db::DbPoolStats>,
 }
 

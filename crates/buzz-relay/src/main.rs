@@ -754,11 +754,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 .with_pool(&pool)
                 .with_batch_size(config.search_indexer_batch_size)
                 .with_flags(search_indexer_flags_getter(&feature_flags));
-            Some((indexer, pool, item_handler))
+            Some((indexer, pool, item_handler, item_pool))
         }
         None => None,
     };
-    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool, _)| pool.clone());
+    // Both indexer pools report under the `search_indexer` pool role.
+    let search_indexer_metrics_pools = search_indexer
+        .as_ref()
+        .map(|(_, pool, _, item_pool)| (pool.clone(), item_pool.clone()));
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -1317,7 +1320,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     let mut search_item_handler = None;
-    if let Some((indexer, pool, item_handler)) = search_indexer {
+    if let Some((indexer, pool, item_handler, _)) = search_indexer {
         let gauges = indexer.queue_gauges();
         tokio::spawn(indexer.run());
         info!("search indexer started");
@@ -1665,9 +1668,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
                     search_primary: search_metrics_store.primary_pool_stats(),
-                    search_indexer: search_indexer_metrics_pool
-                        .as_ref()
-                        .map(buzz_db::SearchIndexerPool::pool_stats),
+                    search_indexer: search_indexer_metrics_pools.as_ref().map(
+                        |(pool, item_pool)| pool.pool_stats().combined(item_pool.pool_stats()),
+                    ),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 
