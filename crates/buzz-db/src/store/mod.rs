@@ -90,6 +90,9 @@ pub mod reaction_channel_backfill;
 /// Backfill: the home channel id on old workflow rows.
 pub mod workflow_home_backfill;
 
+/// Backfill: the per-user mentions index for mentions stored before activation.
+pub mod user_mentions_backfill;
+
 /// Home feed queries.
 pub mod feed;
 /// The governed Git land transaction.

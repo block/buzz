@@ -21,6 +21,10 @@
 //! - User deletion deletes a user's rows with [`delete_user_rows`], in that
 //!   user's own transactions, and queues the same items for the rows of the
 //!   events it erases.
+//! - The backfill ([`crate::user_mentions_backfill`]) fills the interval
+//!   before activation. It writes no row of this table: it queues the same
+//!   items for `event_mentions` rows that predate the marker, and the worker
+//!   writes them.
 //!
 //! # Items
 //!
@@ -350,26 +354,47 @@ async fn enqueue(
     }
     let channel_id = routing_channel(tx, channel_id);
     for chunk in recipients.chunks(RECIPIENTS_PER_ITEM) {
-        let payload = serde_json::to_value(Payload {
-            id: hex::encode(id),
-            created_at,
-            recipients: chunk.to_vec(),
-        })?;
-        outbox::enqueue_in_transaction(
-            tx,
-            &NewOutboxItem {
-                channel_id,
-                kind: OUTBOX_KIND,
-                dedup_key: None,
-                payload: &payload,
-                max_attempts: MAX_ATTEMPTS,
-                run_after: std::time::Duration::ZERO,
-                expires_after: None,
-            },
-        )
-        .await?;
+        let payload = reconcile_payload(id, created_at, chunk)?;
+        outbox::enqueue_in_transaction(tx, &reconcile_item(channel_id, &payload)).await?;
     }
     Ok(())
+}
+
+/// The payload of an item that reconciles the event `id` (created at
+/// `created_at` seconds) for `recipients`, at most [`RECIPIENTS_PER_ITEM`].
+pub(crate) fn reconcile_payload(
+    id: &[u8],
+    created_at: i64,
+    recipients: &[String],
+) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(Payload {
+        id: hex::encode(id),
+        created_at,
+        recipients: recipients.to_vec(),
+    })?)
+}
+
+/// The outbox item that carries `payload`: no dedup key, no expiry and no
+/// attempt limit, as every item of this kind.
+pub(crate) fn reconcile_item(
+    channel_id: Option<Uuid>,
+    payload: &serde_json::Value,
+) -> NewOutboxItem<'_> {
+    NewOutboxItem {
+        channel_id,
+        kind: OUTBOX_KIND,
+        dedup_key: None,
+        payload,
+        max_attempts: MAX_ATTEMPTS,
+        run_after: std::time::Duration::ZERO,
+        expires_after: None,
+    }
+}
+
+/// Whether the worker can write a row for `pubkey_hex`: 64 hex digits that
+/// name a public key. An item that names anything else is refused whole.
+pub(crate) fn is_indexable(pubkey_hex: &str) -> bool {
+    pubkey_hex.len() == 64 && nostr::PublicKey::from_hex(pubkey_hex).is_ok()
 }
 
 fn distinct(recipients: impl IntoIterator<Item = String>) -> Vec<String> {

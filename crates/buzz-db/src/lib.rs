@@ -148,8 +148,8 @@ pub use store::{
     nip_fi_disconnect, operator_listener, outbox, partition, personal_read, pins, product_feedback,
     push, reaction, reaction_channel_backfill, read_state, relay_admin_actions, relay_invite,
     relay_members, relay_operators, reminder, reminder_due_backfill, replaceable, scheduled_send,
-    search, search_backfill, search_index, search_outbox, storage_accounting, thread,
-    thread_window, user, user_deletion, user_deletion_fences, user_mentions, workflow,
+    search, search_backfill, search_index, search_outbox, storage_accounting, thread, thread_window,
+    user, user_deletion, user_deletion_fences, user_mentions, user_mentions_backfill, workflow,
     workflow_home_backfill,
 };
 

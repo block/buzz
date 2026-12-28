@@ -30,6 +30,7 @@ use buzz_db::backfill::{
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
 use buzz_db::reaction_channel_backfill::ReactionChannel;
 use buzz_db::reminder_due_backfill::ReminderDueItems;
+use buzz_db::user_mentions_backfill::UserMentionsIndex;
 use buzz_db::workflow_home_backfill::WorkflowHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
@@ -84,6 +85,12 @@ pub fn registrations(example: bool) -> Result<Vec<Registration>> {
         // queues items for new reminders.
         Registration {
             definition: Arc::new(ReminderDueItems::new().context("reminder due items backfill")?),
+            automatic: false,
+        },
+        // Waits for the index activation marker, so an operator may start it
+        // before any relay activates the index.
+        Registration {
+            definition: Arc::new(UserMentionsIndex::new().context("user mentions backfill")?),
             automatic: false,
         },
     ];
