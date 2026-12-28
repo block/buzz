@@ -1697,7 +1697,7 @@ async fn run_active_audio_connection(
     // only after commit succeeds (I1 mandated: transfer-after-commit-won).
     //
     // Acquire arm (new CAS winner): the lease stays in the guard through all
-    // pre-commit exits. `owner_lost` / `owner_draining` are populated at the
+    // pre-commit exits. `owner_signals` is populated at the
     // commit-won point below when `attach_signals` is called.
     //
     // Reuse arm (steady-state owner): the registry entry is already live.
@@ -1714,8 +1714,7 @@ async fn run_active_audio_connection(
     // with no way to observe lease loss, since local WS peers have no per-frame
     // fence) cannot occur. A `None` on the reuse arm is therefore an invariant
     // violation, not a benign race; log it loudly rather than proceed silently.
-    let mut owner_lost: Option<CancellationToken> = None;
-    let mut owner_draining: Option<CancellationToken> = None;
+    let mut owner_signals: Option<crate::audio::join::HuddleOwnerSignals> = None;
     let mut owner_generation: Option<u64> = None;
     if let Some(mesh) = state.mesh() {
         match pending_remote {
@@ -1728,10 +1727,8 @@ async fn run_active_audio_connection(
             Some(crate::audio::join::JoinOutcome::LocalOwner { generation }) => {
                 // Reuse arm: subscribe to the existing registry signals.
                 owner_generation = Some(generation);
-                if let Some(signals) = mesh.owners.signals_for(tenant.community(), channel_id) {
-                    owner_lost = Some(signals.lost);
-                    owner_draining = Some(signals.draining);
-                } else {
+                owner_signals = mesh.owners.signals_for(tenant.community(), channel_id);
+                if owner_signals.is_none() {
                     error!(
                         channel_id = %channel_id,
                         "huddle owner-ready invariant violated: LocalOwner reuse with no live \
@@ -2254,9 +2251,7 @@ async fn run_active_audio_connection(
     // to unwind). The room-empty release below (fenced by `owner_generation`)
     // is the only release path from here.
     if let (Some(mesh), Some((lease, directory))) = (state.mesh(), guard.take_lease()) {
-        let signals = mesh.owners.attach_signals(directory, lease);
-        owner_lost = Some(signals.lost);
-        owner_draining = Some(signals.draining);
+        owner_signals = Some(mesh.owners.attach_signals(directory, lease));
     }
 
     // B1: After commit_participant_join, the admission is committed. No further
@@ -2360,7 +2355,7 @@ async fn run_active_audio_connection(
                     if matches!(cause, crate::audio::join::HuddleTeardownCause::SessionEnded) {
                         crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
                     }
-                    teardown_remote_huddle(cause, community_id, channel_id, &reader_cancel, &fence);
+                    teardown_remote_huddle(cause, community_id, fenced, &reader_cancel, &fence);
                 }
                 _ = reader_cancel.cancelled() => {
                     crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
@@ -2369,54 +2364,21 @@ async fn run_active_audio_connection(
         })
     });
 
-    // Owner path: watch the room's owner-loss / owner-drain signals. Fenced loss
-    // and intentional drain both close local owner clients for rejoin and forget
-    // the local generation floor so the fresh generation is accepted. The cause
+    // Owner path: watch the room's owner-loss / owner-drain signals. The cause
     // distinction is carried on the remote control streams; locally the action
-    // is the same WS teardown. Silent on ordinary client leave.
-    let owner_teardown_task = if owner_lost.is_some() || owner_draining.is_some() {
-        let fence = Arc::clone(
-            &state
-                .mesh()
-                .expect("owner teardown watcher only exists when mesh owner state exists")
-                .audio_fence,
-        );
-        let owner_cancel = cancel.clone();
-        Some(tokio::spawn(async move {
-            let lost_fired = async {
-                match &owner_lost {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            let drain_fired = async {
-                match &owner_draining {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                _ = drain_fired => {
-                    info!(
-                        channel_id = %channel_id,
-                        "huddle owner is draining — closing local client for rejoin"
-                    );
-                    owner_cancel.cancel();
-                    fence.forget(community_id, channel_id);
-                }
-                _ = lost_fired => {
-                    info!(
-                        channel_id = %channel_id,
-                        "huddle owner lost its lease — closing local client for rejoin"
-                    );
-                    owner_cancel.cancel();
-                    fence.forget(community_id, channel_id);
-                }
-                _ = owner_cancel.cancelled() => {}
-            }
-        }))
-    } else {
-        None
+    // is the same WS teardown.
+    let owner_teardown_task = match (state.mesh(), owner_signals, owner_generation) {
+        (Some(mesh), Some(signals), Some(generation)) => {
+            Some(tokio::spawn(close_on_owner_teardown(
+                signals,
+                community_id,
+                channel_id,
+                generation,
+                cancel.clone(),
+                Arc::clone(&mesh.audio_fence),
+            )))
+        }
+        _ => None,
     };
 
     // Every exit that hands the socket off returns, so it is still held here;
@@ -2657,17 +2619,42 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
 fn teardown_remote_huddle(
     cause: crate::audio::join::HuddleTeardownCause,
     community_id: CommunityId,
-    channel_id: Uuid,
+    fenced: buzz_relay_mesh::FencedHeader,
     cancel: &CancellationToken,
     fence: &crate::audio::mesh::GenerationFloor,
 ) {
     info!(
-        channel_id = %channel_id,
+        channel_id = %fenced.session_id,
         ?cause,
         "owner tore down cross-pod huddle session — closing client for rejoin"
     );
     cancel.cancel();
-    fence.forget(community_id, channel_id);
+    fence.forget(community_id, fenced.session_id, fenced.generation);
+}
+
+/// Owner-side counterpart of [`teardown_remote_huddle`]: when this pod drains or
+/// loses the huddle's lease, close the local client for rejoin and forget the
+/// retired generation's floor. Silent on ordinary client leave.
+async fn close_on_owner_teardown(
+    signals: crate::audio::join::HuddleOwnerSignals,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    generation: u64,
+    cancel: CancellationToken,
+    fence: Arc<crate::audio::mesh::GenerationFloor>,
+) {
+    tokio::select! {
+        reason = signals.closing() => {
+            info!(
+                channel_id = %channel_id,
+                ?reason,
+                "huddle owner is closing — closing local client for rejoin"
+            );
+            cancel.cancel();
+            fence.forget(community_id, channel_id, generation);
+        }
+        _ = cancel.cancelled() => {}
+    }
 }
 
 /// Map an owner's registration rejection to the client-facing WS error, using
@@ -4392,6 +4379,74 @@ mod tests {
             acquire_audio_connection_permit(&semaphore).is_some(),
             "dropping an audio connection must return its global permit"
         );
+    }
+
+    /// Teardown of generation 7 clears its own floor on every path, but a floor
+    /// the next owner already raised to 8 stays, so late 7 audio is still
+    /// dropped.
+    #[tokio::test]
+    async fn huddle_teardown_keeps_a_newer_generation_floor() {
+        use crate::audio::join::{HuddleOwnerSignals, HuddleTeardownCause};
+        use crate::audio::mesh::{FenceVerdict, GenerationFloor};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Path {
+            Remote,
+            OwnerDrain,
+            OwnerLoss,
+        }
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let channel = Uuid::new_v4();
+        for path in [Path::Remote, Path::OwnerDrain, Path::OwnerLoss] {
+            for (floor, expected) in [
+                (7, FenceVerdict::Accept { advanced: false }),
+                (8, FenceVerdict::RejectStale { known: 8 }),
+            ] {
+                let fence = Arc::new(GenerationFloor::new());
+                fence.check(community, channel, floor);
+                let cancel = CancellationToken::new();
+                match path {
+                    Path::Remote => teardown_remote_huddle(
+                        HuddleTeardownCause::OwnerLost,
+                        community,
+                        buzz_relay_mesh::FencedHeader {
+                            session_id: channel,
+                            generation: 7,
+                            owner_runtime_id: buzz_relay_mesh::RuntimeId([1; 32]),
+                        },
+                        &cancel,
+                        &fence,
+                    ),
+                    Path::OwnerDrain | Path::OwnerLoss => {
+                        let signals = HuddleOwnerSignals {
+                            lost: CancellationToken::new(),
+                            draining: CancellationToken::new(),
+                        };
+                        match path {
+                            Path::OwnerDrain => signals.draining.cancel(),
+                            _ => signals.lost.cancel(),
+                        }
+                        close_on_owner_teardown(
+                            signals,
+                            community,
+                            channel,
+                            7,
+                            cancel.clone(),
+                            Arc::clone(&fence),
+                        )
+                        .await;
+                    }
+                }
+                assert!(cancel.is_cancelled(), "{path:?} closes the client");
+                // Generation 6 separates "floor cleared" from "floor still 7".
+                let probe = if floor == 7 { 6 } else { 7 };
+                assert_eq!(
+                    fence.check(community, channel, probe),
+                    expected,
+                    "{path:?} with floor {floor}"
+                );
+            }
+        }
     }
 
     /// A failed grant read drops the frame without closing the socket, the
@@ -9855,6 +9910,7 @@ mod tests {
         /// `HuddleControlAcceptor` owning `owner_rooms` as `OWNER_RUNTIME`.
         struct AcceptorTransport {
             owner_rooms: Arc<crate::audio::room::AudioRoomManager>,
+            owners: Arc<HuddleOwnerRegistry>,
             confirm_stalled: Arc<tokio::sync::Notify>,
             received: Arc<std::sync::Mutex<Vec<Option<MeshStreamFrame>>>>,
             owner_task: std::sync::Mutex<Option<tokio::task::JoinHandle<Result<(), MeshError>>>>,
@@ -9885,7 +9941,7 @@ mod tests {
                         generation: OWNER_GENERATION,
                     }),
                     OWNER_RUNTIME,
-                    Arc::new(HuddleOwnerRegistry::new()),
+                    Arc::clone(&self.owners),
                 );
                 let from = hello.sender;
                 *self.owner_task.lock().expect("owner_task lock") =
@@ -16724,7 +16780,9 @@ mod tests {
             let owner_rooms = Arc::new(crate::audio::room::AudioRoomManager::new());
             let confirm_stalled = Arc::new(tokio::sync::Notify::new());
             let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let owners = Arc::new(HuddleOwnerRegistry::new());
             let transport = Arc::new(AcceptorTransport {
+                owners: Arc::clone(&owners),
                 owner_rooms: Arc::clone(&owner_rooms),
                 confirm_stalled: Arc::clone(&confirm_stalled),
                 received: Arc::clone(&received),
@@ -16741,6 +16799,7 @@ mod tests {
                 Some(Arc::clone(&transport) as Arc<dyn RelayPeerTransport>),
             )
             .await;
+            owners.install_for_test(h.tenant.community(), h.channel_id, OWNER_GENERATION);
             // Owner-local Alice holds owner index 0, so Bob's owner-assigned
             // index (1) does not collide with Carol's ingress-local index 0.
             let _alice_rx = {

@@ -1030,7 +1030,7 @@ mod tests {
             crate::audio::mesh::FenceVerdict::RejectStale { known: 7 }
         );
         // And `forget` through the handle's Arc clears the hot path's floor.
-        fence.forget(community, session);
+        fence.forget(community, session, 7);
         assert!(matches!(
             fence.check(community, session, 1),
             crate::audio::mesh::FenceVerdict::Accept { .. }
