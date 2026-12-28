@@ -408,8 +408,9 @@ mod tests {
         }
 
         fn leave(&self, rooms: &AudioRoomManager, channel: Uuid) {
-            self.room(rooms, channel).remove_peer(self.peer_id);
-            assert!(rooms.cleanup_if_empty(self.community_id, channel));
+            let room = self.room(rooms, channel);
+            room.remove_peer(self.peer_id);
+            assert!(rooms.cleanup_if_empty(&room));
         }
 
         fn heard(&mut self) -> Option<Bytes> {

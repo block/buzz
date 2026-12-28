@@ -737,11 +737,21 @@ impl HuddleOwnerRegistry {
         session_id: Uuid,
         generation: u64,
     ) -> bool {
-        self.entries
-            .get(&(community_id, session_id))
-            .is_some_and(|entry| {
-                entry.generation == generation && entry.is_live() && !self.is_draining()
-            })
+        self.live_signals(community_id, session_id, generation)
+            .is_some()
+    }
+
+    /// The signals of exactly `generation`, or `None` when this pod no longer
+    /// owns the huddle under it.
+    pub(crate) fn live_signals(
+        &self,
+        community_id: CommunityId,
+        session_id: Uuid,
+        generation: u64,
+    ) -> Option<HuddleOwnerSignals> {
+        let entry = self.entries.get(&(community_id, session_id))?;
+        (entry.generation == generation && entry.is_live() && !self.is_draining())
+            .then(|| entry.signals())
     }
 
     /// What to tell another pod when this one no longer owns its generation.
@@ -881,16 +891,16 @@ impl HuddleOwnerRegistry {
     /// caller-token so it releases cleanly (silent) and drop the entry.
     ///
     /// Fenced on `generation`: a stale caller cannot tear down a newer epoch a
-    /// re-acquire installed between this caller's room-empty and its release.
+    /// re-acquire installed between this caller's room-empty and its release. An
+    /// older entry has lost its lease, so it goes with the room too.
     pub fn release(&self, community_id: CommunityId, session_id: Uuid, generation: u64) {
         self.entries
             .remove_if(&(community_id, session_id), |_, entry| {
-                if entry.generation == generation {
+                let released = entry.generation <= generation;
+                if released {
                     entry.cancel.cancel();
-                    true
-                } else {
-                    false
                 }
+                released
             });
     }
 
@@ -955,6 +965,17 @@ impl HuddleOwnerRegistry {
             },
         );
         lost
+    }
+
+    /// The token that a release of the entry cancels.
+    #[cfg(test)]
+    pub(crate) fn release_token_for_test(
+        &self,
+        community_id: CommunityId,
+        session_id: Uuid,
+    ) -> CancellationToken {
+        let entry = self.entries.get(&(community_id, session_id));
+        entry.expect("live entry").cancel.clone()
     }
 
     /// Return the generation stored for `session_id`, or `None` if absent.
@@ -1324,8 +1345,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
 
     /// Remove one peer admitted by a remote control stream and perform the
     /// same authoritative room-empty teardown as the local owner WebSocket
-    /// path. The owner-registry release is generation-fenced, so a late close
-    /// from an old stream cannot cancel a newly acquired lease epoch.
+    /// path. The room's owner entry goes with it, and that release is
+    /// generation-fenced, so it cannot cancel a newly acquired lease epoch.
     ///
     /// `explicit` is true only for an `UnregisterPeer` frame, the ingress's
     /// clean-leave signal. Only an explicit last departure ends the Huddle
@@ -1339,7 +1360,6 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         &self,
         community: CommunityId,
         session_id: Uuid,
-        generation: u64,
         peer_id: Uuid,
         explicit: bool,
     ) {
@@ -1357,9 +1377,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             (true, _, _) => true,
         };
         if finalized {
-            self.rooms.cleanup_ended_room(&room, || {
-                self.owners.release(community, session_id, generation);
-            });
+            self.rooms.cleanup_ended_room(&room);
         }
     }
 
@@ -1372,7 +1390,6 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         &self,
         community: CommunityId,
         session_id: Uuid,
-        generation: u64,
         peer_id: Uuid,
         explicit: bool,
     ) {
@@ -1386,9 +1403,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             (true, _, _) => true,
         };
         if finalized {
-            self.rooms.cleanup_ended_room(&room, || {
-                self.owners.release(community, session_id, generation);
-            });
+            self.rooms.cleanup_ended_room(&room);
         }
     }
 
@@ -1661,7 +1676,6 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             self.remove_remote_peer(
                                 CommunityId::from_uuid(community_id),
                                 session_id,
-                                fenced.generation,
                                 peer_id,
                                 true,
                             )
@@ -1672,7 +1686,6 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             self.remove_remote_peer_pending(
                                 CommunityId::from_uuid(community_id),
                                 session_id,
-                                fenced.generation,
                                 peer_id,
                                 true,
                             )
@@ -1749,7 +1762,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         if let Some(community_id) = stream_community {
             let community = CommunityId::from_uuid(community_id);
             for (_pubkey, peer_id) in registered {
-                self.remove_remote_peer(community, session_id, fenced.generation, peer_id, false)
+                self.remove_remote_peer(community, session_id, peer_id, false)
                     .await;
             }
             // Pending peers (commit never arrived): remove silently.
@@ -1757,14 +1770,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             // Using remove_remote_peer_pending so no delta/revision bump fires.
             // [Fix B: FI-TRACE-COMMIT-BEFORE-PUBLISH]
             for (_pubkey, peer_id) in pending_registered {
-                self.remove_remote_peer_pending(
-                    community,
-                    session_id,
-                    fenced.generation,
-                    peer_id,
-                    false,
-                )
-                .await;
+                self.remove_remote_peer_pending(community, session_id, peer_id, false)
+                    .await;
             }
         }
         result
@@ -1799,10 +1806,9 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         commit_phase: bool,
     ) -> Option<HuddleControlMsg> {
         let (community, session_id) = (room.community_id, fenced.session_id);
-        let generation = fenced.generation;
         let owns_generation = || {
             self.owners
-                .owns_generation(community, session_id, generation)
+                .owns_generation(community, session_id, fenced.generation)
         };
         // A room is removed together with its owner entry, so without the entry
         // this may be the room that replaced the fenced one. Do not reserve in
@@ -1817,10 +1823,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                 // Check again: from here the slot keeps the room from emptying, so
                 // the entry can no longer be released between the check and the use.
                 if !owns_generation() {
-                    self.remove_remote_peer_pending(
-                        community, session_id, generation, peer_id, false,
-                    )
-                    .await;
+                    self.remove_remote_peer_pending(community, session_id, peer_id, false)
+                        .await;
                     return None;
                 }
                 room.admit_fence(fenced);
@@ -2961,10 +2965,12 @@ mod tests {
     /// committed: the room exists and its owner entry is live. Returns `lost`.
     fn install_owner(
         rooms: &AudioRoomManager,
-        owners: &HuddleOwnerRegistry,
+        owners: &Arc<HuddleOwnerRegistry>,
         fenced: FencedHeader,
     ) -> CancellationToken {
-        rooms.get_or_create(community(), fenced.session_id);
+        rooms
+            .get_or_create(community(), fenced.session_id)
+            .set_owner(owners, fenced.generation);
         owners.install_for_test(community(), fenced.session_id, fenced.generation)
     }
 
@@ -3224,7 +3230,9 @@ mod tests {
             let rooms = Arc::new(AudioRoomManager::new());
             let dir = Arc::new(FakeDir::default().with_live_fence(fenced));
             let owners = Arc::new(HuddleOwnerRegistry::new());
-            rooms.get_or_create(community(), session_id);
+            rooms
+                .get_or_create(community(), session_id)
+                .set_owner(&owners, 7);
             owners.attach_signals(Arc::clone(&dir), lease_for(session_id, 7));
 
             let acceptor = HuddleControlAcceptor::new(
@@ -3255,7 +3263,6 @@ mod tests {
                 .unwrap();
             let registered = client.recv_frame().await.unwrap().unwrap();
             assert!(matches!(registered, MeshStreamFrame::Data { .. }));
-            assert!(rooms.get(community(), session_id).is_some());
             assert!(owners.signals_for(community(), session_id).is_some());
 
             let endings = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3314,7 +3321,7 @@ mod tests {
                 Arc::new(HuddleOwnerRegistry::new()),
             );
             acceptor
-                .remove_remote_peer_pending(community(), session, 7, peer, true)
+                .remove_remote_peer_pending(community(), session, peer, true)
                 .await;
             assert_eq!(endings.lock().unwrap().len(), usize::from(committed));
             assert!(rooms.get(community(), session).is_none());
@@ -3882,8 +3889,8 @@ mod tests {
         let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
         let rooms = Arc::new(AudioRoomManager::new());
         let owners = Arc::new(HuddleOwnerRegistry::new());
-        install_owner(&rooms, &owners, fenced);
-        assert!(rooms.cleanup_if_empty(community(), fenced.session_id));
+        // What the registration sees in that order: a live entry, then no room.
+        owners.install_for_test(community(), fenced.session_id, fenced.generation);
 
         let (mut client, served) = serve_remote(&rooms, &owners, fenced);
         send_register(&mut client, fenced).await;
@@ -3897,7 +3904,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum Replacement {
         None,
-        /// A local join made the room and has not taken its slot yet.
+        /// The room's last peer has left, and its connection has yet to clean up.
         Empty,
         Occupied,
     }
@@ -3920,12 +3927,10 @@ mod tests {
             let (mut client, served) = serve_remote_with(Arc::clone(&dir), &rooms, &owners, fenced);
             register_remote(&mut client, fenced).await;
 
-            let (rooms_now, owners_now) = (Arc::clone(&rooms), Arc::clone(&owners));
+            let rooms_now = Arc::clone(&rooms);
             *dir.after_validate.lock().unwrap() = Some(Box::new(move || {
                 assert_eq!(room.remove_peer_silent_and_check_ended(last), (true, true));
-                assert!(rooms_now.cleanup_ended_room(&room, || {
-                    owners_now.release(community(), fenced.session_id, fenced.generation);
-                }));
+                assert!(rooms_now.cleanup_ended_room(&room));
                 if !matches!(replacement, Replacement::None) {
                     let next = rooms_now.get_or_create(community(), fenced.session_id);
                     if matches!(replacement, Replacement::Occupied) {
@@ -4111,7 +4116,7 @@ mod tests {
 
             let (_, ended) = room.remove_peer_silent_and_check_ended(winner);
             assert!(ended, "the waiting client must not hold the room open");
-            assert!(rooms.cleanup_ended_room(&room, || {}));
+            assert!(rooms.cleanup_ended_room(&room));
             if drain {
                 owners.drain_all();
             }
@@ -4534,14 +4539,14 @@ mod tests {
     /// When a pending peer fails and the room becomes empty,
     /// `commit_participant_join`'s error paths call
     /// `mesh.owners.release(channel_id, generation)`.  A stale call with
-    /// the wrong generation must NOT cancel the renewer, so a newer epoch that
+    /// an older generation must NOT cancel the renewer, so a newer epoch that
     /// a re-acquire installed after room-empty is not torn down.  A call with
     /// the correct generation MUST cancel the renewer (releasing the lease
     /// cleanly) and remove the entry.
     ///
     /// ## Mutation oracle
     ///
-    /// A) Remove the `entry.generation == generation` guard from
+    /// A) Remove the `entry.generation <= generation` guard from
     ///    `HuddleOwnerRegistry::release` → the stale-generation call cancels
     ///    the entry → `registry.entries.get(&(community(), session_id_1)).is_some()` panics
     ///    (entry removed by the wrong caller).
@@ -4575,7 +4580,7 @@ mod tests {
         assert_eq!(registry.entries.len(), 2, "both entries installed");
 
         // ── Stale release: wrong generation for session_1 ────────────────────
-        registry.release(community(), session_id_1, 99); // wrong generation — must be a no-op
+        registry.release(community(), session_id_1, 9); // older generation — must be a no-op
         assert!(
             registry.entries.get(&(community(), session_id_1)).is_some(),
             "F7b: release with wrong generation must NOT remove the entry; \

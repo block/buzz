@@ -283,6 +283,10 @@ make_hook!(audio_add_peer_hook, after_add_peer);
 // teardown that writes to Postgres and Redis. Holding it stands in for a
 // stalled cleanup that must not hold the socket open.
 make_hook!(audio_teardown_cleanup_hook, before_audio_teardown_cleanup);
+// `before_leave_published`: fires in the same teardown after the peer has left
+// the room and before its leave is published. The room is removed only after
+// that, so holding it here gives another join or owner time to use the room.
+make_hook!(audio_leave_hook, before_leave_published);
 // `before_room_archive_recheck`: fires in `run_active_audio_connection` after the
 // membership check, just before the archive re-check, so a test can archive
 // the channel between the two and drive the archived-channel exit.
