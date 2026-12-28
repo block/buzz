@@ -1322,8 +1322,10 @@ mod tests {
         assert_eq!(*probe.locked.lock().unwrap(), Some(true));
         assert!(!f.is_owner());
 
-        let (next, _) = f.join();
+        let (next, next_peer) = f.join();
         f.own(&next, 8);
+        // Empty too, so only the room instance tells the two apart.
+        next.remove_peer(next_peer).unwrap();
         assert!(!Arc::ptr_eq(&next, &room));
         assert!(!f.manager.cleanup_ended_room(&room), "not this room");
         assert!(!f.manager.cleanup_if_empty(&room), "not this room");

@@ -1634,20 +1634,29 @@ async fn run_active_audio_connection(
                             if guard.lease.is_none() {
                                 let live =
                                     owners.live_signals(tenant.community(), channel_id, generation);
-                                owner_signals = Some(live.ok_or(SlotRefusal::OwnerGone)?);
+                                owner_signals = Some(live.ok_or(SlotRefusal::OwnerChanged)?);
                             }
                             room.set_owner(owners, generation);
                         }
                         room.add_peer_pending(pubkey_hex.clone(), requested_version)
                     }
                 };
-                slot.map_err(SlotRefusal::Room)
+                slot.map_err(|refused| match refused {
+                    // An ending room keeps its lease until the channel is
+                    // archived. So this one lost it, and the huddle goes on.
+                    crate::audio::room::AdmissionError::Ended
+                        if guard.lease.is_some() || guard.remote_session.is_some() =>
+                    {
+                        SlotRefusal::OwnerChanged
+                    }
+                    refused => SlotRefusal::Room(refused),
+                })
             })
     };
     let (room, (peer_id, peer_index, peer_epoch, audio_rx, peer_ctrl_rx, admission_revision)) =
         match admitted {
             Ok(v) => v,
-            Err(SlotRefusal::OwnerGone) => {
+            Err(SlotRefusal::OwnerChanged) => {
                 shadow_attempt.refused();
                 info!(channel_id = %channel_id, "huddle owner changed before admission");
                 crate::connection::send_exit_frames_bounded(&mut ws_send, error_exit_frames(serde_json::json!({"type":"error","code":"huddle_owner_changed","message":"huddle owner changed; reconnect"}), axum::extract::ws::close_code::RESTART)).await;
@@ -3092,9 +3101,10 @@ impl HuddleAdmissionGuard {
 
 /// Why a join got no slot in the room.
 enum SlotRefusal {
-    /// This pod stopped owning the huddle under the generation the join resolved.
-    /// Joining again resolves the new owner.
-    OwnerGone,
+    /// This pod stopped owning the huddle under the generation the join resolved,
+    /// or has yet to remove the room of an ownership it lost. Joining again
+    /// resolves the current owner.
+    OwnerChanged,
     Room(crate::audio::room::AdmissionError),
 }
 
@@ -12674,6 +12684,7 @@ mod tests {
         /// held. The empty room is still in the map.
         struct ForwardingLeave {
             pod: OwnerPod,
+            far_owners: Arc<HuddleOwnerRegistry>,
             far_owner: crate::audio::join::HuddleLease,
             room: Arc<crate::audio::room::Room>,
             publish: Arc<tokio::sync::Notify>,
@@ -12693,8 +12704,6 @@ mod tests {
 
         impl ForwardingLeave {
             async fn held() -> Self {
-                use crate::audio::join::{AcquireOutcome, HuddleDirectory};
-
                 let owner_rooms = Arc::new(crate::audio::room::AudioRoomManager::new());
                 let far_owners = Arc::new(HuddleOwnerRegistry::new());
                 let pod = owner_pod_with(Some(Arc::new(AcceptorTransport {
@@ -12706,16 +12715,7 @@ mod tests {
                 })))
                 .await;
                 let community = pod.tenant.community();
-                let acquired = HuddleDirectory::acquire(
-                    &*pod.directory,
-                    community,
-                    pod.channel_id,
-                    OWNER_RUNTIME,
-                );
-                let AcquireOutcome::Acquired(far_owner) = acquired.await.unwrap() else {
-                    panic!("the other pod owns a fresh huddle");
-                };
-                far_owners.install_for_test(community, pod.channel_id, far_owner.generation());
+                let far_owner = Self::acquire_for_far_owner(&pod, &far_owners).await;
                 // Someone stays on the other pod, so a leave from here does not end
                 // the huddle.
                 owner_rooms
@@ -12732,11 +12732,36 @@ mod tests {
                 assert!(pod.generation().is_none(), "the other pod is the owner");
                 Self {
                     pod,
+                    far_owners,
                     far_owner,
                     room,
                     publish,
                     servers: vec![server],
                 }
+            }
+
+            async fn acquire_for_far_owner(
+                pod: &OwnerPod,
+                far_owners: &HuddleOwnerRegistry,
+            ) -> crate::audio::join::HuddleLease {
+                use crate::audio::join::{AcquireOutcome, HuddleDirectory};
+                let community = pod.tenant.community();
+                let acquired = HuddleDirectory::acquire(
+                    &*pod.directory,
+                    community,
+                    pod.channel_id,
+                    OWNER_RUNTIME,
+                );
+                let AcquireOutcome::Acquired(lease) = acquired.await.unwrap() else {
+                    panic!("no pod owns the huddle");
+                };
+                far_owners.install_for_test(community, pod.channel_id, lease.generation());
+                lease
+            }
+
+            /// The other pod takes the huddle back once this pod has lost it.
+            async fn far_owner_returns(&mut self) {
+                self.far_owner = Self::acquire_for_far_owner(&self.pod, &self.far_owners).await;
             }
 
             /// The other pod gives the huddle up, so the next join here takes it.
@@ -12981,6 +13006,73 @@ mod tests {
                 assert_eq!(peers, replaced.then_some(1), "replaced={replaced}");
                 assert_eq!(has_owner, replaced);
                 assert_eq!(joins, 1 + i64::from(replaced), "replaced={replaced}");
+            }
+        }
+
+        /// The last participant on the owner pod is still leaving, so its ended
+        /// room is still there. A join is told that the huddle has ended only if
+        /// this pod still owns it. After a lost lease the huddle goes on, and a
+        /// client that hears it has ended does not offer to join again.
+        ///
+        /// Mutation: drop the lease or the remote session from the `Ended` arm of
+        /// the slot step → `room_ended` for a live huddle. Drop both conditions →
+        /// a huddle that is really ending asks its clients to reconnect.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn join_hears_room_ended_only_from_the_pod_that_owns_the_huddle() {
+            use tokio_tungstenite::tungstenite::Message;
+
+            /// Who owns the huddle when the join resolves it.
+            #[derive(Clone, Copy, Debug)]
+            enum Owner {
+                Ending,
+                TheJoin,
+                OtherPod,
+            }
+            for (now, code, close_code) in [
+                (Owner::Ending, "room_ended", 1008),
+                (Owner::TheJoin, "huddle_owner_changed", 1012),
+                (Owner::OtherPod, "huddle_owner_changed", 1012),
+            ] {
+                let mut leave = ForwardingLeave::held().await;
+                leave.far_owner_leaves().await;
+                leave.publish.notify_one();
+                leave.pod.wait_until_room_is_gone(&leave.room).await;
+                let community = leave.pod.tenant.community();
+                let (mut owner, server) = leave.pod.join().await;
+                leave.servers.push(server);
+                let room = leave.pod.room().expect("owner room");
+                let generation = leave.pod.generation().expect("owner entry");
+                let (leaving, publish) = crate::nip_fi_test_hooks::audio_leave_hook::arm(community);
+                owner.close(None).await.unwrap();
+                arrives(leaving, "the owner's leave reaches its publication").await;
+                if !matches!(now, Owner::Ending) {
+                    leave
+                        .pod
+                        .owners
+                        .release(community, leave.pod.channel_id, generation);
+                    assert!(leave.pod.wait_until_released().await);
+                }
+                if matches!(now, Owner::OtherPod) {
+                    leave.far_owner_returns().await;
+                }
+
+                let (mut client, server, proceed) = leave.pod.join_held_before_its_slot().await;
+                leave.servers.push(server);
+                proceed.notify_one();
+                let frames = audio_frames_until_close(&mut client).await;
+
+                publish.notify_one();
+                leave.pod.wait_until_room_is_gone(&room).await;
+                let archived = leave.pod.event_count(48103).await;
+                if matches!(now, Owner::OtherPod) {
+                    leave.far_owner_leaves().await;
+                }
+                assert!(leave.pod.wait_until_released().await, "{now:?}");
+                let refused = matches!(&frames[..], [Message::Text(error), Message::Close(Some(close))]
+                    if error.contains(code) && u16::from(close.code) == close_code);
+                assert!(refused, "{now:?}: got {frames:?}");
+                assert_eq!(archived, i64::from(matches!(now, Owner::Ending)), "{now:?}");
             }
         }
 
