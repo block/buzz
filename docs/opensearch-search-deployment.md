@@ -357,6 +357,34 @@ uncalled (preserving its high-water mark in case indexing is ever re-enabled):
 psql -c "TRUNCATE search_outbox, search_backfill; SELECT setval('search_index_version', (SELECT last_value FROM search_index_version), false);"
 ```
 
+### Moving to another cluster
+
+The recorded generation outlives the cluster its index was on. Relays pointed
+at an empty cluster do not create that index there: the indexer finds it
+missing, logs that it is gone, sets `buzz_search_index_unavailable` to `1`
+and leaves rows queued until an operator replaces the generation.
+`buzz-admin search-index list` reads only Postgres, so meanwhile it still
+shows the generation created and its backfill complete.
+
+1. Set `buzz.relay.search.backend` to `0`.
+2. Run `buzz-admin search-index list`. If a generation is `building`, abort
+   it while `buzz-admin` still reaches the old cluster.
+3. Point every relay, `buzz-admin deletions` and your own `buzz-admin` at the
+   new cluster, and wait until no relay with the old settings is running. One
+   that still holds the indexer lease would create the next generation's
+   index on the old cluster.
+4. With `buzz_search_indexer_enabled` at `1`, check
+   `buzz_search_index_unavailable`. At `1`, replace the active generation,
+   as steps 2 and 3 of [Replacing the index](#replacing-the-index) describe.
+   If it stays `0`, no index had been created yet and the indexer creates it
+   on the new cluster itself.
+5. Wait for the backfill and the outbox, then set
+   `buzz.relay.search.backend` back, as step 4 there describes.
+6. Retire the replaced generation, if there is one. The new cluster never
+   held its index, which counts as gone, so this only marks it `retired`.
+7. Delete the old cluster, or its message indexes. It still holds message
+   text, and neither `retire` nor community deletion reaches it any more.
+
 ## Operating
 
 While OpenSearch is down the queue grows without bound. Check it with:
