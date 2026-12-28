@@ -1511,6 +1511,7 @@ async fn run_active_audio_connection(
         .await
         {
             Ok((session, stream)) => {
+                room.admit_fence(session.fenced());
                 guard.remote_session = Some(session);
                 guard.remote_stream = Some(stream);
                 remote_fence = Some(Arc::clone(&mesh.audio_fence));
@@ -1697,8 +1698,8 @@ async fn run_active_audio_connection(
     // only after commit succeeds (I1 mandated: transfer-after-commit-won).
     //
     // Acquire arm (new CAS winner): the lease stays in the guard through all
-    // pre-commit exits. `owner_signals` is populated at the
-    // commit-won point below when `attach_signals` is called.
+    // pre-commit exits. `owner_signals` is populated when the join commits
+    // (`on_committed` below).
     //
     // Reuse arm (steady-state owner): the registry entry is already live.
     // Subscribe to the existing signals here so that a pre-commit cancel
@@ -1721,7 +1722,7 @@ async fn run_active_audio_connection(
             Some(crate::audio::join::JoinOutcome::LocalOwner { generation })
                 if guard.lease.is_some() =>
             {
-                // Acquire arm: lease stays in guard; signals populated post-commit.
+                // Acquire arm: lease stays in guard; signals populated on commit.
                 owner_generation = Some(generation);
             }
             Some(crate::audio::join::JoinOutcome::LocalOwner { generation }) => {
@@ -1828,6 +1829,28 @@ async fn run_active_audio_connection(
     // the first `joined` the connecting client sees. [FI-TRACE-BOOTSTRAP-ORDER-BARRIER]
     let bootstrap_joined_msg: String;
 
+    // The owner is ready for remote registrations as soon as the join commits.
+    // Install the end handler and the lease renewer then, before publication,
+    // whose reads can be slow while another pod's client waits for this entry.
+    // The end handler goes first: a remote last-peer teardown must publish the
+    // same ending as a local exit. From here the room-empty release, fenced by
+    // `owner_generation`, is the only release path for the lease.
+    let is_owner = guard.remote_session.is_none();
+    let on_committed = || {
+        if is_owner {
+            let _ = room.end_handler.set(Arc::new(CommittedRoomEnd {
+                state: Arc::downgrade(&state),
+                tenant: tenant.clone(),
+                parent: parent_id_for_event,
+                participant: pubkey_hex.clone(),
+                generation: lifecycle_generation.clone(),
+                owner_generation,
+            }));
+        }
+        if let (Some(mesh), Some((lease, directory))) = (state.mesh(), guard.lease.take()) {
+            owner_signals = Some(mesh.owners.attach_signals(directory, lease));
+        }
+    };
     let committed = commit_participant_join(
         &state,
         &tenant,
@@ -1857,13 +1880,14 @@ async fn run_active_audio_connection(
                 .as_ref()
                 .and_then(crate::nip_fi_core::captured_grant),
         }),
+        on_committed,
     )
     .await;
     if committed.is_err() {
         shadow_attempt.refused();
     }
     match committed {
-        Ok(CommitJoinOutcome::JoinedSent(msg)) => {
+        Ok(msg) => {
             // Bootstrap prepared inside the permit; assigned here for ordered
             // write to `ctrl_tx` after it is created below, before task spawns.
             bootstrap_joined_msg = msg;
@@ -1876,11 +1900,10 @@ async fn run_active_audio_connection(
             // Error handling: a failed send (encode error or transport error)
             // must not leave the participant invisible. `CommitConfirmed` is
             // the publication trigger on the owner side; without it, the owner's
-            // `pending_registered` slot stays and nobody sees the peer. We treat
-            // a confirm-send failure as the same condition as `JoinedSendFailed`
-            // — committed join, no owner visibility — and route through the same
-            // teardown: remove peer from the local room (loud, since committed),
-            // send clean close to the owner, emit 48102, return. The client's WS
+            // `pending_registered` slot stays and nobody sees the peer. The join
+            // is committed but has no owner visibility, so tear it down here:
+            // remove peer from the local room (loud, since committed), send
+            // clean close to the owner, emit 48102, return. The client's WS
             // will be closed so it can rejoin against a fresh owner dial.
             //
             // Hung stream (CommitConfirmed never sent, stream stays open): with
@@ -1895,7 +1918,11 @@ async fn run_active_audio_connection(
             // teardown arm delivers the queued FI denial and Close to the client
             // before any owner-stream cleanup (NIP-FI expiry-driven termination).
             // [FI-TRACE-COMMIT-CONFIRM-CANCEL, Fix B: FI-TRACE-COMMIT-BEFORE-PUBLISH]
-            let confirm_send_failed = if cancel.is_cancelled() {
+            //
+            // Only a remote join can fail to confirm. A cancelled owner-pod join
+            // goes on to the normal teardown below, which announces the leave
+            // and releases the attached lease if the room empties.
+            let confirm_send_failed = if !is_owner && cancel.is_cancelled() {
                 // Cancelled between commit and confirm: treat as send failure so
                 // the committed-peer teardown path runs. The cancellation token is
                 // already set; no need to cancel again.
@@ -1947,12 +1974,11 @@ async fn run_active_audio_connection(
 
             if confirm_send_failed {
                 // CommitConfirmed could not be delivered. The owner never sees the
-                // peer as committed; treat this as JoinedSendFailed (committed join
-                // with no owner visibility). Route through the same teardown so
+                // peer as committed. Tear the join down here so
                 // the invariant `committed join ⇒ exactly one leave` is preserved.
                 tracing::warn!(
                     "Fix-B: CommitConfirmed send failed; tearing down committed \
-                     join as JoinedSendFailed (committed ⇒ exactly one leave)"
+                     join (committed ⇒ exactly one leave)"
                 );
                 let _ = guard.take_peer_id();
                 room.remove_peer(peer_id);
@@ -2016,48 +2042,6 @@ async fn run_active_audio_connection(
                 let _ = guard.release_before_commit().await;
                 return;
             }
-        }
-        Ok(CommitJoinOutcome::JoinedSendFailed) => {
-            // Committed but the joining peer's ctrl channel was saturated.
-            // Route through normal admitted teardown: remove peer, emit 48102,
-            // send remote close. Committed join => exactly one leave.
-            //
-            // I1: the lease is still guard-owned (attach_signals was not called).
-            // Take the peer_id from the guard now so release_before_commit does
-            // not double-remove, then release the lease at the end of this arm.
-            let _ = guard.take_peer_id();
-            room.remove_peer(peer_id);
-            state
-                .audio_rooms
-                .cleanup_if_empty(tenant.community(), channel_id);
-            if let (Some(session), Some(ref mut stream)) = (
-                guard.take_remote_session().as_ref(),
-                guard.take_remote_stream().as_mut(),
-            ) {
-                crate::audio::join::send_clean_close(stream, session.fenced(), session.pubkey())
-                    .await;
-            }
-            // Emit 48102 — committed join produces exactly one leave.
-            emit_participant_event(
-                &state,
-                &tenant,
-                channel_id,
-                parent_id_for_event,
-                ParticipantLifecycle {
-                    kind: Kind::Custom(48102),
-                    participant_pubkey: &pubkey_hex,
-                    roster_revision: None,
-                    admission_id: Some(peer_id),
-                    generation: &lifecycle_generation,
-                },
-            )
-            .await;
-            state
-                .audio_rooms
-                .cleanup_if_empty(tenant.community(), channel_id);
-            // Release the guard-owned lease (peer_id and remote already taken above).
-            let _ = guard.release_before_commit().await;
-            return;
         }
         Err(JoinCommitError::Expired) => {
             // Gate denied — expiry fired before commit. No `joined` frame was
@@ -2231,28 +2215,6 @@ async fn run_active_audio_connection(
     let mut remote_session = guard.take_remote_session();
     let remote_stream = guard.take_remote_stream();
     let _ = guard.take_peer_id(); // peer_id was taken for the commit path
-
-    // The owner installs lifecycle context before advertising owner readiness.
-    // Remote last-peer teardown must publish the same ending as a local exit.
-    if remote_session.is_none() {
-        let _ = room.end_handler.set(Arc::new(CommittedRoomEnd {
-            state: Arc::downgrade(&state),
-            tenant: tenant.clone(),
-            parent: parent_id_for_event,
-            participant: pubkey_hex.clone(),
-            generation: lifecycle_generation.clone(),
-            owner_generation,
-        }));
-    }
-
-    // I1 mandated: transfer-after-commit-won. Now that the join is committed,
-    // take the lease from the guard and install the registry renewer. Every
-    // exit after this point is in the live runtime (no pre-commit resources
-    // to unwind). The room-empty release below (fenced by `owner_generation`)
-    // is the only release path from here.
-    if let (Some(mesh), Some((lease, directory))) = (state.mesh(), guard.take_lease()) {
-        owner_signals = Some(mesh.owners.attach_signals(directory, lease));
-    }
 
     // B1: After commit_participant_join, the admission is committed. No further
     // check_cancel! is needed — the send_loop owns terminal_ctrl_rx from here.
@@ -3101,8 +3063,8 @@ pub(crate) enum MembershipAdmission {
 /// I1 invariant (transfer-after-commit-won): the `lease` field is held by the
 /// guard for the entire pre-commit window. `guard.release_before_commit()` is
 /// therefore the single release path for every pre-commit exit — no separate
-/// registry call is needed. `take_lease()` is called only at commit-won, and the
-/// lease is transferred into `HuddleOwnerRegistry::attach_signals` at that point.
+/// registry call is needed. The lease is taken only at commit-won, and is
+/// transferred into `HuddleOwnerRegistry::attach_signals` at that point.
 ///
 /// This guard satisfies IMPORTANT 1-2 from the pass-3 review: every pre-commit
 /// exit uses a single release path so no exit can skip lease release, remote
@@ -3203,16 +3165,6 @@ impl HuddleAdmissionGuard {
     /// Take the remote stream (consumed at commit-won for the reader task).
     fn take_remote_stream(&mut self) -> Option<buzz_relay_mesh::MeshStream> {
         self.remote_stream.take()
-    }
-
-    /// Take the lease (consumed at commit-won to pass into `attach_signals`).
-    fn take_lease(
-        &mut self,
-    ) -> Option<(
-        crate::audio::join::HuddleLease,
-        std::sync::Arc<dyn crate::audio::join::HuddleDirectory>,
-    )> {
-        self.lease.take()
     }
 
     /// Take the peer ID (consumed at commit-won so normal teardown owns cleanup).
@@ -3492,28 +3444,6 @@ async fn check_membership_for_admission(
     Err(AdmissionRefusal::Denied("not a member"))
 }
 
-/// Outcome returned by [`commit_participant_join`] on the `Ok` path.
-///
-/// Carries the `joined` bootstrap message that must be written directly to the
-/// joining connection's `ctrl_tx` **before** spawning any forwarding or owner
-/// reader tasks, guaranteeing it is the first `joined` the client receives.
-/// On the same-pod path the message was already broadcast to *other* peers via
-/// [`Room::broadcast_control_except`] inside the permit. On the cross-pod path
-/// no broadcast was sent — existing remote peers get the announcement via
-/// their `read_owner_control` tasks' `RosterDelta` conversion.
-#[derive(Debug)]
-pub(crate) enum CommitJoinOutcome {
-    /// `joined` was prepared; the caller must write the contained bootstrap
-    /// string to `ctrl_tx` before spawning forward/reader tasks.
-    JoinedSent(String),
-    /// The joining peer's ctrl channel was already saturated; the message
-    /// was dropped. The forward loop will close via the dead channel.
-    /// Structurally unreachable at this time (fresh peer channel is never
-    /// full), kept as a safety valve for future capacity changes.
-    #[allow(dead_code)]
-    JoinedSendFailed,
-}
-
 /// Error returned by [`commit_participant_join`].
 #[derive(Debug)]
 pub(crate) enum JoinCommitError {
@@ -3594,10 +3524,20 @@ struct EnforcedJoin<'a> {
 /// 5. Insert kind `48101` in the same transaction (uncommitted).
 /// 6. Lock the virtual grant if present, then acquire a session effect permit.
 /// 7. Commit the transaction while holding the permit.
-/// 8. While the same permit is held: mark the event locally, fan out to local
-///    subscribers, publish to Redis, and broadcast `joined` to all peers
-///    (including the joiner) via `room.broadcast_control`. (IMPORTANT 5:
-///    `joined` publication inside the commit-won permit.) Drop permit after.
+/// 8. Mark the peer committed in the room, then call `on_committed`. It runs
+///    before any publication await, so it does not wait for a slow read.
+/// 9. While the same permit is held: mark the event locally, fan out to local
+///    subscribers, publish to Redis, and broadcast `joined` to the existing
+///    peers. (IMPORTANT 5: `joined` publication inside the commit-won permit.)
+///    Drop permit after.
+///
+/// Returns the `joined` bootstrap message. The caller must write it directly
+/// to the joining connection's `ctrl_tx` **before** spawning any forwarding or
+/// owner reader tasks, so that it is the first `joined` the client receives.
+/// On the same-pod path the message was already broadcast to *other* peers via
+/// [`Room::broadcast_control_except`] inside the permit. On the cross-pod path
+/// no broadcast was sent: existing remote peers get the announcement via
+/// their `read_owner_control` tasks' `RosterDelta` conversion.
 ///
 /// Never cancels or drops the commit future once started — commit returns a
 /// known outcome and that outcome drives success or the pre-admission cleanup.
@@ -3631,7 +3571,9 @@ async fn commit_participant_join(
     // retired at each refusal below, before its rollback awaits.
     shadow: Option<&crate::nip_fi_shadow_session::ShadowSession>,
     enforce: Option<EnforcedJoin<'_>>,
-) -> Result<CommitJoinOutcome, JoinCommitError> {
+    // Runs once, as soon as the join is committed in the database and the room.
+    on_committed: impl FnOnce() + Send,
+) -> Result<String, JoinCommitError> {
     let retire_shadow = || {
         if let Some(shadow) = shadow {
             shadow.retire_pending();
@@ -3963,6 +3905,7 @@ async fn commit_participant_join(
     // [Fix 7: FI-TRACE-PENDING-PEER-LEAK]
     // [Fix B: FI-TRACE-COMMIT-BEFORE-PUBLISH]
     let _commit_revision = room.commit_peer(peer_id);
+    on_committed();
 
     // Fix 7a: build the joined payload from committed state — after
     // commit_peer, roster_snapshot includes the joining peer (peer_id) plus
@@ -4037,7 +3980,7 @@ async fn commit_participant_join(
     })
     .to_string();
 
-    // 8. Fan-out while permit is still held — expiry cannot complete between
+    // 9. Fan-out while permit is still held — expiry cannot complete between
     //    row visibility and fan-out.
     if was_inserted {
         state.mark_local_event(tenant.community(), &event.id);
@@ -4107,7 +4050,6 @@ async fn commit_participant_join(
         room.broadcast_control_except(peer_id, joined_msg.clone());
     }
     // Cross-pod: no local broadcast — owner delta drives existing peer announcements.
-    let outcome = CommitJoinOutcome::JoinedSent(joined_msg);
 
     // Test hook: fires after fan-out and `joined` broadcast, but BEFORE
     // `_permit` drops. Used by CW10: expiry armed here blocks at the write
@@ -4125,7 +4067,7 @@ async fn commit_participant_join(
         state.invalidate_membership(tenant, channel_id, pubkey_bytes);
     }
 
-    Ok(outcome)
+    Ok(joined_msg)
 }
 
 #[derive(Clone, Copy)]
@@ -9363,6 +9305,7 @@ mod tests {
                         None,
                         None,
                         None,
+                        || {},
                     )
                     .await
                 }
@@ -10103,6 +10046,7 @@ mod tests {
                             None,
                             Some(&shadow),
                             None,
+                            || {},
                         )
                         .await
                     };
@@ -10234,6 +10178,7 @@ mod tests {
                                         },
                                     ),
                                 }),
+                                || {},
                             )
                             .await
                         };
@@ -10323,6 +10268,7 @@ mod tests {
                 None, // same-pod test — no owner roster
                 None,
                 None,
+                || {},
             )
             .await;
 
@@ -10431,6 +10377,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    || {},
                 ),
             )
             .await
@@ -10535,6 +10482,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -10746,6 +10694,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -10882,6 +10831,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11021,6 +10971,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11067,6 +11018,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11176,6 +11128,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11222,6 +11175,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11458,6 +11412,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -11655,6 +11610,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -12222,6 +12178,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -12574,68 +12531,71 @@ mod tests {
             let _ = server.await;
         }
 
-        /// The last participant leaves through another relay after the owner's
-        /// local participant has left. A clean remote leave ends the Huddle
-        /// once, and releases the owner room and lease even when the creator
-        /// already archived the channel (the mobile end flow archives first).
-        ///
-        /// Mutation: drop the already-archived early return in
-        /// `Db::archive_channel_if` → the archived row keeps the room and
-        /// live registry entry → the `archived` row fails.
-        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
-        #[tokio::test]
-        async fn remote_last_leave_ends_huddle_and_releases_owner_resources() {
-            use crate::audio::join::{
-                decode_control, encode_control, send_clean_close, HuddleControlAcceptor,
-                HuddleControlMsg,
-            };
-            use buzz_relay_mesh::{Profile, StreamRole};
+        /// A relay that wins huddle leases in the real Redis directory.
+        struct OwnerPod {
+            state: Arc<AppState>,
+            owners: Arc<HuddleOwnerRegistry>,
+            directory: Arc<crate::tunnel::directory::SessionDirectory>,
+            runtime_id: RuntimeId,
+            tenant: TenantContext,
+            channel_id: Uuid,
+            local_key: nostr::Keys,
+        }
 
+        async fn owner_pod() -> OwnerPod {
             let redis_url =
                 std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
-            for archived_first in [false, true] {
-                let state = audio_test_state_real_db_with(|config| {
-                    config.redis_url = redis_url.clone();
-                })
+            let state = audio_test_state_real_db_with(|config| config.redis_url = redis_url)
                 .await
                 .expect("postgres-ci provides an isolated database");
-                let (tenant, channel_id, local_key) = seed_audio_fixture(state.db.pool()).await;
-                let community = tenant.community();
-                let owners = Arc::new(HuddleOwnerRegistry::new());
-                let mut mesh =
-                    crate::mesh_boot::MeshHandle::for_test_only(Arc::clone(&owners)).await;
-                mesh.directory = crate::tunnel::directory::SessionDirectory::with_db(
-                    state.redis_pool.clone(),
-                    state.db.clone(),
-                );
-                let directory = Arc::new(mesh.directory.clone());
-                let owner_runtime_id = mesh.local_runtime_id;
-                state.mesh.set(mesh).map_err(|_| ()).expect("fresh mesh");
+            let (tenant, channel_id, local_key) = seed_audio_fixture(state.db.pool()).await;
+            let owners = Arc::new(HuddleOwnerRegistry::new());
+            let mut mesh = crate::mesh_boot::MeshHandle::for_test_only(Arc::clone(&owners)).await;
+            mesh.directory = crate::tunnel::directory::SessionDirectory::with_db(
+                state.redis_pool.clone(),
+                state.db.clone(),
+            );
+            let directory = Arc::new(mesh.directory.clone());
+            let runtime_id = mesh.local_runtime_id;
+            state.mesh.set(mesh).map_err(|_| ()).expect("fresh mesh");
+            OwnerPod {
+                state,
+                owners,
+                directory,
+                runtime_id,
+                tenant,
+                channel_id,
+                local_key,
+            }
+        }
 
-                // Real local admission installs the production finalizer.
-                let (mut local, server) = open_admitted_audio_socket(
-                    &state,
-                    tenant.clone(),
-                    channel_id,
-                    &local_key,
-                    None,
-                )
-                .await;
-                let room = state
-                    .audio_rooms
-                    .get(community, channel_id)
-                    .expect("owner room");
-                assert!(room.end_handler.get().is_some());
-                let generation = owners
-                    .generation_for(community, channel_id)
-                    .expect("owner lease");
-                let fenced = FencedHeader {
-                    session_id: channel_id,
+        impl OwnerPod {
+            fn generation(&self) -> Option<u64> {
+                self.owners
+                    .generation_for(self.tenant.community(), self.channel_id)
+            }
+
+            fn fenced(&self, generation: u64) -> FencedHeader {
+                FencedHeader {
+                    session_id: self.channel_id,
                     generation,
-                    owner_runtime_id,
-                };
+                    owner_runtime_id: self.runtime_id,
+                }
+            }
+
+            /// Another relay's control stream asks to register `pubkey`.
+            async fn register_remote(
+                &self,
+                fenced: FencedHeader,
+                pubkey: &str,
+            ) -> (
+                MeshStream,
+                tokio::task::JoinHandle<Result<(), buzz_relay_mesh::MeshError>>,
+            ) {
+                use crate::audio::join::{encode_control, HuddleControlAcceptor, HuddleControlMsg};
+                use buzz_relay_mesh::{Profile, StreamRole};
+
                 let remote_runtime_id = RuntimeId([37; 32]);
-                let remote_pubkey = nostr::Keys::generate().public_key().to_hex();
                 let (owner_tx, ingress_rx) = tokio::sync::mpsc::unbounded_channel();
                 let (ingress_tx, owner_rx) = tokio::sync::mpsc::unbounded_channel();
                 let owner_stream = MeshStream::new(
@@ -12647,46 +12607,260 @@ mod tests {
                     Box::new(ChanHalfRecv(ingress_rx)),
                 );
                 let acceptor = HuddleControlAcceptor::new(
-                    Arc::clone(&state.audio_rooms),
+                    Arc::clone(&self.state.audio_rooms),
                     Arc::new(NoopDatagramTransport),
-                    Arc::clone(&directory),
-                    owner_runtime_id,
-                    Arc::clone(&owners),
+                    Arc::clone(&self.directory) as Arc<dyn crate::audio::join::HuddleDirectory>,
+                    self.runtime_id,
+                    Arc::clone(&self.owners),
                 );
+                let hello = StreamHello {
+                    sender: remote_runtime_id,
+                    role: StreamRole::Session {
+                        fenced,
+                        profile: Profile::HuddleControl,
+                    },
+                };
                 let served = tokio::spawn(async move {
                     acceptor
-                        .accept_inbound(
-                            remote_runtime_id,
-                            StreamHello {
-                                sender: remote_runtime_id,
-                                role: StreamRole::Session {
-                                    fenced,
-                                    profile: Profile::HuddleControl,
-                                },
-                            },
-                            owner_stream,
-                        )
+                        .accept_inbound(remote_runtime_id, hello, owner_stream)
                         .await
                 });
                 remote
                     .send_frame(MeshStreamFrame::Data {
                         fenced,
                         payload: encode_control(&HuddleControlMsg::RegisterPeerCommitPhase {
-                            community_id: *community.as_uuid(),
-                            pubkey: remote_pubkey.clone(),
+                            community_id: *self.tenant.community().as_uuid(),
+                            pubkey: pubkey.to_owned(),
                             protocol_version: 1,
                         })
                         .unwrap(),
                     })
                     .await
                     .unwrap();
-                let reply = tokio::time::timeout(Duration::from_secs(5), remote.recv_frame())
-                    .await
-                    .expect("registration completes")
-                    .unwrap()
-                    .unwrap();
-                assert!(matches!(reply, MeshStreamFrame::Data { payload, .. }
-                    if matches!(decode_control(&payload).unwrap(), HuddleControlMsg::PeerRegistered { .. })));
+                (remote, served)
+            }
+
+            async fn event_count(&self, kind: i32) -> i64 {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = $3",
+                )
+                .bind(self.tenant.community().as_uuid())
+                .bind(self.channel_id)
+                .bind(kind)
+                .fetch_one(self.state.db.pool())
+                .await
+                .unwrap()
+            }
+        }
+
+        async fn next_owner_frame(remote: &mut MeshStream) -> MeshStreamFrame {
+            tokio::time::timeout(Duration::from_secs(5), remote.recv_frame())
+                .await
+                .expect("the owner answers")
+                .unwrap()
+                .expect("open stream")
+        }
+
+        fn is_registered(frame: &MeshStreamFrame) -> bool {
+            use crate::audio::join::{decode_control, HuddleControlMsg};
+            matches!(frame, MeshStreamFrame::Data { payload, .. }
+                if matches!(decode_control(payload), Ok(HuddleControlMsg::PeerRegistered { .. })))
+        }
+
+        /// Publishing a join can block on slow reads. The owner is ready for
+        /// remote registrations as soon as the join commits, so another relay's
+        /// client is admitted during that time and hears a drain. Before the
+        /// commit there is no owner, so its registration is refused.
+        ///
+        /// Mutation: call `on_committed` after the fan-out → no owner entry while
+        /// the fan-out is held → the second registration is refused.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn owner_admits_remote_peer_while_its_own_join_is_still_publishing() {
+            use crate::nip_fi_test_hooks::{
+                audio_participant_commit_hook, audio_participant_fanout_hook,
+            };
+            use buzz_relay_mesh::GoodbyeReason;
+
+            let pod = owner_pod().await;
+            let community = pod.tenant.community();
+            let (before_commit, commit) = audio_participant_commit_hook::arm(community);
+            let (publishing, publish) = audio_participant_fanout_hook::arm(community);
+            let (mut local, server) = start_audio_auth(
+                &pod.state,
+                pod.tenant.clone(),
+                pod.channel_id,
+                &pod.local_key,
+                None,
+                None,
+            )
+            .await;
+            let remote_pubkey = nostr::Keys::generate().public_key().to_hex();
+
+            tokio::time::timeout(Duration::from_secs(10), before_commit)
+                .await
+                .expect("the join reaches its commit")
+                .unwrap();
+            assert_eq!(pod.generation(), None, "no owner before the commit");
+            let lease = pod
+                .directory
+                .lookup(community, pod.channel_id)
+                .await
+                .unwrap()
+                .expect("lease won before the commit");
+            let fenced = pod.fenced(lease.generation);
+            let (mut early, early_served) = pod.register_remote(fenced, &remote_pubkey).await;
+            let refused = next_owner_frame(&mut early).await;
+            assert!(
+                matches!(
+                    refused,
+                    MeshStreamFrame::Goodbye {
+                        reason: GoodbyeReason::StaleGeneration,
+                        ..
+                    }
+                ),
+                "an uncommitted owner admits nobody; got {refused:?}"
+            );
+            early_served.await.unwrap().unwrap();
+
+            commit.notify_one();
+            tokio::time::timeout(Duration::from_secs(10), publishing)
+                .await
+                .expect("the join reaches its publication")
+                .unwrap();
+            assert_eq!(pod.generation(), Some(lease.generation));
+            let room = pod
+                .state
+                .audio_rooms
+                .get(community, pod.channel_id)
+                .expect("owner room");
+            assert!(room.end_handler.get().is_some());
+            let (mut remote, served) = pod.register_remote(fenced, &remote_pubkey).await;
+            let admitted = next_owner_frame(&mut remote).await;
+            assert!(is_registered(&admitted), "got {admitted:?}");
+
+            assert!(pod
+                .owners
+                .drain(community, pod.channel_id, lease.generation));
+            let reason = loop {
+                match next_owner_frame(&mut remote).await {
+                    MeshStreamFrame::Data { .. } => {}
+                    MeshStreamFrame::Goodbye { reason, .. } => break reason,
+                    other => panic!("expected Goodbye, got {other:?}"),
+                }
+            };
+            assert_eq!(reason, GoodbyeReason::Draining);
+            served.await.unwrap().unwrap();
+
+            publish.notify_one();
+            let _ = local.close(None).await;
+            server.abort();
+        }
+
+        /// A connection cancelled while its committed join is still publishing
+        /// leaves like any other participant. As the last one, it ends the
+        /// huddle and gives up the owner entry and the lease.
+        ///
+        /// Mutation: send a cancelled owner-pod join down the failed-confirm
+        /// teardown → that path never releases the attached lease → the owner
+        /// entry stays.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn owner_join_cancelled_while_publishing_releases_the_attached_lease() {
+            let pod = owner_pod().await;
+            let community = pod.tenant.community();
+            let (publishing, publish) =
+                crate::nip_fi_test_hooks::audio_participant_fanout_hook::arm(community);
+            let (_local, server) = start_audio_auth(
+                &pod.state,
+                pod.tenant.clone(),
+                pod.channel_id,
+                &pod.local_key,
+                None,
+                None,
+            )
+            .await;
+            tokio::time::timeout(Duration::from_secs(10), publishing)
+                .await
+                .expect("the join reaches its publication")
+                .unwrap();
+            assert!(pod.generation().is_some());
+
+            assert_eq!(
+                pod.state
+                    .community_connections
+                    .disconnect_archived_community(community),
+                1
+            );
+            publish.notify_one();
+
+            let released = tokio::time::timeout(Duration::from_secs(10), async {
+                while pod.generation().is_some()
+                    || pod
+                        .directory
+                        .lookup(community, pod.channel_id)
+                        .await
+                        .unwrap()
+                        .is_some()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            // Release before asserting so a failure leaves no live lease.
+            if let Some(generation) = pod.generation() {
+                pod.owners.release(community, pod.channel_id, generation);
+            }
+            assert!(released.is_ok(), "owner entry or lease retained");
+            assert!(pod
+                .state
+                .audio_rooms
+                .get(community, pod.channel_id)
+                .is_none());
+            assert_eq!(pod.event_count(48102).await, 1, "one leave");
+            assert_eq!(pod.event_count(48103).await, 1, "one ending");
+            server.abort();
+        }
+
+        /// The last participant leaves through another relay after the owner's
+        /// local participant has left. A clean remote leave ends the Huddle
+        /// once, and releases the owner room and lease even when the creator
+        /// already archived the channel (the mobile end flow archives first).
+        ///
+        /// Mutation: drop the already-archived early return in
+        /// `Db::archive_channel_if` → the archived row keeps the room and
+        /// live registry entry → the `archived` row fails.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn remote_last_leave_ends_huddle_and_releases_owner_resources() {
+            use crate::audio::join::{encode_control, send_clean_close, HuddleControlMsg};
+
+            for archived_first in [false, true] {
+                let pod = owner_pod().await;
+                let (state, owners, channel_id) = (&pod.state, &pod.owners, pod.channel_id);
+                let community = pod.tenant.community();
+
+                // Real local admission installs the production finalizer.
+                let (mut local, server) = open_admitted_audio_socket(
+                    state,
+                    pod.tenant.clone(),
+                    channel_id,
+                    &pod.local_key,
+                    None,
+                )
+                .await;
+                let room = state
+                    .audio_rooms
+                    .get(community, channel_id)
+                    .expect("owner room");
+                assert!(room.end_handler.get().is_some());
+                let generation = owners
+                    .generation_for(community, channel_id)
+                    .expect("owner lease");
+                let fenced = pod.fenced(generation);
+                let remote_pubkey = nostr::Keys::generate().public_key().to_hex();
+                let (mut remote, served) = pod.register_remote(fenced, &remote_pubkey).await;
+                assert!(is_registered(&next_owner_frame(&mut remote).await));
                 remote
                     .send_frame(MeshStreamFrame::Data {
                         fenced,
@@ -12708,14 +12882,7 @@ mod tests {
                 local.close(None).await.unwrap();
                 tokio::time::timeout(Duration::from_secs(10), async {
                     loop {
-                        let leaves: i64 = sqlx::query_scalar(
-                            "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48102",
-                        )
-                        .bind(community.as_uuid())
-                        .bind(channel_id)
-                        .fetch_one(state.db.pool())
-                        .await
-                        .unwrap();
+                        let leaves = pod.event_count(48102).await;
                         if room.peer_pubkeys().len() == 1 && leaves == 1 {
                             break;
                         }
@@ -12739,14 +12906,7 @@ mod tests {
                     .unwrap();
 
                 assert!(room.is_empty());
-                let endings: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM events WHERE community_id = $1 AND channel_id = $2 AND kind = 48103",
-                )
-                .bind(community.as_uuid())
-                .bind(channel_id)
-                .fetch_one(state.db.pool())
-                .await
-                .unwrap();
+                let endings = pod.event_count(48103).await;
                 let retained = (
                     state.audio_rooms.get(community, channel_id).is_some(),
                     owners.owns_generation(community, channel_id, generation),
@@ -13294,6 +13454,7 @@ mod tests {
                 None, // same-pod test — no owner roster
                 None,
                 None,
+                || {},
             )
             .await;
 
@@ -13421,6 +13582,7 @@ mod tests {
                     None, // same-pod test — no owner roster
                     None,
                     None,
+                    || {},
                 )
                 .await
             });
@@ -13658,6 +13820,7 @@ mod tests {
                 None, // same-pod test — no owner roster
                 None,
                 None,
+                || {},
             )
             .await;
             assert!(
@@ -13832,19 +13995,16 @@ mod tests {
                 Some(&owner_snapshot), // cross-pod: use owner-pod roster for the broadcast
                 None,
                 None,
+                || {},
             )
             .await;
             assert!(
                 result.is_ok(),
                 "F7a-cross-pod: commit_participant_join must succeed; got {result:?}"
             );
-            // Extract the bootstrap message from the JoinedSent outcome.
-            let bootstrap_json_str = match result.unwrap() {
-                CommitJoinOutcome::JoinedSent(msg) => msg,
-                other => panic!("F7a-cross-pod: expected JoinedSent outcome, got {other:?}"),
-            };
+            let bootstrap_json_str = result.unwrap();
             let parsed: serde_json::Value = serde_json::from_str(&bootstrap_json_str)
-                .expect("F7a-cross-pod: JoinedSent payload must be valid JSON");
+                .expect("F7a-cross-pod: bootstrap must be valid JSON");
 
             // Cross-pod path: commit_participant_join must NOT broadcast to co-located
             // ingress peers before CommitConfirmed arrives. The owner's RosterDelta
@@ -13905,7 +14065,7 @@ mod tests {
         //
         // Drives the REAL `handle_active_audio_connection` via Axum + tungstenite +
         // full NIP-42. Bob connects to a same-pod session; `commit_participant_join`
-        // returns `JoinedSent(bootstrap)`. The handler writes the bootstrap to
+        // returns the bootstrap. The handler writes the bootstrap to
         // `ctrl_tx` at handler.rs:1578 BEFORE spawning any task (barrier write).
         // The first text frame the WS client receives must be Bob's own `joined`
         // naming himself with the full roster.
@@ -14512,6 +14672,7 @@ mod tests {
                 None,
                 None,
                 None,
+                || {},
             )
             .await;
             assert!(
@@ -16603,20 +16764,28 @@ mod tests {
                 .await
                 .expect("B1: handler must commit the join within 10s")
                 .expect("B1: fanout hook dropped");
-            // Bob is committed in the ingress room: queue a co-located delta into
-            // his room control channel before the forwarder exists.
-            h.state
+            let ingress_room = h
+                .state
                 .audio_rooms
                 .get(h.tenant.community(), h.channel_id)
-                .expect("B1: ingress room exists")
-                .broadcast_control(
-                    serde_json::json!({
-                        "type": "joined", "revision": 2, "pubkey": carol_hex,
-                        "peer_index": 2, "epoch": 0,
-                        "peers": [{"pubkey": carol_hex, "peer_index": 2, "epoch": 0}],
-                    })
-                    .to_string(),
-                );
+                .expect("B1: ingress room exists");
+            // The registered dial is what lets this owner's datagrams in when the
+            // owner pod cannot name the community.
+            assert!(ingress_room.is_admitted_fence(&FencedHeader {
+                owner_runtime_id: OWNER_RUNTIME,
+                session_id: h.channel_id,
+                generation: OWNER_GENERATION,
+            }));
+            // Bob is committed in the ingress room: queue a co-located delta into
+            // his room control channel before the forwarder exists.
+            ingress_room.broadcast_control(
+                serde_json::json!({
+                    "type": "joined", "revision": 2, "pubkey": carol_hex,
+                    "peer_index": 2, "epoch": 0,
+                    "peers": [{"pubkey": carol_hex, "peer_index": 2, "epoch": 0}],
+                })
+                .to_string(),
+            );
             fanout_release.notify_one();
 
             let mut texts = Vec::new();
@@ -17729,8 +17898,8 @@ mod tests {
     //    the first `joined` on the wire, even when a concurrent owner delta is
     //    already buffered in peer_ctrl_rx.
     //
-    // The fix: `commit_participant_join` returns `JoinedSent(msg)` carrying the
-    // bootstrap; the handler writes it directly to `ctrl_tx` before spawning the
+    // The fix: `commit_participant_join` returns the bootstrap
+    // message; the handler writes it directly to `ctrl_tx` before spawning the
     // `audio_forward_loop` (which drains `peer_ctrl_rx`) or `read_owner_control`.
     // This test verifies that pattern: pre-queue a "competitor" join into the room
     // channel, then write the bootstrap first, then start draining — the bootstrap

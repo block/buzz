@@ -269,14 +269,16 @@ impl MeshAudioRouter {
     ///
     /// Mesh peers are attested relays, so the id they name is server-to-server
     /// data, not client input. A pod running the release before the community
-    /// field names none; then the only local room for the channel decides, and
-    /// zero or several rooms means drop.
+    /// field names none. It is then accepted only for the one local room of the
+    /// channel, and only from the owner and generation that room admitted.
+    /// Anything else is dropped before it can move a fence.
     fn community_of(&self, dgram: &MeshDatagram) -> Option<CommunityId> {
         match dgram.community_id {
             Some(community_id) => Some(CommunityId::from_uuid(community_id)),
             None => self
                 .rooms
                 .get_unambiguous_by_channel(dgram.fenced.session_id)
+                .filter(|room| room.is_admitted_fence(&dgram.fenced))
                 .map(|room| room.community_id),
         }
     }
@@ -401,9 +403,12 @@ mod tests {
             }
         }
 
+        fn room(&self, rooms: &AudioRoomManager, channel: Uuid) -> Arc<super::super::room::Room> {
+            rooms.get(self.community_id, channel).expect("room exists")
+        }
+
         fn leave(&self, rooms: &AudioRoomManager, channel: Uuid) {
-            let room = rooms.get(self.community_id, channel).expect("room exists");
-            room.remove_peer(self.peer_id);
+            self.room(rooms, channel).remove_peer(self.peer_id);
             assert!(rooms.cleanup_if_empty(self.community_id, channel));
         }
 
@@ -589,6 +594,7 @@ mod tests {
     #[test]
     fn router_accepts_unnamed_community_only_when_unambiguous() {
         let (rooms, router, channel, [a, mut b]) = colliding_rooms();
+        b.room(&rooms, channel).admit_fence(fenced(channel, 3));
         let unnamed = media(None, channel, 3, vec![9, 0xB]);
         assert_eq!(router.on_media_datagram(&unnamed), None);
         assert_eq!(b.heard(), None);
@@ -596,5 +602,57 @@ mod tests {
         a.leave(&rooms, channel);
         assert!(router.on_media_datagram(&unnamed).is_some());
         assert_eq!(b.heard(), Some(Bytes::from_static(&[9, 0xB])));
+    }
+
+    /// Community A's huddle has closed here, but its unnamed frames are still
+    /// in flight and B is the only room left. They must not reach B or raise
+    /// B's floor, or B would stay silent, even after its owner drains and it
+    /// rejoins. Holds with B's owner on another pod and on this one.
+    #[test]
+    fn late_unnamed_datagram_cannot_fence_out_another_community() {
+        for owner in [rt(0xAA), rt(1)] {
+            let (rooms, router, channel, [a, mut b]) = colliding_rooms();
+            let community_b = b.community_id;
+            let epoch = |generation, owner_runtime_id| FencedHeader {
+                owner_runtime_id,
+                ..fenced(channel, generation)
+            };
+            let unnamed = |fenced| MeshDatagram {
+                fenced,
+                ..media(None, channel, 0, vec![9, 0xF])
+            };
+            a.leave(&rooms, channel);
+
+            // Nothing was admitted across pods yet, so nothing can match.
+            assert_eq!(router.on_media_datagram(&unnamed(epoch(1, owner))), None);
+
+            for generation in [1, 2] {
+                b.room(&rooms, channel)
+                    .admit_fence(epoch(generation, owner));
+                // A registration that finishes late changes nothing.
+                b.room(&rooms, channel)
+                    .admit_fence(epoch(generation - 1, owner));
+                for late in [epoch(7, rt(7)), epoch(generation, rt(7)), epoch(7, owner)] {
+                    assert_eq!(router.on_media_datagram(&unnamed(late)), None);
+                    assert_eq!(b.heard(), None);
+                }
+                let own = epoch(generation, owner);
+                for datagram in [
+                    unnamed(own),
+                    media(Some(community_b), channel, generation, vec![9, 0xF]),
+                ] {
+                    assert!(matches!(
+                        router.on_media_datagram(&datagram),
+                        Some(FenceVerdict::Accept { .. })
+                    ));
+                    assert_eq!(b.heard(), Some(Bytes::from_static(&[9, 0xF])));
+                }
+
+                // B's owner drains: teardown, then the client rejoins.
+                router.fence().forget(community_b, channel, generation);
+                b.leave(&rooms, channel);
+                b = Listener::join(&rooms, community_b, channel);
+            }
+        }
     }
 }

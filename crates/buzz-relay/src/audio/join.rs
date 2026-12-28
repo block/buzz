@@ -685,6 +685,10 @@ struct HuddleOwnerEntry {
 }
 
 impl HuddleOwnerEntry {
+    fn is_live(&self) -> bool {
+        !self.lost.is_cancelled() && !self.draining.is_cancelled()
+    }
+
     fn signals(&self) -> HuddleOwnerSignals {
         HuddleOwnerSignals {
             lost: self.lost.clone(),
@@ -736,10 +740,7 @@ impl HuddleOwnerRegistry {
         self.entries
             .get(&(community_id, session_id))
             .is_some_and(|entry| {
-                entry.generation == generation
-                    && !entry.lost.is_cancelled()
-                    && !entry.draining.is_cancelled()
-                    && !self.is_draining()
+                entry.generation == generation && entry.is_live() && !self.is_draining()
             })
     }
 
@@ -760,9 +761,9 @@ impl HuddleOwnerRegistry {
     ///
     /// The lease is live in Redis from the CAS until the winner's join commits
     /// and attaches, so a passing fence does not prove that this pod can see the
-    /// lease end. `None` means no such entry landed in the owner-ready budget
-    /// (the winner's join failed, or another epoch is installed) or this pod is
-    /// draining.
+    /// lease end. `None` means this pod is draining, that generation has already
+    /// ended (its signals fired, or a newer one is installed), or no such entry
+    /// landed in the owner-ready budget because the winner's join failed.
     async fn wait_for_generation(
         &self,
         community_id: CommunityId,
@@ -771,13 +772,13 @@ impl HuddleOwnerRegistry {
     ) -> Option<HuddleOwnerSignals> {
         let budget_end = tokio::time::Instant::now() + OWNER_READY_BUDGET;
         loop {
-            let signals = self
-                .entries
-                .get(&(community_id, session_id))
-                .filter(|entry| entry.generation == generation)
-                .map(|entry| entry.signals());
-            if signals.is_some() {
-                return signals;
+            if let Some(entry) = self.entries.get(&(community_id, session_id)) {
+                if entry.generation == generation {
+                    return entry.is_live().then(|| entry.signals());
+                }
+                if entry.generation > generation {
+                    return None;
+                }
             }
             if self.is_draining()
                 || tokio::time::Instant::now() + OWNER_READY_RETRY_INTERVAL >= budget_end
@@ -1053,7 +1054,7 @@ pub enum HuddleControlMsg {
     /// successfully. The owner should now publish the peer's admission (mark
     /// committed, bump roster revision, fire the joined delta and broadcast).
     ///
-    /// Sent by the ingress in the `Ok(JoinedSent)` arm of
+    /// Sent by the ingress after a successful
     /// `commit_participant_join`, immediately after the DB commit. If this
     /// message is never received (stream close before confirm) the owner
     /// treats the pending slot as rolled back and removes it silently on
@@ -1587,6 +1588,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             // Look the room up only now: the wait can outlive
                             // the room a failed winner created.
                             let room = self.rooms.get_or_create(community, session_id);
+                            room.admit_fence(fenced);
                             // Subscribe before admission; PeerRegistered carries
                             // a snapshot after admission, and queued deltas at or
                             // below that revision are ignored by the receiver.
@@ -3781,6 +3783,10 @@ mod tests {
 
             let lost = owners.install_for_test(community(), session_id, fenced.generation);
             assert_admitted(&mut client).await;
+            // The admitted stream is what lets the ingress pod's datagrams in
+            // when that pod cannot name the community.
+            let room = rooms.get(community(), session_id).expect("owner room");
+            assert!(room.is_admitted_fence(&fenced));
 
             let expected = if drain {
                 assert!(owners.drain(community(), session_id, fenced.generation));
@@ -3829,6 +3835,24 @@ mod tests {
             );
             served.await.unwrap().unwrap();
             assert!(rooms.get(community(), session_id).is_none());
+        }
+    }
+
+    /// An ended generation cannot come back, so the wait does not run out its
+    /// budget: a newer owner entry, or a lease already lost, answers at once.
+    #[tokio::test(start_paused = true)]
+    async fn owner_wait_ends_early_for_an_ended_generation() {
+        for superseded in [true, false] {
+            let session_id = Uuid::new_v4();
+            let owners = HuddleOwnerRegistry::new();
+            let lost = owners.install_for_test(community(), session_id, 7 + u64::from(superseded));
+            if !superseded {
+                lost.cancel();
+            }
+            let started = tokio::time::Instant::now();
+            let signals = owners.wait_for_generation(community(), session_id, 7).await;
+            assert!(signals.is_none(), "superseded={superseded}");
+            assert_eq!(started.elapsed(), Duration::ZERO, "superseded={superseded}");
         }
     }
 
