@@ -131,6 +131,14 @@ async fn seed(state: &AppState, n: u8, payload_edit: impl FnOnce(&mut serde_json
 }
 
 /// `(state, attempts, last_error, seconds until the next attempt)`.
+/// The database's clock, in seconds since the epoch.
+async fn database_clock(state: &AppState) -> f64 {
+    sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8")
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap()
+}
+
 async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>, Option<f64>) {
     sqlx::query_as(
         "SELECT state, attempts, last_error, \
@@ -143,13 +151,13 @@ async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>,
     .unwrap()
 }
 
-/// Accepted wakes are done and keep their record, a gateway 503 retries after
-/// exactly the delay it gave (on any attempt), suppressed, rejected, malformed
+/// Accepted wakes are done and keep their record, a gateway 503 retries with
+/// a backoff based on the delay it gave, suppressed, rejected, malformed
 /// and non-canonical wakes fail, and an infrastructure error taking the
 /// community serving lease retries without a send until it recovers.
 /// Mutations: map a 503 to `Outcome::Done`, drop the send-time revalidation
 /// (the suppressed wake reaches the gateway), ignore `retry_after_seconds`,
-/// scale it by the attempt, accept uppercase ids, or fail a wake whose
+/// honor it flat on a later attempt, accept uppercase ids, or fail a wake whose
 /// serving lease errored for any reason -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
@@ -287,23 +295,33 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
             .unwrap();
     assert_eq!(kept, 1);
 
-    // The gateway's delay is exact on a later attempt too: attempt 3 with a
-    // 7 second answer waits 7 seconds, not the 28 the backoff would give.
+    // The gateway's delay is the backoff base on a later attempt, as on the
+    // legacy queue: attempt 3 with a 7 second answer waits 28 seconds. The
+    // retry time is compared with database times taken around the tick, so a
+    // slow tick cannot break the assertion.
     sqlx::query("UPDATE outbox SET attempts = 2, next_attempt_at = now() WHERE id = $1")
         .bind(busy)
         .execute(state.db.pool())
         .await
         .unwrap();
+    let before = database_clock(&state).await;
     let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    let after = database_clock(&state).await;
     assert_eq!((report.claimed, report.retried), (1, 1));
-    let (pending, attempts, _, next) = item_state(&state, busy).await;
+    let (pending, attempts, _, _) = item_state(&state, busy).await;
     assert_eq!((pending.as_str(), attempts), ("pending", 3));
-    let next = next.expect("a retry has a next attempt");
+    let next_at: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM next_attempt_at)::float8 FROM outbox WHERE id = $1",
+    )
+    .bind(busy)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
     assert!(
-        (5.0..=7.5).contains(&next),
-        "attempt 3 waits the gateway's 7 seconds, not the backoff: {next}"
+        next_at >= before + 28.0 - 0.001 && next_at <= after + 28.0 + 0.001,
+        "attempt 3 waits 4 x the gateway's 7 seconds: {before} <= {next_at} - 28 <= {after}"
     );
-    // Park the busy item so it cannot come due again (7 seconds) while the
+    // Park the busy item so it cannot come due again (28 seconds) while the
     // later cases tick this same worker, however long they take.
     sqlx::query("UPDATE outbox SET next_attempt_at = now() + interval '1 hour' WHERE id = $1")
         .bind(busy)

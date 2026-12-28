@@ -1232,6 +1232,10 @@ enum Disposition {
     /// The attempt reached no conclusion. The wake is claimed again, so it
     /// takes the queue's own retry path.
     Unfinished { label: &'static str, error: String },
+    /// Nothing was sent and the gateway was not called: try again after
+    /// `delay` without spending an attempt, so the wake can only expire,
+    /// never fail, while the cause lasts.
+    Defer { delay: Duration },
 }
 
 /// A wake outlives its usefulness after this long, so no retry waits longer.
@@ -1255,15 +1259,17 @@ fn gateway_retry_delay(attempt: i32, gateway_seconds: Option<i64>) -> Duration {
     )
 }
 
+/// How long a wake waits after its membership read failed.
+const MEMBERSHIP_RETRY_DELAY: Duration = Duration::from_secs(2);
+
 /// What a failed membership read means for a wake. It says nothing about the
-/// reader, so nothing is sent and the claim is taken again, as for any other
-/// database error before the gateway. A failed check never spends one of the
-/// gateway's attempts, so it cannot fail the wake before expiry.
+/// reader, so nothing is sent and the wake is tried again in 2 seconds, as on
+/// the legacy queue before the generic outbox. A deferral spends no attempt,
+/// so a failing read can never fail the wake before it expires.
 fn membership_read_failure(wake: &uuid::Uuid, error: &dyn std::fmt::Display) -> Disposition {
     warn!(%wake, %error, "push membership revalidation failed");
-    Disposition::Unfinished {
-        label: "worker_error",
-        error: format!("membership revalidation: {error}"),
+    Disposition::Defer {
+        delay: MEMBERSHIP_RETRY_DELAY,
     }
 }
 
@@ -1318,7 +1324,7 @@ async fn deliver_one(
                 .await;
             "exhausted"
         }
-        Disposition::Retry { delay, .. } => {
+        Disposition::Retry { delay, .. } | Disposition::Defer { delay } => {
             let next = TimeDelta::from_std(delay).map_or(Utc::now(), |delay| Utc::now() + delay);
             let _ = state
                 .db

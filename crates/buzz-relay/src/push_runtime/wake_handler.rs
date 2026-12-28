@@ -8,9 +8,12 @@
 //!
 //! - a suppressed or permanently failed wake, or an item whose payload is not
 //!   canonical (32-byte lowercase hex ids): [`Outcome::Fail`], nothing sent;
-//! - a gateway that asked for a retry: [`Outcome::Retry`] with exactly the
-//!   delay the gateway gave, at most an hour; an unreachable or rate-limiting
-//!   one: [`Outcome::Retry`] with a doubling backoff;
+//! - a gateway that asked for a retry: [`Outcome::Retry`] with a doubling
+//!   backoff based on the delay the gateway gave, at most an hour; an
+//!   unreachable or rate-limiting one: [`Outcome::Retry`] with a doubling
+//!   backoff from 2 seconds;
+//! - a failed membership read: [`Outcome::Defer`] for 2 seconds (at least the
+//!   poll interval), nothing sent and no attempt spent;
 //! - an accepted wake, or a replay of one the gateway finished: [`Outcome::Done`];
 //! - an attempt that reached no conclusion, including a database error taking
 //!   the community serving lease: [`Outcome::Retry`] with the policy's backoff,
@@ -137,6 +140,7 @@ fn outcome_for(item: &ClaimedItem, disposition: Disposition) -> (Outcome, &'stat
             },
         ),
         Disposition::Unfinished { label, error } => (Outcome::Retry { error, after: None }, label),
+        Disposition::Defer { delay } => (Outcome::Defer { after: delay }, "retry"),
     }
 }
 
@@ -272,19 +276,24 @@ mod tests {
         }
     }
 
-    /// Mutation: return `Disposition::Retry` for a failed membership read, so
-    /// the queue fails the wake on its last attempt before any gateway call
-    /// -> RED.
+    /// Mutation: return `Disposition::Retry` or `Disposition::Unfinished` for
+    /// a failed membership read, so the queue fails the wake on its last
+    /// attempt before any gateway call -> RED.
     #[test]
-    fn a_failed_membership_read_never_spends_a_gateway_attempt() {
+    fn a_failed_membership_read_defers_without_spending_an_attempt() {
         let id = uuid::Uuid::new_v4();
-        let Disposition::Unfinished { label, error } =
-            super::super::membership_read_failure(&id, &"statement timeout")
-        else {
-            panic!("a failed membership read is claimed again, not retried");
-        };
-        assert_eq!(label, "worker_error");
-        assert!(error.contains("statement timeout"), "{error}");
+        let disposition = super::super::membership_read_failure(&id, &"statement timeout");
+        assert!(
+            matches!(disposition, Disposition::Defer { delay } if delay == Duration::from_secs(2)),
+            "a failed membership read defers for 2 seconds"
+        );
+        // On its last attempt too, the outbox keeps the item.
+        let (outcome, label) = outcome_for(&item(8), disposition);
+        assert!(
+            matches!(outcome, Outcome::Defer { after } if after == Duration::from_secs(2)),
+            "{outcome:?}"
+        );
+        assert_eq!(label, "retry");
     }
 
     /// Mutation: treat every acquisition error as a fence -> RED.
