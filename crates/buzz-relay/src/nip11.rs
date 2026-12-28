@@ -583,6 +583,12 @@ pub(crate) async fn nip11_document(
             info.supported_extensions
                 .get_or_insert_default()
                 .push("buzz-v1-thread-follow".to_owned());
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-v1-carry-state".to_owned());
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-v1-follow-sync".to_owned());
             if state.config.buzz_v1_read_state_signal_enabled {
                 info.supported_extensions
                     .get_or_insert_default()
@@ -643,10 +649,34 @@ pub(crate) async fn nip11_document(
     ) {
         info.supported_extensions
             .get_or_insert_default()
-            .push("buzz-push-v1".to_string());
+            .extend(push_extensions(state.config.push_lease_v2_advertised));
+        if state.config.push_lease_v2_advertised && info.buzz_v1.is_some() {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push(crate::api::buzz_v1::PUSH_ELIGIBLE_EXTENSION.to_owned());
+        }
+        // A lease subscription may opt into group mentions (`groups`) only
+        // where the relay advertises it: push on and group mentions on.
+        if state.config.mentionable_groups {
+            info.supported_extensions
+                .get_or_insert_default()
+                .push("buzz-push-groups".to_string());
+        }
         info.push = Some(push);
     }
     Ok(info)
+}
+
+/// The extension names listed beside a push descriptor: the push contract,
+/// and lease plaintext v2 once the operator says every relay node behind the
+/// origin accepts it.
+fn push_extensions(lease_v2_advertised: bool) -> Vec<String> {
+    let v2 = lease_v2_advertised.then_some(crate::handlers::push_lease::LEASE_V2_EXTENSION);
+    ["buzz-push-v1"]
+        .into_iter()
+        .chain(v2)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Fetch the icon for the same immutable tenant that supplied NIP-11 policy.
@@ -827,6 +857,60 @@ mod tests {
         }
     }
 
+    // A client sends lease v2 only where NIP-11 lists `buzz-push-lease-v2`
+    // beside `buzz-push-v1`, so the document lists it exactly while
+    // `BUZZ_PUSH_LEASE_V2_ADVERTISED` is on. Mutations: list it with the
+    // setting off, drop it with it on, or ignore the setting → RED.
+    #[tokio::test]
+    async fn lease_v2_is_advertised_only_while_the_operator_setting_is_on() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for advertised in [true, false] {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.push_enabled = true;
+            config.push_lease_v2_advertised = advertised;
+            config.buzz_v1_enabled = true;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                document["supported_extensions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "buzz-v1-push-eligible"),
+                advertised
+            );
+            let push: Vec<&str> = document["supported_extensions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|name| name.as_str())
+                .filter(|name| name.starts_with("buzz-push"))
+                .collect();
+            let expected: &[&str] = if advertised {
+                &["buzz-push-v1", "buzz-push-lease-v2"]
+            } else {
+                &["buzz-push-v1"]
+            };
+            assert_eq!(push, expected, "advertised={advertised}");
+        }
+    }
+
     // A client offers groups only where NIP-11 advertises `buzz-groups`, so
     // the document carries it exactly when `BUZZ_GROUPS_ENABLED` is on.
     #[tokio::test]
@@ -857,6 +941,46 @@ mod tests {
             assert_eq!(
                 extensions.contains(&serde_json::json!("buzz-groups")),
                 groups_enabled
+            );
+        }
+    }
+
+    // A lease may opt into group mentions only where the relay advertises
+    // `buzz-push-groups`: push on and group mentions on.
+    #[tokio::test]
+    async fn buzz_push_groups_is_advertised_only_with_push_and_group_mentions() {
+        let base = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        base.tenant_host_cache.insert(
+            "relay.example".into(),
+            (
+                buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+                std::time::Instant::now(),
+            ),
+        );
+        for (push_enabled, mentionable_groups) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut state = (*base).clone();
+            let mut config = (*state.config).clone();
+            config.push_enabled = push_enabled;
+            config.mentionable_groups = mentionable_groups;
+            state.config = std::sync::Arc::new(config);
+            let document = serde_json::to_value(
+                super::nip11_document(&state, "relay.example")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let advertised = document["supported_extensions"]
+                .as_array()
+                .is_some_and(|e| e.contains(&serde_json::json!("buzz-push-groups")));
+            assert_eq!(
+                advertised,
+                push_enabled && mentionable_groups,
+                "push {push_enabled}, groups {mentionable_groups}"
             );
         }
     }
@@ -970,6 +1094,32 @@ mod tests {
             descriptor["push_kinds"],
             serde_json::json!(crate::handlers::push_lease::PUSH_KINDS)
         );
+        // Shipped phones reject a descriptor with a member they don't know,
+        // so its members stay exactly these.
+        let members: std::collections::BTreeSet<&str> = descriptor
+            .as_object()
+            .expect("descriptor object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "class_support",
+                "h_grammar",
+                "keys",
+                "limitation",
+                "origin",
+                "push_kinds"
+            ]
+            .into()
+        );
+        // A v2 lease carrying `skip_aware`, as a client sends where the
+        // relay offers v2, parses.
+        let lease = r#"{"v":2,"origin":"o","generation":1,"active":true,"transport":"apns","endpoint":"token","subscriptions":[],"skip_aware":true}"#;
+        let parsed = crate::handlers::push_lease::parse_plaintext(lease, 4096)
+            .expect("an offered v2 lease parses");
+        assert!(parsed.skip_aware);
     }
 
     #[test]

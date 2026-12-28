@@ -151,7 +151,11 @@ impl Db {
         pubkey: &[u8; 32],
     ) -> Result<Option<i64>> {
         let community_id = *scope.home_key()?.as_uuid();
-        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let mut conn = crate::runtime::request_deadline::acquire_read(
+            &self.pool,
+            WriterOperation::Authorization,
+        )
+        .await?;
         Ok(sqlx::query_scalar(
             "SELECT g.generation FROM nip_fi_virtual_grants g
              WHERE g.community_id = $1 AND g.pubkey = $2 AND g.generation IS NOT NULL
@@ -228,7 +232,11 @@ impl Db {
         candidate: Option<&[u8; 32]>,
     ) -> Result<Option<Option<i64>>> {
         let community_id = *scope.home_key()?.as_uuid();
-        let mut conn = acquire_writer(&self.pool, WriterOperation::Authorization).await?;
+        let mut conn = crate::runtime::request_deadline::acquire_read(
+            &self.pool,
+            WriterOperation::Authorization,
+        )
+        .await?;
         let row: Option<Option<i64>> = sqlx::query_scalar(
             "SELECT (SELECT g.generation FROM nip_fi_virtual_grants g
                      WHERE g.community_id = $1 AND g.pubkey = $3 AND g.generation IS NOT NULL)
