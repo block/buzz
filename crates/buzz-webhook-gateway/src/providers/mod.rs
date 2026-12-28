@@ -13,6 +13,8 @@ pub mod github;
 mod hmac_signature;
 /// Internal service webhook verification.
 pub mod internal;
+/// Linear webhook verification.
+pub mod linear;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
 
@@ -80,6 +82,7 @@ pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
         Provider::Buildkite => &buildkite::Buildkite,
         Provider::Github => &github::GitHub,
         Provider::Internal => &internal::InternalProvider,
+        Provider::Linear => &linear::Linear,
         Provider::Pagerduty => &pagerduty::PagerDuty,
     }
 }

@@ -929,7 +929,7 @@ async fn delivery_urls_follow_provider_hosts() {
 
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
-    for provider in ["pagerduty", "internal"] {
+    for provider in ["pagerduty", "internal", "linear"] {
         check_deferred_secret(provider).await;
     }
 }
