@@ -2918,6 +2918,53 @@ mod postgres_tests {
         assert_eq!((rows, ordinals, unique_index), (1, 0, true));
     }
 
+    /// 20261216152000 verifies a prebuilt audit ordinal index: a non-unique
+    /// index with that name is refused, and a valid concurrent prebuild with
+    /// the exact definition is accepted.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn audit_ordinal_migration_verifies_a_prebuilt_unique_index() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 20261214201220)
+            .await
+            .expect("apply migrations before the ordinal");
+        sqlx::query("ALTER TABLE relay_operator_audit ADD COLUMN target_ordinal BIGINT")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE INDEX idx_relay_operator_audit_target_ordinal \
+             ON relay_operator_audit (target_pubkey, target_ordinal)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = run_migrations_through(&pool, 20261216152000)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("idx_relay_operator_audit_target_ordinal invalid or wrong definition"),
+            "{error}"
+        );
+        sqlx::query("DROP INDEX idx_relay_operator_audit_target_ordinal")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE UNIQUE INDEX CONCURRENTLY idx_relay_operator_audit_target_ordinal \
+             ON relay_operator_audit (target_pubkey, target_ordinal) WHERE target_ordinal IS NOT NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations_through(&pool, 20261216152000)
+            .await
+            .expect("20261216152000 applies over a verified prebuild");
+    }
+
     /// 0112 verifies a concurrently prebuilt revoked-invite index instead of
     /// failing on it, and refuses one with the wrong definition.
     #[tokio::test]

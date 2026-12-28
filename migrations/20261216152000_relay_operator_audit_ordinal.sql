@@ -16,13 +16,32 @@
 -- they only fail the attempt instead of queueing behind a writer.
 SET LOCAL lock_timeout = '1s';
 SET LOCAL statement_timeout = '5s';
+SET LOCAL search_path = public, pg_catalog;
 
 ALTER TABLE relay_operator_audit
     ADD COLUMN IF NOT EXISTS target_ordinal BIGINT;
 
 -- A writer that skipped the per-target lock would count the same rows as a
 -- concurrent writer and assign the same ordinal. The partial unique index turns
--- that into a failed mutation instead of an ambiguous trail.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_relay_operator_audit_target_ordinal
-    ON relay_operator_audit (target_pubkey, target_ordinal)
-    WHERE target_ordinal IS NOT NULL;
+-- that into a failed mutation instead of an ambiguous trail. Operators who
+-- apply schema out of band can build it concurrently first; an existing index
+-- is accepted only when it is valid and has exactly this definition, so a
+-- failed concurrent build cannot leave the invariant unenforced.
+DO $$
+BEGIN
+    IF to_regclass('public.idx_relay_operator_audit_target_ordinal') IS NULL THEN
+        CREATE UNIQUE INDEX idx_relay_operator_audit_target_ordinal
+            ON public.relay_operator_audit (target_pubkey, target_ordinal)
+            WHERE target_ordinal IS NOT NULL;
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index
+        WHERE indexrelid = to_regclass('public.idx_relay_operator_audit_target_ordinal')
+          AND indisvalid AND indisready AND indislive
+          AND pg_get_indexdef(indexrelid) =
+              'CREATE UNIQUE INDEX idx_relay_operator_audit_target_ordinal ON public.relay_operator_audit USING btree (target_pubkey, target_ordinal) WHERE (target_ordinal IS NOT NULL)'
+    ) THEN
+        RAISE EXCEPTION 'idx_relay_operator_audit_target_ordinal invalid or wrong definition';
+    END IF;
+END $$;
