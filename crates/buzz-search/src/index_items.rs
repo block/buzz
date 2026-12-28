@@ -669,14 +669,16 @@ fn count_written(
 ///
 /// Each generation settles on its own. A tagged item is its generation's
 /// result. An untagged item defers whole while `active` is not written: the
-/// retry rewrites everything, so nothing needs a record. Once `active` has an
-/// answer the item ends, failed if any generation refused the document, and
-/// each other generation that missed it for a transient reason gets a tagged
-/// follow-up first, so that no ending hides a write that can still happen.
+/// retry rewrites everything, so a transient miss needs no follow-up, but a
+/// refusal by another generation is still returned for parking, so `promote`
+/// sees it before `active` is written. Once `active` has an answer the item
+/// ends, failed if any generation refused the document, and each other
+/// generation that missed it for a transient reason gets a tagged follow-up
+/// first, so that no ending hides a write that can still happen.
 ///
-/// Every refusal that ends an item also gets a request tagged with the
-/// generation that refused, which [`IndexWrite::finish`] parks as the legacy
-/// indexer does, so `promote` sees which generation lacks the document.
+/// Every refusal, whether it ends the item or not, gets a request tagged with
+/// the generation that refused, which [`IndexWrite::finish`] parks as the
+/// legacy indexer does, so `promote` sees which generation lacks the document.
 fn settle<T>(
     targets: &[GenerationTarget<T>],
     entries: &[Entry],
