@@ -357,7 +357,8 @@ serving or shadow metrics.
 
 Alert when `buzz_search_probe_runs_total{outcome="ok"}` doesn't rise for a day:
 no run has finished successfully, so the other metrics are missing results or
-have no new ones.
+have no new ones. A run that finds no message to make a probe from, as in a
+community that holds only the canary, also ends as `ok` and counts no probe.
 
 Each run also logs the scores of each shape, the number of probes left out, and
 the canary's verdict on target `buzz_search::eval`. The invariants metric counts

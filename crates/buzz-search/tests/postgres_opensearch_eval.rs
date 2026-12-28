@@ -1669,6 +1669,38 @@ async fn the_monitor_counts_an_enabled_communitys_scores_from_zero() {
     world.close().await;
 }
 
+/// The canary alone counts no probe, and only the canary's own checks.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn the_monitor_counts_no_probe_of_the_canary() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let world = World::new().await;
+    world.post_canary().await;
+    world.index_all().await;
+    let report = world.invariants().await;
+    let canary = report.counts.iter().filter(|c| c.source == Source::Canary);
+    let canary: u32 = canary.map(|counts| counts.pass).sum();
+
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let on = Arc::new(AtomicBool::new(true));
+    let monitor = tokio::spawn(world.monitor(&world.service, &on).lease_task()());
+    let done = scraped(&scrape, |series| runs(series, "ok") >= 1.0).await;
+    monitor.abort();
+
+    for name in [
+        "buzz_search_probe_results_total",
+        "buzz_search_probe_reciprocal_rank_count",
+    ] {
+        assert_eq!(total(&done, name, &[]), 0.0, "{name}");
+    }
+    let checks = "buzz_search_invariant_checks_total";
+    let passed = total(&done, checks, &[("outcome", "pass")]);
+    assert_eq!(passed, f64::from(canary) * runs(&done, "ok"));
+    assert_eq!(total(&done, checks, &[]), passed);
+    world.close().await;
+}
+
 /// A community that is turned off gets no more runs, though the monitor goes
 /// on, and a run that can't finish says how it ended.
 #[tokio::test]
