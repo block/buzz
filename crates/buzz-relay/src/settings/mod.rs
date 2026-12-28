@@ -1744,7 +1744,7 @@ pub static TRACE_DISCUSSION_AUDIENCE: Startup<bool> = startup(
     "BUZZ_TRACE_DISCUSSION_AUDIENCE",
     PROCESS,
     Parse::Lenient(false, exactly_true),
-    "Set to `true` with `buzz_discussion_audience=trace` to record repository audience decisions. Traced Git reads use the primary database.",
+    "Set to `true` with `buzz_discussion_audience=trace` to record repository audience decisions. Traced Git reads use the primary database. A search without a kind filter can return its first page from a replica without an audience trace if no hit can carry repository scope.",
 );
 
 // Read before logging starts, straight from the process environment.
