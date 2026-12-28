@@ -203,6 +203,13 @@ const MOVED: &[Moved] = &[
                 item: "mark_schedule_sent_in_transaction",
                 references: 1,
             },
+            // Channel import takes the same shared lock before it admits a
+            // NIP-FI session, one qualified call that `HELPERS` checks.
+            Exception {
+                file: "src/store/channel_import.rs",
+                item: "enforce_nip_fi_in_transaction",
+                references: 1,
+            },
         ],
     },
     Moved {
@@ -473,6 +480,10 @@ const HELPERS: &[Helper] = &[
             (
                 "src/store/scheduled_send.rs",
                 "mark_schedule_sent_in_transaction",
+            ),
+            (
+                "src/store/channel_import.rs",
+                "enforce_nip_fi_in_transaction",
             ),
         ],
     },
