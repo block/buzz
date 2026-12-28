@@ -127,6 +127,12 @@ async fn committed_enrollment_replays_after_its_certificate_expires() {
     let request = enrollment_request(&issued, expires_at).await;
     let (status, committed) = post(&issued, "/v1/installations", &request).await;
     assert_eq!(status, StatusCode::CREATED, "{committed}");
+    assert!(
+        committed["installation_handle"]
+            .as_str()
+            .is_some_and(|handle| !handle.is_empty()),
+        "{committed}"
+    );
 
     // The phone never saw the answer and replays the exact request later.
     let later = gateway(authority, after_expiry);
@@ -137,24 +143,30 @@ async fn committed_enrollment_replays_after_its_certificate_expires() {
 
 #[tokio::test]
 async fn expired_attestation_commits_nothing_new() {
-    let authority = Arc::new(MemoryAuthorityStore::default());
-    let issued = gateway(authority.clone(), issue_time);
-    let expires_at = issue_time() + AFTER_EXPIRY + 4 * DAY;
+    let expires_at = after_expiry() + 4 * DAY;
+
+    // A token that already has an installation, and a new key for it whose
+    // certificate has expired by the time it arrives. The challenge comes from
+    // the later gateway, so the certificate is the only thing expired: the
+    // request is rejected as an attestation, not as a conflicting install.
+    let taken = Arc::new(MemoryAuthorityStore::default());
+    let issued = gateway(taken.clone(), issue_time);
     let request = enrollment_request(&issued, expires_at).await;
     let (status, _) = post(&issued, "/v1/installations", &request).await;
     assert_eq!(status, StatusCode::CREATED);
-
-    // A new key for the same token, whose certificate has expired by the time
-    // it arrives: rejected as an attestation, not as a conflicting install.
-    let fresh = enrollment_request(&issued, expires_at).await;
-    let later = gateway(authority, after_expiry);
+    let later = gateway(taken.clone(), after_expiry);
+    let fresh = enrollment_request(&later, expires_at).await;
     let (status, body) = post(&later, "/v1/installations", &fresh).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "invalid_attestation");
+    assert_eq!(taken.installation_count(), 1);
 
     // Nor does one that would be the token's first installation.
-    let empty = Arc::new(MemoryAuthorityStore::default());
-    let fresh = enrollment_request(&gateway(empty.clone(), issue_time), expires_at).await;
-    let (status, body) = post(&gateway(empty, after_expiry), "/v1/installations", &fresh).await;
+    let free = Arc::new(MemoryAuthorityStore::default());
+    let later = gateway(free.clone(), after_expiry);
+    let fresh = enrollment_request(&later, expires_at).await;
+    let (status, body) = post(&later, "/v1/installations", &fresh).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"], "invalid_attestation");
+    assert_eq!(free.installation_count(), 0);
 }
