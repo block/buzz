@@ -16,7 +16,7 @@ impl ProviderAdapter for Buildkite {
         Provider::Buildkite
     }
     fn secret_policy(&self) -> SecretPolicy {
-        SecretPolicy::Required
+        SecretPolicy::Optional
     }
 
     fn verify(

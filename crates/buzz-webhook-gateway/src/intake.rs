@@ -516,7 +516,6 @@ mod tests {
     #[tokio::test]
     async fn buildkite_signature_freshness_and_replay_are_enforced_by_router() {
         let fx = fixture(Provider::Buildkite, 100).await;
-        set_secret(&fx, 2, b"secret", 0).await;
         let body = br#"{"event":"build.finished","build":{"id":"build-42","state":"failed"},"pipeline":{"id":"pipeline-1","slug":"example"}}"#;
         let post = |body: &[u8], timestamp: i64, signing_timestamp: i64, secret: &[u8]| {
             let signed = [signing_timestamp.to_string().as_bytes(), b".", body].concat();
@@ -532,6 +531,11 @@ mod tests {
             fx.public.clone().oneshot(req)
         };
         let now = Utc::now().timestamp();
+        assert_eq!(
+            post(body, now, now, b"secret").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        set_secret(&fx, 2, b"secret", 0).await;
         assert_eq!(
             post(body, now, now, b"wrong").await.unwrap().status(),
             StatusCode::UNAUTHORIZED
