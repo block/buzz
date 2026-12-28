@@ -626,10 +626,9 @@ pub const GROUP_SETTINGS_ONLY: &str = "handle and mentionable are only available
 /// SQL that is true for a channel the channel directory lists: the predicate
 /// of [`LISTED_NAME_INDEX`]. An archived channel is still listed.
 ///
-/// Statements that must match the partial index spell this text out as a
-/// literal (the scope lint reads only literals); `static_sql_pins` tests keep
-/// each copy equal to this owner.
-#[cfg(test)]
+/// Statements in this file that must match the partial index spell this text
+/// out as a literal (the scope lint reads only literals); `static_sql_pins`
+/// tests keep each copy equal to this owner.
 pub(crate) const LISTED_CHANNEL_SQL: &str =
     "visibility = 'open' AND NOT unlisted AND channel_type IN ('stream', 'forum') \
      AND deleted_at IS NULL";
