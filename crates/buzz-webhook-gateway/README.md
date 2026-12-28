@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `pagerduty`, `sentry`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -596,6 +596,14 @@ requests, and deduplicates identical signed bodies. Filters and message expressi
 can use `event.type`, `payload.pipeline`, and `payload.build`.
 Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
 and appear as failed deliveries in Buildkite's log.
+
+Sentry integration platform issue alerts use `"provider":"sentry"` and the
+integration's client secret. Configure an issue alert action to send to the
+gateway URL. The gateway verifies `Sentry-Hook-Signature` against the exact raw
+body, accepts only `event_alert` resources with action `triggered`, and sets
+`event.type` to `event_alert.triggered`. Identical signed bodies deduplicate;
+distinct alert bodies remain separate. See [Sentry's issue alert webhook
+reference](https://docs.sentry.io/integrations/integration-platform/webhooks/issue-alerts/).
 
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
