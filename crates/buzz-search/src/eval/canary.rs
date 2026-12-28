@@ -5,7 +5,7 @@
 //! search for them runs on Postgres: found through OpenSearch, a message it
 //! failed to index would look like one never posted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use buzz_db::search::AuthorKind;
 use buzz_db::search_eval::EvalMessage;
@@ -57,6 +57,13 @@ pub struct CanaryMessage {
 pub fn canary_messages() -> Result<Vec<CanaryMessage>, EvalError> {
     serde_json::from_str(FIXTURE)
         .map_err(|error| EvalError::Invalid(format!("the canary fixture is malformed: {error}")))
+}
+
+/// Each text of the fixture, normalized. A message with one of them is the
+/// canary's, whoever posted it.
+pub(super) fn canary_texts() -> Result<HashSet<String>, EvalError> {
+    let messages = canary_messages()?;
+    Ok(messages.iter().map(|m| normalized(&m.text)).collect())
 }
 
 /// The canary as posted.

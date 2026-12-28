@@ -155,10 +155,22 @@ impl Fixture {
     }
 
     async fn sample(&self, author: AuthorKind, holds: SampleHolds, offsets: &[i64]) -> Vec<String> {
+        self.sample_without(author, holds, offsets, Vec::new())
+            .await
+    }
+
+    async fn sample_without(
+        &self,
+        author: AuthorKind,
+        holds: SampleHolds,
+        offsets: &[i64],
+        skip: Vec<[u8; 32]>,
+    ) -> Vec<String> {
         let stratum = SampleStratum {
             since: T0 - 1_000_000,
             author,
             holds,
+            skip,
         };
         let relay = self.relay.public_key().to_bytes();
         let keys = self
@@ -277,6 +289,23 @@ async fn sample_splits_authors_and_text_and_takes_few_rows_per_offset() {
     assert_eq!(
         fx.sample(AuthorKind::Agent, words, &at).await,
         ["restarted servers"]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_skipped_message_leaves_its_place_to_an_older_one() {
+    let fx = Fixture::new().await;
+    let person = fx.person.clone();
+    let mut ids = Vec::new();
+    for (n, text) in ["one", "two", "three", "four"].iter().enumerate() {
+        ids.push(fx.post(&person, fx.listed, text, T0 + n as i64).await.0);
+    }
+    let skip = vec![ids[3], ids[2]];
+    assert_eq!(
+        fx.sample_without(AuthorKind::Person, SampleHolds::Any, &[T0 + 100], skip)
+            .await,
+        ["one", "two"]
     );
 }
 

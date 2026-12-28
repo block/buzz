@@ -175,6 +175,9 @@ pub async fn run(command: SearchEvalCommand) -> Result<i32> {
                 .evaluator()
                 .probe(target.engines(), source, &options)
                 .await?;
+            if let Some(warning) = no_scores(&report) {
+                eprintln!("{warning}");
+            }
             print(&report)
         }
         SearchEvalCommand::Invariants { target, messages } => {
@@ -197,6 +200,17 @@ fn read_probe_report(path: &std::path::Path) -> Result<ProbeReport> {
     let json =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
     ProbeReport::from_json(&json).with_context(|| format!("cannot use {}", path.display()))
+}
+
+/// What to say of a report without scores, whose means are all empty.
+fn no_scores(report: &ProbeReport) -> Option<String> {
+    report.results.is_empty().then(|| {
+        format!(
+            "warning: no probe was scored, so this report says nothing about search quality \
+             (messages sampled: {})",
+            report.corpus
+        )
+    })
 }
 
 fn print(report: &impl serde::Serialize) -> Result<i32> {
@@ -233,6 +247,42 @@ mod tests {
     fn a_saved_report_replaces_the_sample() {
         let args = ["test", "probe", "--report", "a.json", "--probes", "9"];
         assert!(Cli::try_parse_from(args).is_err());
+    }
+
+    #[test]
+    fn a_report_without_scores_says_so() {
+        let mean = serde_json::json!({ "shapes": [], "engines": {}, "paired": null });
+        let mut report = serde_json::json!({
+            "version": buzz_search::eval::REPORT_VERSION,
+            "community": uuid::Uuid::nil(),
+            "started_at": 0,
+            "seed": 0,
+            "engines": ["postgres"],
+            "corpus": 0,
+            "dropped": { "unreadable": 0, "edited": 0, "unfit": 0 },
+            "failed": [],
+            "gated_mean": mean,
+            "gated_mean_with_url": mean,
+            "full_mean": mean,
+            "shapes": [],
+            "agent_share": {},
+            "results": [],
+        });
+        let read = |report: &serde_json::Value| {
+            ProbeReport::from_json(&report.to_string()).expect("report")
+        };
+        assert!(no_scores(&read(&report)).is_some());
+        report["results"] = serde_json::json!([{
+            "event_id": "00".repeat(32),
+            "created_at": 0,
+            "shape": "rare2",
+            "selector": { "words": [0, 1] },
+            "seed": 0,
+            "author": "person",
+            "age": "week",
+            "ranks": {},
+        }]);
+        assert!(no_scores(&read(&report)).is_none());
     }
 
     #[test]

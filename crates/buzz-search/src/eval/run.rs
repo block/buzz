@@ -1,7 +1,7 @@
 //! A probe run: draw messages, build probes, search each engine, and find
 //! where the targets rank.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use buzz_db::search::AuthorKind;
@@ -10,6 +10,7 @@ use buzz_db::search_eval::{
 };
 use rand::{rngs::StdRng, RngExt, SeedableRng};
 
+use super::canary::canary_texts;
 use super::probes::{self, Probe, Rarity, Shape};
 use super::report::{
     Age, AgentShare, Dropped, EngineRank, FailedSearch, Measured, ProbeReport, ProbeResult,
@@ -88,13 +89,17 @@ impl Evaluator<'_> {
                 report.probes()
             }
         };
+        let canary = canary_texts()?;
         let mut failures: BTreeMap<Engine, u32> = BTreeMap::new();
         for probe in probes {
             let key = (probe.event_id.0, probe.created_at);
             let Some(target) = measured.dropped.or_count(self.current(key).await?) else {
                 continue;
             };
-            let Some(q) = probes::query(probe.shape, &probe.selector, &target.text) else {
+            let q = probes::query(probe.shape, &probe.selector, &target.text)
+                // A report of a build that sampled the canary can hold it.
+                .filter(|_| !canary.contains(&text::normalized(&target.text)));
+            let Some(q) = q else {
                 measured.dropped.unfit += 1;
                 continue;
             };
@@ -157,7 +162,8 @@ impl Evaluator<'_> {
     }
 
     /// Draw the corpus, and the messages for the shapes that few messages
-    /// fit, from each stratum of age and kind of author.
+    /// fit, from each stratum of age and kind of author. Never the canary's:
+    /// its made-up words say nothing about the messages people search for.
     pub(super) async fn sample(&self, options: &ProbeOptions) -> Result<Sample, EvalError> {
         let mut rng = StdRng::seed_from_u64(options.seed);
         let newest = options.now - i64::try_from(options.min_age.as_secs()).unwrap_or(i64::MAX);
@@ -174,6 +180,7 @@ impl Evaluator<'_> {
         let plurals = SampleHolds::AnyWord(plurals.collect());
         let strata = Age::ALL.len() * 2;
         let per_shape = options.probes.div_ceil(Shape::ALL.len());
+        let canary = canary_texts()?;
         let mut until = newest;
         for age in Age::ALL {
             let since = age.limit().map_or(oldest, |limit| options.now - limit);
@@ -183,6 +190,7 @@ impl Evaluator<'_> {
                     since: since.max(oldest),
                     until,
                     author,
+                    canary: &canary,
                     rng: &mut rng,
                 };
                 stratum.corpus = self
@@ -216,17 +224,20 @@ impl Evaluator<'_> {
         holds: SampleHolds,
         wanted: usize,
     ) -> Result<Vec<EvalMessage>, EvalError> {
-        let stratum = SampleStratum {
+        let mut stratum = SampleStratum {
             since: draw.since,
             author: draw.author,
             holds,
+            skip: Vec::new(),
         };
         let mut found: BTreeMap<[u8; 32], EvalMessage> = BTreeMap::new();
         if draw.since > draw.until {
             return Ok(Vec::new());
         }
         let per_call = SAMPLE_OFFSETS_MAX * SAMPLE_ROWS_PER_OFFSET as usize;
-        let calls = 3 * wanted.div_ceil(per_call) + 2;
+        // The canary may be the newest messages for most random times, and
+        // each call passes over at least one more of it.
+        let calls = 3 * wanted.div_ceil(per_call) + 2 + draw.canary.len();
         for _ in 0..calls {
             let missing = wanted.saturating_sub(found.len());
             if missing == 0 {
@@ -240,10 +251,16 @@ impl Evaluator<'_> {
                 .store
                 .sample_messages(self.community, &stratum, &offsets, self.relay)
                 .await?;
-            let before = found.len();
-            let messages = self.listed(&keys).await?;
-            found.extend(messages.into_iter().filter(|(_, m)| !m.edited));
-            if found.len() == before {
+            let before = (found.len(), stratum.skip.len());
+            for (id, message) in self.listed(&keys).await? {
+                if draw.canary.contains(&text::normalized(&message.text)) {
+                    // Or it would hide the messages just before it.
+                    stratum.skip.push(id);
+                } else if !message.edited {
+                    found.insert(id, message);
+                }
+            }
+            if (found.len(), stratum.skip.len()) == before {
                 break;
             }
         }
@@ -270,6 +287,8 @@ struct Draw<'r> {
     since: i64,
     until: i64,
     author: AuthorKind,
+    /// Normalized texts to leave out.
+    canary: &'r HashSet<String>,
     rng: &'r mut StdRng,
 }
 

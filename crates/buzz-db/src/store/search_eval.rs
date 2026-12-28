@@ -92,6 +92,8 @@ pub struct SampleStratum {
     pub author: AuthorKind,
     /// What the text must hold.
     pub holds: SampleHolds,
+    /// Event ids to leave out. Each still counts as a row read.
+    pub skip: Vec<[u8; 32]>,
 }
 
 impl SearchStore {
@@ -183,7 +185,7 @@ impl SearchStore {
                        AND created_at <= o.at AND created_at >= $4 \
                      ORDER BY created_at DESC, id LIMIT {SAMPLE_SCAN_ROWS}) s \
                  CROSS JOIN LATERAL (SELECT {agent} AS agent) a \
-                 WHERE s.deleted_at IS NULL AND a.agent = $6 \
+                 WHERE s.deleted_at IS NULL AND a.agent = $6 AND s.id <> ALL($9::bytea[]) \
                    AND octet_length(s.content) <= $7 AND {holds} \
                    AND s.channel_id IN ( \
                        SELECT id FROM channels WHERE community_id = $1 AND {LISTED_CHANNEL_SQL}) \
@@ -205,6 +207,13 @@ impl SearchStore {
             .bind(stratum.author == AuthorKind::Agent)
             .bind(SAMPLE_TEXT_BYTES)
             .bind(words)
+            .bind(
+                stratum
+                    .skip
+                    .iter()
+                    .map(|id| id.to_vec())
+                    .collect::<Vec<_>>(),
+            )
             .persistent(false)
             .fetch_all(self.pool())
             .await?;

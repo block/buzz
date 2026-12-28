@@ -19,7 +19,8 @@ use buzz_db::channel::ChannelUpdate;
 use buzz_db::{Db, Scope, SearchStore};
 use buzz_search::eval::{
     canary_messages, CanaryAuthor, Engine, Evaluator, Invariant, InvariantOptions, InvariantReport,
-    Outcome, ProbeOptions, ProbeReport, ProbeSource, Shape, Source, FOLDED_LETTERS, STEM_PAIRS,
+    Outcome, ProbeOptions, ProbeReport, ProbeSource, Selector, Shape, Source, FOLDED_LETTERS,
+    STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
@@ -246,12 +247,18 @@ impl World {
     }
 
     async fn post_canary(&self) {
+        self.post_canary_as(str::to_owned).await;
+    }
+
+    /// Post the canary with each text as `write` changes it.
+    async fn post_canary_as(&self, write: impl Fn(&str) -> String) {
         for (n, message) in canary_messages().expect("fixture").iter().enumerate() {
             let keys = match message.author {
                 CanaryAuthor::Person => &self.person,
                 CanaryAuthor::Agent => &self.agent,
             };
-            self.post(keys, self.channel, &message.text, DAY + n as i64 * 60)
+            let text = write(&message.text);
+            self.post(keys, self.channel, &text, DAY + n as i64 * 60)
                 .await;
         }
     }
@@ -494,6 +501,102 @@ async fn a_canary_opensearch_lacks_fails_and_one_never_posted_is_inconclusive() 
     let unindexed = world.invariants().await;
     assert_eq!(unindexed.canary[&Engine::Postgres], Outcome::Pass);
     assert_eq!(unindexed.canary[&Engine::OpenSearch], Outcome::Fail);
+    world.close().await;
+}
+
+/// Every message of a canary-only community is a fixture text, so nothing
+/// there says how well search works on what people write.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_canary_alone_is_checked_and_makes_no_probe_or_live_check() {
+    let world = World::new().await;
+    world.post_canary().await;
+    world.index_all().await;
+
+    let report = world.probe(ProbeSource::Sample).await;
+    assert_eq!(report.corpus, 0);
+    assert!(report.results.is_empty(), "{} probes", report.results.len());
+    assert!(report.failed.is_empty());
+    // No score at all, not a perfect one.
+    for mean in [
+        &report.gated_mean,
+        &report.gated_mean_with_url,
+        &report.full_mean,
+    ] {
+        assert!(mean.engines.is_empty() && mean.paired.is_none());
+    }
+    assert!(report
+        .shapes
+        .iter()
+        .all(|shape| shape.probes == 0 && shape.engines.is_empty() && shape.paired.is_none()));
+
+    let report = world.invariants().await;
+    for engine in BOTH {
+        assert_eq!(report.canary[&engine], Outcome::Pass);
+    }
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    let live = report.counts.iter().filter(|c| c.source == Source::Live);
+    assert_eq!(live.count(), 0);
+    world.close().await;
+}
+
+/// The only other messages were written in the seconds before the canary,
+/// which was posted four times. Nearly every random time is after it.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_canary_hides_no_other_message_from_the_sample() {
+    let world = World::new().await;
+    let mut written = Vec::new();
+    for keys in [&world.person, &world.agent] {
+        for text in ["the quarry of marlowx floods", "the brook by tamsinx froze"] {
+            let age = DAY + 7 * 60 + 1 + written.len() as i64;
+            written.push(world.post(keys, world.channel, text, age).await);
+        }
+    }
+    for spaces in 1..=4 {
+        world
+            .post_canary_as(|text| text.replace(' ', &" ".repeat(spaces)))
+            .await;
+    }
+    world.index_all().await;
+
+    let report = world.probe(ProbeSource::Sample).await;
+    assert_eq!(report.corpus, written.len());
+    let mut targets: Vec<_> = report.results.iter().map(|r| r.probe.event_id.0).collect();
+    targets.sort();
+    targets.dedup();
+    written.sort();
+    assert_eq!(targets, written);
+    world.close().await;
+}
+
+/// A build that still sampled the canary may have written the report.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_saved_report_runs_no_probe_of_the_canary() {
+    let world = World::new().await;
+    world.seed().await;
+    let text = &canary_messages().expect("fixture")[0].text;
+    let canary = world.post(&world.person, world.channel, text, DAY).await;
+    world.index_all().await;
+
+    let mut saved = world.probe(ProbeSource::Sample).await;
+    let others = saved.results.len();
+    let mut of_canary = saved
+        .results
+        .iter()
+        .find(|result| result.probe.shape == Shape::Rare2)
+        .expect("a rare2 probe")
+        .clone();
+    of_canary.probe.event_id.0 = canary;
+    of_canary.probe.created_at = world.now - DAY;
+    of_canary.probe.selector = Selector::Words(vec![1, 2]);
+    saved.results.push(of_canary);
+
+    let again = world.probe(ProbeSource::Saved(Box::new(saved))).await;
+    assert_eq!(again.dropped.unfit, 1);
+    assert_eq!(again.results.len(), others);
+    assert!(again.results.iter().all(|r| r.probe.event_id.0 != canary));
     world.close().await;
 }
 

@@ -122,7 +122,7 @@ pub struct Dropped {
     /// Edited.
     pub edited: u32,
     /// The saved word positions no longer make a query, which a change to
-    /// the rules for words can cause.
+    /// the rules for words can cause, or the message is the canary's.
     pub unfit: u32,
 }
 

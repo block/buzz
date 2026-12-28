@@ -45,7 +45,8 @@ gives up and prints no report.
 
 Messages are drawn around random times, in equal parts by age and by author
 (person or agent). One that follows a quiet spell is likelier to be drawn than
-one from a busy hour.
+one from a busy hour. Messages of the [canary](#post-the-canary) are never
+drawn.
 
 Edited messages are left out, because OpenSearch searches the edited text and
 Postgres the original. A message whose edit was deleted has one text again, and
@@ -88,6 +89,11 @@ interval. Three means follow, each giving its shapes the same weight:
   one word and so misses nearly every `url` probe
 - `full_mean`: the same with `url`, `accent` and `stem`. Postgres can't answer
   the last two whatever its ranking
+
+A shape without probes has no scores, and neither has a mean that includes it:
+`engines` is empty. If no probe could be scored at all, as in a community that
+holds only the canary, the command says so on standard error. Such a report says
+nothing about either engine.
 
 To print the scores as a table:
 
