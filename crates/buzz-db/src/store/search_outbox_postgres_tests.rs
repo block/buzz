@@ -1340,6 +1340,78 @@ async fn promote_readiness_counts_tagged_rows_and_ignores_null_parked() {
     );
 }
 
+/// Pending generic `search.index` items hold a promotion like legacy rows: one
+/// tagged with `building` counts as queued, and an untagged one sets the live
+/// lag. Finished items, items for another generation and items of another
+/// kind count for nothing.
+///
+/// Mutation: drop either generic subquery from `promote_readiness` -> RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn promote_readiness_counts_pending_generic_index_items() {
+    let db = connect().await;
+    let pool = db.pool();
+    let community = create_community(pool).await;
+    let item = |kind: &'static str, payload: serde_json::Value, state: &'static str, age: i32| {
+        sqlx::query(
+            "INSERT INTO outbox (community_id, channel_id, id, kind, payload, state, attempts, \
+               max_attempts, next_attempt_at, created_at, finished_at) \
+             VALUES ($1, $2, gen_random_uuid(), $3, $4, $5, 0, 50, \
+               CASE WHEN $5 = 'pending' THEN now() END, now() - make_interval(secs => $6), \
+               CASE WHEN $5 = 'pending' THEN NULL ELSE now() END)",
+        )
+        .bind(community.as_uuid())
+        .bind(crate::HOME_CHANNEL_ID)
+        .bind(kind)
+        .bind(payload)
+        .bind(state)
+        .bind(f64::from(age))
+        .execute(pool)
+    };
+    let kind = search_outbox::INDEX_ITEM_KIND;
+    let readiness = || async {
+        db.search_outbox_store()
+            .promote_readiness(2)
+            .await
+            .expect("promote_readiness")
+    };
+
+    item(kind, serde_json::json!({"generation": 2}), "done", 600)
+        .await
+        .expect("done tagged item");
+    item(kind, serde_json::json!({"generation": 5}), "pending", 600)
+        .await
+        .expect("other generation");
+    item(kind, serde_json::json!({}), "failed", 600)
+        .await
+        .expect("failed untagged item");
+    item("push.wake", serde_json::json!({}), "pending", 600)
+        .await
+        .expect("other kind");
+    let status = readiness().await;
+    assert_eq!(status.building_queued, 0);
+    assert_eq!(status.oldest_null_lag, None);
+
+    item(kind, serde_json::json!({"generation": 2}), "pending", 0)
+        .await
+        .expect("tagged item");
+    item(
+        kind,
+        serde_json::json!({"generation": null}),
+        "pending",
+        120,
+    )
+    .await
+    .expect("untagged item");
+    let status = readiness().await;
+    assert_eq!(status.building_queued, 1);
+    let lag = status.oldest_null_lag.expect("oldest_null_lag");
+    assert!(
+        lag >= Duration::from_secs(115) && lag <= Duration::from_secs(180),
+        "expected ~120s lag from the untagged item, got {lag:?}"
+    );
+}
+
 /// A claimed channel-less document with the home id has no channel.
 #[tokio::test]
 #[ignore = "requires Postgres"]
