@@ -954,11 +954,23 @@ impl AudioRoomManager {
         Some(room)
     }
 
-    /// Remove only this room instance after its finalizer has settled.
-    pub(crate) fn cleanup_ended_room(&self, expected: &Arc<Room>) -> bool {
+    /// Remove only this room instance after its finalizer has settled, and run
+    /// `release_owner` in the same step. No join can make a new room under the
+    /// key until it returns, so a room never sees the owner entry of the one it
+    /// replaced. `release_owner` holds the key's lock: it must not use this
+    /// manager.
+    pub(crate) fn cleanup_ended_room(
+        &self,
+        expected: &Arc<Room>,
+        release_owner: impl FnOnce(),
+    ) -> bool {
         self.rooms
             .remove_if(&(expected.community_id, expected.channel_id), |_, room| {
-                Arc::ptr_eq(room, expected) && room.is_empty()
+                let ended = Arc::ptr_eq(room, expected) && room.is_empty();
+                if ended {
+                    release_owner();
+                }
+                ended
             })
             .is_some()
     }
@@ -1149,6 +1161,35 @@ mod tests {
         let _ = room2
             .add_peer("bob".to_string(), 1)
             .expect("fresh room must accept any version");
+    }
+
+    /// An ended room keeps its key until its owner lease is released. A join
+    /// that made a new room before that would leave a remote registration
+    /// checking the old lease for the new room.
+    #[test]
+    fn replacement_room_waits_for_the_owner_release() {
+        let manager = Arc::new(AudioRoomManager::new());
+        let (community, channel) = (CommunityId::from_uuid(Uuid::new_v4()), Uuid::new_v4());
+        let ended = manager.get_or_create(community, channel);
+        let (peer_id, ..) = ended.add_peer_pending("last".into(), 2).unwrap();
+        assert!(!manager.cleanup_ended_room(&ended, || panic!("the room is in use")));
+        ended.remove_peer_silent_and_check_ended(peer_id);
+
+        let joiner = Arc::clone(&manager);
+        let (made, replacement) = std::sync::mpsc::channel();
+        let mut released = false;
+        assert!(manager.cleanup_ended_room(&ended, || {
+            std::thread::spawn(move || made.send(joiner.get_or_create(community, channel)));
+            let early = replacement.recv_timeout(std::time::Duration::from_millis(200));
+            released = early.is_err();
+        }));
+        assert!(released, "a new room was made before the release");
+
+        let replacement = replacement
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the join goes on after the release");
+        assert!(!Arc::ptr_eq(&replacement, &ended));
+        assert!(!manager.cleanup_ended_room(&ended, || panic!("not this room's lease")));
     }
 
     #[test]

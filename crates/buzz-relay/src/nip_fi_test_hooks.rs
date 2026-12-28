@@ -272,6 +272,10 @@ make_hook!(join_refusal_rollback_hook, before_join_refusal_rollback);
 // `before_participant_fanout`: fires in `commit_participant_join` after the
 // room commit and before the first await of the fan-out.
 make_hook!(audio_before_fanout_hook, before_participant_fanout);
+// `before_remote_reservation`: fires in `audio/join.rs` between a remote
+// registration's first owner check and its slot. Losing the lease here proves
+// that the second check gives the slot back.
+make_hook!(audio_remote_reservation_hook, before_remote_reservation);
 make_hook!(audio_participant_fanout_hook, after_participant_fanout);
 make_hook!(audio_add_peer_hook, after_add_peer);
 // `before_audio_teardown_cleanup`: fires in `run_active_audio_connection` once

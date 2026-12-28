@@ -1356,8 +1356,10 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             (true, true, Some(handler)) => handler.finish(&room, participant.as_deref()).await,
             (true, _, _) => true,
         };
-        if finalized && self.rooms.cleanup_ended_room(&room) {
-            self.owners.release(community, session_id, generation);
+        if finalized {
+            self.rooms.cleanup_ended_room(&room, || {
+                self.owners.release(community, session_id, generation);
+            });
         }
     }
 
@@ -1383,8 +1385,10 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             (true, true, Some(handler)) => handler.finish(&room, None).await,
             (true, _, _) => true,
         };
-        if finalized && self.rooms.cleanup_ended_room(&room) {
-            self.owners.release(community, session_id, generation);
+        if finalized {
+            self.rooms.cleanup_ended_room(&room, || {
+                self.owners.release(community, session_id, generation);
+            });
         }
     }
 
@@ -1781,8 +1785,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
     ///   once, immediately — the pre-commit-phase early-publication behavior —
     ///   so the reply snapshot already includes the peer.
     ///
-    /// `None` means this pod stopped owning the fenced generation before the slot
-    /// was reserved: the slot is gone again and nothing was published.
+    /// `None` means this pod no longer owns the fenced generation: no slot is
+    /// kept and nothing was published.
     #[allow(clippy::too_many_arguments)]
     async fn register_remote_peer(
         &self,
@@ -1794,16 +1798,25 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         tracked: &mut std::collections::HashMap<String, Uuid>,
         commit_phase: bool,
     ) -> Option<HuddleControlMsg> {
+        let (community, session_id) = (room.community_id, fenced.session_id);
+        let generation = fenced.generation;
+        let owns_generation = || {
+            self.owners
+                .owns_generation(community, session_id, generation)
+        };
+        // A room is removed together with its owner entry, so without the entry
+        // this may be the room that replaced the fenced one. Do not reserve in
+        // it: giving up the only slot of an empty room would end it.
+        if !owns_generation() {
+            return None;
+        }
+        #[cfg(test)]
+        crate::nip_fi_test_hooks::before_remote_reservation(community).await;
         let reply = match room.add_peer_pending(pubkey.to_string(), protocol_version) {
             Ok((peer_id, peer_index, epoch, audio_rx, _peer_ctrl_rx, _snapshot_revision)) => {
-                // Check only now: the slot keeps the room from emptying, so the
-                // entry can no longer be released between the check and the use.
-                let (community, session_id) = (room.community_id, fenced.session_id);
-                let generation = fenced.generation;
-                if !self
-                    .owners
-                    .owns_generation(community, session_id, generation)
-                {
+                // Check again: from here the slot keeps the room from emptying, so
+                // the entry can no longer be released between the check and the use.
+                if !owns_generation() {
                     self.remove_remote_peer_pending(
                         community, session_id, generation, peer_id, false,
                     )
@@ -3523,7 +3536,7 @@ mod tests {
 
     /// The room-empty release path: attach installs, `release` on the same
     /// generation drops the entry and releases the lease. Mirrors the
-    /// `handler.rs` `room_emptied` call with a matching generation.
+    /// `handler.rs` last-leaver teardown with a matching generation.
     #[tokio::test]
     async fn registry_room_empty_release_drops_entry_and_releases_lease() {
         let dir = Arc::new(FakeDir::default());
@@ -3880,13 +3893,23 @@ mod tests {
         served.await.unwrap().unwrap();
     }
 
+    /// What is under the room key once the last peer has left meanwhile.
+    #[derive(Clone, Copy, Debug)]
+    enum Replacement {
+        None,
+        /// A local join made the room and has not taken its slot yet.
+        Empty,
+        Occupied,
+    }
+
     /// The last peer leaves between a registration's lease read and its
     /// admission, on a stream that already holds the owner signals. An ordinary
     /// ending fires neither signal, so the registration must not trust them: it
-    /// gets no new room, and no seat in a room that a later join made.
+    /// gets no new room, and no seat in a room that a later join made. That room
+    /// stays open for the join that made it.
     #[tokio::test]
     async fn remote_join_gets_no_ownerless_seat_when_the_last_peer_leaves_meanwhile() {
-        for replaced in [false, true] {
+        for replacement in [Replacement::None, Replacement::Empty, Replacement::Occupied] {
             let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
             let rooms = Arc::new(AudioRoomManager::new());
             let owners = Arc::new(HuddleOwnerRegistry::new());
@@ -3900,11 +3923,14 @@ mod tests {
             let (rooms_now, owners_now) = (Arc::clone(&rooms), Arc::clone(&owners));
             *dir.after_validate.lock().unwrap() = Some(Box::new(move || {
                 assert_eq!(room.remove_peer_silent_and_check_ended(last), (true, true));
-                assert!(rooms_now.cleanup_ended_room(&room));
-                owners_now.release(community(), fenced.session_id, fenced.generation);
-                if replaced {
+                assert!(rooms_now.cleanup_ended_room(&room, || {
+                    owners_now.release(community(), fenced.session_id, fenced.generation);
+                }));
+                if !matches!(replacement, Replacement::None) {
                     let next = rooms_now.get_or_create(community(), fenced.session_id);
-                    next.add_peer_pending("next".into(), 2).unwrap();
+                    if matches!(replacement, Replacement::Occupied) {
+                        next.add_peer_pending("next".into(), 2).unwrap();
+                    }
                 }
             }));
             let payload = encode_control(&HuddleControlMsg::UnregisterPeer {
@@ -3917,24 +3943,75 @@ mod tests {
                 .unwrap();
             send_register(&mut client, fenced).await;
 
-            let room_now = if replaced {
-                let reason = recv_goodbye(&mut client).await;
-                assert_eq!(reason, GoodbyeReason::StaleGeneration);
-                rooms.get(community(), fenced.session_id).map(|next| {
-                    let revision = next.roster_snapshot().revision;
-                    (next.peers.len(), revision, next.is_admitted_fence(&fenced))
-                })
-            } else {
-                assert_room_ended(&mut client).await;
-                rooms
-                    .get(community(), fenced.session_id)
-                    .map(|_| (0, 0, false))
+            let seats_before = match replacement {
+                Replacement::None => {
+                    assert_room_ended(&mut client).await;
+                    assert!(rooms.get(community(), fenced.session_id).is_none());
+                    continue;
+                }
+                Replacement::Empty => 0,
+                Replacement::Occupied => 1,
             };
-            // The replacement keeps its one peer, unpublished and unstamped.
-            assert_eq!(room_now, replaced.then_some((1, 0, false)));
+            let reason = recv_goodbye(&mut client).await;
+            assert_eq!(reason, GoodbyeReason::StaleGeneration);
             drop(client);
             served.await.unwrap().unwrap();
+            assert_untouched(&rooms, fenced, seats_before);
         }
+    }
+
+    /// The room has only the seats it had, unpublished and without the fence, and
+    /// a local join can still take one.
+    fn assert_untouched(rooms: &AudioRoomManager, fenced: FencedHeader, seats: usize) {
+        let room = rooms
+            .get(community(), fenced.session_id)
+            .expect("the replacement room stays");
+        let revision = room.roster_snapshot().revision;
+        assert_eq!(
+            (room.peers.len(), revision, room.is_admitted_fence(&fenced)),
+            (seats, 0, false)
+        );
+        room.add_peer_pending("local".into(), 2)
+            .expect("the replacement room is still open");
+    }
+
+    /// The lease is lost after the registration's first owner check and before
+    /// its slot. The slot is given back and nothing is published for it.
+    #[tokio::test]
+    async fn remote_join_gives_its_slot_back_when_the_lease_is_lost_meanwhile() {
+        // The hook is keyed by community, so this test has its own.
+        let own = CommunityId::from_uuid(Uuid::new_v4());
+        let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+        let rooms = Arc::new(AudioRoomManager::new());
+        let owners = Arc::new(HuddleOwnerRegistry::new());
+        let room = rooms.get_or_create(own, fenced.session_id);
+        room.add_peer_pending("local".into(), 2).unwrap();
+        let lost = owners.install_for_test(own, fenced.session_id, fenced.generation);
+        let dir = Arc::new(FakeDir {
+            live_fence: Some((own, fenced)),
+            ..FakeDir::default()
+        });
+        let (checked, reserve) = crate::nip_fi_test_hooks::audio_remote_reservation_hook::arm(own);
+        let (mut client, served) = serve_remote_with(dir, &rooms, &owners, fenced);
+        send_register_in(&mut client, fenced, own).await;
+        checked.await.unwrap();
+        lost.cancel();
+        reserve.notify_one();
+
+        let first = client.recv_frame().await.unwrap();
+        assert!(
+            matches!(
+                first,
+                Some(MeshStreamFrame::Goodbye {
+                    reason: GoodbyeReason::StaleGeneration,
+                    ..
+                })
+            ),
+            "expected a Goodbye and no reply, got {first:?}"
+        );
+        served.await.unwrap().unwrap();
+        assert_eq!(room.peers.len(), 1);
+        assert!(!room.is_admitted_fence(&fenced));
     }
 
     /// One stream serves one community. A later registration that names another
@@ -4034,7 +4111,7 @@ mod tests {
 
             let (_, ended) = room.remove_peer_silent_and_check_ended(winner);
             assert!(ended, "the waiting client must not hold the room open");
-            assert!(rooms.cleanup_ended_room(&room));
+            assert!(rooms.cleanup_ended_room(&room, || {}));
             if drain {
                 owners.drain_all();
             }

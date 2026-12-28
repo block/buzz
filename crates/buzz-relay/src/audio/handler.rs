@@ -1479,6 +1479,7 @@ async fn run_active_audio_connection(
         remote_session: None,
         remote_stream: None,
         peer_id: None,
+        owner: None,
         room: Arc::clone(&room),
         audio_rooms: Arc::clone(&state.audio_rooms),
     };
@@ -1533,7 +1534,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 state
                     .audio_rooms
                     .cleanup_if_empty(tenant.community(), channel_id);
@@ -1559,7 +1560,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 state
                     .audio_rooms
                     .cleanup_if_empty(tenant.community(), channel_id);
@@ -1574,7 +1575,7 @@ async fn run_active_audio_connection(
             if let Some(t) = _nip_fi_admission_expiry.take() {
                 let _ = t.await;
             }
-            let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+            guard.release_before_commit().await; // pre-add-peer; owner_generation not set
             crate::connection::send_exit_frames_bounded(
                 &mut ws_send,
                 terminal_exit_frames(&mut terminal_ctrl_rx, &disconnect_reason),
@@ -1599,7 +1600,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 crate::connection::send_exit_frames_bounded(
                     &mut ws_send,
                     terminal_exit_frames(&mut terminal_ctrl_rx, &disconnect_reason),
@@ -1645,7 +1646,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 return;
             }
             Err(crate::audio::room::AdmissionError::Ended) => {
@@ -1658,7 +1659,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 return;
             }
             Err(crate::audio::room::AdmissionError::VersionMismatch { pinned, requested }) => {
@@ -1675,7 +1676,7 @@ async fn run_active_audio_connection(
                 if let Some(t) = _nip_fi_admission_expiry.take() {
                     let _ = t.await;
                 }
-                let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+                guard.release_before_commit().await; // pre-add-peer; owner_generation not set
                 return;
             }
         };
@@ -1740,6 +1741,7 @@ async fn run_active_audio_connection(
             }
             _ => {}
         }
+        guard.owner = owner_generation.map(|generation| (Arc::clone(&mesh.owners), generation));
     }
 
     // B1: check for mid-admission expiry immediately after peer is registered
@@ -1763,13 +1765,7 @@ async fn run_active_audio_connection(
         }
         // Fix 7c: owner_generation is now resolved before this exit, so we can
         // correctly fence the room-empty owner lease release. [FI-TRACE-OWNER-CLEANUP-GAP]
-        let room_cleaned = guard.release_before_commit().await;
-        if room_cleaned {
-            if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                mesh.owners
-                    .release(tenant.community(), channel_id, generation);
-            }
-        }
+        guard.release_before_commit().await;
         crate::connection::send_exit_frames_bounded(
             &mut ws_send,
             terminal_exit_frames(&mut terminal_ctrl_rx, &disconnect_reason),
@@ -2039,7 +2035,7 @@ async fn run_active_audio_connection(
                 state
                     .audio_rooms
                     .cleanup_if_empty(tenant.community(), channel_id);
-                let _ = guard.release_before_commit().await;
+                guard.release_before_commit().await;
                 return;
             }
         }
@@ -2057,16 +2053,10 @@ async fn run_active_audio_connection(
             }
             // I1: lease is still guard-owned (attach_signals not yet called).
             // `guard.release_before_commit()` directly awaits directory.release().
-            // Fix 7: if the pending peer empties the room, fence owners.release
-            // on the owner generation so a stale teardown cannot release a newer
-            // epoch. [FI-TRACE-OWNER-CLEANUP-GAP]
-            let room_cleaned = guard.release_before_commit().await;
-            if room_cleaned {
-                if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners
-                        .release(tenant.community(), channel_id, generation);
-                }
-            }
+            // Fix 7: if the pending peer empties the room, it also releases the
+            // owner entry, fenced on the owner generation so a stale teardown
+            // cannot release a newer epoch. [FI-TRACE-OWNER-CLEANUP-GAP]
+            guard.release_before_commit().await;
             // Drain the terminal denial frame (already queued by expiry task).
             crate::connection::send_exit_frames_bounded(
                 &mut ws_send,
@@ -2086,13 +2076,7 @@ async fn run_active_audio_connection(
             }
             // I1: lease is still guard-owned; guard.release_before_commit() releases it.
             // Fix 7: [FI-TRACE-OWNER-CLEANUP-GAP]
-            let room_cleaned = guard.release_before_commit().await;
-            if room_cleaned {
-                if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners
-                        .release(tenant.community(), channel_id, generation);
-                }
-            }
+            guard.release_before_commit().await;
             crate::connection::send_exit_frames_bounded(
                 &mut ws_send,
                 [WsMessage::Text(
@@ -2127,13 +2111,7 @@ async fn run_active_audio_connection(
             }
             // I1: lease is still guard-owned; guard.release_before_commit() releases it.
             // Fix 7: [FI-TRACE-OWNER-CLEANUP-GAP]
-            let room_cleaned = guard.release_before_commit().await;
-            if room_cleaned {
-                if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners
-                        .release(tenant.community(), channel_id, generation);
-                }
-            }
+            guard.release_before_commit().await;
             exit_authorization_refusal(
                 &mut ws_send,
                 &control,
@@ -2157,13 +2135,7 @@ async fn run_active_audio_connection(
             }
             // I1: lease is still guard-owned; guard.release_before_commit() releases it.
             // Fix 7: [FI-TRACE-OWNER-CLEANUP-GAP]
-            let room_cleaned = guard.release_before_commit().await;
-            if room_cleaned {
-                if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners
-                        .release(tenant.community(), channel_id, generation);
-                }
-            }
+            guard.release_before_commit().await;
             // The creator-signed link is the authority for the auto-add.
             exit_authorization_refusal(
                 &mut ws_send,
@@ -2187,13 +2159,7 @@ async fn run_active_audio_connection(
             }
             // I1: lease is still guard-owned; guard.release_before_commit() releases it.
             // Fix 7: [FI-TRACE-OWNER-CLEANUP-GAP]
-            let room_cleaned = guard.release_before_commit().await;
-            if room_cleaned {
-                if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners
-                        .release(tenant.community(), channel_id, generation);
-                }
-            }
+            guard.release_before_commit().await;
             exit_authorization_refusal(
                 &mut ws_send,
                 &control,
@@ -2443,19 +2409,15 @@ async fn run_active_audio_connection(
     )
     .await;
 
-    let room_emptied = if should_auto_end {
+    let room_settled = if should_auto_end {
         match room.end_handler.get() {
-            Some(handler) if handler.finish(&room, Some(&pubkey_hex)).await => {
-                state.audio_rooms.cleanup_ended_room(&room)
-            }
-            _ => false,
+            Some(handler) => handler.finish(&room, Some(&pubkey_hex)).await,
+            None => false,
         }
-    } else if remote_session.is_some() {
-        state.audio_rooms.cleanup_ended_room(&room)
     } else {
-        // Another leaver owns finalization. Keep its ended admission gate
-        // installed while archival is in flight.
-        false
+        // On the owner pod another leaver owns finalization. Keep its ended
+        // admission gate installed while archival is in flight.
+        remote_session.is_some()
     };
 
     // Owner path: release this room's lease when the room empties, so a new
@@ -2464,11 +2426,13 @@ async fn run_active_audio_connection(
     // emptied and a re-acquire installed a newer epoch in the gap, `release`
     // is a no-op for the stale generation and leaves the live renewer running.
     // Only the last leaver empties the room, so exactly one release fires.
-    if room_emptied {
-        if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-            mesh.owners
-                .release(tenant.community(), channel_id, generation);
-        }
+    if room_settled {
+        state.audio_rooms.cleanup_ended_room(&room, || {
+            if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
+                mesh.owners
+                    .release(tenant.community(), channel_id, generation);
+            }
+        });
     }
 
     info!(
@@ -3094,6 +3058,9 @@ struct HuddleAdmissionGuard {
     remote_stream: Option<buzz_relay_mesh::MeshStream>,
     /// Peer ID in the local room once `add_peer[_at_index]` succeeded.
     peer_id: Option<Uuid>,
+    /// Owner registry and the generation this join saw as owner. A pre-commit
+    /// exit that empties the room releases that generation's entry with it.
+    owner: Option<(std::sync::Arc<crate::audio::join::HuddleOwnerRegistry>, u64)>,
     /// Back-reference to the room for `remove_peer` on pre-commit exit.
     room: std::sync::Arc<crate::audio::room::Room>,
     /// Back-reference to the room manager for `cleanup_if_empty`.
@@ -3108,14 +3075,11 @@ impl HuddleAdmissionGuard {
     ///   awaits the result before returning ("released before return" is
     ///   literal — no detached task). Warns on release error.
     /// - Remote registration: UnregisterPeer + Goodbye(SessionEnded) on stream.
-    /// - Peer in room: remove_peer + cleanup_if_empty.
-    ///
-    /// Returns `true` when the room was cleaned up (i.e., the peer removal
-    /// left it empty and it was removed from the manager). Used by pre-commit
-    /// exit paths to fence `owners.release` against the pending peer's owner
-    /// generation when the committed owner has already left.
-    /// [Fix 7: FI-TRACE-OWNER-CLEANUP-GAP]
-    async fn release_before_commit(&mut self) -> bool {
+    /// - Peer in room: remove_peer, then remove the room if that left it empty.
+    ///   The owner entry of `owner`'s generation is released in the same step,
+    ///   for when the committed owner has already left.
+    ///   [Fix 7: FI-TRACE-OWNER-CLEANUP-GAP]
+    async fn release_before_commit(&mut self) {
         // Release the unattached lease by calling directory.release directly.
         // This is an awaited call, so "release before return" is guaranteed —
         // no detached renewer task that could outlive the caller.
@@ -3144,23 +3108,27 @@ impl HuddleAdmissionGuard {
         // is still pending (committed=false). Use `remove_peer_silent` to
         // avoid emitting a phantom `left` delta.
         // [Fix B: FI-TRACE-COMMIT-BEFORE-PUBLISH]
-        if let Some(pid) = self.peer_id.take() {
-            if was_remote {
-                self.room.remove_peer_silent(pid);
-                return self.audio_rooms.cleanup_ended_room(&self.room);
-            }
+        let Some(pid) = self.peer_id.take() else {
+            return;
+        };
+        if was_remote {
+            self.room.remove_peer_silent(pid);
+        } else {
             let (_, should_end) = self.room.remove_peer_silent_and_check_ended(pid);
             if !should_end {
-                return false;
+                return;
             }
             if let Some(handler) = self.room.end_handler.get() {
                 if !handler.finish(&self.room, None).await {
-                    return false;
+                    return;
                 }
             }
-            return self.audio_rooms.cleanup_ended_room(&self.room);
         }
-        false
+        self.audio_rooms.cleanup_ended_room(&self.room, || {
+            if let Some((owners, generation)) = &self.owner {
+                owners.release(self.room.community_id, self.room.channel_id, *generation);
+            }
+        });
     }
 
     /// Take the remote session (consumed at commit-won for the send-loop task).
@@ -6566,11 +6534,12 @@ mod tests {
             remote_session: None,
             remote_stream: None,
             peer_id: None,
+            owner: None,
             room,
             audio_rooms,
         };
 
-        let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+        guard.release_before_commit().await; // pre-add-peer; owner_generation not set
 
         // `release_before_commit` now calls `directory.release` directly and
         // awaits it — no detached renewer task. Release is complete by the time
@@ -6583,7 +6552,7 @@ mod tests {
 
         // Guard is idempotent — calling release_before_commit again must not
         // trigger a second release (lease field is now None).
-        let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+        guard.release_before_commit().await; // pre-add-peer; owner_generation not set
         let release_calls_after = *dir.release_calls.lock().unwrap();
         assert_eq!(
             release_calls_after, 1,
@@ -6674,11 +6643,12 @@ mod tests {
             remote_session: Some(session),
             remote_stream: Some(stream),
             peer_id: None,
+            owner: None,
             room,
             audio_rooms,
         };
 
-        let _ = guard.release_before_commit().await; // pre-add-peer; owner_generation not set
+        guard.release_before_commit().await; // pre-add-peer; owner_generation not set
 
         // Stream must have received UnregisterPeer (Data) then Goodbye, then finish.
         let sent = frames.lock().unwrap().clone();
@@ -12828,8 +12798,11 @@ mod tests {
                 assert!(pod.generation().is_some());
 
                 let expected = if expires {
-                    let wait = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
-                    tokio::time::sleep(wait + Duration::from_millis(300)).await;
+                    let sockets = &pod.state.community_connections;
+                    let cancel = sockets.cancel_token_for_test(community);
+                    tokio::time::timeout(Duration::from_secs(10), cancel.cancelled())
+                        .await
+                        .expect("the session expires while the join is publishing");
                     nip_fi_audio_denial_frames()
                 } else {
                     assert_eq!(
@@ -14776,7 +14749,7 @@ mod tests {
         // B) Pass a different generation (e.g. 0) to release → generation-fence
         //    rejects the call → entry still present → assertion panics.
         //
-        // C) Skip the `if room_cleaned` guard (call release unconditionally) → the
+        // C) Release outside `cleanup_ended_room` (unconditionally) → the
         //    scenario where room was NOT cleaned still releases the lease — that
         //    oracle is documented in the handler; this test shows the correct path.
         #[test]
@@ -14806,7 +14779,7 @@ mod tests {
                 "F7b: pre-B1 lookup must return the correct generation"
             );
 
-            // Simulate room_cleaned = true (last peer left), entry must exist.
+            // Simulate the last peer leaving; the entry must exist.
             assert!(
                 owners.has_entry(community, channel_id),
                 "F7b: entry must be present before release"
@@ -14840,7 +14813,7 @@ mod tests {
         // 3. Handler sets `owner_generation = Some(77)`.
         // 4. `after_add_peer` hook fires → test cancels `conn_cancel`.
         // 5. `check_cancel!(cleanup: {...})` → `release_before_commit()` removes the single
-        //    peer → `room_cleaned = true` → `mesh.owners.release(channel_id, 77)` →
+        //    peer → the empty room is removed → `owners.release(.., 77)` →
         //    generation-fenced release succeeds → entry removed.
         // 6. Assert `!mesh.owners.has_entry(channel_id)`.
         //
@@ -15101,8 +15074,8 @@ mod tests {
             // Fix 7c moves owner_generation resolution to BEFORE the B1 cancel
             // check. With it in place:
             //   owner_generation = Some(77) at the B1 point
-            //   room_cleaned = true (single peer removed)
-            //   → mesh.owners.release(channel_id, 77) fires
+            //   the room is removed (its single peer left)
+            //   → owners.release(.., 77) fires in the same step
             //   → generation-fenced release succeeds (77 == 77)
             //   → entry absent
             //

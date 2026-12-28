@@ -932,6 +932,19 @@ mod tests {
                 streams: StdMutex::new(Vec::new()),
             })
         }
+
+        async fn next_datagram(&self) -> (RuntimeId, MeshDatagram) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(got) = self.datagrams.lock().unwrap().pop() {
+                        return got;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("datagram should arrive")
+        }
     }
 
     impl InboundHandler for Arc<RecordingHandler> {
@@ -1009,18 +1022,9 @@ mod tests {
                 .await
                 .expect("gossip should carry the capability to a");
             }
-            handler.datagrams.lock().unwrap().clear();
             a.send_datagram(b.local_runtime_id(), dgram.clone())
                 .unwrap();
-
-            timeout(Duration::from_secs(5), async {
-                while handler.datagrams.lock().unwrap().is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("datagram should arrive");
-            let got = handler.datagrams.lock().unwrap()[0].clone();
+            let got = handler.next_datagram().await;
             assert_eq!(got, (a.local_runtime_id(), expected));
         }
         a.shutdown();
@@ -1028,10 +1032,13 @@ mod tests {
     }
 
     /// A connection can outlive its membership record. The peer may read the
-    /// community, so it must not get a datagram without one: drop the frame.
+    /// community, so it must not get a datagram without one: drop the frame. Once
+    /// the record is back, the next frame goes out and names its community.
     #[tokio::test]
     async fn transport_datagram_is_dropped_while_the_peer_record_is_missing() {
         let (a, b) = connected_pair().await;
+        let handler = RecordingHandler::new();
+        b.set_inbound(Box::new(Arc::clone(&handler)));
         let to = b.local_runtime_id();
         let dgram = MeshDatagram {
             community_id: Some(Uuid::from_u128(0xC0FFEE)),
@@ -1045,8 +1052,18 @@ mod tests {
         assert_eq!(a.membership().prune_expired_at(u64::MAX), 1);
         assert!(a.connected_peers().contains(&to));
 
-        let err = a.send_datagram(to, dgram).unwrap_err();
+        let err = a.send_datagram(to, dgram.clone()).unwrap_err();
         assert!(matches!(err, MeshError::PeerRecordMissing(id) if id == to));
+
+        let record = b.membership().update_local(|record| {
+            record
+                .capabilities
+                .push(COMMUNITY_DATAGRAM_CAPABILITY.to_string());
+        });
+        assert!(a.membership().apply_gossip_record(record));
+        a.send_datagram(to, dgram.clone()).unwrap();
+        let got = handler.next_datagram().await;
+        assert_eq!(got, (a.local_runtime_id(), dgram));
         a.shutdown();
         b.shutdown();
     }
