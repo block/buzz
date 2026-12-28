@@ -97,6 +97,10 @@ auto-discover the admin endpoint instead of requiring manual URL entry. IPv6
 admin hosts must be bracketed (`[::1]`, `[::1]:3000`); an unbracketed literal is
 a startup error.
 
+In `nip98` mode, a client can also ask the community relay for its own staff
+role instead of calling the admin host to find out. See
+[NIP-SR](../nips/NIP-SR.md).
+
 Each request requires:
 
 ```http

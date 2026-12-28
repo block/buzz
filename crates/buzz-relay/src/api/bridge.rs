@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -1985,6 +1986,10 @@ async fn query_member_events(
             &raw_filters,
         )
         .await;
+    }
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
     }
     let routed = || caller.read_artifact(&raw_filters);
     if let Some(result) =

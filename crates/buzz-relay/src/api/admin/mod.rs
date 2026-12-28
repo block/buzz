@@ -18,8 +18,7 @@ use buzz_db::Scope;
 use std::sync::Arc;
 
 use auth::{
-    admin_role_str, admin_source_str, authorize_read, authorize_write, AdminAccess, AdminRole,
-    AdminSource,
+    admin_source_str, authorize_read, authorize_write, AdminAccess, AdminRole, AdminSource,
 };
 use axum::{
     body::Bytes,
@@ -44,7 +43,9 @@ pub(crate) fn is_admin_host(state: &crate::state::AppState, headers: &HeaderMap)
 /// [`auth::admin_api_origin`]). Re-exported so the NIP-11 builder can derive
 /// the advertised origin without reaching into the private `auth` module.
 pub(crate) use auth::admin_api_origin;
-pub(crate) use auth::{is_explicit_relay_operator, is_relay_operator};
+pub(crate) use auth::{
+    admin_role_str, is_explicit_relay_operator, is_relay_operator, lookup_admin_principal,
+};
 
 /// Build the deployment-admin routes.
 ///

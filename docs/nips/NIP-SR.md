@@ -1,0 +1,78 @@
+NIP-SR
+======
+
+Staff Role
+----------
+
+`draft` `optional` `relay`
+
+**Depends on**: NIP-01, NIP-11, NIP-98
+
+A deployment can have staff: operators and moderators who use its admin API,
+which NIP-11 advertises as `admin_api`. This NIP lets a client learn whether
+its own key is staff over the community connection it already has, so it can
+show or hide staff screens without calling the admin host and reading a
+refusal as the answer.
+
+## Kind
+
+| Kind | Name | Signer | Stored |
+|------|------|--------|--------|
+| `39012` | Staff role | relay | No; built for each query |
+
+## Query
+
+Send one filter to `POST /query`:
+
+```json
+[{"kinds": [39012], "#p": ["<your public key>"]}]
+```
+
+The request MUST carry a NIP-98 signature, even on a relay that accepts
+unsigned reads. `#p` MUST be the signer's own key. A relay MUST refuse another
+subject, a second filter, or any other filter field with 400, so nobody can
+use this query to find out who the staff are. The one optional field is
+`"limit": 1`. An agent asks about its own key,
+never its owner's.
+
+## Response
+
+An ordinary event array holding one event:
+
+```json
+[{
+  "kind": 39012,
+  "pubkey": "<relay public key>",
+  "tags": [["d", "<your public key>"], ["p", "<your public key>"]],
+  "content": "{\"role\":\"moderator\"}"
+}]
+```
+
+| `role` | Meaning |
+|--------|---------|
+| `"operator"` | May moderate and manage staff |
+| `"moderator"` | May moderate |
+| `null` | Not staff |
+
+The relay reads the same roster that its admin API checks. If it can't read
+the roster, it MUST answer with an error, not with `null`.
+
+The array is empty when the relay has no answer:
+
+- it has no admin API;
+- its admin API doesn't identify callers by key, so no key has a role; or
+- it doesn't support this NIP.
+
+## Client behavior
+
+- Verify the signature against the NIP-11 `self` key, and check that both tags
+  name your key.
+- Treat an empty array as "unknown", not as "not staff".
+- Treat the role as a hint about what to show. It grants nothing: the admin
+  API checks every request itself.
+- Ask again when it matters, such as when the user opens settings. The event
+  describes the roster at `created_at`, and the relay sends no update when a
+  role changes.
+
+The event is never stored or broadcast. Clients can't publish it, and a
+WebSocket `REQ` for it returns nothing.
