@@ -174,7 +174,8 @@ Configuration (flags override env vars):
 The 'pack' subcommand runs locally and does not require a relay connection.
 
 Exit codes: 0=ok  1=bad input  2=relay/network error  3=auth error  4=other  5=write conflict
-Errors are JSON on stderr: {\"error\": \"<category>\", \"message\": \"<detail>\"}"
+Errors are JSON on stderr: {\"error\": \"<category>\", \"message\": \"<detail>\"}
+On a terminal, a command given without its subcommand prints its help instead."
 )]
 struct Cli {
     /// Relay URL; a bare host means https://. Overrides BUZZ_RELAY_URL env

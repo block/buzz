@@ -61,7 +61,7 @@ enforcing relay's `401` without them is an `auth_error` naming both settings.
 
 ## Usage
 
-All output is JSON on stdout. Errors are JSON on stderr. Exit codes: 0=ok, 1=user error, 2=network, 3=auth, 4=other, 5=write conflict.
+All output is JSON on stdout. Errors are JSON on stderr, except that a command given without its subcommand prints help on a terminal. Exit codes: 0=ok, 1=user error, 2=network, 3=auth, 4=other, 5=write conflict.
 
 ```bash
 # Set relay URL (defaults to http://localhost:3000)

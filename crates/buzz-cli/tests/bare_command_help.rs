@@ -48,9 +48,12 @@ fn a_terminal_gets_the_short_help_as_text() {
             assert!(help.contains("\nUsage: buzz"), "{help}");
             assert_eq!(text.replace("\r\n", "\n"), help, "{args:?} {env:?}");
         }
-        let (code, text) = run_on_a_terminal(buzz(&["--bogus"], env));
-        assert_eq!(code, Some(1), "{env:?}: {text}");
-        assert!(text.contains("\"user_error\""), "{env:?}: {text}");
+        // Other usage errors stay JSON, even where `-h` would have help to show.
+        for args in [&["--bogus"][..], &["messages", "send"][..]] {
+            let (code, text) = run_on_a_terminal(buzz(args, env));
+            assert_eq!(code, Some(1), "{args:?} {env:?}: {text}");
+            assert!(text.contains("\"user_error\""), "{args:?} {env:?}: {text}");
+        }
     }
 }
 
