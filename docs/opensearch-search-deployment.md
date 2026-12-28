@@ -797,6 +797,15 @@ could not answer, unless that index is `retired`, and when it was given no
 shadow line. It names a failure only by kind, because what the command printed may
 name an operator: run the lookup yourself to see the rest.
 
+It exits 1 too when the shadow lines are not the whole evidence, and counts
+those under `incomplete` for each query shape. `short_lines` name fewer
+messages than `postgres_hits` and `recall_at_page` say were missed, and
+`unnamed_ids` is how many they leave out. `uncounted_lines` lack those numbers.
+A `prefix`/`relevance` search with hits on both sides names none by design and
+counts as neither. Relays from before the id lists log short lines, and still
+older ones uncounted lines, so expect them while a rollout is under way. An
+empty `missed` then does not mean that nothing was missed.
+
 ## Changing the mapping
 
 The index name carries its mapping version (see

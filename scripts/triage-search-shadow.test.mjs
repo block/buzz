@@ -14,6 +14,8 @@ const id = (n) => n.toString(16).padStart(64, "0");
 /** `secs` after the search; negative is before it. */
 const at = (secs) => new Date(Date.parse(SEARCHED) + secs * 1000).toISOString();
 
+/** A shadow line whose counts say it names every miss, unless `fields` says
+ * otherwise. */
 const line = (fields = {}) => ({
   message: "search shadow comparison",
   community: COMMUNITY,
@@ -28,8 +30,15 @@ const line = (fields = {}) => ({
   per_page: 100,
   filters: "none",
   pg_only_check: "ok",
+  postgres_hits: 10,
+  recall_at_page: 1 - namedBy(fields) / 10,
   ...fields,
 });
+/** How many ids the lists in `fields` hold. */
+const namedBy = (fields) =>
+  Object.entries(fields)
+    .filter(([field]) => field.endsWith("_ids"))
+    .flatMap(([, ids]) => ids.split(",")).length;
 
 /** A live, indexed, current message received 10 seconds before the search. */
 const message = ({ postgres, outbox, index, ...rest } = {}) => ({
@@ -410,7 +419,70 @@ test("only unmatched ids that gate nothing are sampled", () => {
     comparisons: SAMPLE + 5,
     checks: { ok: SAMPLE + 5 },
     missed: { unmatched: { text_difference: SAMPLE, not_sampled: 5 } },
+    incomplete: { short_lines: 0, unnamed_ids: 0, uncounted_lines: 0 },
   });
+});
+
+test("a line that names fewer misses than it counts is incomplete", () => {
+  const none = { short_lines: 0, unnamed_ids: 0, uncounted_lines: 0 };
+  const short = (unnamed_ids) => ({ short_lines: 1, unnamed_ids, uncounted_lines: 0 });
+  const uncounted = { ...none, uncounted_lines: 1 };
+  const three = { postgres_hits: 10, recall_at_page: 0.7 };
+  const pgOnly = { outcome: "pg_only", postgres_hits: 10, recall_at_page: 0 };
+  const cases = [
+    // From a relay that named no misses here, or at most three.
+    [three, short(3)],
+    [{ ...pgOnly, pg_only_ids: [1, 2, 3].map(id).join() }, short(7)],
+    [{ ...three, sort: "newest", pg_only_ids: id(1) }, short(2)],
+    [{ ...three, mode: "prefix", sort: "newest" }, short(3)],
+    // The ids count across the lists, and each once.
+    [{ ...three, pg_unindexed_ids: id(1), pg_late_ids: id(2), pg_only_ids: id(3) }, none],
+    [{ ...three, pg_unindexed_ids: `${id(1)},${id(1)}`, pg_late_ids: id(1) }, short(2)],
+    // A tenth is not exact in binary: 10 * (1 - 0.9) is a little under 1.
+    [{ postgres_hits: 10, recall_at_page: 0.9 }, short(1)],
+    [{ postgres_hits: 10, recall_at_page: 0.9, pg_late_ids: id(1) }, none],
+    // Too many is odd, but leaves no miss out.
+    [{ postgres_hits: 10, recall_at_page: 0.9, pg_late_ids: `${id(1)},${id(2)}` }, none],
+    [{ postgres_hits: 3, recall_at_page: 2 / 3 }, short(1)],
+    [{ postgres_hits: 10, recall_at_page: 1 }, none],
+    // A prefix relevance search names none by design, but for one that
+    // OpenSearch found nothing for.
+    [{ ...three, mode: "prefix" }, none],
+    [{ ...pgOnly, mode: "prefix" }, short(10)],
+    // Without hits on Postgres' side, or without an answer, nothing is missed.
+    ...["both_empty", "os_only", "os_timeout", "os_failed", "pg_failed"].map((outcome) => [
+      { outcome, postgres_hits: undefined, recall_at_page: undefined },
+      none,
+    ]),
+    // A line that cannot say how many it missed is no proof of none.
+    [{ postgres_hits: undefined }, uncounted],
+    [{ recall_at_page: undefined }, uncounted],
+    [{ recall_at_page: "0.7" }, uncounted],
+    [{ recall_at_page: 1.5 }, uncounted],
+    [{ recall_at_page: -0.5 }, uncounted],
+    [{ postgres_hits: -1 }, uncounted],
+    [{ postgres_hits: 2.5 }, uncounted],
+    [{ outcome: undefined }, uncounted],
+    [{ mode: "prefix", recall_at_page: undefined }, none],
+  ];
+  for (const [fields, expected] of cases) {
+    const { shapes } = triage([line(fields)], ({ ids }) =>
+      answered(ids.map((event_id) => message({ event_id }))),
+    );
+    const [shape] = Object.values(shapes);
+    assert.deepEqual(shape.incomplete, expected, JSON.stringify(fields));
+  }
+  // Lines add up, each under its own shape.
+  const { shapes } = triage(
+    [line(three), line(three), line(), line({ ...three, sort: "newest" })],
+    neverCalled,
+  );
+  assert.deepEqual(shapes["fulltext/relevance"].incomplete, {
+    ...none,
+    short_lines: 2,
+    unnamed_ids: 6,
+  });
+  assert.deepEqual(shapes["fulltext/newest"].incomplete, short(3));
 });
 
 test("a failed lookup leaves its ids unresolved and is reported", () => {
@@ -525,6 +597,18 @@ test("the command runs the lookup and reports its failure", () => {
         assert.doesNotMatch(output, /someone|secretword/);
       }
     }
+    // Fewer ids than misses is not "nothing missed" either, and what is named
+    // still gets its cause.
+    const short = run(
+      "in-pod",
+      JSON.stringify(line({ pg_unindexed_ids: id(1), postgres_hits: 10, recall_at_page: 0.7 })),
+    );
+    assert.equal(short.status, 1);
+    assert.equal(JSON.parse(short.stdout).messages[0].cause, "confirmed_lag");
+    assert.match(short.stderr, /fulltext\/relevance: misses without an id: 2 \(lines: 1\)/);
+    const uncounted = run("in-pod", JSON.stringify(line({ recall_at_page: undefined })));
+    assert.equal(uncounted.status, 1);
+    assert.match(uncounted.stderr, /fulltext\/relevance: lines without a count of misses: 1/);
     // Lines wrapped by a log exporter, or a fetch that returned nothing, must
     // not read as "nothing missed".
     const wrapped = JSON.stringify({ log: line({ pg_unindexed_ids: id(1) }) });

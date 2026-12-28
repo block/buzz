@@ -11,9 +11,14 @@
 // Everything after `--` is the command to run in place of `buzz-admin`, for
 // example one that runs it inside a pod. Exits 0 when every lookup answered,
 // 1 when one failed (its ids are "unresolved" in the report), when the index
-// could not answer and is not retired, or when no shadow line was given, 2 on
-// bad usage. A failure is named by kind only: what the command printed can name
-// an operator, so run it yourself to see that.
+// could not answer and is not retired, when a line names fewer missed ids than
+// it counts or cannot say how many it missed (`incomplete` in the report), or
+// when no shadow line was given, 2 on bad usage. A failure is named by kind
+// only: what the command printed can name an operator, so run it yourself to
+// see that.
+//
+// A prefix/relevance line with hits on both sides names no ids by design, and
+// is not held to its count.
 //
 // Run it every few minutes: an edit, an owner link or a rebuild repairs a
 // document, and then lag can no longer be told from a gap. Leave out lines
@@ -41,6 +46,10 @@ const LISTS = {
   pg_late_ids: "late",
   pg_only_ids: "past_page",
 };
+
+/** The outcomes with no miss to name: Postgres had no hits, or one of the two
+ * gave no answer to compare. */
+const NO_MISSES = new Set(["both_empty", "os_only", "os_timeout", "os_failed", "pg_failed"]);
 
 const EVENT_ID = /^[0-9a-f]{64}$/;
 const COMMUNITY = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -92,6 +101,28 @@ function category(line) {
     per_page: line.per_page ?? null,
     filters: line.filters ?? null,
   };
+}
+
+/** How many misses `line` counts but does not name, or null when it cannot
+ * say. A relay from before the id lists named none for some searches, and at
+ * most three for the others. */
+function unnamedMisses(line) {
+  const { outcome, postgres_hits: hits, recall_at_page: recall } = line;
+  if (NO_MISSES.has(outcome)) return 0;
+  // The engines differ here by design, so the relay names none.
+  if (outcome === "both_hits" && category(line).shape === "prefix/relevance") return 0;
+  const counted =
+    (outcome === "both_hits" || outcome === "pg_only") &&
+    Number.isInteger(hits) &&
+    hits > 0 &&
+    typeof recall === "number" &&
+    recall >= 0 &&
+    recall <= 1;
+  if (!counted) return null;
+  const named = new Set(
+    Object.keys(LISTS).flatMap((field) => (line[field] ?? "").split(",").filter(Boolean)),
+  );
+  return Math.max(0, Math.round(hits * (1 - recall)) - named.size);
 }
 
 /** Every missed id of `lines`, and whether it needs a lookup. */
@@ -376,7 +407,12 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
   }
   const shapes = {};
   const shapeOf = (name) => {
-    shapes[name] ??= { comparisons: 0, checks: {}, missed: {} };
+    shapes[name] ??= {
+      comparisons: 0,
+      checks: {},
+      missed: {},
+      incomplete: { short_lines: 0, unnamed_ids: 0, uncounted_lines: 0 },
+    };
     return shapes[name];
   };
   for (const line of lines) {
@@ -384,6 +420,12 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
     shape.comparisons += 1;
     if (line.pg_only_check) {
       shape.checks[line.pg_only_check] = (shape.checks[line.pg_only_check] ?? 0) + 1;
+    }
+    const unnamed = unnamedMisses(line);
+    if (unnamed === null) shape.incomplete.uncounted_lines += 1;
+    else if (unnamed) {
+      shape.incomplete.short_lines += 1;
+      shape.incomplete.unnamed_ids += unnamed;
     }
   }
   const messages = missed.map(({ lookup: _, channels: __, ...entry }, i) => {
@@ -445,11 +487,18 @@ async function main() {
   );
   console.log(JSON.stringify({ lines: lines.length, ignored_lines: ignored, ...report }, null, 2));
   for (const { index, error } of report.failures) console.error(`${index}: ${error}`);
+  let incomplete = false;
+  for (const [shape, { incomplete: found }] of Object.entries(report.shapes)) {
+    const { short_lines: short, unnamed_ids: unnamed, uncounted_lines: uncounted } = found;
+    if (short) console.error(`${shape}: misses without an id: ${unnamed} (lines: ${short})`);
+    if (uncounted) console.error(`${shape}: lines without a count of misses: ${uncounted}`);
+    incomplete ||= short + uncounted > 0;
+  }
   if (!lines.length) {
     console.error("no shadow lines were given, so this says nothing about misses");
     return 1;
   }
-  return report.failures.length ? 1 : 0;
+  return report.failures.length || incomplete ? 1 : 0;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
