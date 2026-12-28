@@ -339,7 +339,8 @@ impl Fixture {
         }
         sqlx::query(
             "UPDATE personal_read_frontiers SET \
-                through_timestamp = through_timestamp - interval '1 hour' \
+                through_timestamp = through_timestamp - interval '1 hour', \
+                engaged_at = engaged_at - interval '1 hour' \
              WHERE community_id = $1",
         )
         .bind(self.community.as_uuid())
@@ -4832,8 +4833,8 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     );
 
     // The other member replies to their own message: no broadcast, no tag,
-    // so no mention, no thread row of mine and no new preview. The relay
-    // stores it and clears the hide in one transaction.
+    // so no mention and no new conversation preview. The relay stores it
+    // (pulling me into the DM thread) and clears the hide in one transaction.
     let reply = f.event(&f.other, 9, "and another thing", 20, vec![]);
     let at = |event: &Event| {
         DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
@@ -4877,13 +4878,15 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
 
     let resurfaced = f.read(&since(marker)).await;
     let ids: Vec<&str> = resurfaced.rows.iter().map(|row| row.id.as_str()).collect();
+    let thread_id = hello.id.to_hex();
+    let dm_id = dm.to_string();
     assert_eq!(
         ids,
-        [dm.to_string().as_str()],
-        "the resurfaced DM is reported"
+        [thread_id.as_str(), dm_id.as_str()],
+        "the resurfaced DM and its new thread are reported"
     );
     let totals = resurfaced.totals.expect("fresh totals");
-    assert_eq!((totals.dm, totals.channel), (1, 1));
+    assert_eq!((totals.dm, totals.channel, totals.thread), (1, 1, 1));
 
     // Hidden again, then re-opened without a message: reported too.
     let me = f.me.public_key().to_bytes();
@@ -4999,7 +5002,7 @@ async fn activity_totals_leave_out_hidden_dms_and_archived_channels() {
     let totals = restored.totals.expect("fresh totals");
     assert_eq!(
         (totals.dm, totals.channel, totals.thread, totals.mention),
-        (2, 2, 1, 1)
+        (2, 2, 2, 1)
     );
 }
 
@@ -5209,6 +5212,71 @@ async fn activity_a_scheduled_reply_leaves_earlier_replies_unread() {
     let joined = f.row(&theirs.id.to_hex()).await;
     assert_eq!(preview_text(&joined), Some("my first here"));
     assert!(!joined.unread, "no one else has replied");
+}
+
+/// A message an agent wrote and the relay stored as mine (`relayed-from`) reads
+/// nothing before it, in the channel or the thread, and is never unread for me.
+/// It still makes me part of its thread. My own posts move my position.
+///
+/// Mutation: ignore `relayed` in `stage`, or `engaged_at` in `changed_sql` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_relayed_message_leaves_earlier_messages_unread() {
+    let f = fixture().await;
+    f.list().await;
+    let channel = f.channel.to_string();
+    let agent = Keys::generate().public_key().to_hex();
+    let relayed = |text: &str, offset| {
+        let tag = Tag::parse(["relayed-from", &agent]).expect("tag");
+        f.event(&f.me, 9, text, offset, vec![tag])
+    };
+
+    let mine = f.post(&f.me, "mine", 10).await;
+    f.store(&relayed("quiet", 20), f.channel, None).await;
+    assert_eq!(f.seen(&channel).await, ("quiet".into(), false, hex(&mine)));
+    let theirs = f.post(&f.other, "a question", 30).await;
+    f.store(&relayed("an update", 40), f.channel, None).await;
+    assert_eq!(
+        f.seen(&channel).await,
+        ("an update".into(), true, hex(&mine))
+    );
+
+    // A broadcast reply is in both timelines and moves neither.
+    let thread = theirs.id.to_hex();
+    let reply = f.reply(&f.me, &theirs, "my reply", 50).await;
+    f.reply(&f.other, &theirs, "their reply", 60).await;
+    f.store(&relayed("to both", 70), f.channel, Some((&theirs, true)))
+        .await;
+    assert_eq!(f.seen(&thread).await, ("to both".into(), true, hex(&reply)));
+    assert_eq!(f.seen(&channel).await, ("to both".into(), true, hex(&mine)));
+
+    let joined = f.post(&f.other, "a new topic", 80).await;
+    f.store(&relayed("joining", 90), f.channel, Some((&joined, false)))
+        .await;
+    let row = f.row(&joined.id.to_hex()).await;
+    assert_eq!(preview_text(&row), Some("joining"));
+    assert!(!row.unread, "no one else has replied");
+
+    let back = f.post(&f.me, "back", 100).await;
+    assert_eq!(f.seen(&channel).await, ("back".into(), false, hex(&back)));
+
+    // One for agents only joins the thread and changes nothing else about it.
+    let old = f.post(&f.other, "an old topic", 110).await;
+    f.reply(&f.other, &old, "an answer", 120).await;
+    let marker = f.list().await.marker.expect("marker");
+    f.age().await;
+    let tags =
+        [["relayed-from", &agent], ["audience", "agents"]].map(|tag| Tag::parse(tag).expect("tag"));
+    let aside = f.event(&f.me, 9, "aside", 130, tags.to_vec());
+    f.store(&aside, f.channel, Some((&old, false))).await;
+    let page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let row = page.rows.iter().find(|row| row.id == old.id.to_hex());
+    assert!(row.expect("the joined thread").unread);
 }
 
 impl Fixture {
@@ -5799,4 +5867,428 @@ async fn activity_pre_upgrade_agents_only_alternate_is_ignored_and_repaired() {
         .await
         .expect("wanting threads");
     assert!(threads.is_empty());
+}
+
+/// In a DM, a reply that earns attention makes every current member part of
+/// its thread even when the sender replies on their own message without
+/// tagging anyone. The same reply in a regular channel, or an agents-only
+/// reply in a DM, leaves the other member off the thread.
+///
+/// Mutations: drop the DM branch in `apply_people` → RED (missing from `me`'s
+/// list and `since`); drop `chan.channel_type = 'dm'` → RED (channel reply
+/// leaks into `me`'s list); drop the `thread.newest.head.is_some()` filter →
+/// RED (agents-only DM reply engages `me`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() {
+    let mut f = fixture().await;
+    let channel = f.channel;
+    f = f.in_a_dm().await;
+    let dm = f.channel;
+    // Start both accounts before any message arrives.
+    let start = f.list().await.marker.expect("marker");
+    f.db.activity(
+        f.community,
+        &f.other.public_key(),
+        DEFAULT_RETENTION_SECONDS,
+        &all(),
+    )
+    .await
+    .expect("start sender account");
+
+    // 1. DM: sender replies on their own message without tagging `me`.
+    let dm_root = f.post(&f.other, "dm root", 10).await;
+    let dm_reply = f.reply(&f.other, &dm_root, "dm follow-up", 20).await;
+    let changed = f
+        .read(&Query {
+            select: Select::Since(start),
+            ..all()
+        })
+        .await;
+    let thread_row = changed
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread returned by since");
+    assert!(thread_row.unread);
+    assert_eq!(
+        thread_row.preview.as_ref().map(|p| p.id.as_str()),
+        Some(dm_reply.id.to_hex().as_str())
+    );
+    assert_eq!(changed.totals.expect("totals").thread, 1);
+    assert!(f.row(&dm_root.id.to_hex()).await.unread);
+
+    // Sender's own read position still advanced: the thread is read for them.
+    let sender_page =
+        f.db.activity(
+            f.community,
+            &f.other.public_key(),
+            DEFAULT_RETENTION_SECONDS,
+            &all(),
+        )
+        .await
+        .expect("sender list");
+    let sender_thread = sender_page
+        .rows
+        .iter()
+        .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
+        .expect("dm thread listed for sender");
+    assert!(!sender_thread.unread);
+    assert_eq!(anchor(sender_thread).0, hex(&dm_reply));
+
+    // 2. Regular channel: the same self-reply does not list or unread for `me`.
+    let ch_root = f.event(&f.other, 9, "channel root", 30, vec![]);
+    f.store(&ch_root, channel, None).await;
+    let ch_reply = f.event(&f.other, 9, "channel follow-up", 40, vec![]);
+    f.store(&ch_reply, channel, Some((&ch_root, false))).await;
+    assert!(!f.listed(&ch_root).await);
+
+    // 3. DM, agents-only reply: stays silent and does not list for `me`.
+    let quiet_root = f.post(&f.other, "dm quiet root", 50).await;
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet_reply = f.event(&f.other, 9, "agents only", 60, vec![agents_tag]);
+    f.store(&quiet_reply, dm, Some((&quiet_root, false))).await;
+    assert!(!f.listed(&quiet_root).await);
+    assert_eq!(f.list().await.totals.expect("totals").thread, 1);
+
+    // 4. DM, agents-only reply on an existing thread with an earlier reply for
+    // everyone: still stays silent and does not re-engage `me`.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear thread frontiers");
+    assert!(!f.listed(&dm_root).await);
+    let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
+    let quiet = f.event(&f.other, 9, "agents only again", 70, vec![agents_tag]);
+    f.store(&quiet, dm, Some((&dm_root, false))).await;
+    assert!(!f.listed(&dm_root).await);
+}
+
+/// Live DM member expansion caps `(member, thread)` pairs at `MAX_STAGED_PEOPLE`
+/// (1,024) in `(root, pubkey)` order and reports truncation, even when a DM has
+/// more than 1,024 members (agents do not count toward the 9-person DM limit).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_live_member_expansion_caps_pairs_and_reports_truncation() {
+    let f = fixture().await.in_a_dm().await;
+    let dm = f.channel;
+    let mut author = [0u8; 32];
+    author[31] = 1;
+    // Replace the fixture's DM members with deterministic pubkeys 1..=600,
+    // plus one writer-role member and one removed member.
+    sqlx::query("DELETE FROM channel_members WHERE community_id = $1 AND channel_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(dm)
+        .execute(&f.pool)
+        .await
+        .expect("clear dm members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(1, 600) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed 600 members");
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) VALUES \
+         ($1, $2, decode(lpad(to_hex(9001), 64, '0'), 'hex'), 'writer', NULL), \
+         ($1, $2, decode(lpad(to_hex(9002), 64, '0'), 'hex'), 'member', clock_timestamp())",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed writer and removed");
+
+    let root_a = [0x10u8; 32];
+    let root_b = [0x20u8; 32];
+
+    // 600 members x 1 root = 600 <= 1,024: no truncation, writer/removed excluded.
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a])
+            .await
+            .expect("apply 1 root");
+    assert!(!truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    assert_eq!(count_a, 600);
+
+    // 600 members x 2 roots = 1,200 > 1,024: truncated; root_a gets all 600,
+    // root_b gets the lowest 424 pubkeys.
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    assert_eq!((count_a, count_b), (600, 424));
+
+    // 1,025 members x 2 roots: root_a caps at 1,024 lowest pubkeys (1,025th
+    // excluded), root_b keeps only the explicit author row, and truncation fires.
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+         SELECT $1, $2, decode(lpad(to_hex(i), 64, '0'), 'hex') \
+         FROM generate_series(601, 1025) AS i",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .execute(&f.pool)
+    .await
+    .expect("seed up to 1025 members");
+    sqlx::query(
+        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("clear frontiers");
+    let truncated =
+        super::writer::apply_dm_roots_for_test(&f.pool, f.community, dm, author, &[root_a, root_b])
+            .await
+            .expect("apply 2 roots on 1025-member dm");
+    assert!(truncated);
+    let count_a: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_a");
+    let count_b: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_b.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count root_b");
+    let has_1025: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_read_frontiers \
+         WHERE community_id = $1 AND channel_id = $2 AND root_id = $3 \
+           AND actor = decode(lpad(to_hex(1025), 64, '0'), 'hex'))",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm)
+    .bind(root_a.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("check 1025th member");
+    assert_eq!((count_a, count_b, has_1025), (1024, 1, false));
+}
+
+/// When a DM reply's personal rows land but its shared `thread_heads` write
+/// retries after lock contention, merging a later unrelated post into the
+/// retrying batch must not re-expand the old thread against the current DM
+/// roster: existing members' `engaged_at` must stay put, and a member added
+/// between attempts must not receive an unread thread row.
+///
+/// Mutation: derive `dm_roots` from `thread.newest.head.is_some()` instead of
+/// `thread.engage_dm_members` (or omit clearing `engage_dm_members` on
+/// `!people_unwritten`) → RED (old `engaged_at` moves and `late_joiner` gets a
+/// frontier row for `dm_root`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_shared_retry_does_not_replay_member_expansion() {
+    let f = fixture().await.in_a_dm().await;
+    f.list().await;
+    let dm_root = f.post(&f.other, "dm root", 10).await;
+    let _first = f.reply(&f.other, &dm_root, "first reply", 20).await;
+
+    // Hold the shared thread_heads row so attempt 1 commits personal rows
+    // (including DM member expansion) while the shared write times out and
+    // queues a retry.
+    let mut holder = f.pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT 1 FROM thread_heads WHERE community_id = $1 AND root_id = $2 FOR UPDATE")
+        .bind(f.community.as_uuid())
+        .bind(dm_root.id.as_bytes().as_slice())
+        .execute(&mut *holder)
+        .await
+        .expect("hold thread_heads row");
+
+    let dm_reply = f.event(&f.other, 9, "second reply", 30, vec![]);
+    f.insert(&dm_reply, f.channel, Some((&dm_root, false)))
+        .await;
+
+    // Wait until attempt 1 commits personal rows (and therefore already rolled
+    // back its failed shared-row savepoint and queued the shared-only retry).
+    let sender_position = |root: Vec<u8>| {
+        let (pool, community, channel) = (f.pool.clone(), f.community, f.channel);
+        let sender = f.other.public_key().to_bytes();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT through_message_id FROM personal_read_frontiers \
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+            )
+            .bind(community.as_uuid())
+            .bind(sender.as_slice())
+            .bind(channel)
+            .bind(&root)
+            .fetch_optional(&pool)
+            .await
+            .expect("sender position")
+            .flatten()
+        }
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sender_position(dm_root.id.as_bytes().to_vec())
+        .await
+        .as_deref()
+        != Some(dm_reply.id.as_bytes().as_slice())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "attempt 1 committed personal rows"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let me = f.me.public_key().to_bytes();
+    let engaged_before: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT engaged_at FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(me.as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("engaged_at after attempt 1");
+
+    // Add a new DM member between attempts and post an unrelated top-level
+    // message while `holder` still pins `thread_heads`, so `later` merges with
+    // the retrying `dm_root` and triggers `apply_people` again.
+    let late_joiner = Keys::generate();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(late_joiner.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("add late joiner");
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    let later = f.event(&f.other, 9, "unrelated top-level", 40, vec![]);
+    f.insert(&later, f.channel, None).await;
+
+    // Wait for the merged retry's `apply_people` to commit `later`'s personal
+    // row while `holder` still forces `dm_root` to remain in `staged.threads`.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sender_position(Vec::new()).await.as_deref() != Some(later.id.as_bytes().as_slice()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "merged retry committed later's personal row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    holder.rollback().await.expect("release thread_heads row");
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+
+    // The shared retry succeeded for both the old thread and the new post.
+    let thread_head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT activity_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_optional(&f.pool)
+    .await
+    .expect("thread head")
+    .flatten();
+    assert_eq!(
+        thread_head.as_deref(),
+        Some(dm_reply.id.as_bytes().as_slice())
+    );
+    let channel_head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT head_id FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_optional(&f.pool)
+    .await
+    .expect("channel head")
+    .flatten();
+    assert_eq!(
+        channel_head.as_deref(),
+        Some(later.id.as_bytes().as_slice())
+    );
+
+    // The old DM root was NOT re-expanded on the merged retry.
+    let engaged_after: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT engaged_at FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(me.as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("engaged_at after retry");
+    assert_eq!(
+        engaged_after, engaged_before,
+        "shared-only retry must not re-engage existing DM members on old root"
+    );
+    let late_joiner_has_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(late_joiner.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("late joiner frontier");
+    assert!(
+        !late_joiner_has_row,
+        "member added between retry attempts must not get an unread row for the old DM thread"
+    );
 }

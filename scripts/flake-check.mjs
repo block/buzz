@@ -158,7 +158,8 @@ const matching = (text, open, close, from) => {
 // the first attribute line to the body's closing brace. `name` is the path
 // within the file through its inline modules (`tests::plain`), so a namesake
 // in another module stays a different test. `ignored` marks `#[ignore]`,
-// which nextest skips by default.
+// which nextest skips by default, and a test behind `#[cfg(target_os = …)]` for
+// an OS other than the Linux runner, which no graph here can list.
 export function rustTests(source) {
   const text = blankRust(source);
   const modules = [];
@@ -184,9 +185,14 @@ export function rustTests(source) {
   const attribute = /#\[/g;
   for (let match = attribute.exec(text); match; match = attribute.exec(text)) {
     const paths = [];
+    let foreignOs = false;
     let j = match.index;
     while (text.startsWith("#[", j)) {
       const close = matching(text, "[", "]", j + 1);
+      foreignOs ||=
+        /^cfg\(\s*target_os\s*=\s*"(?!linux")/.test(
+          source.slice(j + 2, close).trim(),
+        );
       paths.push(/^\s*([\w:]+)/.exec(text.slice(j + 2, close))?.[1] ?? "");
       j = close + 1;
       while (/\s/.test(text[j] ?? "")) j += 1;
@@ -207,7 +213,7 @@ export function rustTests(source) {
       name: [...path, fn[1]].join("::"),
       start: lineAt(match.index),
       end: lineAt(matching(text, "{", "}", open)),
-      ignored: paths.includes("ignore"),
+      ignored: paths.includes("ignore") || foreignOs,
     });
   }
   return tests;
