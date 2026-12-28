@@ -489,14 +489,15 @@ pub(crate) async fn run_demo_echo(
 /// Wire protocol version advertised in registry/gossip records.
 const PROTO_VERSION: u16 = buzz_relay_mesh::WIRE_VERSION as u16;
 
-/// Capabilities advertised by this build. All three tunnel profiles ship in
-/// the same binary, so the list is static.
+/// Capabilities advertised by this build. Everything listed ships in the same
+/// binary, so the list is static.
 pub(crate) fn capabilities() -> Vec<String> {
     vec![
         "reliable-stream".to_string(),
         "realtime-media".to_string(),
         "huddle-control".to_string(),
         crate::audio::join::HUDDLE_COMMIT_PHASE_CAPABILITY.to_string(),
+        buzz_relay_mesh::wire::COMMUNITY_DATAGRAM_CAPABILITY.to_string(),
     ]
 }
 
@@ -932,6 +933,7 @@ mod tests {
         dispatcher.on_datagram(
             rid(1),
             MeshDatagram {
+                community_id: Some(uuid::Uuid::nil()),
                 fenced: FencedHeader {
                     session_id: uuid::Uuid::nil(),
                     generation: 1,
@@ -951,6 +953,7 @@ mod tests {
         dispatcher.on_datagram(
             rid(2),
             MeshDatagram {
+                community_id: Some(uuid::Uuid::nil()),
                 fenced: FencedHeader {
                     session_id: uuid::Uuid::nil(),
                     generation: 1,
@@ -1005,9 +1008,11 @@ mod tests {
         );
 
         let session = uuid::Uuid::new_v4();
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
         dispatcher.on_datagram(
             rid(1),
             MeshDatagram {
+                community_id: Some(*community.as_uuid()),
                 fenced: FencedHeader {
                     session_id: session,
                     generation: 7,
@@ -1021,13 +1026,13 @@ mod tests {
         // The shared fence observed the datagram's generation: a stale check
         // through the HANDLE's Arc is rejected, proving one floor, not two.
         assert_eq!(
-            fence.check(session, 6),
+            fence.check(community, session, 6),
             crate::audio::mesh::FenceVerdict::RejectStale { known: 7 }
         );
         // And `forget` through the handle's Arc clears the hot path's floor.
-        fence.forget(session);
+        fence.forget(community, session);
         assert!(matches!(
-            fence.check(session, 1),
+            fence.check(community, session, 1),
             crate::audio::mesh::FenceVerdict::Accept { .. }
         ));
     }

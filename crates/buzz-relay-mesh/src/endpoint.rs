@@ -222,12 +222,13 @@ mod tests {
     async fn datagram_roundtrip_carries_mesh_datagram() {
         let (a_peer, b_peer, _a_runtime_id, b_runtime_id) = connected_pair().await;
         let dgram = MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
             fenced: fenced(b_runtime_id),
             seq: 1,
             payload: vec![13, 37, 42],
         };
 
-        a_peer.send_datagram(&dgram).unwrap();
+        a_peer.send_datagram(&dgram, true).unwrap();
         let got = timeout(Duration::from_secs(5), b_peer.recv_datagram())
             .await
             .unwrap()
@@ -240,12 +241,13 @@ mod tests {
         let (a_peer, _b_peer, _a_runtime_id, b_runtime_id) = connected_pair().await;
         let max = a_peer.max_datagram_size().expect("datagrams enabled");
         let dgram = MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
             fenced: fenced(b_runtime_id),
             seq: 1,
             payload: vec![0u8; max + 1],
         };
 
-        let err = a_peer.send_datagram(&dgram).unwrap_err();
+        let err = a_peer.send_datagram(&dgram, true).unwrap_err();
         assert!(matches!(
             err,
             MeshError::DatagramTooLarge { size, max: limit } if size > limit
@@ -256,11 +258,15 @@ mod tests {
     async fn opus_sized_datagrams_clear_empirical_local_loss_gate() {
         let (a_peer, b_peer, _a_runtime_id, b_runtime_id) = connected_pair().await;
         let payload_len = 1 /* Dawn huddle peer_index */ + 8 /* v2 audio header */ + 160;
-        let encoded_len = wire::encode(&MeshDatagram {
-            fenced: fenced(b_runtime_id),
-            seq: 0,
-            payload: vec![0u8; payload_len],
-        })
+        let encoded_len = wire::encode_datagram(
+            &MeshDatagram {
+                community_id: Some(Uuid::from_u128(0xC0FFEE)),
+                fenced: fenced(b_runtime_id),
+                seq: 0,
+                payload: vec![0u8; payload_len],
+            },
+            true,
+        )
         .unwrap()
         .len();
         assert!(encoded_len <= a_peer.max_datagram_size().expect("datagrams enabled"));
@@ -268,11 +274,15 @@ mod tests {
         let count = 64u64;
         for seq in 0..count {
             a_peer
-                .send_datagram(&MeshDatagram {
-                    fenced: fenced(b_runtime_id),
-                    seq,
-                    payload: vec![seq as u8; payload_len],
-                })
+                .send_datagram(
+                    &MeshDatagram {
+                        community_id: Some(Uuid::from_u128(0xC0FFEE)),
+                        fenced: fenced(b_runtime_id),
+                        seq,
+                        payload: vec![seq as u8; payload_len],
+                    },
+                    true,
+                )
                 .unwrap();
             tokio::task::yield_now().await;
         }

@@ -102,12 +102,18 @@ impl MeshPeer {
         ))
     }
 
-    pub fn send_datagram(&self, dgram: &MeshDatagram) -> Result<(), MeshError> {
+    /// Send one datagram. `peer_reads_community` must be false unless the peer
+    /// advertises [`wire::COMMUNITY_DATAGRAM_CAPABILITY`].
+    pub fn send_datagram(
+        &self,
+        dgram: &MeshDatagram,
+        peer_reads_community: bool,
+    ) -> Result<(), MeshError> {
         let max = self
             .conn
             .max_datagram_size()
             .ok_or_else(|| MeshError::Transport("peer does not support QUIC datagrams".into()))?;
-        let bytes = encode_datagram_checked(dgram, max)?;
+        let bytes = encode_datagram_checked(dgram, peer_reads_community, max)?;
         self.conn
             .send_datagram(bytes)
             .map_err(|err| MeshError::Transport(err.to_string()))?;
@@ -121,7 +127,7 @@ impl MeshPeer {
             .read_datagram()
             .await
             .map_err(|err| MeshError::Transport(err.to_string()))?;
-        let dgram = wire::decode::<MeshDatagram>(&bytes)?;
+        let dgram = wire::decode_datagram(&bytes)?;
         self.counters
             .datagrams_received
             .fetch_add(1, Ordering::Relaxed);

@@ -163,7 +163,8 @@ pub trait RelayMeshMembership: Send + Sync + 'static {
 
 /// Seam 2: transport. Moves fenced bytes to a specific runtime.
 ///
-/// Implementations perform the datagram-size and wire-version checks; they do
+/// Implementations perform the datagram-size and wire-version checks, and pick
+/// the datagram layout the receiving runtime can decode; they do
 /// NOT perform generation fencing — that belongs to the session layer on both
 /// ends (fencing at every hop means every consumer checks, not the pipe).
 pub trait RelayPeerTransport: Send + Sync + 'static {
@@ -220,12 +221,14 @@ impl MeshStream {
     }
 }
 
-/// Raw bytes helper used by transport internals.
+/// Raw bytes helper used by transport internals. `peer_reads_community` picks
+/// the layout; see [`wire::encode_datagram`].
 pub fn encode_datagram_checked(
     dgram: &MeshDatagram,
+    peer_reads_community: bool,
     max_datagram_size: usize,
 ) -> Result<Bytes, MeshError> {
-    let bytes = wire::encode(dgram)?;
+    let bytes = wire::encode_datagram(dgram, peer_reads_community)?;
     if bytes.len() > max_datagram_size {
         return Err(MeshError::DatagramTooLarge {
             size: bytes.len(),

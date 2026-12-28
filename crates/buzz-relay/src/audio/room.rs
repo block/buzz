@@ -912,10 +912,10 @@ impl AudioRoomManager {
 
     /// Look up a room for a mesh datagram that carries only a channel UUID.
     ///
-    /// The current mesh media envelope does not carry a community identifier.
-    /// If two active communities use the same channel UUID, routing would be
-    /// ambiguous, so fail closed instead of delivering one community's audio
-    /// to the other. Control-path lookups always use [`Self::get`].
+    /// Only for datagrams from a pod on the release before the media envelope
+    /// named its community; remove it with that layout. If two active
+    /// communities use the same channel UUID, routing would be ambiguous, so
+    /// fail closed. Every other lookup uses [`Self::get`].
     pub fn get_unambiguous_by_channel(&self, channel_id: Uuid) -> Option<Arc<Room>> {
         let mut matches = self
             .rooms

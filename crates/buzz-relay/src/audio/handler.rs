@@ -35,7 +35,7 @@ use uuid::Uuid;
 use buzz_auth::{generate_challenge, VerifiedAssertion};
 use buzz_core::tenant::TenantContext;
 
-use buzz_core::StoredEvent;
+use buzz_core::{CommunityId, StoredEvent};
 use buzz_pubsub::EventTopic;
 
 use crate::audio::room::PeerCtrl;
@@ -1727,10 +1727,11 @@ async fn run_active_audio_connection(
             }
             Some(crate::audio::join::JoinOutcome::LocalOwner { generation }) => {
                 // Reuse arm: subscribe to the existing registry signals.
-                owner_lost = mesh.owners.lost_for(channel_id);
-                owner_draining = mesh.owners.drain_for(channel_id);
                 owner_generation = Some(generation);
-                if owner_lost.is_none() {
+                if let Some(signals) = mesh.owners.signals_for(tenant.community(), channel_id) {
+                    owner_lost = Some(signals.lost);
+                    owner_draining = Some(signals.draining);
+                } else {
                     error!(
                         channel_id = %channel_id,
                         "huddle owner-ready invariant violated: LocalOwner reuse with no live \
@@ -1767,7 +1768,8 @@ async fn run_active_audio_connection(
         let room_cleaned = guard.release_before_commit().await;
         if room_cleaned {
             if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                mesh.owners.release(channel_id, generation);
+                mesh.owners
+                    .release(tenant.community(), channel_id, generation);
             }
         }
         crate::connection::send_exit_frames_bounded(
@@ -2080,7 +2082,8 @@ async fn run_active_audio_connection(
             let room_cleaned = guard.release_before_commit().await;
             if room_cleaned {
                 if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners.release(channel_id, generation);
+                    mesh.owners
+                        .release(tenant.community(), channel_id, generation);
                 }
             }
             // Drain the terminal denial frame (already queued by expiry task).
@@ -2105,7 +2108,8 @@ async fn run_active_audio_connection(
             let room_cleaned = guard.release_before_commit().await;
             if room_cleaned {
                 if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners.release(channel_id, generation);
+                    mesh.owners
+                        .release(tenant.community(), channel_id, generation);
                 }
             }
             crate::connection::send_exit_frames_bounded(
@@ -2145,7 +2149,8 @@ async fn run_active_audio_connection(
             let room_cleaned = guard.release_before_commit().await;
             if room_cleaned {
                 if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners.release(channel_id, generation);
+                    mesh.owners
+                        .release(tenant.community(), channel_id, generation);
                 }
             }
             exit_authorization_refusal(
@@ -2174,7 +2179,8 @@ async fn run_active_audio_connection(
             let room_cleaned = guard.release_before_commit().await;
             if room_cleaned {
                 if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners.release(channel_id, generation);
+                    mesh.owners
+                        .release(tenant.community(), channel_id, generation);
                 }
             }
             // The creator-signed link is the authority for the auto-add.
@@ -2203,7 +2209,8 @@ async fn run_active_audio_connection(
             let room_cleaned = guard.release_before_commit().await;
             if room_cleaned {
                 if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-                    mesh.owners.release(channel_id, generation);
+                    mesh.owners
+                        .release(tenant.community(), channel_id, generation);
                 }
             }
             exit_authorization_refusal(
@@ -2247,7 +2254,7 @@ async fn run_active_audio_connection(
     // to unwind). The room-empty release below (fenced by `owner_generation`)
     // is the only release path from here.
     if let (Some(mesh), Some((lease, directory))) = (state.mesh(), guard.take_lease()) {
-        let signals = mesh.owners.attach_signals(channel_id, directory, lease);
+        let signals = mesh.owners.attach_signals(directory, lease);
         owner_lost = Some(signals.lost);
         owner_draining = Some(signals.draining);
     }
@@ -2316,6 +2323,7 @@ async fn run_active_audio_connection(
     //     floor only clears local stale-frame suppression.
     //   * we cancel first (client left / heartbeat death) → send the clean
     //     `UnregisterPeer` + `Goodbye(SessionEnded)` so the owner drops us.
+    let community_id = tenant.community();
     let reader_task = remote_stream.map(|mut stream| {
         let reader_cancel = cancel.clone();
         let fence = remote_fence.expect("remote_fence set whenever remote_stream is");
@@ -2352,7 +2360,7 @@ async fn run_active_audio_connection(
                     if matches!(cause, crate::audio::join::HuddleTeardownCause::SessionEnded) {
                         crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
                     }
-                    teardown_remote_huddle(cause, channel_id, &reader_cancel, &fence);
+                    teardown_remote_huddle(cause, community_id, channel_id, &reader_cancel, &fence);
                 }
                 _ = reader_cancel.cancelled() => {
                     crate::audio::join::send_clean_close(&mut stream, fenced, &pubkey).await;
@@ -2394,7 +2402,7 @@ async fn run_active_audio_connection(
                         "huddle owner is draining — closing local client for rejoin"
                     );
                     owner_cancel.cancel();
-                    fence.forget(channel_id);
+                    fence.forget(community_id, channel_id);
                 }
                 _ = lost_fired => {
                     info!(
@@ -2402,7 +2410,7 @@ async fn run_active_audio_connection(
                         "huddle owner lost its lease — closing local client for rejoin"
                     );
                     owner_cancel.cancel();
-                    fence.forget(channel_id);
+                    fence.forget(community_id, channel_id);
                 }
                 _ = owner_cancel.cancelled() => {}
             }
@@ -2528,7 +2536,8 @@ async fn run_active_audio_connection(
     // Only the last leaver empties the room, so exactly one release fires.
     if room_emptied {
         if let (Some(mesh), Some(generation)) = (state.mesh(), owner_generation) {
-            mesh.owners.release(channel_id, generation);
+            mesh.owners
+                .release(tenant.community(), channel_id, generation);
         }
     }
 
@@ -2554,55 +2563,59 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
         let Some(state) = self.state.upgrade() else {
             return true;
         };
+        let community_id = self.tenant.community();
         // Draining/retired owners release local resources but cannot end the
         // shared call that another owner may already be serving.
         if let Some(generation) = self.owner_generation {
-            if !state
-                .mesh()
-                .is_some_and(|mesh| mesh.owners.owns_generation(room.channel_id, generation))
-            {
+            if !state.mesh().is_some_and(|mesh| {
+                mesh.owners
+                    .owns_generation(community_id, room.channel_id, generation)
+            }) {
                 return true;
             }
         }
         match state
             .db
-            .archive_channel_if(
-                Scope::Channel(self.tenant.community(), room.channel_id),
-                || async {
-                    let Some(generation) = self.owner_generation else {
-                        return Ok(true);
-                    };
-                    let Some(mesh) = state.mesh() else {
-                        return Ok(false);
-                    };
-                    if !mesh.owners.owns_generation(room.channel_id, generation) {
-                        return Ok(false);
+            .archive_channel_if(Scope::Channel(community_id, room.channel_id), || async {
+                let Some(generation) = self.owner_generation else {
+                    return Ok(true);
+                };
+                let Some(mesh) = state.mesh() else {
+                    return Ok(false);
+                };
+                if !mesh
+                    .owners
+                    .owns_generation(community_id, room.channel_id, generation)
+                {
+                    return Ok(false);
+                }
+                let fenced = buzz_relay_mesh::FencedHeader {
+                    session_id: room.channel_id,
+                    generation,
+                    owner_runtime_id: mesh.local_runtime_id,
+                };
+                let checked = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    mesh.effective_directory().validate(community_id, &fenced),
+                )
+                .await;
+                match checked {
+                    Ok(Ok(())) => {
+                        Ok(mesh
+                            .owners
+                            .owns_generation(community_id, room.channel_id, generation))
                     }
-                    let fenced = buzz_relay_mesh::FencedHeader {
-                        session_id: room.channel_id,
-                        generation,
-                        owner_runtime_id: mesh.local_runtime_id,
-                    };
-                    let checked = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        mesh.effective_directory()
-                            .validate(self.tenant.community(), &fenced),
-                    )
-                    .await;
-                    match checked {
-                        Ok(Ok(())) => Ok(mesh.owners.owns_generation(room.channel_id, generation)),
-                        Ok(Err(
-                            buzz_relay_mesh::MeshError::StaleGeneration { .. }
-                            | buzz_relay_mesh::MeshError::NoActiveLease { .. }
-                            | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
-                            | buzz_relay_mesh::MeshError::FutureGeneration { .. },
-                        )) => Ok(false),
-                        _ => Err(buzz_db::DbError::AccessDenied(
-                            "Huddle ownership could not be verified".into(),
-                        )),
-                    }
-                },
-            )
+                    Ok(Err(
+                        buzz_relay_mesh::MeshError::StaleGeneration { .. }
+                        | buzz_relay_mesh::MeshError::NoActiveLease { .. }
+                        | buzz_relay_mesh::MeshError::OwnerMismatch { .. }
+                        | buzz_relay_mesh::MeshError::FutureGeneration { .. },
+                    )) => Ok(false),
+                    _ => Err(buzz_db::DbError::AccessDenied(
+                        "Huddle ownership could not be verified".into(),
+                    )),
+                }
+            })
             .await
         {
             Ok(true) => {}
@@ -2643,6 +2656,7 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
 /// authorizes ownership — Redis fenced CAS remains the arbiter.
 fn teardown_remote_huddle(
     cause: crate::audio::join::HuddleTeardownCause,
+    community_id: CommunityId,
     channel_id: Uuid,
     cancel: &CancellationToken,
     fence: &crate::audio::mesh::GenerationFloor,
@@ -2653,7 +2667,7 @@ fn teardown_remote_huddle(
         "owner tore down cross-pod huddle session — closing client for rejoin"
     );
     cancel.cancel();
-    fence.forget(channel_id);
+    fence.forget(community_id, channel_id);
 }
 
 /// Map an owner's registration rejection to the client-facing WS error, using
@@ -12556,7 +12570,9 @@ mod tests {
                     .get(community, channel_id)
                     .expect("owner room");
                 assert!(room.end_handler.get().is_some());
-                let generation = owners.generation_for(channel_id).expect("owner lease");
+                let generation = owners
+                    .generation_for(community, channel_id)
+                    .expect("owner lease");
                 let fenced = FencedHeader {
                     session_id: channel_id,
                     generation,
@@ -12677,10 +12693,10 @@ mod tests {
                 .unwrap();
                 let retained = (
                     state.audio_rooms.get(community, channel_id).is_some(),
-                    owners.owns_generation(channel_id, generation),
+                    owners.owns_generation(community, channel_id, generation),
                 );
                 // Release before asserting so a failure leaves no live lease.
-                owners.release(channel_id, generation);
+                owners.release(community, channel_id, generation);
                 server.abort();
                 let _ = server.await;
                 assert_eq!(
@@ -14173,7 +14189,7 @@ mod tests {
                 runtime_id,
                 generation: owned_generation,
             }));
-            owners.install_for_test(channel_id, owned_generation);
+            owners.install_for_test(community, channel_id, owned_generation);
             state
                 .mesh
                 .set(mesh)
@@ -14484,7 +14500,7 @@ mod tests {
         //
         // This test verifies the caller-schedule invariant at the publication
         // boundary: the handler reads `owner_generation` before B1 fires (via
-        // `HuddleOwnerRegistry::lost_for`) and passes it to `release` at B1. The
+        // `HuddleOwnerRegistry::signals_for`) and passes it to `release` at B1. The
         // mutation oracle targets the production ordering, not just the registry API.
         //
         // Note: a full-handler-level F7b test requires Redis (to drive
@@ -14495,7 +14511,7 @@ mod tests {
         // The existing join.rs `f7b_owner_registry_release_is_generation_fenced`
         // test verifies the generation-fence invariant of `HuddleOwnerRegistry::release`
         // in isolation. This test verifies the CALLER SCHEDULE: that the generation
-        // obtained from `lost_for` at the "pre-B1 lookup" point is correctly passed
+        // obtained from `signals_for` at the "pre-B1 lookup" point is correctly passed
         // to `release` at the "B1 release" point, with no window for a re-acquire to
         // install a different generation between lookup and release.
         //
@@ -14516,21 +14532,22 @@ mod tests {
             use crate::audio::join::HuddleOwnerRegistry;
 
             let owners = HuddleOwnerRegistry::new();
+            let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
             let channel_id = uuid::Uuid::new_v4();
             let expected_generation = 42u64;
 
             // Simulate what the handler's owner-block does: install entry, then
-            // read owner_generation from `lost_for` (which proves the entry is live
+            // read owner_generation from `signals_for` (which proves the entry is live
             // at the pre-B1 point and carries the correct generation).
             //
             // install_for_test mirrors the production `attach_signals` path but
             // without a live renewer — the registry entry and its generation are
             // identical from the caller's perspective.
-            owners.install_for_test(channel_id, expected_generation);
+            owners.install_for_test(community, channel_id, expected_generation);
 
             // Pre-B1: look up the entry (same as handler's owner_generation = Some(generation)).
             let owner_generation = owners
-                .generation_for(channel_id)
+                .generation_for(community, channel_id)
                 .expect("F7b: entry must be present at pre-B1 lookup");
             assert_eq!(
                 owner_generation, expected_generation,
@@ -14539,16 +14556,16 @@ mod tests {
 
             // Simulate room_cleaned = true (last peer left), entry must exist.
             assert!(
-                owners.has_entry(channel_id),
+                owners.has_entry(community, channel_id),
                 "F7b: entry must be present before release"
             );
 
             // B1 path: release with the generation obtained at pre-B1 lookup.
-            owners.release(channel_id, owner_generation);
+            owners.release(community, channel_id, owner_generation);
 
             // Entry must be absent — the generation-fenced release succeeded.
             assert!(
-                !owners.has_entry(channel_id),
+                !owners.has_entry(community, channel_id),
                 "F7b: release with correct pre-B1 generation must remove the entry\n\
                  Mutation oracle A: swap lookup and release (resolve owner_generation AFTER B1 check) → \
                  owner_generation is None → release is skipped → entry still present → panics\n\
@@ -14687,7 +14704,7 @@ mod tests {
 
             // Pre-install the registry entry so `resolve_join_owner_ready` sees the
             // live entry and takes the reuse arm immediately.
-            owners.install_for_test(channel_id, owned_generation);
+            owners.install_for_test(community, channel_id, owned_generation);
 
             // Install the mesh handle on state.
             state
@@ -14703,11 +14720,11 @@ mod tests {
             {
                 let stale_owners = Arc::new(HuddleOwnerRegistry::new());
                 let stale_generation: u64 = 999;
-                stale_owners.install_for_test(channel_id, stale_generation);
+                stale_owners.install_for_test(community, channel_id, stale_generation);
                 // release with wrong generation → fence rejects → entry stays
-                stale_owners.release(channel_id, owned_generation); // wrong gen
+                stale_owners.release(community, channel_id, owned_generation); // wrong gen
                 assert!(
-                    stale_owners.has_entry(channel_id),
+                    stale_owners.has_entry(community, channel_id),
                     "F7b-handler stale-gen control: release with wrong generation must leave entry present"
                 );
             }
@@ -14845,7 +14862,7 @@ mod tests {
                     .mesh()
                     .expect("F7b-handler: mesh must be set")
                     .owners
-                    .has_entry(channel_id),
+                    .has_entry(community, channel_id),
                 "F7b-handler: B1 exit must release owner registry entry with the correct pre-B1 \
                  generation\n\
                  Mutation oracle: revert Fix 7c (move owner_generation lookup to after B1 \
