@@ -6,7 +6,6 @@
 //! the worker. Failed reads retain the last good totals with load health and
 //! the original snapshot age, never a fabricated fresh measurement.
 
-use buzz_db::Scope;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -93,7 +92,7 @@ async fn refresh_persisted_snapshot(
 ) -> anyhow::Result<()> {
     let stored = tokio::time::timeout(
         SNAPSHOT_READ_TIMEOUT,
-        db.load_storage_accounting_snapshot(Scope::Fleet),
+        db.control_plane().load_storage_accounting_snapshot(),
     )
     .await??;
     let Some(stored) = stored else {

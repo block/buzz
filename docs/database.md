@@ -66,7 +66,18 @@ cross-store call; `crates/buzz-db/tests/control_plane_source.rs` lists those
 places by function or const and by number of references, and a new entry needs
 a reason a reviewer accepts. The test reads string literals, `include_str!`
 files and paths, so SQL kept in its own file counts. Moved so far:
-`relay_operators` and `relay_operator_audit`.
+`relay_operators` and `relay_operator_audit` (the operator roster),
+`operator_listener_pubkeys` and `operator_listener_outbox` (operator-listener
+registrations and deliveries), and `storage_accounting_snapshots` and
+`storage_taxonomy_sweeps` (the storage-accounting handoff and the taxonomy
+sweep record). The storage-accounting worker's leader lock is a session
+advisory lock on its own connection, so it stays with the other leader locks
+on `Db`, not on `ControlPlane`.
+
+One cross-store write remains by design for now: an event insert enqueues its
+operator-listener deliveries in the same tenant transaction as the event
+(`operator_listener::enqueue_mentions_in_transaction`). The guard test pins its
+two callers.
 
 ## Rules for changes now
 

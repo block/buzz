@@ -329,7 +329,8 @@ pub async fn register_listener_pubkeys(
     )?;
     state
         .db
-        .register_operator_listener_pubkeys(Scope::Fleet, listener.as_bytes(), &target_pubkeys)
+        .control_plane()
+        .register_operator_listener_pubkeys(listener.as_bytes(), &target_pubkeys)
         .await
         .map_err(|e| internal_error(&format!("register operator-listener pubkeys: {e}")))?;
     Ok(Json(serde_json::json!({})))
@@ -354,7 +355,8 @@ pub async fn remove_listener_pubkeys(
     let target_pubkeys = parse_listener_pubkeys(&body)?;
     state
         .db
-        .remove_operator_listener_pubkeys(Scope::Fleet, listener.as_bytes(), &target_pubkeys)
+        .control_plane()
+        .remove_operator_listener_pubkeys(listener.as_bytes(), &target_pubkeys)
         .await
         .map_err(|e| internal_error(&format!("remove operator-listener pubkeys: {e}")))?;
     Ok(Json(serde_json::json!({})))
