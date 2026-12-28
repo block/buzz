@@ -124,7 +124,17 @@ async fn run_batches(
 }
 
 async fn community(pool: &PgPool) -> Uuid {
-    let id = Uuid::new_v4();
+    community_with_id(pool, Uuid::new_v4()).await
+}
+
+/// A community with a fixed id, so tests control the order batches visit.
+fn community_id(prefix: u8) -> Uuid {
+    let mut bytes = [0_u8; 16];
+    bytes[0] = prefix;
+    Uuid::from_bytes(bytes)
+}
+
+async fn community_with_id(pool: &PgPool, id: Uuid) -> Uuid {
     sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
         .bind(id)
         .bind(format!("home-backfill-{}.example", id.simple()))
@@ -345,8 +355,10 @@ async fn backfill_waits_for_a_community_being_deleted() {
 async fn backfill_skips_a_gone_community_and_validation_names_its_rows() {
     let (pool, _scratch, store) = scratch("moderation_home_gone").await;
     let definition = ModerationHomeChannel::new().expect("definition");
-    let active = community(&pool).await;
-    let gone = community(&pool).await;
+    // The gone community sorts first, so a batch that stops at it instead of
+    // skipping it never reaches the active one.
+    let gone = community_with_id(&pool, community_id(1)).await;
+    let active = community_with_id(&pool, community_id(2)).await;
     seed(&pool, active, None, 2).await;
     seed(&pool, gone, None, 3).await;
     sqlx::query("UPDATE communities SET deleted_at = now() WHERE id = $1")
