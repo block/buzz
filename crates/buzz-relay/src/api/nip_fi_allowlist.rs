@@ -123,7 +123,8 @@ async fn authenticate(
             })?,
         CommunitySource::Database => !state
             .db
-            .lookup_nip_fi_binding_by_host(Scope::Fleet, tenant.host())
+            .control_plane()
+            .lookup_nip_fi_binding_by_host(tenant.host())
             .await
             .map_err(|error| unavailable(slot, error))?
             .filter(|binding| binding.active)
