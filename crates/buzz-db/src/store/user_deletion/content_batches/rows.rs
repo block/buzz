@@ -83,7 +83,21 @@ pub(super) async fn event_rows(
         )
         .await?;
     }
-    Ok(())
+    // Wake items of the generic outbox name the event in their payload.
+    rows(
+        conn,
+        output,
+        "outbox",
+        "SELECT jsonb_build_object('channel_id',channel_id,'id',id) AS row_key,
+            CASE WHEN claim_id IS NOT NULL AND next_attempt_at>transaction_timestamp()
+                 THEN 'delivery worker is active' END AS warning
+        FROM outbox WHERE community_id=$1 AND kind='push.wake'
+          AND payload->>'event_id'=ANY(SELECT encode(k,'hex') FROM unnest($2::bytea[]) k)",
+        &ids,
+        &reason,
+        "would_delete",
+    )
+    .await
 }
 
 pub(super) async fn authored_reactions(

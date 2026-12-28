@@ -174,9 +174,11 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Each stage deletes queued listener deliveries for the events it deletes."),
     t("operator_listener_pubkeys", Partial, &[GlobalCommand],
         "Only the standalone global command deletes these; the workflow never runs it."),
-    t("outbox", Keep, &[],
-        "Short-lived job queue: rows are deleted when done or swept after they finish. \
-         Until then, moderation deliveries name the moderator and target."),
+    t("outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
+        "Each stage deletes the push wake items (kind push.wake) of the events it deletes, \
+         and content deletes those addressed to the user. Other kinds are short-lived job \
+         queue rows, deleted when done or swept after they finish; until then, moderation \
+         deliveries name the moderator and target."),
     t("parameterized_event_watermarks", Keep, &[],
         "Replay protection and deletion evidence."),
     t("personal_read_accounts", Handled, &[PurgeAccount],
