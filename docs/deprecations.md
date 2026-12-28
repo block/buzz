@@ -19,9 +19,8 @@ will be removed, what replaces each one, and what must be true first.
 
 If you run your own relay, check the count before you install a version that
 removes something. It counts every request to the endpoint, and doesn't say
-which client sent it. Most come from clients that have not updated, but an
-updated client also sends one when it gets no answer from the replacement, such
-as after a timeout or a 503.
+which client sent it. An updated client also sends one when it gets no answer
+from the replacement, such as after a timeout or a 503.
 
 ## Due for removal
 
