@@ -83,6 +83,10 @@ pub enum MeshError {
     DatagramTooLarge { size: usize, max: usize },
     #[error("peer {0} not connected")]
     PeerNotConnected(RuntimeId),
+    /// The connection is up, but membership has no live record to say which
+    /// datagram layout the peer reads.
+    #[error("no live membership record for peer {0}")]
+    PeerRecordMissing(RuntimeId),
     #[error("peer {0} is draining")]
     PeerDraining(RuntimeId),
     #[error("stale generation for session {session_id}: frame {frame_generation} < known {known_generation}")]
@@ -169,7 +173,8 @@ pub trait RelayMeshMembership: Send + Sync + 'static {
 /// ends (fencing at every hop means every consumer checks, not the pipe).
 pub trait RelayPeerTransport: Send + Sync + 'static {
     /// Fire-and-forget realtime datagram (drop-on-full, never blocks on old
-    /// audio). Errors only for disconnected peer / oversize frame.
+    /// audio). Errors only for disconnected peer / missing peer record /
+    /// oversize frame.
     fn send_datagram(&self, to: RuntimeId, dgram: MeshDatagram) -> Result<(), MeshError>;
 
     /// Open a reliable bi-stream to a peer for a session (`ReliableStream`

@@ -2234,7 +2234,13 @@ async fn run_active_audio_connection(
     // delta. The forward task has not started yet so `peer_ctrl_rx` is still
     // unread; any concurrent owner join queued there drains afterward.
     // [FI-TRACE-BOOTSTRAP-ORDER-BARRIER]
-    let _ = ctrl_tx.try_send(WsMessage::Text(bootstrap_joined_msg.into()));
+    //
+    // A connection cancelled while its join was being published gets only its
+    // terminal frames: it may have just lost the right to see the roster. The
+    // teardown below still announces the committed leave.
+    if !cancel.is_cancelled() {
+        let _ = ctrl_tx.try_send(WsMessage::Text(bootstrap_joined_msg.into()));
+    }
 
     // The terminal channel was created before admission (above) so that
     // mid-admission expiry could drain it via ws_send. Now the send_loop takes
@@ -3979,6 +3985,9 @@ async fn commit_participant_join(
         "peers": joined_peers,
     })
     .to_string();
+
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_participant_fanout(tenant.community()).await;
 
     // 9. Fan-out while permit is still held — expiry cannot complete between
     //    row visibility and fan-out.
@@ -12583,6 +12592,29 @@ mod tests {
                 }
             }
 
+            /// Whether the owner entry and the lease are both given up in time.
+            /// A kept entry is released, so a failing test leaves no live lease.
+            async fn wait_until_released(&self) -> bool {
+                let community = self.tenant.community();
+                let released = tokio::time::timeout(Duration::from_secs(10), async {
+                    while self.generation().is_some()
+                        || self
+                            .directory
+                            .lookup(community, self.channel_id)
+                            .await
+                            .unwrap()
+                            .is_some()
+                    {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                if let Some(generation) = self.generation() {
+                    self.owners.release(community, self.channel_id, generation);
+                }
+                released.is_ok()
+            }
+
             /// Another relay's control stream asks to register `pubkey`.
             async fn register_remote(
                 &self,
@@ -12672,20 +12704,20 @@ mod tests {
         /// client is admitted during that time and hears a drain. Before the
         /// commit there is no owner, so its registration is refused.
         ///
-        /// Mutation: call `on_committed` after the fan-out → no owner entry while
-        /// the fan-out is held → the second registration is refused.
+        /// Mutation: call `on_committed` after any part of the fan-out → no owner
+        /// entry while the fan-out is held → the second registration is refused.
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         #[tokio::test]
         async fn owner_admits_remote_peer_while_its_own_join_is_still_publishing() {
             use crate::nip_fi_test_hooks::{
-                audio_participant_commit_hook, audio_participant_fanout_hook,
+                audio_before_fanout_hook, audio_participant_commit_hook,
             };
             use buzz_relay_mesh::GoodbyeReason;
 
             let pod = owner_pod().await;
             let community = pod.tenant.community();
             let (before_commit, commit) = audio_participant_commit_hook::arm(community);
-            let (publishing, publish) = audio_participant_fanout_hook::arm(community);
+            let (publishing, publish) = audio_before_fanout_hook::arm(community);
             let (mut local, server) = start_audio_auth(
                 &pod.state,
                 pod.tenant.clone(),
@@ -12759,67 +12791,70 @@ mod tests {
 
         /// A connection cancelled while its committed join is still publishing
         /// leaves like any other participant. As the last one, it ends the
-        /// huddle and gives up the owner entry and the lease.
+        /// huddle and gives up the owner entry and the lease. On the wire it gets
+        /// only its terminal frames, never the roster.
         ///
         /// Mutation: send a cancelled owner-pod join down the failed-confirm
         /// teardown → that path never releases the attached lease → the owner
-        /// entry stays.
+        /// entry stays. Queue the bootstrap regardless → `joined` precedes Close.
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         #[tokio::test]
-        async fn owner_join_cancelled_while_publishing_releases_the_attached_lease() {
-            let pod = owner_pod().await;
-            let community = pod.tenant.community();
-            let (publishing, publish) =
-                crate::nip_fi_test_hooks::audio_participant_fanout_hook::arm(community);
-            let (_local, server) = start_audio_auth(
-                &pod.state,
-                pod.tenant.clone(),
-                pod.channel_id,
-                &pod.local_key,
-                None,
-                None,
-            )
-            .await;
-            tokio::time::timeout(Duration::from_secs(10), publishing)
-                .await
-                .expect("the join reaches its publication")
-                .unwrap();
-            assert!(pod.generation().is_some());
+        async fn owner_join_cancelled_while_publishing_leaves_with_terminal_frames_only() {
+            for expires in [false, true] {
+                let pod = owner_pod().await;
+                let community = pod.tenant.community();
+                let (publishing, publish) =
+                    crate::nip_fi_test_hooks::audio_participant_fanout_hook::arm(community);
+                let deadline = chrono::Utc::now() + chrono::Duration::seconds(3);
+                let assertion = expires.then(|| {
+                    buzz_auth::VerifiedAssertion::for_test(
+                        Some(pod.local_key.public_key()),
+                        vec![deadline],
+                    )
+                });
+                let (mut local, server) = start_audio_auth(
+                    &pod.state,
+                    pod.tenant.clone(),
+                    pod.channel_id,
+                    &pod.local_key,
+                    None,
+                    assertion,
+                )
+                .await;
+                tokio::time::timeout(Duration::from_secs(10), publishing)
+                    .await
+                    .expect("the join reaches its publication")
+                    .unwrap();
+                assert!(pod.generation().is_some());
 
-            assert_eq!(
-                pod.state
-                    .community_connections
-                    .disconnect_archived_community(community),
-                1
-            );
-            publish.notify_one();
+                let expected = if expires {
+                    let wait = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+                    tokio::time::sleep(wait + Duration::from_millis(300)).await;
+                    nip_fi_audio_denial_frames()
+                } else {
+                    assert_eq!(
+                        pod.state
+                            .community_connections
+                            .disconnect_archived_community(community),
+                        1
+                    );
+                    vec![policy_close_frame("community archived")]
+                };
+                publish.notify_one();
+                let frames = audio_frames_until_close(&mut local).await;
 
-            let released = tokio::time::timeout(Duration::from_secs(10), async {
-                while pod.generation().is_some()
-                    || pod
-                        .directory
-                        .lookup(community, pod.channel_id)
-                        .await
-                        .unwrap()
-                        .is_some()
-                {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await;
-            // Release before asserting so a failure leaves no live lease.
-            if let Some(generation) = pod.generation() {
-                pod.owners.release(community, pod.channel_id, generation);
+                let released = pod.wait_until_released().await;
+                server.abort();
+                assert_eq!(frames, expected, "expires={expires}");
+                assert!(released, "expires={expires}: owner entry or lease kept");
+                assert!(pod
+                    .state
+                    .audio_rooms
+                    .get(community, pod.channel_id)
+                    .is_none());
+                assert_eq!(pod.event_count(48102).await, 1, "one leave");
+                assert_eq!(pod.event_count(48103).await, 1, "one ending");
             }
-            assert!(released.is_ok(), "owner entry or lease retained");
-            assert!(pod
-                .state
-                .audio_rooms
-                .get(community, pod.channel_id)
-                .is_none());
-            assert_eq!(pod.event_count(48102).await, 1, "one leave");
-            assert_eq!(pod.event_count(48103).await, 1, "one ending");
-            server.abort();
         }
 
         /// The last participant leaves through another relay after the owner's
@@ -17687,15 +17722,19 @@ mod tests {
 
         /// The canonical NIP-FI audio denial: restricted JSON, then 1008.
         fn nip_fi_audio_denial_frames() -> Vec<tokio_tungstenite::tungstenite::Message> {
-            use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
             use tokio_tungstenite::tungstenite::Message;
             vec![
                 Message::Text(audio_denial(buzz_auth::DenialClass::AuthorizationDenied).into()),
-                Message::Close(Some(CloseFrame {
-                    code: CloseCode::Policy,
-                    reason: "authorization denied".into(),
-                })),
+                policy_close_frame("authorization denied"),
             ]
+        }
+
+        fn policy_close_frame(reason: &'static str) -> tokio_tungstenite::tungstenite::Message {
+            use tokio_tungstenite::tungstenite::protocol::{frame::coding::CloseCode, CloseFrame};
+            tokio_tungstenite::tungstenite::Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: reason.into(),
+            }))
         }
 
         /// Pause NIP-FI audio admission at its final ban read, ban the member

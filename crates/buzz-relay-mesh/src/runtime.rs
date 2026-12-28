@@ -37,10 +37,7 @@ use crate::registry::{ReadyRecord, ReadyRegistry};
 use crate::status::ConnectionState;
 use crate::telemetry;
 use crate::wire::{MeshStreamFrame, StreamHello, StreamRole, COMMUNITY_DATAGRAM_CAPABILITY};
-use crate::{
-    InboundHandler, MeshDatagram, MeshError, MeshStream, RelayMeshMembership, RelayPeerTransport,
-    RuntimeId,
-};
+use crate::{InboundHandler, MeshDatagram, MeshError, MeshStream, RelayPeerTransport, RuntimeId};
 
 /// How often the reconcile loop rescans the registry and dials missing peers.
 pub const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -182,13 +179,17 @@ impl MeshRuntime {
 impl RelayPeerTransport for MeshRuntime {
     fn send_datagram(&self, to: RuntimeId, dgram: MeshDatagram) -> Result<(), MeshError> {
         // Read per datagram, not once per connection: a record that is missing
-        // or expired now may be there for the next frame.
+        // now may be there for the next frame.
         let peer_reads_community = self
             .inner
             .membership
-            .peer_has_capability(to, COMMUNITY_DATAGRAM_CAPABILITY);
+            .live_peer_capability(to, COMMUNITY_DATAGRAM_CAPABILITY);
         let peers = self.inner.peers.read().expect("peer lock poisoned");
         let entry = peers.get(&to).ok_or(MeshError::PeerNotConnected(to))?;
+        // Leave the community out only for a peer known to be on the older
+        // release. Without a record, drop the frame: a peer that reads the
+        // community must never get a datagram without one.
+        let peer_reads_community = peer_reads_community.ok_or(MeshError::PeerRecordMissing(to))?;
         entry.peer.send_datagram(&dgram, peer_reads_community)?;
         drop(peers);
         self.inner.membership.record_datagram_sent(to);
@@ -746,6 +747,7 @@ mod tests {
     use super::*;
     use crate::gossip::GossipRecord;
     use crate::wire::{FencedHeader, Profile};
+    use crate::RelayMeshMembership;
 
     fn loopback_any() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -1021,6 +1023,30 @@ mod tests {
             let got = handler.datagrams.lock().unwrap()[0].clone();
             assert_eq!(got, (a.local_runtime_id(), expected));
         }
+        a.shutdown();
+        b.shutdown();
+    }
+
+    /// A connection can outlive its membership record. The peer may read the
+    /// community, so it must not get a datagram without one: drop the frame.
+    #[tokio::test]
+    async fn transport_datagram_is_dropped_while_the_peer_record_is_missing() {
+        let (a, b) = connected_pair().await;
+        let to = b.local_runtime_id();
+        let dgram = MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
+            fenced: fenced(to),
+            seq: 7,
+            payload: vec![1, 2, 3],
+        };
+        // No await from here to the send, so gossip cannot restore the record.
+        a.membership()
+            .mark_connection_state(to, ConnectionState::Disconnected);
+        assert_eq!(a.membership().prune_expired_at(u64::MAX), 1);
+        assert!(a.connected_peers().contains(&to));
+
+        let err = a.send_datagram(to, dgram).unwrap_err();
+        assert!(matches!(err, MeshError::PeerRecordMissing(id) if id == to));
         a.shutdown();
         b.shutdown();
     }

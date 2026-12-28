@@ -761,7 +761,7 @@ Real-time voice lives inside `buzz-relay` (`src/audio/`), not a separate crate. 
 
 **Room state:** an admission guard synchronizes joins against the room's ended flag; soft cap 25 peers (hard cap 255 via `u8` peer index). Per-peer audio uses a bounded channel (drop-on-full); the control channel is separate and never drops join/leave.
 
-**Community scope:** a channel UUID is unique only inside its community, so rooms, owner entries and generation floors are all keyed by `(community, channel)`. When a huddle spans relay pods, each forwarded audio datagram names its community too.
+**Community scope:** a channel UUID is unique only inside its community, so rooms, owner entries and generation floors are all keyed by `(community, channel)`. When a huddle spans relay pods, each forwarded audio datagram names its community too. During a rolling upgrade, a pod on the release before this one neither sends nor reads that name. Audio to or from such a pod is matched by channel, owner and generation only, and is dropped when two communities on the receiving pod have a room for that channel. Full isolation across pods holds once every pod names the community; the next release removes the unnamed layout.
 
 **Lifecycle events:** the relay emits Nostr events for participant joined / left and huddle ended; the desktop client emits huddle started and guidelines. When the last peer leaves, the room ends and the channel archives atomically.
 

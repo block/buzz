@@ -269,6 +269,9 @@ make_hook!(audio_participant_commit_hook, before_participant_commit);
 // either window to prove the shadow session already retired.
 make_hook!(audio_refusal_frames_hook, before_audio_refusal_frames);
 make_hook!(join_refusal_rollback_hook, before_join_refusal_rollback);
+// `before_participant_fanout`: fires in `commit_participant_join` after the
+// room commit and before the first await of the fan-out.
+make_hook!(audio_before_fanout_hook, before_participant_fanout);
 make_hook!(audio_participant_fanout_hook, after_participant_fanout);
 make_hook!(audio_add_peer_hook, after_add_peer);
 // `before_audio_teardown_cleanup`: fires in `run_active_audio_connection` once

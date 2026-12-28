@@ -744,6 +744,15 @@ impl HuddleOwnerRegistry {
             })
     }
 
+    /// What to tell another pod when this one no longer owns its generation.
+    fn gone_reason(&self) -> GoodbyeReason {
+        if self.is_draining() {
+            GoodbyeReason::Draining
+        } else {
+            GoodbyeReason::StaleGeneration
+        }
+    }
+
     /// The room's owner-loss and owner-drain signals, or `None` when this pod
     /// holds no live owner lease for the session. A steady-state owner joiner
     /// uses them to reuse the existing renewer instead of acquiring again.
@@ -1578,38 +1587,47 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                                     .await;
                             }
                             if owner_signals.is_none() {
-                                teardown_reason = Some(if self.owners.is_draining() {
-                                    GoodbyeReason::Draining
-                                } else {
-                                    GoodbyeReason::StaleGeneration
-                                });
+                                teardown_reason = Some(self.owners.gone_reason());
                                 break Ok(());
                             }
-                            // Look the room up only now: the wait can outlive
-                            // the room a failed winner created.
-                            let room = self.rooms.get_or_create(community, session_id);
-                            room.admit_fence(fenced);
-                            // Subscribe before admission; PeerRegistered carries
-                            // a snapshot after admission, and queued deltas at or
-                            // below that revision are ignored by the receiver.
-                            let new_roster_rx = room.subscribe_roster();
-                            let reply = self.register_remote_peer(
-                                room,
-                                fenced,
-                                from,
-                                &pubkey,
-                                protocol_version,
-                                if commit_phase {
-                                    &mut pending_registered
-                                } else {
-                                    &mut registered
-                                },
-                                commit_phase,
-                            );
-                            if matches!(reply, HuddleControlMsg::PeerRegistered { .. }) {
-                                roster_rx = Some(new_roster_rx);
+                            // The join that installed the entry also made the
+                            // room, so never make one here: if the last peer has
+                            // left since the wait or the fence, nobody would own
+                            // the new room.
+                            if let Some(room) = self.rooms.get(community, session_id) {
+                                // Subscribe before admission; PeerRegistered carries
+                                // a snapshot after admission, and queued deltas at or
+                                // below that revision are ignored by the receiver.
+                                let new_roster_rx = room.subscribe_roster();
+                                let Some(reply) = self
+                                    .register_remote_peer(
+                                        room,
+                                        fenced,
+                                        from,
+                                        &pubkey,
+                                        protocol_version,
+                                        if commit_phase {
+                                            &mut pending_registered
+                                        } else {
+                                            &mut registered
+                                        },
+                                        commit_phase,
+                                    )
+                                    .await
+                                else {
+                                    teardown_reason = Some(self.owners.gone_reason());
+                                    break Ok(());
+                                };
+                                if matches!(reply, HuddleControlMsg::PeerRegistered { .. }) {
+                                    roster_rx = Some(new_roster_rx);
+                                }
+                                reply
+                            } else {
+                                HuddleControlMsg::RegisterRejected {
+                                    pubkey,
+                                    reason: RegisterRejection::RoomEnded,
+                                }
                             }
-                            reply
                         }
                         Err(e) => match FenceRejection::from_mesh_error(&e) {
                             Some(reason) => HuddleControlMsg::RegisterRejected {
@@ -1762,8 +1780,11 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
     /// - legacy (a pre-commit-phase ingress, which never confirms): published
     ///   once, immediately — the pre-commit-phase early-publication behavior —
     ///   so the reply snapshot already includes the peer.
+    ///
+    /// `None` means this pod stopped owning the fenced generation before the slot
+    /// was reserved: the slot is gone again and nothing was published.
     #[allow(clippy::too_many_arguments)]
-    fn register_remote_peer(
+    async fn register_remote_peer(
         &self,
         room: Arc<Room>,
         fenced: FencedHeader,
@@ -1772,9 +1793,24 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         protocol_version: u8,
         tracked: &mut std::collections::HashMap<String, Uuid>,
         commit_phase: bool,
-    ) -> HuddleControlMsg {
-        match room.add_peer_pending(pubkey.to_string(), protocol_version) {
+    ) -> Option<HuddleControlMsg> {
+        let reply = match room.add_peer_pending(pubkey.to_string(), protocol_version) {
             Ok((peer_id, peer_index, epoch, audio_rx, _peer_ctrl_rx, _snapshot_revision)) => {
+                // Check only now: the slot keeps the room from emptying, so the
+                // entry can no longer be released between the check and the use.
+                let (community, session_id) = (room.community_id, fenced.session_id);
+                let generation = fenced.generation;
+                if !self
+                    .owners
+                    .owns_generation(community, session_id, generation)
+                {
+                    self.remove_remote_peer_pending(
+                        community, session_id, generation, peer_id, false,
+                    )
+                    .await;
+                    return None;
+                }
+                room.admit_fence(fenced);
                 tracked.insert(pubkey.to_string(), peer_id);
                 if !commit_phase {
                     publish_committed_join(&room, peer_id, pubkey);
@@ -1803,7 +1839,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                 pubkey: pubkey.to_string(),
                 reason: admission_to_rejection(reason),
             },
-        }
+        };
+        Some(reply)
     }
 }
 
@@ -2496,7 +2533,10 @@ mod tests {
     struct FakeDir {
         owner: Mutex<Option<Ownership>>,
         acquire: Mutex<Option<AcquireOutcome>>,
-        validate_fails: Mutex<bool>,
+        /// The only fence `validate` passes, with the community it belongs to.
+        live_fence: Option<(CommunityId, FencedHeader)>,
+        /// Runs once inside the next passing `validate`, after the lease read.
+        after_validate: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         acquire_calls: Mutex<u32>,
         validate_calls: Mutex<u32>,
         // Renewer scripting: each `renew` pops the next outcome; an empty queue
@@ -2517,6 +2557,11 @@ mod tests {
             let d = Self::default();
             *d.acquire.lock().unwrap() = Some(a);
             d
+        }
+        /// Pass exactly this fence, and only for [`community`].
+        fn with_live_fence(mut self, fenced: FencedHeader) -> Self {
+            self.live_fence = Some((community(), fenced));
+            self
         }
         /// Renewer-lane double: `renew` yields the scripted outcomes in order
         /// (then holds), `release` yields `release`.
@@ -2554,18 +2599,21 @@ mod tests {
                 .clone()
                 .expect("acquire not scripted"))
         }
-        async fn validate(&self, _c: CommunityId, _f: &FencedHeader) -> Result<(), MeshError> {
+        async fn validate(&self, c: CommunityId, f: &FencedHeader) -> Result<(), MeshError> {
             *self.validate_calls.lock().unwrap() += 1;
-            if *self.validate_fails.lock().unwrap() {
-                Err(MeshError::OwnerMismatch {
-                    session_id: Uuid::nil(),
-                    generation: 0,
-                    frame_owner_runtime_id: rt(0),
-                    current_owner_runtime_id: rt(1),
-                })
-            } else {
-                Ok(())
+            if self.live_fence == Some((c, *f)) {
+                let after_validate = self.after_validate.lock().unwrap().take();
+                if let Some(run) = after_validate {
+                    run();
+                }
+                return Ok(());
             }
+            Err(MeshError::NoActiveLease {
+                session_id: f.session_id,
+                frame_generation: f.generation,
+                known_generation: 0,
+                frame_owner_runtime_id: f.owner_runtime_id,
+            })
         }
         async fn renew(&self, _lease: &HuddleLease) -> Result<HuddleRenewOutcome, MeshError> {
             *self.renew_calls.lock().unwrap() += 1;
@@ -2645,11 +2693,16 @@ mod tests {
 
     #[tokio::test]
     async fn huddle_owned_by_peer_is_remote_owner_and_fence_validated() {
+        let session_id = Uuid::new_v4();
         let dir = FakeDir::owned_by(Ownership {
             owner_runtime_id: rt(2),
             generation: 9,
+        })
+        .with_live_fence(FencedHeader {
+            generation: 9,
+            ..fenced_owned_by(rt(2), session_id)
         });
-        let out = resolve_join(&dir, community(), Uuid::new_v4(), rt(1))
+        let out = resolve_join(&dir, community(), session_id, rt(1))
             .await
             .unwrap();
         assert_eq!(
@@ -2666,11 +2719,16 @@ mod tests {
 
     #[tokio::test]
     async fn lost_acquire_race_routes_to_winner_as_remote_owner() {
+        let session_id = Uuid::new_v4();
         let dir = FakeDir::unowned_then_acquire(AcquireOutcome::Held(Ownership {
             owner_runtime_id: rt(2),
             generation: 4,
-        }));
-        let out = resolve_join(&dir, community(), Uuid::new_v4(), rt(1))
+        }))
+        .with_live_fence(FencedHeader {
+            generation: 4,
+            ..fenced_owned_by(rt(2), session_id)
+        });
+        let out = resolve_join(&dir, community(), session_id, rt(1))
             .await
             .unwrap();
         assert_eq!(
@@ -2691,11 +2749,10 @@ mod tests {
             owner_runtime_id: rt(2),
             generation: 9,
         });
-        *dir.validate_fails.lock().unwrap() = true;
         let err = resolve_join(&dir, community(), Uuid::new_v4(), rt(1))
             .await
             .unwrap_err();
-        assert!(matches!(err, MeshError::OwnerMismatch { .. }));
+        assert!(matches!(err, MeshError::NoActiveLease { .. }));
     }
 
     #[test]
@@ -2887,11 +2944,23 @@ mod tests {
         }
     }
 
-    /// A registry where this pod already holds the fenced huddle, as it does
-    /// once the winning local join has committed.
-    fn owners_with_live_entry(fenced: FencedHeader) -> Arc<HuddleOwnerRegistry> {
+    /// Put this pod in the state the winning local join leaves once it has
+    /// committed: the room exists and its owner entry is live. Returns `lost`.
+    fn install_owner(
+        rooms: &AudioRoomManager,
+        owners: &HuddleOwnerRegistry,
+        fenced: FencedHeader,
+    ) -> CancellationToken {
+        rooms.get_or_create(community(), fenced.session_id);
+        owners.install_for_test(community(), fenced.session_id, fenced.generation)
+    }
+
+    fn owners_with_live_entry(
+        rooms: &AudioRoomManager,
+        fenced: FencedHeader,
+    ) -> Arc<HuddleOwnerRegistry> {
         let owners = Arc::new(HuddleOwnerRegistry::new());
-        owners.install_for_test(community(), fenced.session_id, fenced.generation);
+        install_owner(rooms, &owners, fenced);
         owners
     }
 
@@ -2916,12 +2985,13 @@ mod tests {
         let session_id = Uuid::new_v4();
         let fenced = fenced_owned_by(owner_rt, session_id);
 
+        let rooms = Arc::new(AudioRoomManager::new());
         let acceptor = HuddleControlAcceptor::new(
-            Arc::new(AudioRoomManager::new()),
+            Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()), // validate() succeeds by default
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(&rooms, fenced),
         );
 
         let (owner_stream, mut client) = stream_pair();
@@ -2974,9 +3044,9 @@ mod tests {
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(&rooms, fenced),
         );
         let (owner_stream, mut client) = stream_pair();
         let hello = huddle_hello(from, fenced);
@@ -3071,9 +3141,9 @@ mod tests {
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(&rooms, fenced),
         );
         let (owner_stream, mut client) = stream_pair();
         let hello = huddle_hello(from, fenced);
@@ -3139,8 +3209,9 @@ mod tests {
             let session_id = Uuid::new_v4();
             let fenced = fenced_owned_by(owner_rt, session_id);
             let rooms = Arc::new(AudioRoomManager::new());
-            let dir = Arc::new(FakeDir::default());
+            let dir = Arc::new(FakeDir::default().with_live_fence(fenced));
             let owners = Arc::new(HuddleOwnerRegistry::new());
+            rooms.get_or_create(community(), session_id);
             owners.attach_signals(Arc::clone(&dir), lease_for(session_id, 7));
 
             let acceptor = HuddleControlAcceptor::new(
@@ -3237,9 +3308,10 @@ mod tests {
         }
     }
 
-    /// A `RegisterPeer` whose fence is rejected (wrong community keys a lease
-    /// Redis never wrote) yields a `RegisterRejected(Fenced(..))` reply — no
-    /// peer admitted — and the stream stays alive for the client to close.
+    /// A `RegisterPeer` that names the wrong community keys a lease Redis never
+    /// wrote, though the same fence is live for [`community`]. It yields a
+    /// `RegisterRejected(Fenced(..))` reply — no peer admitted — and the stream
+    /// stays alive for the client to close.
     #[tokio::test]
     async fn register_peer_handshake_rejects_on_fence_failure() {
         let owner_rt = rt(1);
@@ -3247,13 +3319,12 @@ mod tests {
         let session_id = Uuid::new_v4();
         let fenced = fenced_owned_by(owner_rt, session_id);
 
-        let dir = FakeDir::default();
-        *dir.validate_fails.lock().unwrap() = true;
+        let other = CommunityId::from_uuid(Uuid::from_u128(0xBEEF));
         let rooms = Arc::new(AudioRoomManager::new());
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(dir),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
             Arc::new(HuddleOwnerRegistry::new()),
         );
@@ -3267,7 +3338,7 @@ mod tests {
             .send_frame(MeshStreamFrame::Data {
                 fenced,
                 payload: encode_control(&HuddleControlMsg::RegisterPeer {
-                    community_id: *community().as_uuid(),
+                    community_id: *other.as_uuid(),
                     pubkey: "client-a".into(),
                     protocol_version: 2,
                 })
@@ -3291,7 +3362,7 @@ mod tests {
             "expected fence rejection, got {reply:?}"
         );
         assert!(
-            rooms.get(community(), session_id).is_none(),
+            rooms.get(other, session_id).is_none(),
             "a rejected registration must not create a room"
         );
 
@@ -3679,12 +3750,13 @@ mod tests {
         // This pod owns the room: install its owner entry so the acceptor's
         // `signals_for` lookup returns the room's loss signal.
         let owners = Arc::new(HuddleOwnerRegistry::new());
-        let lost = owners.install_for_test(community(), session_id, fenced.generation);
+        let rooms = Arc::new(AudioRoomManager::new());
+        let lost = install_owner(&rooms, &owners, fenced);
 
         let acceptor = HuddleControlAcceptor::new(
-            Arc::new(AudioRoomManager::new()),
+            Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
             Arc::clone(&owners),
         );
@@ -3723,8 +3795,12 @@ mod tests {
     }
 
     async fn send_register(client: &mut MeshStream, fenced: FencedHeader) {
+        send_register_in(client, fenced, community()).await;
+    }
+
+    async fn send_register_in(client: &mut MeshStream, fenced: FencedHeader, c: CommunityId) {
         let payload = encode_control(&HuddleControlMsg::RegisterPeer {
-            community_id: *community().as_uuid(),
+            community_id: *c.as_uuid(),
             pubkey: "remote".into(),
             protocol_version: 2,
         })
@@ -3733,6 +3809,157 @@ mod tests {
             .send_frame(MeshStreamFrame::Data { fenced, payload })
             .await
             .unwrap();
+    }
+
+    /// Serve one control stream from another pod over `rooms` and `owners`. The
+    /// fence passes for [`community`] only.
+    fn serve_remote(
+        rooms: &Arc<AudioRoomManager>,
+        owners: &Arc<HuddleOwnerRegistry>,
+        fenced: FencedHeader,
+    ) -> (MeshStream, JoinHandle<Result<(), MeshError>>) {
+        let dir = Arc::new(FakeDir::default().with_live_fence(fenced));
+        serve_remote_with(dir, rooms, owners, fenced)
+    }
+
+    fn serve_remote_with(
+        dir: Arc<FakeDir>,
+        rooms: &Arc<AudioRoomManager>,
+        owners: &Arc<HuddleOwnerRegistry>,
+        fenced: FencedHeader,
+    ) -> (MeshStream, JoinHandle<Result<(), MeshError>>) {
+        let acceptor = HuddleControlAcceptor::new(
+            Arc::clone(rooms),
+            Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
+            dir,
+            fenced.owner_runtime_id,
+            Arc::clone(owners),
+        );
+        let (owner_stream, client) = stream_pair();
+        let from = rt(2);
+        let hello = huddle_hello(from, fenced);
+        let served =
+            tokio::spawn(async move { acceptor.accept_inbound(from, hello, owner_stream).await });
+        (client, served)
+    }
+
+    /// Read past roster updates to a rejection that says the room has ended.
+    async fn assert_room_ended(client: &mut MeshStream) {
+        loop {
+            let Some(MeshStreamFrame::Data { payload, .. }) = client.recv_frame().await.unwrap()
+            else {
+                panic!("expected a registration reply");
+            };
+            match decode_control(&payload).unwrap() {
+                HuddleControlMsg::RosterDelta { .. } => {}
+                HuddleControlMsg::RegisterRejected {
+                    reason: RegisterRejection::RoomEnded,
+                    ..
+                } => return,
+                other => panic!("expected RoomEnded, got {other:?}"),
+            }
+        }
+    }
+
+    /// The last peer leaves after the owner entry is seen and before the remote
+    /// peer is inserted. The remote client is told the room ended; it does not
+    /// get a seat in a fresh room that no lease covers.
+    #[tokio::test]
+    async fn remote_join_is_rejected_when_the_room_ended_after_owner_ready() {
+        let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+        let rooms = Arc::new(AudioRoomManager::new());
+        let owners = Arc::new(HuddleOwnerRegistry::new());
+        install_owner(&rooms, &owners, fenced);
+        assert!(rooms.cleanup_if_empty(community(), fenced.session_id));
+
+        let (mut client, served) = serve_remote(&rooms, &owners, fenced);
+        send_register(&mut client, fenced).await;
+        assert_room_ended(&mut client).await;
+        assert!(rooms.get(community(), fenced.session_id).is_none());
+        drop(client);
+        served.await.unwrap().unwrap();
+    }
+
+    /// The last peer leaves between a registration's lease read and its
+    /// admission, on a stream that already holds the owner signals. An ordinary
+    /// ending fires neither signal, so the registration must not trust them: it
+    /// gets no new room, and no seat in a room that a later join made.
+    #[tokio::test]
+    async fn remote_join_gets_no_ownerless_seat_when_the_last_peer_leaves_meanwhile() {
+        for replaced in [false, true] {
+            let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+            let rooms = Arc::new(AudioRoomManager::new());
+            let owners = Arc::new(HuddleOwnerRegistry::new());
+            install_owner(&rooms, &owners, fenced);
+            let room = rooms.get_or_create(community(), fenced.session_id);
+            let (last, ..) = room.add_peer_pending("last".into(), 2).unwrap();
+            let dir = Arc::new(FakeDir::default().with_live_fence(fenced));
+            let (mut client, served) = serve_remote_with(Arc::clone(&dir), &rooms, &owners, fenced);
+            register_remote(&mut client, fenced).await;
+
+            let (rooms_now, owners_now) = (Arc::clone(&rooms), Arc::clone(&owners));
+            *dir.after_validate.lock().unwrap() = Some(Box::new(move || {
+                assert_eq!(room.remove_peer_silent_and_check_ended(last), (true, true));
+                assert!(rooms_now.cleanup_ended_room(&room));
+                owners_now.release(community(), fenced.session_id, fenced.generation);
+                if replaced {
+                    let next = rooms_now.get_or_create(community(), fenced.session_id);
+                    next.add_peer_pending("next".into(), 2).unwrap();
+                }
+            }));
+            let payload = encode_control(&HuddleControlMsg::UnregisterPeer {
+                pubkey: "remote".into(),
+            })
+            .unwrap();
+            client
+                .send_frame(MeshStreamFrame::Data { fenced, payload })
+                .await
+                .unwrap();
+            send_register(&mut client, fenced).await;
+
+            let room_now = if replaced {
+                let reason = recv_goodbye(&mut client).await;
+                assert_eq!(reason, GoodbyeReason::StaleGeneration);
+                rooms.get(community(), fenced.session_id).map(|next| {
+                    let revision = next.roster_snapshot().revision;
+                    (next.peers.len(), revision, next.is_admitted_fence(&fenced))
+                })
+            } else {
+                assert_room_ended(&mut client).await;
+                rooms
+                    .get(community(), fenced.session_id)
+                    .map(|_| (0, 0, false))
+            };
+            // The replacement keeps its one peer, unpublished and unstamped.
+            assert_eq!(room_now, replaced.then_some((1, 0, false)));
+            drop(client);
+            served.await.unwrap().unwrap();
+        }
+    }
+
+    /// One stream serves one community. A later registration that names another
+    /// one ends the stream before the fence or any room is consulted for it.
+    #[tokio::test]
+    async fn second_registration_for_another_community_ends_the_stream() {
+        let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+        let other = CommunityId::from_uuid(Uuid::from_u128(0xBEEF));
+        let rooms = Arc::new(AudioRoomManager::new());
+        let owners = Arc::new(HuddleOwnerRegistry::new());
+        install_owner(&rooms, &owners, fenced);
+        // The other community has a live huddle on the same channel UUID here.
+        let other_room = rooms.get_or_create(other, fenced.session_id);
+        owners.install_for_test(other, fenced.session_id, fenced.generation);
+        let (mut client, served) = serve_remote(&rooms, &owners, fenced);
+        register_remote(&mut client, fenced).await;
+
+        send_register_in(&mut client, fenced, other).await;
+        let err = served.await.unwrap().unwrap_err();
+        assert!(
+            matches!(&err, MeshError::Transport(m) if m.contains("community changed")),
+            "unexpected error: {err:?}"
+        );
+        assert!(other_room.is_empty());
+        assert!(!other_room.is_admitted_fence(&fenced));
     }
 
     /// Start an acceptor over `rooms` and `owners`, send it one registration,
@@ -3744,18 +3971,7 @@ mod tests {
         owners: &Arc<HuddleOwnerRegistry>,
         fenced: FencedHeader,
     ) -> (MeshStream, JoinHandle<Result<(), MeshError>>) {
-        let acceptor = HuddleControlAcceptor::new(
-            Arc::clone(rooms),
-            Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
-            fenced.owner_runtime_id,
-            Arc::clone(owners),
-        );
-        let (owner_stream, mut client) = stream_pair();
-        let from = rt(2);
-        let hello = huddle_hello(from, fenced);
-        let served =
-            tokio::spawn(async move { acceptor.accept_inbound(from, hello, owner_stream).await });
+        let (mut client, served) = serve_remote(rooms, owners, fenced);
         send_register(&mut client, fenced).await;
         assert!(
             tokio::time::timeout(OWNER_READY_RETRY_INTERVAL * 3, client.recv_frame())
@@ -3781,7 +3997,7 @@ mod tests {
             let owners = Arc::new(HuddleOwnerRegistry::new());
             let (mut client, served) = register_before_owner_ready(&rooms, &owners, fenced).await;
 
-            let lost = owners.install_for_test(community(), session_id, fenced.generation);
+            let lost = install_owner(&rooms, &owners, fenced);
             assert_admitted(&mut client).await;
             // The admitted stream is what lets the ingress pod's datagrams in
             // when that pod cannot name the community.
@@ -3884,12 +4100,13 @@ mod tests {
         // The same channel UUID is live in another community on this pod.
         let owners = Arc::new(HuddleOwnerRegistry::new());
         let other = CommunityId::from_uuid(Uuid::from_u128(0xBEEF));
-        owners.install_for_test(community(), session_id, fenced.generation);
+        let rooms = Arc::new(AudioRoomManager::new());
+        install_owner(&rooms, &owners, fenced);
         let other_lost = owners.install_for_test(other, session_id, fenced.generation);
         let acceptor = HuddleControlAcceptor::new(
-            Arc::new(AudioRoomManager::new()),
+            Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
             Arc::clone(&owners),
         );
@@ -4045,9 +4262,9 @@ mod tests {
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(&rooms),
             Arc::clone(&owner_transport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(&rooms, fenced),
         );
         let hello = huddle_hello(ingress_rt, fenced);
         tokio::spawn(async move {
@@ -4353,9 +4570,9 @@ mod tests {
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(&rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(&rooms, fenced),
         );
 
         let (owner_stream, mut client) = stream_pair();
@@ -4650,9 +4867,9 @@ mod tests {
         let acceptor = HuddleControlAcceptor::new(
             Arc::clone(rooms),
             Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
-            Arc::new(FakeDir::default()),
+            Arc::new(FakeDir::default().with_live_fence(fenced)),
             owner_rt,
-            owners_with_live_entry(fenced),
+            owners_with_live_entry(rooms, fenced),
         );
         let hello = huddle_hello(from, fenced);
         tokio::spawn(async move { acceptor.accept_inbound(from, hello, owner_stream).await })
