@@ -859,7 +859,7 @@ mod tests {
         ];
         assert!(decidable(&building_unwritable, &request(None)));
         assert!(!decidable(&building_unwritable, &request(Some(3))));
-        assert!(!decidable(&[], &request(None)));
+        assert!(!decidable::<()>(&[], &request(None)));
     }
 
     /// Two items for one event in one flush, `active` written and `building`
