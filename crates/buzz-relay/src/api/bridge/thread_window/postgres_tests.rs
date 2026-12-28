@@ -380,10 +380,6 @@ async fn main_window_rechecks_stale_replica_membership() {
             })
             .await;
         let rows = ids(&response, Some(7));
-        eprintln!(
-            "include_aux={include_aux} replica={observed:?} ids={rows:?} restricted={}",
-            reaction.id
-        );
         assert_eq!(observed, [false]);
         assert_eq!(rows, [ordinary.id.to_hex()]);
     }
