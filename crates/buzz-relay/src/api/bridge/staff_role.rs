@@ -69,6 +69,8 @@ pub(super) async fn query(
         nostr::Tag::identifier(viewer_hex),
         nostr::Tag::public_key(*viewer),
     ])
+    // The relay's own key may ask too, and must still be named.
+    .allow_self_tagging()
     .sign_with_keys(&state.relay_keypair)
     .map_err(|error| internal_error(&format!("staff role signing: {error}")))?;
     Ok(Json(json!([event])))

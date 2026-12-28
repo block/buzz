@@ -17,11 +17,14 @@ impl Relay {
     async fn new(auth: Option<AdminAuth>) -> Self {
         let (state, host, ..) = setup().await;
         let mut state = (*state).clone();
-        Arc::make_mut(&mut state.config).admin = auth.map(|auth| AdminConfig {
+        let config = Arc::make_mut(&mut state.config);
+        config.admin = auth.map(|auth| AdminConfig {
             host: "admin.example".to_owned(),
             auth,
             web_dir: None,
         });
+        // Off by default; `setup` turns it on.
+        config.membership_snapshot_enabled = false;
         Self {
             state: Arc::new(state),
             host,
@@ -72,6 +75,8 @@ async fn staff_role_answers_each_key_with_its_current_role() {
     assert_eq!(relay.role(&moderator).await, json!({"role": "moderator"}));
     assert_eq!(relay.role(&operator).await, json!({"role": "operator"}));
     assert_eq!(relay.role(&member).await, json!({"role": null}));
+    let itself = relay.state.relay_keypair.clone();
+    assert!(relay.role(&itself).await.get("role").is_some());
 
     relay.grant(&member, "moderator").await;
     assert_eq!(relay.role(&member).await, json!({"role": "moderator"}));
@@ -95,6 +100,10 @@ async fn staff_role_refuses_every_other_subject_and_filter() {
         json!([{"kinds": [39012, 9], "#p": [own]}]),
         json!([{"kinds": [39012], "#p": [own], "since": 1}]),
         json!([{"kinds": [39012], "#p": [own]}, {"kinds": [9]}]),
+        json!([
+            {"kinds": [39012], "#p": [own]},
+            {"kinds": [39008], "#p": [own], "#t": ["stream"], "membership_snapshot": 1},
+        ]),
     ] {
         let (status, body) = relay.signed(&viewer, filters.clone()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{filters}: {body}");

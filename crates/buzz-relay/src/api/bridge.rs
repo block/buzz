@@ -1960,6 +1960,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -1986,10 +1991,6 @@ async fn query_member_events(
             &raw_filters,
         )
         .await;
-    }
-    if staff_role::requested(&raw_filters) {
-        caller.read_artifact(&raw_filters);
-        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
     }
     let routed = || caller.read_artifact(&raw_filters);
     if let Some(result) =

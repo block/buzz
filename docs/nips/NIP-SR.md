@@ -29,11 +29,15 @@ Send one filter to `POST /query`:
 ```
 
 The request MUST carry a NIP-98 signature, even on a relay that accepts
-unsigned reads. `#p` MUST be the signer's own key. A relay MUST refuse another
-subject, a second filter, or any other filter field with 400, so nobody can
-use this query to find out who the staff are. The one optional field is
-`"limit": 1`. An agent asks about its own key,
-never its owner's.
+unsigned reads. It SHOULD include the `payload` tag, because a relay that
+enforces NIP-FI refuses `/query` without one.
+
+`#p` MUST be the signer's own key. A relay MUST refuse another subject, a
+second filter, or any other filter field with 400, so nobody can use this query
+to find out who the staff are. The one optional field is `"limit": 1`.
+
+The role belongs to the key that signs the request, so an agent learns its own
+role, not its owner's.
 
 ## Response
 
