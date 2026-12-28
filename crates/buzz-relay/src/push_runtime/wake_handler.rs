@@ -155,7 +155,7 @@ fn outcome_for(item: &ClaimedItem, disposition: Disposition) -> (Outcome, &'stat
             "retry",
         ),
         // Nothing was sent, so the attempt is not spent.
-        Disposition::Unfinished { label, .. } => (
+        Disposition::Unfinished { label } => (
             Outcome::Defer {
                 after: UNSENT_RETRY_DELAY,
             },
@@ -274,7 +274,6 @@ mod tests {
                 &item(attempt),
                 Disposition::Unfinished {
                     label: "worker_error",
-                    error: "boom".into(),
                 },
             );
             assert_eq!(
@@ -387,13 +386,11 @@ mod tests {
         let timeout = anyhow::Error::new(buzz_db::DbError::from(sqlx::Error::Io(
             std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline"),
         )));
-        let Disposition::Unfinished { label, error } =
-            super::super::serving_lease_failure(&id, &timeout)
+        let Disposition::Unfinished { label } = super::super::serving_lease_failure(&id, &timeout)
         else {
             panic!("a timeout is retried, not suppressed");
         };
         assert_eq!(label, "worker_error");
-        assert!(error.contains("deadline"), "{error}");
         let other = anyhow::anyhow!("connection reset");
         assert!(matches!(
             super::super::serving_lease_failure(&id, &other),

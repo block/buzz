@@ -1233,7 +1233,7 @@ enum Disposition {
     /// configuration error stopped it before the gateway call. The legacy
     /// queue lets the claim's lease end and claims the wake again; the
     /// generic outbox defers it without spending an attempt.
-    Unfinished { label: &'static str, error: String },
+    Unfinished { label: &'static str },
     /// The community serving lease was lost while the gateway request ran,
     /// so the wake may have been sent. Each queue retries it as an attempt
     /// that reached the gateway; the stable request id stops a second send.
@@ -1305,7 +1305,6 @@ fn serving_lease_failure(wake: &uuid::Uuid, error: &anyhow::Error) -> Dispositio
     warn!(%wake, %error, "push delivery could not take the community serving lease");
     Disposition::Unfinished {
         label: "worker_error",
-        error: format!("community serving lease: {error}"),
     }
 }
 
@@ -1353,7 +1352,7 @@ async fn deliver_one(
             "retry"
         }
         // The claim's lease runs out and the row is claimed again.
-        Disposition::Unfinished { label, .. } => label,
+        Disposition::Unfinished { label } => label,
         Disposition::Interrupted { .. } => "suppressed",
     };
     record_delivery(label);
@@ -1374,7 +1373,6 @@ async fn deliver_wake(
             warn!("push revalidation failed: {e}");
             return Disposition::Unfinished {
                 label: "worker_error",
-                error: e.to_string(),
             };
         }
     };
@@ -1401,7 +1399,6 @@ async fn deliver_wake(
             warn!(wake=%wake.id, "final push revalidation failed: {e}");
             return Disposition::Unfinished {
                 label: "worker_error",
-                error: e.to_string(),
             };
         }
     };
@@ -1416,9 +1413,9 @@ async fn deliver_wake(
         Err(error) => return serving_lease_failure(&wake.id, &error),
     };
     let Some(url) = state.config.push_gateway_delivery_url.as_ref() else {
+        warn!(wake=%wake.id, "push gateway delivery URL is not configured");
         return Disposition::Unfinished {
             label: "configuration_error",
-            error: "push gateway delivery URL is not configured".into(),
         };
     };
     let body = match delivery_body(&wake.endpoint_grant, wake.id, wake.expires_at) {
@@ -1427,7 +1424,6 @@ async fn deliver_wake(
             warn!(wake=%wake.id, %error, "push delivery body encoding failed");
             return Disposition::Unfinished {
                 label: "worker_error",
-                error: error.to_string(),
             };
         }
     };
@@ -1437,7 +1433,6 @@ async fn deliver_wake(
             warn!(wake=%wake.id, "push auth failed: {e}");
             return Disposition::Unfinished {
                 label: "worker_error",
-                error: e.to_string(),
             };
         }
     };
@@ -1445,7 +1440,6 @@ async fn deliver_wake(
         warn!(wake=%wake.id, %error, "push serving lease lost before delivery");
         return Disposition::Unfinished {
             label: "suppressed",
-            error: error.to_string(),
         };
     }
     metrics::counter!("buzz_push_gateway_requests_total").increment(1);
