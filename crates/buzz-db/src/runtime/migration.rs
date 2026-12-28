@@ -1088,6 +1088,15 @@ mod postgres_tests {
             .sql
             .as_str()
             .contains("ALTER TABLE personal_read_accounts ADD COLUMN carry_closed_at TIMESTAMPTZ"));
+        // 20261222170021 records the counter below which a marker resets.
+        let account_reset_column = "reset_seq bigint not null default 0, ";
+        assert!(MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261222170021)
+            .expect("activity reset migration")
+            .sql
+            .as_str()
+            .contains("ADD COLUMN IF NOT EXISTS reset_seq BIGINT NOT NULL DEFAULT 0"));
         // 20261209170110 records the message "mark unread from here" named.
         let read_anchor = MIGRATOR
             .iter()
@@ -1098,10 +1107,20 @@ mod postgres_tests {
         assert!(read_anchor.contains("ALTER TABLE personal_read_frontiers"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_message_id BYTEA"));
         assert!(read_anchor.contains("ADD COLUMN unread_from_at TIMESTAMPTZ"));
+        // 20261219191535 records when `set_state` or `set_follow` last wrote `state`.
+        let state_set_at = MIGRATOR
+            .iter()
+            .find(|m| m.version == 20261219191535)
+            .expect("personal read state_set_at migration")
+            .sql
+            .as_str();
+        assert!(state_set_at.contains("ALTER TABLE personal_read_frontiers"));
+        assert!(state_set_at.contains("ADD COLUMN state_set_at TIMESTAMPTZ"));
         let frontier_columns = "state text not null default 'default', \
             marked_unread boolean not null default false, \
             seq bigint not null default 0, engaged_at timestamptz, \
-            unread_from_message_id bytea, unread_from_at timestamptz, ";
+            unread_from_message_id bytea, unread_from_at timestamptz, \
+            state_set_at timestamptz, ";
         for (table, definition) in personal.tables {
             // `without_foreign_keys` also normalizes spacing, so apply it to both.
             let in_schema = schema.tables.get(&table).map(|schema_definition| {
@@ -1111,6 +1130,7 @@ mod postgres_tests {
                         .replacen(started_at_column, "", 1)
                         .replacen(account_seq_column, "", 1)
                         .replacen(account_carry_column, "", 1)
+                        .replacen(account_reset_column, "", 1)
                 } else if table == "personal_read_frontiers" {
                     assert!(schema_definition.contains(frontier_columns));
                     schema_definition
@@ -1587,6 +1607,8 @@ mod postgres_tests {
             "artifact_heads",
             "artifact_revisions",
             "channel_members",
+            "push_leases",
+            "push_match_queue",
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",

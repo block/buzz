@@ -155,6 +155,13 @@ pub const INDEXER_ENABLED_GAUGE: &str = "buzz_search_indexer_enabled";
 /// relay that loses the lease sets it to 0.
 pub const BACKFILL_ENABLED_GAUGE: &str = "buzz_search_backfill_enabled";
 
+/// Gauge the indexer lease holder sets after every backfill step to the
+/// backfill cursor, in Unix seconds: the creation time of the oldest message
+/// queued so far in the community being backfilled. It falls toward that
+/// community's oldest message, so its slope gives an ETA. It reads 0 once
+/// the community's backfill completes, and on a relay that loses the lease.
+pub const BACKFILL_CURSOR_GAUGE: &str = "buzz_search_backfill_cursor_timestamp";
+
 /// Longest wait after repeated failures.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -164,8 +171,9 @@ pub enum IndexerError {
     /// Claiming, reading or completing the batch failed.
     #[error("outbox: {0}")]
     Outbox(#[from] DbError),
-    /// The index write failed.
-    #[error("index write: {}", .0.kind())]
+    /// A search index call failed: a write, or a lookup or change of the
+    /// index or its aliases. Its kind names which.
+    #[error("search index: {}", .0.kind())]
     Index(#[from] SearchError),
     /// OpenSearch throttled a write (HTTP 429). Not a failure: back off.
     #[error("index write throttled")]
@@ -398,6 +406,7 @@ pub struct Indexer {
     probe_spacing: Duration,
     published_parked: Arc<Mutex<HashSet<CommunityId>>>,
     leading: Arc<AtomicBool>,
+    queue_gauges: crate::outbox_metrics::QueueGauges,
     flags: Option<FlagsReader>,
 }
 
@@ -422,6 +431,7 @@ impl Indexer {
             probe_spacing: PROBE_SPACING,
             published_parked: Arc::new(Mutex::new(HashSet::new())),
             leading: Arc::new(AtomicBool::new(false)),
+            queue_gauges: Default::default(),
             flags: None,
         }
     }
@@ -430,6 +440,12 @@ impl Indexer {
     /// lags a lost lease by at most one pass.
     pub fn leading(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.leading)
+    }
+
+    /// The queue gauges, which publish only while [`Indexer::run`] holds the
+    /// indexer lease: the relay samples the queue through them.
+    pub fn queue_gauges(&self) -> crate::outbox_metrics::QueueGauges {
+        self.queue_gauges.clone()
     }
 
     /// Leave a new index alone for `settle` after its creation, and wait as
@@ -627,6 +643,9 @@ impl Indexer {
                 break;
             };
             metrics::counter!("buzz_search_backfill_queued_total").increment(step.queued);
+            let cursor = step.cursor.filter(|_| !step.completed);
+            metrics::gauge!(BACKFILL_CURSOR_GAUGE)
+                .set(cursor.map_or(0.0, |cursor| cursor.timestamp() as f64));
             if step.completed {
                 info!(community = %step.community, queued = step.total_queued, "search backfill complete");
             } else {
@@ -1390,6 +1409,8 @@ impl Indexer {
         metrics::gauge!(WORKERS_GAUGE).set(0.0);
         metrics::gauge!(INDEXER_ENABLED_GAUGE).set(0.0);
         metrics::gauge!(BACKFILL_ENABLED_GAUGE).set(0.0);
+        metrics::gauge!(BACKFILL_CURSOR_GAUGE).set(0.0);
+        self.queue_gauges.stand_down();
     }
 
     /// Keep the lease holder's gauges over the queue reporting while
@@ -1614,6 +1635,7 @@ impl Indexer {
                             acquired,
                             visibility::ProbeSlot::new(self.probe_deadline, self.probe_spacing),
                         ));
+                        self.queue_gauges.lead();
                         self.leading.store(true, Ordering::Relaxed);
                         settled.clear();
                         building_backoff.clear();

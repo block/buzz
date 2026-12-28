@@ -9,6 +9,7 @@ pub mod migration;
 pub(crate) mod observability;
 pub(crate) mod push_enqueue;
 pub mod replica_fence;
+pub(crate) mod request_deadline;
 mod scope;
 
 pub use cold_start::ColdStartError;
@@ -159,7 +160,8 @@ async fn begin_community_write_transaction_with_metric_population(
             observability::acquire_writer_with_legacy_metrics(pool, operation).await?
         }
     };
-    let tx = sqlx::Transaction::begin(connection, None).await?;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    request_deadline::limit(&mut tx).await?;
     // Admission locks the scope's community. Callers that have not moved to a
     // narrower scope yet pass the whole community.
     CommunityTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), scope).await
@@ -1880,6 +1882,11 @@ impl Db {
                     return Err("reader_validation_error");
                 }
             };
+            // Dropping the proof future alone leaves a blocked heartbeat
+            // running on the reader. Bound it before the first table read.
+            request_deadline::limit(&mut tx)
+                .await
+                .map_err(|_| "reader_validation_error")?;
             let obs = match replica_fence::observe_heartbeat(&mut tx, aurora).await {
                 Ok(Some(observation)) => observation,
                 Ok(None) => return Err("reader_validation_error"),

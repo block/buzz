@@ -667,7 +667,7 @@ pub async fn restriction_state_read_at(
     community: CommunityId,
     pubkey: &[u8],
 ) -> Result<ReadAt<RestrictionState>> {
-    let mut connection = crate::observability::acquire_writer(
+    let mut connection = crate::runtime::request_deadline::acquire_read(
         pool,
         crate::observability::WriterOperation::Authorization,
     )
