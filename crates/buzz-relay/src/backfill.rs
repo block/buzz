@@ -28,6 +28,7 @@ use buzz_db::backfill::{
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
+use buzz_db::reminder_due_backfill::ReminderDueItems;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -69,12 +70,21 @@ pub struct Registration {
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
 pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = vec![Registration {
-        definition: Arc::new(
-            ModerationHomeChannel::new().context("moderation home channel backfill")?,
-        ),
-        automatic: false,
-    }];
+    let mut registrations = vec![
+        Registration {
+            definition: Arc::new(
+                ModerationHomeChannel::new().context("moderation home channel backfill")?,
+            ),
+            automatic: false,
+        },
+        // Queues a due item for each pending reminder that has none, so the
+        // reminder catch-up scan can go. An operator starts it once every relay
+        // queues items for new reminders.
+        Registration {
+            definition: Arc::new(ReminderDueItems::new().context("reminder due items backfill")?),
+            automatic: false,
+        },
+    ];
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),

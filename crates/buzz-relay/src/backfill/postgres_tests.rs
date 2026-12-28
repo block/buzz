@@ -600,3 +600,102 @@ async fn the_moderation_home_channel_backfill_is_started_by_an_operator() {
             .expect("read the repaired row");
     assert_eq!(stored, Some(uuid::Uuid::nil()));
 }
+
+/// The shipped reminder repair is registered but not automatic. An operator's
+/// start finds a reminder stored without a due item, and the production worker,
+/// not the test, queues the item the reminder worker delivers from.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_reminder_due_items_backfill_is_started_by_an_operator() {
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    let db = db().await;
+    let store = db.backfill_store();
+    let id = "reminder.due_items.v1";
+    let community = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("reminders-{}.example", community.simple()))
+        .execute(db.pool())
+        .await
+        .expect("insert community");
+    let now = chrono::Utc::now().timestamp();
+    let event = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_EVENT_REMINDER as u16),
+        "due",
+    )
+    .tags([
+        Tag::parse(["d", "legacy"]).expect("d tag"),
+        Tag::parse(["not_before", &(now + 60).to_string()]).expect("not_before tag"),
+    ])
+    .custom_created_at(nostr::Timestamp::from_secs(now as u64))
+    .sign_with_keys(&Keys::generate())
+    .expect("sign reminder");
+    db.insert_event(
+        buzz_db::Scope::Home(buzz_core::CommunityId::from_uuid(community)),
+        &event,
+    )
+    .await
+    .expect("store the reminder");
+    // Stored by a relay that predates the queue: no item.
+    sqlx::query("DELETE FROM outbox WHERE community_id = $1")
+        .bind(community)
+        .execute(db.pool())
+        .await
+        .expect("drop the item");
+
+    let registrations = super::registrations(false).expect("build the registrations");
+    let shipped = registrations
+        .iter()
+        .find(|registration| registration.definition.id().as_str() == id)
+        .expect("the definition is registered");
+    assert!(!shipped.automatic);
+    let definition = Arc::clone(&shipped.definition);
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(&db, catalog(registrations, true), Arc::clone(&gate))
+        .await
+        .expect("prepare");
+    assert!(
+        !gate.load(Ordering::Acquire),
+        "a manual-only definition adds no gate"
+    );
+    assert_eq!(state(&store, id).await, Some(BackfillState::Pending));
+
+    let control = definition
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
+        .await
+        .expect("operator start");
+    assert!(
+        matches!(
+            &control,
+            Audited::Fresh(Control::Applied(record)) if record.state == BackfillState::Running
+        ),
+        "an unqueued reminder leaves work to do: {control:?}"
+    );
+    let items = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(db.pool())
+            .await
+            .expect("count items")
+    };
+    assert_eq!(items().await, 0, "nothing but the worker queues it");
+
+    run_until(backfills, async || {
+        state(&store, id).await == Some(BackfillState::Completed)
+    })
+    .await;
+    assert_eq!(items().await, 1);
+    let dedup: String = sqlx::query_scalar(
+        "SELECT dedup_key FROM outbox WHERE community_id = $1 AND kind = 'reminder.due'",
+    )
+    .bind(community)
+    .fetch_one(db.pool())
+    .await
+    .expect("read the item");
+    assert_eq!(dedup, event.id.to_hex());
+}
