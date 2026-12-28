@@ -1923,6 +1923,7 @@ dependencies = [
  "axum",
  "buzz-core",
  "buzz-db",
+ "buzz-outbox",
  "buzz-search",
  "chrono",
  "hex",
@@ -1936,6 +1937,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
