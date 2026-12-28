@@ -85,7 +85,9 @@ pub struct NewOutboxItem<'a> {
     /// a producer that needs one key across the community queues its items
     /// with no channel. 1 to [`MAX_DEDUP_KEY_LEN`] characters.
     pub dedup_key: Option<&'a str>,
-    /// Data the worker needs. Stored as given and never queried. At most
+    /// Data the worker needs, stored as given. A few readers also filter on
+    /// its fields, always with `kind` (user deletion, the search `promote`
+    /// check), so keep a field's name and type once a reader uses it. At most
     /// [`MAX_PAYLOAD_BYTES`] of JSON text, with no NUL character in any
     /// string, which Postgres cannot store.
     pub payload: &'a serde_json::Value,

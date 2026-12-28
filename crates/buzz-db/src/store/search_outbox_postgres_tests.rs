@@ -1345,7 +1345,8 @@ async fn promote_readiness_counts_tagged_rows_and_ignores_null_parked() {
 /// lag. Finished items, items for another generation and items of another
 /// kind count for nothing.
 ///
-/// Mutation: drop either generic subquery from `promote_readiness` -> RED.
+/// Mutation: drop either generic subquery from `promote_readiness`, or match
+/// only an explicit `null` tag -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn promote_readiness_counts_pending_generic_index_items() {
@@ -1409,6 +1410,24 @@ async fn promote_readiness_counts_pending_generic_index_items() {
     assert!(
         lag >= Duration::from_secs(115) && lag <= Duration::from_secs(180),
         "expected ~120s lag from the untagged item, got {lag:?}"
+    );
+
+    // The writer leaves the key out of an untagged payload; that item is
+    // older, so its age wins.
+    let written = search_outbox::IndexRequest {
+        event_id: [7; 32],
+        event_created_at: DateTime::UNIX_EPOCH,
+        generation: None,
+    }
+    .payload();
+    assert!(written.get("generation").is_none());
+    item(kind, written, "pending", 300)
+        .await
+        .expect("writer's untagged item");
+    let lag = readiness().await.oldest_null_lag.expect("oldest_null_lag");
+    assert!(
+        lag >= Duration::from_secs(295) && lag <= Duration::from_secs(360),
+        "expected ~300s lag from the writer's untagged item, got {lag:?}"
     );
 }
 
