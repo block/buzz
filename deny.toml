@@ -7,13 +7,6 @@ ignore = [
     # requires rusqlite ^0.40, so libsqlite3-sys 0.39 is not yet selectable.
     # Remove when mesh-llm moves to rusqlite 0.41; bans below fence this path.
     { id = "RUSTSEC-2026-0459", reason = "mesh smoke harness private local log database only; no untrusted database/WAL import; upstream rusqlite ^0.40 prevents patched SQLite" },
-    # zbus < 6.9 stops reading a D-Bus connection at an unknown header field.
-    # zbus 5.19.0 arrives only through the examples-only buzz-mesh-smoke
-    # dev-dependencies (mesh-llm 0.76.2 -> keyring 4.2.0 -> Secret Service
-    # store 1.x -> secret-service 5), which no relay or CLI binary links. The
-    # CLI's Linux keyring uses dbus-secret-service (libdbus), not zbus. Fixed
-    # zbus needs secret-service 6 / store 2.0, which keyring 4.2.0 can't select.
-    { id = "RUSTSEC-2026-0724", reason = "zbus only via buzz-mesh-smoke dev-deps (mesh-llm -> keyring 4.2.0); not linked by relay or CLI; fix needs a keyring major" },
     # instant 0.1.13 — unmaintained crate. Transitive dep: nostr → instant.
     # Will be resolved when nostr crate updates its dependencies.
     { id = "RUSTSEC-2024-0384", reason = "transitive dep via nostr; no upstream fix available" },
