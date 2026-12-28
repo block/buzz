@@ -3930,6 +3930,7 @@ pub(crate) async fn community_write_admission(
     community: CommunityId,
 ) -> Result<CommunityAdmission> {
     lock_community_deletion_shared(tx, community).await?;
+    crate::runtime::request_deadline::limit(tx).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
     )
