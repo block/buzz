@@ -617,9 +617,6 @@ async fn replace_lease(
     }
 }
 
-/// The generic outbox kind of a wake (`outbox.kind`).
-pub const WAKE_OUTBOX_KIND: &str = "push.wake";
-
 /// The dedup key of the wake of `event_id` for one endpoint:
 /// `hex(endpoint_hash):hex(event_id)`, the generic outbox's counterpart of
 /// `push_wake_outbox`'s unique key. Hashes and ids are 32 bytes, so the key is
