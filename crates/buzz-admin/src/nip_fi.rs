@@ -124,12 +124,8 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
     let mut after = String::new();
     loop {
         let page = db
-            .list_unbound_nip_fi_communities(
-                Scope::Fleet,
-                policy.host_suffix(),
-                &after,
-                BACKFILL_PAGE,
-            )
+            .control_plane()
+            .list_unbound_nip_fi_communities(policy.host_suffix(), &after, BACKFILL_PAGE)
             .await?;
         let Some(last) = page.last() else { break };
         after.clone_from(&last.host);
@@ -139,7 +135,8 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
             .map(|community| community.id)
             .collect();
         rows_bound += db
-            .bind_nip_fi_issuers_to_active(Scope::Fleet, &bindable, policy.authorized_issuers())
+            .control_plane()
+            .bind_nip_fi_issuers_to_active(&bindable, policy.authorized_issuers())
             .await?;
     }
 
@@ -147,12 +144,8 @@ pub(crate) async fn backfill(db: &Db, policy: &ProvisionBindingPolicy) -> Result
     let mut after = String::new();
     loop {
         let page = db
-            .list_unbound_nip_fi_communities(
-                Scope::Fleet,
-                policy.host_suffix(),
-                &after,
-                BACKFILL_PAGE,
-            )
+            .control_plane()
+            .list_unbound_nip_fi_communities(policy.host_suffix(), &after, BACKFILL_PAGE)
             .await?;
         let Some(last) = page.last() else { break };
         after.clone_from(&last.host);
@@ -342,7 +335,8 @@ mod postgres_tests {
     }
 
     async fn issuers(db: &Db, host: &str) -> Vec<String> {
-        db.lookup_nip_fi_binding_by_host(Scope::Fleet, host)
+        db.control_plane()
+            .lookup_nip_fi_binding_by_host(host)
             .await
             .expect("lookup")
             .expect("community")

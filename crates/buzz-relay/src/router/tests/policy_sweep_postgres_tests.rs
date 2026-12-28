@@ -338,11 +338,8 @@ mod postgres_tests {
         }
         let status = state
             .db
-            .community_auth_policy_status(
-                Scope::Fleet,
-                record.acceptance.operation_id,
-                &request.operator_pubkey,
-            )
+            .control_plane()
+            .community_auth_policy_status(record.acceptance.operation_id, &request.operator_pubkey)
             .await
             .unwrap()
             .unwrap();

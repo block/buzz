@@ -177,7 +177,8 @@ pub async fn community_nip_fi_policy_status(
         (Some(id), None, None) if !id.is_nil() => {
             let record = state
                 .db
-                .community_auth_policy_status(Scope::Fleet, id, &operator.to_hex())
+                .control_plane()
+                .community_auth_policy_status(id, &operator.to_hex())
                 .await
                 .map_err(unavailable)?
                 .ok_or_else(|| {

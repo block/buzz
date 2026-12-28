@@ -969,23 +969,24 @@ async fn privacy_private_to_open_refusal_nip_fi_moderation_and_abort_after_archi
     let jti = format!("jti-channel-import-{}", f.community.as_uuid().simple());
     let now_secs = Utc::now().timestamp();
     let claim_outcome =
-        f.db.claim_nip_fi_disconnect(
-            NipFiDisconnectMode::Enforce,
-            &NipFiCommandClaim {
-                issuer: &issuer,
-                jti: &jti,
-                ttl_secs: 300,
-                target_pubkey: f.owner_key,
-                revoke_through: Some(now_secs + 60),
-                until_secs: now_secs + 3600,
-                until_nanos: 0,
-                active_capacity: 100,
-                retained_capacity: 100,
-                max_connection_lifetime_secs: 60,
-            },
-        )
-        .await
-        .expect("record nip_fi disconnect");
+        f.db.control_plane()
+            .claim_nip_fi_disconnect(
+                NipFiDisconnectMode::Enforce,
+                &NipFiCommandClaim {
+                    issuer: &issuer,
+                    jti: &jti,
+                    ttl_secs: 300,
+                    target_pubkey: f.owner_key,
+                    revoke_through: Some(now_secs + 60),
+                    until_secs: now_secs + 3600,
+                    until_nanos: 0,
+                    active_capacity: 100,
+                    retained_capacity: 100,
+                    max_connection_lifetime_secs: 60,
+                },
+            )
+            .await
+            .expect("record nip_fi disconnect");
     assert_eq!(claim_outcome, NipFiClaimOutcome::Claimed);
     let fi_modes = [NipFiDisconnectMode::Enforce];
     let fi_auth = ChannelImportAuth {

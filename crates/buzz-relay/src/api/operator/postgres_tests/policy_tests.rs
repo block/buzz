@@ -178,11 +178,8 @@ mod postgres_tests {
                 );
                 assert!(state
                     .db
-                    .community_auth_policy_status(
-                        Scope::Fleet,
-                        refused_id,
-                        &operator.public_key().to_hex()
-                    )
+                    .control_plane()
+                    .community_auth_policy_status(refused_id, &operator.public_key().to_hex())
                     .await
                     .unwrap()
                     .is_none());

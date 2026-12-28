@@ -80,19 +80,17 @@ async fn response_loss_recovery_and_payload_binding() {
     assert_eq!(first.policy_generation, 1);
     // Discard the POST result and recover by original operator/UUID.
     assert_eq!(
-        db.community_auth_policy_status(
-            Scope::Fleet,
-            request.operation_id,
-            &request.operator_pubkey
-        )
-        .await
-        .unwrap()
-        .map(|record| record.acceptance),
+        db.control_plane()
+            .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
+            .await
+            .unwrap()
+            .map(|record| record.acceptance),
         Some(first.clone())
     );
     assert_eq!(accepted(&db, &request).await, first);
     assert!(db
-        .community_auth_policy_status(Scope::Fleet, request.operation_id, "another operator")
+        .control_plane()
+        .community_auth_policy_status(request.operation_id, "another operator")
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -157,7 +155,8 @@ async fn response_loss_recovery_and_payload_binding() {
         .await
         .unwrap();
     assert_eq!(
-        db.bind_nip_fi_issuers_to_active(Scope::Fleet, &[community], &[ISSUER.to_owned()])
+        db.control_plane()
+            .bind_nip_fi_issuers_to_active(&[community], &[ISSUER.to_owned()])
             .await
             .unwrap(),
         0
@@ -275,7 +274,8 @@ async fn failed_preconditions_leave_free_policy_and_no_receipt() {
         }
     );
     assert!(db
-        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -366,7 +366,8 @@ async fn assert_refused_without_mutation(
 ) {
     assert_eq!(task.await.unwrap().unwrap(), PolicyOutcome::Refused(code));
     assert!(db
-        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -499,7 +500,8 @@ async fn authoritative_lookup_failure_is_error_not_fabricated_acceptance() {
         .await
         .is_err());
     assert!(db
-        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
         .await
         .is_err());
 }
@@ -529,7 +531,8 @@ async fn deletion_intent_refuses_enable_before_quiescing() {
     );
     assert!(!policy(&db, &request).await.requires_nip_fi);
     assert!(db
-        .community_auth_policy_status(Scope::Fleet, request.operation_id, &request.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(request.operation_id, &request.operator_pubkey)
         .await
         .unwrap()
         .map(|record| record.acceptance)
@@ -575,7 +578,8 @@ async fn migration_schema_expansion_preserves_existing_optional_rows_with_and_wi
         );
     }
     assert_eq!(
-        db.lookup_nip_fi_binding_by_host(Scope::Fleet, "bound-before.example")
+        db.control_plane()
+            .lookup_nip_fi_binding_by_host("bound-before.example")
             .await
             .unwrap()
             .unwrap()
@@ -755,11 +759,8 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     assert_eq!(second.acceptance.policy_generation, 2);
     assert_eq!(second.acceptance.state, "applied");
     let old = db
-        .community_auth_policy_status(
-            Scope::Fleet,
-            enable.tuple.operation_id,
-            &tuple.operator_pubkey,
-        )
+        .control_plane()
+        .community_auth_policy_status(enable.tuple.operation_id, &tuple.operator_pubkey)
         .await
         .unwrap()
         .unwrap();
@@ -783,11 +784,8 @@ async fn policy_enable_disable_reenable_history_and_identity() {
     assert_eq!(third.current_requires_nip_fi, Some(true));
     for request in [&enable, &disable, &reenable] {
         let record = db
-            .community_auth_policy_status(
-                Scope::Fleet,
-                request.tuple.operation_id,
-                &tuple.operator_pubkey,
-            )
+            .control_plane()
+            .community_auth_policy_status(request.tuple.operation_id, &tuple.operator_pubkey)
             .await
             .unwrap()
             .unwrap();
@@ -890,7 +888,8 @@ async fn policy_same_state_barrier_and_retained_legacy_receipt_identity() {
     .await
     .unwrap();
     let retained = db
-        .community_auth_policy_status(Scope::Fleet, legacy_id, &tuple.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(legacy_id, &tuple.operator_pubkey)
         .await
         .unwrap()
         .unwrap();
@@ -911,7 +910,8 @@ async fn policy_same_state_barrier_and_retained_legacy_receipt_identity() {
     );
     apply(&db, &intent(&tuple, false, 2, true)).await;
     let retained = db
-        .community_auth_policy_status(Scope::Fleet, legacy_id, &tuple.operator_pubkey)
+        .control_plane()
+        .community_auth_policy_status(legacy_id, &tuple.operator_pubkey)
         .await
         .unwrap()
         .unwrap();

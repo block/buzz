@@ -586,99 +586,6 @@ pub async fn get_event_preview(
 }
 
 impl Db {
-    /// List reports for the deployment-global read-only admin plane.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[allow(clippy::too_many_arguments)]
-    #[datastore_span(name = "admin_list_reports", system = "postgresql")]
-    pub async fn admin_list_reports(
-        &self,
-        scope: Scope,
-        community_id: Option<Uuid>,
-        status: Option<&str>,
-        report_type: Option<&str>,
-        target_kind: Option<&str>,
-        after: Option<DateTime<Utc>>,
-        before: Option<DateTime<Utc>>,
-        cursor: Option<(DateTime<Utc>, Uuid)>,
-        limit: i64,
-    ) -> Result<Vec<AdminReport>> {
-        scope.fleet_key()?;
-        list_reports(
-            &self.pool,
-            community_id,
-            status,
-            report_type,
-            target_kind,
-            after,
-            before,
-            cursor,
-            limit,
-        )
-        .await
-    }
-
-    /// Fetch one report for any admin HTTP response. Hidden-kind targets come
-    /// back as `message: None`, exactly like a missing event.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "admin_get_report", system = "postgresql")]
-    pub async fn admin_get_report(
-        &self,
-        scope: Scope,
-        id: Uuid,
-    ) -> Result<Option<AdminReportDetail>> {
-        scope.fleet_key()?;
-        get_report(
-            &self.pool,
-            id,
-            &admin_hidden_kinds(),
-            &private_deletion_k_values(),
-        )
-        .await
-    }
-
-    /// Fetch one report with its target unfiltered, for report enforcement and
-    /// action recovery only, which need the real target author. Never serialize
-    /// this result into an HTTP response; use [`Self::admin_get_report`].
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "admin_get_report_for_enforcement", system = "postgresql")]
-    pub async fn admin_get_report_for_enforcement(
-        &self,
-        scope: Scope,
-        id: Uuid,
-    ) -> Result<Option<AdminReportDetail>> {
-        scope.fleet_key()?;
-        get_report(&self.pool, id, &[], &[]).await
-    }
-
-    /// List feedback for the deployment-global read-only admin plane.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "admin_list_feedback", system = "postgresql")]
-    pub async fn admin_list_feedback(
-        &self,
-        scope: Scope,
-        limit: i64,
-    ) -> Result<Vec<AdminFeedback>> {
-        scope.fleet_key()?;
-        list_feedback(&self.pool, limit).await
-    }
-
-    /// Fetch one feedback submission for the deployment-global admin plane.
-    ///
-    /// Scope: [`Scope::Fleet`].
-    #[datastore_span(name = "admin_get_feedback", system = "postgresql")]
-    pub async fn admin_get_feedback(
-        &self,
-        scope: Scope,
-        id: Uuid,
-    ) -> Result<Option<AdminFeedback>> {
-        scope.fleet_key()?;
-        get_feedback(&self.pool, id).await
-    }
-
     /// Page the admin community directory.
     ///
     /// Scope: [`Scope::Fleet`].
@@ -706,6 +613,72 @@ impl Db {
     ) -> Result<Option<AdminEventPreview>> {
         scope.fleet_key()?;
         get_event_preview(&self.pool, community_id, id).await
+    }
+}
+
+impl crate::ControlPlane {
+    /// List reports for the deployment-global read-only admin plane.
+    #[allow(clippy::too_many_arguments)]
+    #[datastore_span(name = "admin_list_reports", system = "postgresql")]
+    pub async fn admin_list_reports(
+        &self,
+        community_id: Option<Uuid>,
+        status: Option<&str>,
+        report_type: Option<&str>,
+        target_kind: Option<&str>,
+        after: Option<DateTime<Utc>>,
+        before: Option<DateTime<Utc>>,
+        cursor: Option<(DateTime<Utc>, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<AdminReport>> {
+        list_reports(
+            &self.pool,
+            community_id,
+            status,
+            report_type,
+            target_kind,
+            after,
+            before,
+            cursor,
+            limit,
+        )
+        .await
+    }
+
+    /// Fetch one report for any admin HTTP response. Hidden-kind targets come
+    /// back as `message: None`, exactly like a missing event.
+    #[datastore_span(name = "admin_get_report", system = "postgresql")]
+    pub async fn admin_get_report(&self, id: Uuid) -> Result<Option<AdminReportDetail>> {
+        get_report(
+            &self.pool,
+            id,
+            &admin_hidden_kinds(),
+            &private_deletion_k_values(),
+        )
+        .await
+    }
+
+    /// Fetch one report with its target unfiltered, for report enforcement and
+    /// action recovery only, which need the real target author. Never serialize
+    /// this result into an HTTP response; use [`Self::admin_get_report`].
+    #[datastore_span(name = "admin_get_report_for_enforcement", system = "postgresql")]
+    pub async fn admin_get_report_for_enforcement(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<AdminReportDetail>> {
+        get_report(&self.pool, id, &[], &[]).await
+    }
+
+    /// List feedback for the deployment-global read-only admin plane.
+    #[datastore_span(name = "admin_list_feedback", system = "postgresql")]
+    pub async fn admin_list_feedback(&self, limit: i64) -> Result<Vec<AdminFeedback>> {
+        list_feedback(&self.pool, limit).await
+    }
+
+    /// Fetch one feedback submission for the deployment-global admin plane.
+    #[datastore_span(name = "admin_get_feedback", system = "postgresql")]
+    pub async fn admin_get_feedback(&self, id: Uuid) -> Result<Option<AdminFeedback>> {
+        get_feedback(&self.pool, id).await
     }
 }
 

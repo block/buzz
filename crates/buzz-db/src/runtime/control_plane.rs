@@ -28,6 +28,15 @@ use crate::Db;
 /// later steps. `crates/buzz-db/tests/control_plane_source.rs` lists the
 /// tenant code that still touches a moved table.
 ///
+/// The NIP-FI replay and disconnect store (`nip_fi_command_replays`,
+/// `nip_fi_disconnects`), the community issuer bindings
+/// (`community_nip_fi_issuers`), the policy-change receipts
+/// (`community_auth_upgrades`), the admin-action state (`relay_admin_actions`)
+/// and `product_feedback` also live here. Only their fleet-keyed calls are
+/// methods on this type. A writer that changes one of those rows together with
+/// a community's rows in one transaction stays on [`Db`] as a known
+/// cross-scope write.
+///
 /// Session advisory locks are infrastructure, not control-plane data: they
 /// need a dedicated connection and stay on [`Db`] (see
 /// [`Db::try_lock_session_leader`]).

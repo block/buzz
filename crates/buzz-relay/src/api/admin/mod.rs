@@ -241,8 +241,8 @@ async fn reports(
     };
     let items = state
         .db
+        .control_plane()
         .admin_list_reports(
-            Scope::Fleet,
             query.community_id,
             effective_status,
             query.report_type.as_deref(),
@@ -267,7 +267,8 @@ async fn report_detail(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_report(Scope::Fleet, id)
+        .control_plane()
+        .admin_get_report(id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -299,7 +300,8 @@ async fn feedback(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     let items = state
         .db
-        .admin_list_feedback(Scope::Fleet, 100)
+        .control_plane()
+        .admin_list_feedback(100)
         .await?
         .into_iter()
         .map(|item| {
@@ -330,7 +332,8 @@ async fn feedback_detail(
     authorize_read(&state, &slot, &headers, &method, &uri).await?;
     state
         .db
-        .admin_get_feedback(Scope::Fleet, id)
+        .control_plane()
+        .admin_get_feedback(id)
         .await?
         .map(Json)
         .ok_or_else(ApiError::not_found)
@@ -371,7 +374,8 @@ async fn serve_feedback_attachment_checked(
 
     let feedback = state
         .db
-        .admin_get_feedback(Scope::Fleet, id)
+        .control_plane()
+        .admin_get_feedback(id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -508,7 +512,8 @@ async fn resolve_report(
     // real target author, so this read is unfiltered and never returned.
     let report_detail = state
         .db
-        .admin_get_report_for_enforcement(Scope::Fleet, report_id)
+        .control_plane()
+        .admin_get_report_for_enforcement(report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -664,7 +669,8 @@ async fn resolve_report(
             // single source of truth for the enforcement DTO.
             let detail = state
                 .db
-                .admin_get_report(Scope::Fleet, report_id)
+                .control_plane()
+                .admin_get_report(report_id)
                 .await?
                 .ok_or_else(ApiError::internal)?;
 
@@ -721,7 +727,8 @@ async fn reopen_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(Scope::Fleet, report_id)
+        .control_plane()
+        .admin_get_report(report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -799,7 +806,8 @@ async fn cancel_report(
     // Load report globally to derive tenant provenance.
     let report_detail = state
         .db
-        .admin_get_report(Scope::Fleet, report_id)
+        .control_plane()
+        .admin_get_report(report_id)
         .await?
         .ok_or_else(ApiError::not_found)?;
 
@@ -829,7 +837,8 @@ async fn cancel_report(
     // only place the cancelled record surfaces.
     let record = state
         .db
-        .get_admin_action(Scope::Fleet, body.action_id)
+        .control_plane()
+        .get_admin_action(body.action_id)
         .await?
         .ok_or_else(ApiError::internal)?;
     let dto = buzz_db::admin_moderation::AdminActionDto::from_record(&record);
@@ -882,7 +891,8 @@ async fn update_feedback_status(
 
     let updated = state
         .db
-        .update_feedback_status(Scope::Fleet, id, &body.status)
+        .control_plane()
+        .update_feedback_status(id, &body.status)
         .await?;
     if !updated {
         return Err(ApiError::not_found());
@@ -7035,7 +7045,8 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7487,7 +7498,8 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7525,7 +7537,8 @@ mod postgres_tests {
         // Report resolved, action succeeded.
         let detail = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7563,7 +7576,8 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7876,7 +7890,8 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -7905,7 +7920,8 @@ mod postgres_tests {
         // The report must be untouched: still open, no action row claimed.
         let detail = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -7976,7 +7992,8 @@ mod postgres_tests {
         let tenant = e2e_tenant(community_id, &host);
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("report exists");
@@ -8105,7 +8122,8 @@ mod postgres_tests {
         let state = state_from_pool(pool.clone()).await;
         let report = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("load report")
             .expect("exists");
@@ -8252,7 +8270,8 @@ mod postgres_tests {
         // the persisted enforcement_target_pubkey / enforcement_channel_id columns.
         let report_after = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -8324,7 +8343,8 @@ mod postgres_tests {
         );
         let detail = state
             .db
-            .admin_get_report(Scope::Fleet, report_id)
+            .control_plane()
+            .admin_get_report(report_id)
             .await
             .expect("reload report")
             .expect("exists");
@@ -13980,16 +14000,14 @@ mod postgres_tests {
         };
         assert!(state
             .db
-            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .control_plane()
+            .begin_enforcing_action(rec.id)
             .await
             .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(
-                Scope::Fleet,
-                rec.id,
-                chrono::Utc::now() + chrono::Duration::seconds(60),
-            )
+            .control_plane()
+            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
             .await
             .unwrap()
         else {
@@ -14095,16 +14113,14 @@ mod postgres_tests {
         };
         assert!(state
             .db
-            .begin_enforcing_action(Scope::Fleet, rec.id)
+            .control_plane()
+            .begin_enforcing_action(rec.id)
             .await
             .unwrap());
         let buzz_db::relay_admin_actions::LeaseResult::Acquired(lease) = state
             .db
-            .acquire_admin_action_lease(
-                Scope::Fleet,
-                rec.id,
-                chrono::Utc::now() + chrono::Duration::seconds(60),
-            )
+            .control_plane()
+            .acquire_admin_action_lease(rec.id, chrono::Utc::now() + chrono::Duration::seconds(60))
             .await
             .unwrap()
         else {
@@ -14132,7 +14148,8 @@ mod postgres_tests {
 
         state
             .db
-            .release_admin_action_lease(Scope::Fleet, rec.id, lease)
+            .control_plane()
+            .release_admin_action_lease(rec.id, lease)
             .await
             .unwrap();
         let (status, done) = direct_post(&state, &path, body).await;
