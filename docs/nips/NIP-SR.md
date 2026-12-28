@@ -61,24 +61,32 @@ An ordinary event array holding one event:
 The relay reads the same roster that its admin API checks. If it can't read
 the roster, it MUST answer with an error, not with `null`.
 
-The array is empty when the relay has no answer:
+An admin API can also run without key authentication, where whoever can reach
+the admin host may read and nobody may act. No key has a role there, so the
+content is `{"auth_mode":"disabled"}` and MUST NOT include `role`.
 
-- it has no admin API;
-- its admin API doesn't identify callers by key, so no key has a role; or
-- it doesn't support this NIP.
+The array is empty when the relay has no admin API, or doesn't support this
+NIP.
 
 ## Advertising support
 
 A relay that supports this NIP lists `"nip-sr"` in its NIP-11
 `supported_extensions`, whether or not it has an admin API. An empty array
-from a relay that lists it means that no role applies there. From a relay that
-doesn't, it means only that the relay doesn't know this kind.
+from a relay that lists it means that the relay has no admin API. From a relay
+that doesn't, it means only that the relay doesn't know this kind.
+
+During a rolling deploy, an older node can still answer with an empty array
+although a newer node listed `nip-sr`.
 
 ## Client behavior
 
 - Verify the signature against the NIP-11 `self` key, and check that both tags
   name your key.
-- Treat an empty array as "unknown", not as "not staff".
+- Treat an empty array, or content with neither field, as "unknown", not as
+  "not staff".
+- `"auth_mode":"disabled"` doesn't say that you can reach the admin host. Every
+  member gets this answer, so check with a read there before showing staff
+  screens.
 - Ignore content fields you don't know. Later versions may add some.
 - Treat the role as a hint about what to show. It grants nothing: the admin
   API checks every request itself.

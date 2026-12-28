@@ -22,10 +22,10 @@ pub(super) fn requested(filters: &[Value]) -> bool {
         .any(|kind| kind.as_u64() == Some(KIND_STAFF_ROLE.into()))
 }
 
-/// Answers with one relay-signed event, whose `role` is null for a key that is
-/// not staff. The array is empty when no role applies: the admin API is not
-/// configured, or runs in `disabled` mode, where the network vouches for
-/// callers instead of their key.
+/// Answers with one relay-signed event. It holds the key's `role`, null for a
+/// key that is not staff, or `auth_mode` alone when the admin API runs in
+/// `disabled` mode, where no key has a role. The array is empty when there is
+/// no admin API.
 pub(super) async fn query(
     state: &AppState,
     viewer: &nostr::PublicKey,
@@ -48,22 +48,23 @@ pub(super) async fn query(
             "staff role requires one filter with its kind, your own #p and at most limit 1",
         ));
     }
-    let keyed = state
-        .config
-        .admin
-        .as_ref()
-        .is_some_and(|admin| matches!(admin.auth, AdminAuth::Nip98));
-    if !keyed {
-        return Ok(Json(json!([])));
-    }
-    // A failed lookup is an error, never "not staff".
-    let principal = lookup_admin_principal(state, viewer.to_bytes())
-        .await
-        .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "staff role unavailable"))?;
-    let role = principal.map(|principal| admin_role_str(principal.role));
+    let content = match state.config.admin.as_ref().map(|admin| &admin.auth) {
+        None => return Ok(Json(json!([]))),
+        // Never `role: null`, which would say this key is refused.
+        Some(AdminAuth::Disabled) => json!({"auth_mode": "disabled"}),
+        Some(AdminAuth::Nip98) => {
+            // A failed lookup is an error, never "not staff".
+            let principal = lookup_admin_principal(state, viewer.to_bytes())
+                .await
+                .map_err(|_| {
+                    api_error(StatusCode::SERVICE_UNAVAILABLE, "staff role unavailable")
+                })?;
+            json!({"role": principal.map(|principal| admin_role_str(principal.role))})
+        }
+    };
     let event = nostr::EventBuilder::new(
         nostr::Kind::Custom(KIND_STAFF_ROLE as u16),
-        json!({ "role": role }).to_string(),
+        content.to_string(),
     )
     .tags([
         nostr::Tag::identifier(viewer_hex),
