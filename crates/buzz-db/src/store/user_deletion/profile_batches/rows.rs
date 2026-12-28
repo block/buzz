@@ -74,8 +74,13 @@ pub(super) const CHILD_SOURCES: &[&str] = &[
     "array_remove(ARRAY[t.event_id, t.reaction_event_id], NULL)",
     "ARRAY[t.event_id]",
     "ARRAY[t.event_id]",
+    "ARRAY[decode(t.payload->>'event_id','hex')]",
     "ARRAY[t.event_id]",
 ];
+
+// `inspect` zips `CHILDREN` with `CHILD_SOURCES`, so a missing entry would
+// silently pair a table with the wrong source expression.
+const _: () = assert!(CHILDREN.len() == CHILD_SOURCES.len());
 
 /// Like [`collect`], but returns each row with the event ids it depends on
 /// instead of adding it to the plan.
