@@ -48,6 +48,7 @@ async fn stage_storage_accepts_caller_policy_and_rolls_back_invalid_decisions() 
                 stage: "arbitrary_policy_stage".into(),
                 community: None,
                 inputs: serde_json::json!({"example": true}),
+                warning: None,
             }))
         })
         .await
@@ -122,6 +123,7 @@ async fn submitted_community_allows_a_successor_but_blocks_parent_completion() {
         stage: "delete_owned_community".into(),
         community: Some(Uuid::new_v4()),
         inputs: json!({}),
+        warning: None,
     };
     let advance = |previous, successor| {
         Ok(StageTransition::Advance {
@@ -169,6 +171,7 @@ async fn submitted_community_allows_a_successor_but_blocks_parent_completion() {
                     stage: "global_cleanup".into(),
                     community: None,
                     inputs: json!({}),
+                    warning: None,
                 }),
             )
         })

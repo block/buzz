@@ -58,7 +58,7 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
 | **Leave group (kind:9022)** | ✅ | Any member. Last-owner guard prevents orphaned groups. |
 | **Group metadata (kind:39000)** | ✅ | Relay-signed; always `d`, `name`, `t`, `P`, `created_at`, `join_role`; `public` or `private`; `restricted` and `closed` per the access flags below; `unlisted` when the channel is unlisted; `admin_adds` when only owners and admins can add people; `about` only if description non-empty; `hidden` for DM channels and private system channels; `auto_join` while the channel is a default channel |
-| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, only owners and admins add people, and never agents. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
+| **Groups** | ✅ | kind:9007 `["channel_type", "group"]`: a named list of people, always open, never agents, and `admin_adds` on unless turned off. Read only by id (`#h`, or `#d` on 39000–39003) or with `#t:["group"]`. See [Groups](#groups). |
 | **Unlisted channels** | ✅ | kind:9002 `["unlisted", "true"\|"false"]`, owner/admin, or at creation on kind:9007. An unlisted open channel is left out of every read that does not name it, for non-members: channel lists, kind:39000 without `#d`, messages, COUNT, NIP-50 search and artifact queries. Naming it by `#h` (or `#d` on 39000–39003) reads it, and kind:9021 joins it, as for any open channel. See [Unlisted channels](#unlisted-channels). |
 | **Admin-only adds** | ✅ | kind:9002 `["admin_adds", "true"\|"false"]`, owner/admin, or at creation on kind:9007. While it is on, only owners and admins can add people (kind:9000) or change roles, and nobody joins on their own (kind:9021). See [Admin-only adds](#admin-only-adds). |
 | **Group admins (kind:39001)** | ✅ | Relay-signed; `d`, channel type `t` and creator `P` tags + `p` tags with roles (`owner`, `admin`) |
@@ -69,8 +69,8 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Typing indicators (kind:20002)** | ✅ | Ephemeral, not stored; published via Redis pub/sub (multi-node capable unlike presence fan-out) |
 | **NIP-42 authentication** | ✅ | Proactive challenge; optional pubkey allowlist |
 | **NIP-11 relay info** | ✅ | `GET /` with `Accept: application/nostr+json` |
-| **Blossom media** | ✅ | `PUT /media/upload` (BUD-02), `GET /media/{sha256}.{ext}` (BUD-01) |
-| **NIP-50 search** | ✅ | One-shot search REQs: `{"search":"query","kinds":[9],"#h":["<uuid>"]}` → relevance-sorted results → EOSE. Not registered as persistent subscriptions. HTTP `POST /query` also accepts `search_sort: "newest"` (advertised as `buzz-search-sort` in NIP-11 `supported_extensions`) for newest-first results, paged with `page`, and `search_from: "people"` or `"agents"` (advertised as `buzz-search-from`) to keep only messages people or agents wrote. An agent is an author with a stored NIP-OA owner, or the relay key, which signs workflow output. An unknown `search_from`, or one on a filter without search text, is refused with 400. |
+| **Blossom media** | ✅ | `PUT /media/upload` (BUD-02), `GET /media/{sha256}.{ext}` (BUD-01). An upload's auth event may carry a `usage` tag ([NIP-B7-labels](docs/nips/NIP-B7-labels.md)) |
+| **NIP-50 search** | ✅ | One-shot search REQs: `{"search":"query","kinds":[9],"#h":["<uuid>"]}` → relevance-sorted results → EOSE. Not registered as persistent subscriptions. HTTP `POST /query` also accepts `search_sort: "newest"` (advertised as `buzz-search-sort` in NIP-11 `supported_extensions`) for newest-first results, paged with `page`, and `search_from: "people"` or `"agents"` (advertised as `buzz-search-from`) to keep only messages people or agents wrote. An agent is an author with a stored NIP-OA owner, or the relay key, which signs workflow output. An unknown `search_from`, or one on a filter without search text or `search_has`, is refused with 400. `search_has` (advertised as `buzz-search-has` only while OpenSearch serves searches from an index that stores it) keeps messages that have every listed facet: `"link"` (a web link or a `buzz://message?`/`buzz://repo?` link, not attachments or mentions), `"image"`, `"video"`, `"file"`, `"media"` (image or video) and `"code"` (a fenced code block). A filter with `search_has` and no search text returns matching messages newest first. `search_has` is refused with 400 when a value is unknown, when the relay does not advertise it, for kinds the index does not hold, and with phrase (`"`), exclusion (`-word`) or `OR` search syntax. |
 | **NIP-10 threads** | ✅ | WS-submitted replies with `["e","<root>","","reply"]` tags create `thread_metadata` atomically. Visible in REST thread queries. Unknown parents rejected. |
 | **NIP-17 DMs (gift wrap)** | ✅ | kind:1059 accepted with ephemeral signing keys. Stored community-globally (`channel_id=None` inside the connected community). Delivered via `#p`-filtered subscriptions. Not indexed in search. |
 | **DM discovery** | ✅ | DM creation emits kind:39000 (with `hidden` tag) + kind:44100 membership notifications. NIP-29 clients discover DMs via standard group discovery flow. |
@@ -120,7 +120,7 @@ What each role can do:
 
 | Action | Guest | Writer | Member or bot | Admin / owner |
 |--------|-------|--------|---------------|---------------|
-| Read events, member list, channel metadata, search, canvas, git, huddles; receive push of channel content | Yes | No | Yes | Yes |
+| Read events, member list, channel metadata, search, canvas, git, huddles; receive push of channel content | Yes | No (it may count its own member-list entry, below) | Yes | Yes |
 | Leave | Yes | Yes | Yes | Yes |
 | Post chat messages, reply in threads, edit and delete own, react | No | Yes | Yes | Yes |
 | Artifacts, canvas, forum, pins, typing, workflow messages, huddles | No | No | Yes | Yes |
@@ -142,11 +142,17 @@ threads, react (kind:7), edit its own chat messages (kind:40003) and delete its
 own chat messages and reactions (kind:5 or 9005), and who can leave. What it
 wrote before it became a writer follows the same rule: it cannot edit or delete
 its forum posts or artifacts. It cannot read: nothing in a
-private channel is returned to it by REQ, `/query`, `/count`, search, thread
-windows, git, huddles or the membership snapshot, no channel content is pushed
+private channel is returned to it by REQ, `/query`, `/count` (except its own
+member-list entry, below), search, thread windows, git, huddles or the
+membership snapshot, no channel content is pushed
 to it, and no live channel event is delivered to it. Membership notices about its own
 membership (kind:44100 and 44101) are still delivered; they reveal only the
-channel id, type and actor. In a private channel its REQs for the channel
+channel id, type and actor. Anyone, a writer included, may count their own entry in the
+member list: a COUNT or `/count` of kind:39002 for one channel (`#d`) filtered
+to their own pubkey (`#p`), with no other constraint but `limit`, answers 1
+from the roster while they hold a role, so an integration can check its
+membership before it posts. For a writer the list itself, and anyone else's
+entry, stay unreadable. In a private channel its REQs for the channel
 are refused like a non-member's. Every write that is not in the list above
 needs a role that can write the channel, so a writer cannot do it: forum posts,
 pins, canvas, artifacts, huddles, typing and the rest. In a private channel the
@@ -303,8 +309,8 @@ setting is `admin_adds` on the channel, off by default.
   setting that wins.
 - kind:39000 carries a bare `["admin_adds"]` flag while it is on, and NIP-29
   `restricted` and `closed`.
-- Only stream, forum and group channels take it, and a group always has it
-  on. On any other type, a kind:9007 that turns it on, or a kind:9002 with an
+- Only stream, forum and group channels take it, and a group has it on by
+  default. On any other type, a kind:9007 that turns it on, or a kind:9002 with an
   `admin_adds` tag of either value, is refused: `admin_adds is only available
   on stream, forum and group channels`.
 - It is refused on a starter channel: an open, unarchived stream named
@@ -395,15 +401,18 @@ relay always keeps three rules for it:
   refused (`invalid: a group is always open`), and so is one that would make
   it unlisted (`["unlisted", "true"]`) or give it a `ttl`, since either would
   hide the group from people who are not members.
-- **Only owners and admins add people.** `admin_adds` is always on, so
-  nobody else can add anyone or change a role, and nobody can join on their
-  own (kind:9021). A create without the tag gets it, and a create or edit
-  with `["admin_adds", "false"]` is refused. Members can still leave
-  (kind:9022), and owners and admins remove people with kind:9001.
+- **Adds follow `admin_adds`.** `admin_adds` is on by default and can be
+  turned off, at create or by edit (`["admin_adds", "false"]`). While it is
+  on, only owners and admins add people or change a role, and nobody can
+  join on their own (kind:9021). Once it is off, `join_role` and the channel
+  rules apply as in any open channel: a person can join with kind:9021 and
+  gets `join_role`, and a member can add people with kind:9000. Members can
+  leave (kind:9022), and owners and admins remove people with kind:9001.
 - **People only.** A group's members are people, never agents. The relay
   refuses a kind:9007 group create from an agent or naming an agent in a `p`
-  tag, and refuses each person a kind:9000 names who is an agent or asks for
-  the `bot` role, with `a group's members must be people, not agents`. An
+  tag, refuses each person a kind:9000 names who is an agent or asks for
+  the `bot` role, and refuses a kind:9021 from an agent, with `a group's
+  members must be people, not agents`. An
   agent here is a pubkey whose owner the relay has recorded from a NIP-OA
   owner attestation or a NIP-FI agent token. The check runs when someone is
   added, so a key added before its owner is first recorded counts as a
@@ -412,8 +421,9 @@ relay always keeps three rules for it:
   `a group has no writer role`.
 
 Anyone can create a group and becomes its owner. A group takes only the
-kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008 and 9022,
-each with empty content. The relay refuses every kind:9021 join, a member's
+kinds that manage it: kind:5, 9000, 9001, 9002, 9005, 9007, 9008, 9021
+and 9022, each with empty content. A kind:9021 join follows the channel
+rules. With `admin_adds` on, the relay refuses every join, a member's
 included, with `restricted: only owners and admins can add people to this
 channel`. Anything else naming a group, such as a message, forum post,
 canvas or huddle event, is refused with `invalid: a group is a list of
@@ -426,8 +436,8 @@ its target, so one on a group event gets the reaction's own refusal,
 `invalid: reaction target event not found`.
 
 Who added or removed whom is public, like the members themselves: the
-kind:9000, 9001, 9022 and 9007 events that changed a group stay readable by
-`#h`. The relay stores no kind:40099 join, removal or leave notices in a
+kind:9000, 9001, 9021, 9022 and 9007 events that changed a group stay
+readable by `#h`. The relay stores no kind:40099 join, removal or leave notices in a
 group, an operator's kick included.
 
 Group names are unique among groups, ignoring case:
@@ -440,9 +450,9 @@ with a stream or forum.
 Owners and admins can also archive a group or set `["join_role", "guest"]`,
 as on any channel. While a group is archived, nobody can be added or
 removed, but members can still leave, and a kind:9002 can unarchive it.
-`join_role` is the role a person gets when the kind:9000 that adds them
-names none. It still matters inside a group: a guest cannot edit its
-`topic` or `purpose`.
+`join_role` is the role a person gets when they join, or when the kind:9000
+that adds them names none. It matters inside a group too: a guest cannot
+edit its `topic` or `purpose`.
 
 Groups are **named-only**, like system channels
 ([NIP-CL](docs/nips/NIP-CL.md#groups)): every read that does not name them
@@ -468,6 +478,123 @@ is turned off on this relay`. A client offers groups, creating, listing and
 managing them, only on a relay that advertises `buzz-groups`.
 
 The CLI manages groups with `buzz groups create|list|get|update|add|remove`.
+
+#### Mentionable groups
+
+Every group has a **handle**, the name people type after `@` to mention it:
+1 to 64 characters of lowercase `a-z`, `0-9` and `-`. Handles are unique
+among a community's groups, ignoring case; an archived group keeps its
+handle. A group may also be **mentionable**, off by default. A message
+names a mentionable group with a `["g", "<group id>"]` tag.
+
+- Owners and admins set both with kind:9007 or kind:9002:
+  `["handle", "<handle>"]` and `["mentionable", "true"|"false"]`. A missing
+  tag means "no change" on kind:9002 and off on kind:9007. A handle is
+  stored lowercase, without a leading `@`; anything else that is not a valid
+  handle is refused before the event is stored. Only groups take either tag:
+  `invalid: handle and mentionable are only available on groups`.
+- A group created without a handle gets one from its name: its ASCII letters
+  and digits lowercased, every other run of characters made one `-`, cut to
+  64 characters, or `group` when nothing is left. If another group holds it,
+  the group gets the lowest free suffix: `design-2`, `design-3`, and so on.
+  A handle the event names that another group holds is refused:
+  `invalid: a group with handle "<handle>" already exists`. Renaming a group
+  keeps its handle.
+- kind:39000 publishes `["handle", "<handle>"]`, and while the group is
+  mentionable, not archived, and the relay has group mentions on, a bare
+  `["mentionable"]` and a `["t", "mentionable"]` after `P`, so
+  `{"kinds": [39000], "#t": ["mentionable"]}` finds every mentionable group;
+  that filter opts in to groups like `#t:["group"]` does. Because it follows
+  `P`, it is never read as a label. A stream or forum may still carry a
+  `mentionable` label, so a client lists a channel as a mentionable group
+  only when its first `t` is `group` and it has the bare flag. A read
+  returns at most the relay's NIP-11 `max_limit` events, so a client pages
+  with `until` plus `before_id` (the last event's `created_at` and `id`) to
+  list them all; `until` alone can skip events that share a second. A
+  group's label stored as `mentionable` is not published; a stream or forum
+  keeps publishing it. A kind:9007 or kind:9002 that sends
+  `["t", "mentionable"]` for a group, as a client that reads every `t` after
+  the first as a label does, has it dropped before labels are counted; sent
+  alone, it clears the group's labels, like `["t", ""]`.
+- A connection whose token is limited to some channels may still read the
+  stored kind:39000 of every mentionable group, as it may look up a profile
+  to `p` someone: a filter whose only kind is 39000 and that has
+  `#t:["mentionable"]`, alone or with the group's `#d`, reads them, so only
+  snapshots that still advertise the group are returned. `#t` must hold
+  only that value. It reads nothing else of a group outside its channels:
+  not its members (kind:39002), no group that is not mentionable, and no
+  later kind:39000 of such a group live.
+- A group created before handles existed has no handle until an owner or
+  admin sets one, turns `mentionable` on, or edits its name, about, labels,
+  `join_role` or another column setting; that edit stores its default.
+  Archiving, unarchiving and topic or purpose edits alone do not. So a
+  mentionable group always has a handle, and a published handle never
+  changes unless an owner or admin changes it.
+
+An operator turns group mentions on with `BUZZ_MENTIONABLE_GROUPS=true`;
+they are off by default. Turn them on only after a Stable desktop with group
+mentions has shipped: an older Stable desktop's Retry can resend a group
+mention under a stale label. While they are off the relay refuses to turn
+`mentionable` on (`invalid: mentionable groups are turned off on this
+relay`) and publishes no group as mentionable; handles, and turning
+`mentionable` off, still work. The flag is evaluated when kind:39000 is
+written, so a group's snapshot written before the switch changed keeps its
+old flag until the group's next edit.
+
+While group mentions are on, a message (kind:9 and kind:40002), an edit
+(kind:40003), a forum post (kind:45001) or a forum comment (kind:45003) in a
+channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
+a mentionable, unarchived group of the same community by its id in
+canonical lowercase hyphenated form; like a `p` mention, this does not
+depend on a channel-scoped token's channels. A DM is a channel here, as it is
+for `p`: a group mention there reaches only those of the group's members who
+are in that DM. Anything else is refused
+before the event is stored with
+`invalid: g tag must name a mentionable group in this community`, the same
+reason whether the group is missing, private, archived, not mentionable
+or in another community; more than 32 groups is refused
+with `invalid: at most 32 groups may be mentioned in one event`. While
+group mentions are off, and on every other kind, the relay leaves `g` tags
+alone: they mention nobody. Global kinds keep `g` for other uses, such as
+a NIP-52 geohash.
+
+For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
+docs/buzz-push.md, Group mentions), push (NIP-PL) treats each member
+of a mentionable group that an event tags with `g`, except the event's
+author, as `p`-tagged: `#p` lease filters match them, a group
+member who is not in a listed channel is woken there as a mentioned
+non-member is, and each member the group adds counts once toward
+`p_tags_max`, beside the event's own `p` tags. Only members who were in the
+group when the relay received the event count: someone who joins the group
+later is never woken for earlier messages, and leaving and rejoining moves
+the start to the rejoin. As for `p`, a mentioned non-member's wake is delivered
+while the channel is still listed.
+
+### Community maintainers
+
+A community member has one role (`owner`, `admin` or `member`) and any number
+of **grants**. Grants are independent of community and channel roles.
+
+- `maintainer` — identifies a community channel curator. Individual channel
+  operations document when they consult this grant.
+
+A relay that supports grants lists `buzz-community-maintainers` in NIP-11
+`supported_extensions`.
+
+Owners and admins appoint them with **kind:9034**, `["p", <member>]` and
+exactly one `["grant", "maintainer", "true"|"false"]` tag. The relay refuses
+a kind:9034 with no `grant` tag or more than one. The target must already
+be a member of the community. An owner may change the grants of admins and
+members; an admin only of members; nobody changes an owner's. The relay
+decides the sender's and the target's roles with both roster rows locked, so
+a demotion or removal racing the change either refuses it or waits for it.
+Transferring community ownership demotes the outgoing owners to `member` and
+clears their grants; the new owner keeps theirs. A kind:9032 role change and
+owner rotation at relay startup change only the role. The kind:13534 roster
+lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
+A relay older than this feature that rebuilds the roster leaves the `grant`
+tags out until the next change. The relay records grant changes in its
+membership table and publishes them in the roster.
 
 ### Group Discovery
 
@@ -755,6 +882,7 @@ the sender to be authenticated (NIP-42) as the relay owner or an admin.
 | 9031 | Remove member | `["p", "<hex-pubkey>"]`, optional `["role", "member\|admin"]` |
 | 9032 | Change role | `["p", "<hex-pubkey>"]`, `["role", "member\|admin"]` |
 | 9033 | Set workspace profile (icon) | `["icon", "<https-url or data:image/* URL>"]` (empty clears) |
+| 9034 | Set grant | `["p", "<hex-pubkey>"]`, `["grant", "maintainer", "true\|false"]` (see [Community maintainers](#community-maintainers)) |
 
 Example using `nak`:
 

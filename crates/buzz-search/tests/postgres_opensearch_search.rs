@@ -58,24 +58,25 @@ use buzz_db::search_outbox::SearchDocument;
 use buzz_db::user_deletion::content_batches::ContentBatchOptions;
 use buzz_db::user_deletion::ExecutionMode;
 use buzz_db::{search_outbox, Db, DbConfig, Scope, SearchIndexerPool};
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::generations::{self, Retired};
-use buzz_search::indexer::{Indexer, IndexerError, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE};
+use buzz_search::indexer::{
+    Indexer, IndexerError, IndexerFlags, IndexerFlagsGetter, INDEXER_ENABLED_GAUGE, WORKERS_GAUGE,
+};
 use buzz_search::opensearch::{
     OpenSearchConfig, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
 };
-use buzz_search::{
-    SearchService, BACKFILL_ENABLED_FLAG, INDEXER_ENABLED_FLAG, INDEXER_WORKERS_FLAG,
-};
+use buzz_search::SearchService;
 use nostr::{Event, Keys};
 use opensearch::indices::{IndicesCreateParts, IndicesExistsParts};
 use opensearch::GetParts;
 use uuid::Uuid;
 
+use buzz_search::BackendSetting;
 use opensearch_support::{
-    active_index, channel, channel_message, delete, document_of, find, generation_states, message,
-    message_at, next_version, opensearch_url, raw_client, search, signed_at, sync_db, sync_index,
-    unsynced_db, wait_until_backfilled, wait_until_found, BackendFlag, Bulk, Create, Proxy,
+    active_index, channel, channel_message, delete, document_of, find, fixed_backend,
+    generation_states, message, message_at, next_version, opensearch_url, raw_client, search,
+    signed_at, sync_db, sync_index, unsynced_db, wait_until_backfilled, wait_until_found, Bulk,
+    Create, Proxy,
 };
 
 fn test_database_url() -> String {
@@ -255,6 +256,123 @@ async fn the_indexer_lease_hands_over() {
     index.delete().await.expect("delete index");
 }
 
+/// A relay that loses the indexer lease stops exporting the queue gauges it
+/// sampled while it held it, so a `max` across relays never reads a stale
+/// lag from a former lease holder, even from a sample whose read was still
+/// running when the lease was lost.
+/// Mutation: drop the lease term check after the read in
+/// `QueueGauges::sample` → RED (the late sample republishes the queue);
+/// drop `stand_down` from the indexer → RED (the gauges never reset).
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn losing_the_indexer_lease_zeroes_the_queue_gauges() {
+    use buzz_search::outbox_metrics::{INDEX_LAG_GAUGE, OUTBOX_DEPTH_GAUGE};
+
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    // The test runtime has one thread, so the spawned indexer records here.
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let db = sync_db().await;
+    let (index, _) = sync_index().await;
+    // Paused, so the queued rows stay queued.
+    let indexer = Indexer::new(db.clone(), index.clone())
+        .with_new_index_settle(Duration::ZERO)
+        .with_flags(Arc::new(|| {
+            Some(IndexerFlags {
+                indexing: false,
+                backfill: false,
+                workers: 1,
+            })
+        }));
+    let gauges = indexer.queue_gauges();
+    let leading = indexer.leading();
+    let task = tokio::spawn(indexer.run());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !leading.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the indexer takes the lease");
+
+    let community = Uuid::new_v4();
+    for n in 0..7u8 {
+        sqlx::query(
+            "INSERT INTO search_outbox (community_id, event_id, event_created_at, created_at) \
+             VALUES ($1, $2, now(), now() - interval '60 seconds')",
+        )
+        .bind(community)
+        .bind([n; 32].as_slice())
+        .execute(db.pool())
+        .await
+        .expect("queue a change");
+    }
+    gauges
+        .sample(&db.search_outbox_store())
+        .await
+        .expect("sample")
+        .expect("the lease holder publishes");
+    assert!(series(&scrape, OUTBOX_DEPTH_GAUGE) >= 7);
+    assert!(series(&scrape, INDEX_LAG_GAUGE) >= 60);
+
+    // A second sample starts while this relay leads, then waits for a
+    // connection, so its read is still running when the lease is lost.
+    let busy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_database_url())
+        .await
+        .expect("one-connection pool");
+    let held = busy.acquire().await.expect("hold the only connection");
+    let busy_outbox = Db::from_pool(busy.clone()).search_outbox_store();
+    let late = gauges.sample(&busy_outbox);
+    tokio::pin!(late);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut late)
+            .await
+            .is_err(),
+        "the sample waits for the held connection"
+    );
+
+    // End the lease's session: a session advisory lock on one bigint key,
+    // which pg_locks shows as its high and low halves.
+    let ended: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ( \
+             SELECT pg_terminate_backend(pid) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+               AND classid = $1::bigint::oid AND objid = $2::bigint::oid \
+         ) ended",
+    )
+    .bind(0x4255_5A5A_i64)
+    .bind(0x5345_4152_i64)
+    .fetch_one(db.pool())
+    .await
+    .expect("end the lease session");
+    assert_eq!(ended, 1);
+    wait_for_gauge(&scrape, OUTBOX_DEPTH_GAUGE, 0).await;
+    wait_for_gauge(&scrape, INDEX_LAG_GAUGE, 0).await;
+
+    // The late sample finishes after the reset and publishes nothing.
+    drop(held);
+    let published = late.await.expect("late sample");
+    assert!(
+        published.is_none(),
+        "a sample read across a lost lease is dropped"
+    );
+    assert_eq!(series(&scrape, OUTBOX_DEPTH_GAUGE), 0);
+    assert_eq!(series(&scrape, INDEX_LAG_GAUGE), 0);
+
+    task.abort();
+    let _ = task.await;
+    busy.close().await;
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(community)
+        .execute(db.pool())
+        .await
+        .expect("clear the queued rows");
+    index.delete().await.expect("delete index");
+}
+
 /// The lease holder keeps indexing while every serving writer connection is
 /// checked out: it runs its queries on its own pool, and the connection that
 /// won the lease left the serving pool. Two messages, one after the other,
@@ -308,9 +426,8 @@ async fn the_lease_holder_indexes_while_the_serving_pool_is_full() {
 }
 
 /// The relay's indexer flags, changeable while the indexer runs, like a
-/// LaunchDarkly flag. They answer only the process context. Until `ready`,
-/// they answer every flag with its default, as LaunchDarkly does before its
-/// first data arrives; with `panics`, every evaluation panics.
+/// LaunchDarkly flag. Until `ready` they read as nothing, as LaunchDarkly
+/// does before its first data arrives; with `panics`, every read panics.
 struct LiveIndexerFlags {
     ready: AtomicBool,
     panics: AtomicBool,
@@ -332,33 +449,18 @@ impl LiveIndexerFlags {
     }
 }
 
-impl FlagEvaluator for LiveIndexerFlags {
-    fn evaluate_bool(&self, flag: BooleanFlag, context: &EvaluationContext) -> bool {
-        assert_eq!(*context, EvaluationContext::for_process());
-        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
-        if !self.ready.load(Ordering::SeqCst) {
-            flag.default()
-        } else if flag == INDEXER_ENABLED_FLAG {
-            self.indexing.load(Ordering::SeqCst)
-        } else if flag == BACKFILL_ENABLED_FLAG {
-            self.backfill.load(Ordering::SeqCst)
-        } else {
-            flag.default()
-        }
-    }
-
-    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        assert_eq!(*context, EvaluationContext::for_process());
-        assert!(!self.panics.load(Ordering::SeqCst), "injected flag panic");
-        if self.ready.load(Ordering::SeqCst) && flag == INDEXER_WORKERS_FLAG {
-            self.workers.load(Ordering::SeqCst)
-        } else {
-            flag.default()
-        }
-    }
-
-    fn initialized(&self) -> bool {
-        self.ready.load(Ordering::SeqCst)
+impl LiveIndexerFlags {
+    /// A reader over these flags, for `Indexer::with_flags`.
+    fn getter(self: &Arc<Self>) -> IndexerFlagsGetter {
+        let flags = Arc::clone(self);
+        Arc::new(move || {
+            assert!(!flags.panics.load(Ordering::SeqCst), "injected flag panic");
+            flags.ready.load(Ordering::SeqCst).then(|| IndexerFlags {
+                indexing: flags.indexing.load(Ordering::SeqCst),
+                backfill: flags.backfill.load(Ordering::SeqCst),
+                workers: flags.workers.load(Ordering::SeqCst),
+            })
+        })
     }
 }
 
@@ -424,7 +526,7 @@ async fn a_paused_indexer_keeps_the_lease_and_the_queue() {
     flags.indexing.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -478,7 +580,7 @@ async fn a_paused_backfill_still_indexes_new_messages() {
     flags.backfill.store(false, Ordering::SeqCst);
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -566,7 +668,7 @@ async fn the_workers_flag_lowers_the_drain_workers() {
             .with_workers(4)
             .with_batch_size(1)
             .with_new_index_settle(Duration::ZERO)
-            .with_flags(flags.clone())
+            .with_flags(flags.getter())
             .run(),
     );
     tokio::time::timeout(Duration::from_secs(30), held)
@@ -1245,13 +1347,17 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     let scrape = recorder.handle();
     // The test runtime has one thread, so the spawned indexer records here.
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    // How many communities a scrape reports with a backfill left, if any.
-    let remaining = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_backfill_remaining_communities ")
-                .map(str::to_owned)
-        })
+    // A gauge's value in a scrape, if it reports one.
+    let gauge = |name: &str| {
+        let prefix = format!("{name} ");
+        scrape
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
     };
+    // How many communities a scrape reports with a backfill left, if any.
+    let remaining = || gauge("buzz_search_backfill_remaining_communities");
+    let cursor = || gauge("buzz_search_backfill_cursor_timestamp");
 
     let db = unsynced_db().await;
     let (index, prefix) = sync_index().await;
@@ -1310,13 +1416,13 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     // throttling holds the backfill at its first batch.
     proxy.set(Bulk::Throttle).await;
     let late = search_suite::mk_community(db.pool(), "third.example").await;
+    let mut late_events = Vec::new();
     for n in 0..3 {
-        db.insert_event(
-            Scope::Home(late),
-            &message_at(&keys, &format!("gaugeword {n}"), -n),
-        )
-        .await
-        .expect("insert");
+        let event = message_at(&keys, &format!("gaugeword {n}"), -n);
+        db.insert_event(Scope::Home(late), &event)
+            .await
+            .expect("insert");
+        late_events.push(event);
     }
     // Unqueue its writes and forget any backfill a pass already ran, which
     // may have completed while the community was still empty.
@@ -1335,8 +1441,20 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     })
     .await
     .expect("the new community's backfill counts");
+    // The first batch queued the two newest messages, so the cursor is the
+    // older of them.
+    assert_eq!(
+        cursor(),
+        Some(late_events[1].created_at.as_secs().to_string()),
+        "the cursor names the oldest message queued so far"
+    );
     proxy.set(Bulk::Pass).await;
     settled().await;
+    assert_eq!(
+        cursor().as_deref(),
+        Some("0"),
+        "a completed backfill has no cursor"
+    );
     assert!(
         !scrape.render().contains("community="),
         "no series per community"
@@ -2352,6 +2470,7 @@ async fn transient_parked_retry_failure_rotates_behind_other_communities() {
         content: stuck_msg.content.clone(),
         author_owner: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index
@@ -2434,6 +2553,7 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
         content: fail_msg.content.clone(),
         author_owner: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     };
     let ahead = next_version(&db).await + 1_000;
     let planted = index
@@ -2491,26 +2611,30 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
         .acquire_timeout(Duration::from_millis(500))
         .connect_lazy("postgres://buzz@127.0.0.1:1/none")
         .expect("lazy pool");
-    let service = |value: i64| {
+    let service = |setting: BackendSetting| {
         SearchService::with_opensearch_switch(
             buzz_db::SearchStore::from_pool(db.pool().clone()),
             index.clone(),
-            std::sync::Arc::new(BackendFlag(value)),
+            fixed_backend(setting),
         )
         .with_index_registry(buzz_db::search_index::SearchIndexStore::from_pool(
             unreachable.clone(),
         ))
     };
-    for value in [0, 1] {
+    for setting in [BackendSetting::Postgres, BackendSetting::Shadow] {
         assert_eq!(
-            find(&service(value), community, "registryword").await,
+            find(&service(setting), community, "registryword").await,
             vec![*stored.id.as_bytes()],
-            "buzz.relay.search.backend {value}"
+            "{setting:?}"
         );
     }
-    search(&service(2), community, "registryword")
-        .await
-        .expect_err("OpenSearch cannot be served without the registry");
+    search(
+        &service(BackendSetting::OpenSearch),
+        community,
+        "registryword",
+    )
+    .await
+    .expect_err("OpenSearch cannot be served without the registry");
 
     // A registry whose connections hang: concurrent searches share one wait
     // and all fail within the read timeout, not one timeout after another.
@@ -2521,7 +2645,7 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     let shared = SearchService::with_opensearch_switch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         index.clone(),
-        std::sync::Arc::new(BackendFlag(2)),
+        fixed_backend(buzz_search::BackendSetting::OpenSearch),
     )
     .with_index_registry(buzz_db::search_index::SearchIndexStore::from_pool(hanging));
     let started = std::time::Instant::now();
@@ -2710,7 +2834,7 @@ async fn a_new_message_counts_as_visible_only_once_a_search_returns_it() {
         Indexer::new(db.clone(), index.clone())
             .with_new_index_settle(Duration::ZERO)
             .with_visibility_probe_spacing(Duration::ZERO)
-            .with_flags(flags.clone())
+            .with_flags(flags.getter())
             .run(),
     );
 
@@ -2813,7 +2937,7 @@ async fn visibility_covers_a_paused_indexer() {
     let indexer = Indexer::new(db.clone(), index.clone())
         .with_new_index_settle(Duration::ZERO)
         .with_visibility_probe_spacing(Duration::from_secs(60 * 60))
-        .with_flags(flags.clone());
+        .with_flags(flags.getter());
     let leading = indexer.leading();
     let task = tokio::spawn(indexer.run());
     wait_until_leading(&leading).await;
@@ -2985,5 +3109,320 @@ async fn a_probe_of_a_replaced_index_records_nothing() {
         .delete()
         .await
         .expect("delete index");
+    index.delete().await.expect("delete index");
+}
+
+/// End-to-end verification of `has:` attachment and content filters in
+/// OpenSearch (mapping v6):
+/// - single `has:` filters (`image`, `video`, `file`, `link`, `code`)
+/// - grouped `has:media` matching both `image` and `video`
+/// - multi-filter AND (`has:link` + `has:code`)
+/// - text + `has:` combined query
+/// - standalone textless `has:link` sorted newest-first (`created_at DESC, event_id ASC`)
+/// - message edit updating and clearing `has` facets via outbox re-index
+/// - Postgres-only service refusing `has:` with `SearchError::Unsupported`
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn has_filters_index_query_and_follow_edits_in_opensearch() {
+    use buzz_search::{ChannelScope, SearchError, SearchHas, SearchMode, SearchQuery, SearchSort};
+
+    let db = sync_db().await;
+    let prefix = format!("test-{}-", Uuid::new_v4().simple());
+    let index = SearchIndex::new(&OpenSearchConfig {
+        url: opensearch_url(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix,
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch client");
+    let community = search_suite::mk_community(db.pool(), "has-filters.example").await;
+    let channel = Uuid::new_v4();
+    let keys = Keys::generate();
+
+    let hash = "a".repeat(64);
+    let img_url = format!("https://relay.example.org/media/{hash}.png");
+    let vid_url = format!("https://relay.example.org/media/{hash}.mp4");
+    let pdf_url = format!("https://relay.example.org/media/{hash}.pdf");
+
+    // 1. Plain message (no facets)
+    let plain = channel_message(&keys, channel, 9, "release plain note", &[], -60);
+    // 2. Image attachment (media URL must NOT count as `link`)
+    let img_url_field = format!("url {img_url}");
+    let img_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        &format!("release screenshot {img_url}"),
+        &[&["imeta", &img_url_field, "m image/png"]],
+        -50,
+    );
+    // 3. Video attachment
+    let vid_url_field = format!("url {vid_url}");
+    let vid_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        &format!("demo recording {vid_url}"),
+        &[&["imeta", &vid_url_field, "m video/mp4"]],
+        -40,
+    );
+    // 4. Generic file attachment (PDF)
+    let pdf_url_field = format!("url {pdf_url}");
+    let file_msg = channel_message(
+        &keys,
+        channel,
+        9,
+        "quarterly report attached",
+        &[&["imeta", &pdf_url_field, "m application/pdf"]],
+        -30,
+    );
+    // 5. External HTTP link + mention links (only external link counts)
+    let link_old = channel_message(
+        &keys,
+        channel,
+        9,
+        "release notes at https://example.org/changelog",
+        &[],
+        -20,
+    );
+    // 6. Buzz message cross-link (counts as `link`) — newer than link_old
+    let link_buzz = channel_message(
+        &keys,
+        channel,
+        9,
+        "see buzz://message?channel=11111111-1111-1111-1111-111111111111&id=abcd",
+        &[],
+        -10,
+    );
+    // 7. Only `#channel` and `@user` rich-composer mentions (must NOT count as `link`)
+    let mention_only = channel_message(
+        &keys,
+        channel,
+        9,
+        "ping [@alice](buzz://profile/npub1abc) in [#general](buzz://channel/1111)",
+        &[],
+        -8,
+    );
+    // 8. Fenced code block containing a URL (counts as `code`, NOT `link`)
+    let code_only = channel_message(
+        &keys,
+        channel,
+        9,
+        "run this:\n```bash\ncurl https://example.org/inside-code\n```",
+        &[],
+        -6,
+    );
+    // 9. Both external link AND fenced code block — newest link overall
+    let link_and_code = channel_message(
+        &keys,
+        channel,
+        9,
+        "docs https://example.org/api\n```rust\nfn main() {}\n```",
+        &[],
+        -2,
+    );
+
+    for ev in [
+        &plain,
+        &img_msg,
+        &vid_msg,
+        &file_msg,
+        &link_old,
+        &link_buzz,
+        &mention_only,
+        &code_only,
+        &link_and_code,
+    ] {
+        db.insert_event(Scope::Channel(community, channel), ev)
+            .await
+            .expect("insert");
+    }
+
+    let task = tokio::spawn(
+        Indexer::new(db.clone(), index.clone())
+            .with_new_index_settle(Duration::ZERO)
+            .run(),
+    );
+    let wait_and_refresh = || async {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let active = buzz_db::search_index::active(db.pool())
+                    .await
+                    .expect("read active generation");
+                let depth = search_outbox::depth(db.pool()).await.expect("outbox depth");
+                if active.is_some() && depth == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the indexer drains the outbox");
+        active_index(&db, &index)
+            .await
+            .refresh()
+            .await
+            .expect("refresh");
+    };
+    wait_and_refresh().await;
+
+    let store = buzz_db::SearchStore::from_pool(db.pool().clone());
+    let svc = SearchService::with_opensearch(store.clone(), index.clone())
+        .with_index_registry(db.search_index_store());
+    assert!(svc.supports_search_has().await);
+
+    let run = |q: &str, has: Vec<SearchHas>| {
+        let svc = svc.clone();
+        let q = q.to_string();
+        async move {
+            let res = svc
+                .search(&SearchQuery {
+                    community,
+                    q,
+                    channel_scope: ChannelScope::Channels(vec![channel]),
+                    kinds: Some(vec![9]),
+                    authors: None,
+                    since: None,
+                    until: None,
+                    page: 1,
+                    per_page: 20,
+                    mode: SearchMode::FullText,
+                    sort: SearchSort::Relevance,
+                    from: None,
+                    has,
+                })
+                .await
+                .expect("search");
+            res.hits
+                .into_iter()
+                .map(|h| h.event_id)
+                .collect::<Vec<[u8; 32]>>()
+        }
+    };
+
+    // Single facet filters
+    assert_eq!(
+        run("", vec![SearchHas::Image]).await,
+        vec![img_msg.id.to_bytes()]
+    );
+    assert_eq!(
+        run("", vec![SearchHas::Video]).await,
+        vec![vid_msg.id.to_bytes()]
+    );
+    assert_eq!(
+        run("", vec![SearchHas::File]).await,
+        vec![file_msg.id.to_bytes()]
+    );
+
+    // Grouped `has:media` matches both video (newer) and image (older), newest-first
+    assert_eq!(
+        run("", vec![SearchHas::Media]).await,
+        vec![vid_msg.id.to_bytes(), img_msg.id.to_bytes()]
+    );
+
+    // Standalone textless `has:link` returns newest-first and excludes media URLs,
+    // `#channel`/`@user` buzz:// mentions, and URLs inside fenced code blocks.
+    assert_eq!(
+        run("", vec![SearchHas::Link]).await,
+        vec![
+            link_and_code.id.to_bytes(),
+            link_buzz.id.to_bytes(),
+            link_old.id.to_bytes(),
+        ]
+    );
+
+    // `has:code` matches both fenced code messages, newest-first
+    assert_eq!(
+        run("", vec![SearchHas::Code]).await,
+        vec![link_and_code.id.to_bytes(), code_only.id.to_bytes()]
+    );
+
+    // Multi-filter AND: `has:link` + `has:code` matches only `link_and_code`
+    assert_eq!(
+        run("", vec![SearchHas::Link, SearchHas::Code]).await,
+        vec![link_and_code.id.to_bytes()]
+    );
+
+    // Combined text + `has:` query: "release" matches plain, img_msg, link_old;
+    // with `has:link` only `link_old` matches.
+    assert_eq!(
+        run("release", vec![SearchHas::Link]).await,
+        vec![link_old.id.to_bytes()]
+    );
+    assert_eq!(
+        run("release", vec![SearchHas::Media]).await,
+        vec![img_msg.id.to_bytes()]
+    );
+
+    // Message edits update/clear `has` facets:
+    // 1. Edit `img_msg` to remove its attachment (replace content & tags with plain text)
+    let img_target_hex = img_msg.id.to_hex();
+    let clear_img_edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "release screenshot removed",
+        &[&["e", &img_target_hex]],
+        -1,
+    );
+    db.insert_event(Scope::Channel(community, channel), &clear_img_edit)
+        .await
+        .expect("insert edit");
+    // 2. Edit `plain` to add a fenced code block
+    let plain_target_hex = plain.id.to_hex();
+    let add_code_edit = channel_message(
+        &keys,
+        channel,
+        40003,
+        "updated with code:\n```rust\nprintln!(\"hi\");\n```",
+        &[&["e", &plain_target_hex]],
+        0,
+    );
+    db.insert_event(Scope::Channel(community, channel), &add_code_edit)
+        .await
+        .expect("insert edit");
+
+    wait_and_refresh().await;
+
+    // `img_msg` is no longer returned by `has:image`
+    assert!(run("", vec![SearchHas::Image]).await.is_empty());
+    // `plain` is now returned by `has:code` (oldest created_at, so last)
+    assert_eq!(
+        run("", vec![SearchHas::Code]).await,
+        vec![
+            link_and_code.id.to_bytes(),
+            code_only.id.to_bytes(),
+            plain.id.to_bytes(),
+        ]
+    );
+
+    // Postgres-only SearchService refuses `has:` cleanly with Unsupported
+    let pg_svc = SearchService::new(store);
+    assert!(!pg_svc.supports_search_has().await);
+    let err = pg_svc
+        .search(&SearchQuery {
+            community,
+            q: String::new(),
+            channel_scope: ChannelScope::Channels(vec![channel]),
+            kinds: Some(vec![9]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 20,
+            mode: SearchMode::FullText,
+            sort: SearchSort::Relevance,
+            from: None,
+            has: vec![SearchHas::Link],
+        })
+        .await
+        .expect_err("Postgres must refuse search_has");
+    assert!(
+        matches!(err, SearchError::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+
+    task.abort();
     index.delete().await.expect("delete index");
 }

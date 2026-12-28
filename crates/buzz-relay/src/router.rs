@@ -192,7 +192,44 @@ async fn nip_fi_assertion_guard(
     request: Request<Body>,
     next: middleware::Next,
 ) -> axum::response::Response {
-    if state.config.nip_fi.mode.is_off() || nip_fi_guard_exempts(&state, &request) {
+    // Host policy can hit PostgreSQL before the handler binds its tenant.
+    // Include it and the final access check in the same preview budget.
+    let preview = request.method() == axum::http::Method::POST
+        && request.uri().path() == "/buzz/v1/push/eligible"
+        && state.config.buzz_v1_enabled
+        && state.config.push_enabled;
+    // Keep the resolved mode outside the cancelled future. Its task-local
+    // policy is gone by the time the outer deadline returns.
+    let mut protected = false;
+    let result = {
+        // Pass only a pinned reference through the timeout and task-local
+        // wrappers. Moving the full guard through them also grows the stack
+        // for ordinary requests, including nested scheduled event ingestion.
+        let guarded = std::pin::pin!(guard_request(state, slot, request, next, &mut protected));
+        if !preview {
+            return guarded.await;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        buzz_db::with_request_deadline(deadline, guarded).await
+    };
+    match result {
+        Ok(response) => response,
+        Err(_) if protected => http_denial(buzz_auth::DenialClass::AuthorizationUnavailable),
+        Err(_) => api::buzz_v1::preview_unavailable(),
+    }
+}
+
+async fn guard_request(
+    state: Arc<AppState>,
+    slot: crate::access::AccessSlot,
+    request: Request<Body>,
+    next: middleware::Next,
+    protected: &mut bool,
+) -> axum::response::Response {
+    let global =
+        crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, request.headers());
+    *protected = global.restricts();
+    if global.is_off() || nip_fi_guard_exempts(&state, &request) {
         return next.run(request).await;
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
@@ -205,7 +242,7 @@ async fn nip_fi_assertion_guard(
             // retain its legacy rejection (e.g. Git's credential challenge).
             // The shared admission gate refuses this scope unconditionally;
             // this is never an optional-policy fallback or a data admission.
-            let mode = state.config.nip_fi.mode;
+            let mode = global;
             let policy = crate::nip_fi_policy::Policy {
                 community_id: uuid::Uuid::nil(),
                 mode,
@@ -241,7 +278,8 @@ async fn nip_fi_assertion_guard(
             return response;
         }
     };
-    if policy.policy_required && state.nip_fi_deny_map.is_none() {
+    *protected = policy.mode.restricts();
+    if policy.policy_required && !crate::nip_fi_policy::required_dependencies_ready(&state) {
         return nip_fi_unavailable(&slot);
     }
     crate::nip_fi_policy::with_policy(
@@ -278,7 +316,7 @@ async fn nip_fi_assertion_guard_with_policy(
     // Shadow resolves exactly as enforce does; enforce hands the binding to
     // the handler's admission, so a request costs one resolution.
     let community = state.nip_fi_communities().resolve(request.headers()).await;
-    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_deref());
+    let verdict = nip_fi_guard_steps(&state, request.headers(), community.as_ref());
     // Shadow: transparent, but the guard's verdict is recorded in enforce's
     // order, ahead of any handler step.
     // The resolved binding rides along so the handler's observed admission
@@ -349,7 +387,7 @@ fn guard_result(request: &Request<Body>, result: AuthResult) -> AuthResult {
 fn nip_fi_guard_steps(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-    community: Result<&buzz_auth::CommunityBinding, &buzz_auth::DenialClass>,
+    community: Result<&crate::nip_fi_core::ResolvedCommunity, &buzz_auth::DenialClass>,
 ) -> Result<(), (crate::nip_fi_shadow::WouldDeny, AuthResult)> {
     let community = community.map_err(|class| {
         (
@@ -378,6 +416,16 @@ fn nip_fi_guard_steps(
 /// Paths the assertion guard never checks.
 fn nip_fi_guard_exempts(state: &AppState, request: &Request<Body>) -> bool {
     let path = request.uri().path();
+    // The handler checks the tenant's JWT binding after NIP-98 and enforces
+    // JWT admission itself. Only an unbound tenant can bootstrap without it.
+    if path == api::nip_fi_allowlist::PATH
+        && matches!(
+            *request.method(),
+            axum::http::Method::GET | axum::http::Method::POST
+        )
+    {
+        return true;
+    }
 
     // Exempt paths bypass the assertion-token check.
     let exempt = NIP_FI_EXEMPT_PREFIXES.iter().any(|pattern| {
@@ -520,6 +568,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/operator/communities/nip-fi-policy",
             get(api::operator::community_nip_fi_policy_status)
                 .post(api::operator::set_community_nip_fi_policy),
+        )
+        .route(
+            "/operator/communities/nip-fi-allowlist",
+            get(api::operator::read_community_nip_fi_allowlist)
+                .post(api::operator::set_community_nip_fi_allowlist),
+        )
+        .route(
+            api::nip_fi_allowlist::PATH,
+            get(api::nip_fi_allowlist::read).post(api::nip_fi_allowlist::write),
         )
         .route(
             "/operator/communities/membership-policy",
@@ -947,6 +1004,18 @@ async fn nip11_or_ws_handler(
         }
     };
 
+    // A verified virtual-issuer event owes one terminal admission; every
+    // refusal from here on drops the trace, which records it.
+    let trace = |assertion: Option<&buzz_auth::VerifiedAssertion>| {
+        crate::conformance::nip_fi::upgrade_trace(
+            &state,
+            buzz_conformance::nip_fi::FiTransport::Ws,
+            raw_host,
+            assertion,
+        )
+    };
+    let mut nip_fi_trace = trace(nip_fi_assertion.as_ref());
+
     // S4 deny-map early-bounce check: runs after assertion validation, before bind_community.
     //
     // This is an OPTIMIZATION (early HTTP bounce), not the correctness mechanism.
@@ -1019,7 +1088,8 @@ async fn nip11_or_ws_handler(
                     shadow_assertion,
                     nip_fi_deadline,
                     shadow_line,
-                ) = assertions
+                ) = assertions;
+                nip_fi_trace = trace(nip_fi_assertion.as_ref());
             }
             Err(response) => return (*response).into_response(),
         }
@@ -1067,6 +1137,7 @@ async fn nip11_or_ws_handler(
                     .into_assertions()
                 {
                     Ok((assertion, shadow, _deadline, line)) => {
+                        nip_fi_trace = trace(assertion.as_ref());
                         (assertion, shadow.map(|(a, c)| (a, c.shadow_label())), line)
                     }
                     Err(resp) => return (*resp).into_response(),
@@ -1110,6 +1181,7 @@ async fn nip11_or_ws_handler(
                         shadow,
                         shadow_line,
                         connection_time,
+                        nip_fi_trace,
                     )
                 })
                 .into_response()
@@ -1476,7 +1548,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -1522,7 +1594,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -2797,7 +2869,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -3159,6 +3231,9 @@ mod tests {
 
     #[path = "members_only_postgres_tests.rs"]
     mod members_only;
+
+    #[path = "nip_fi_admission_trace_postgres_tests.rs"]
+    mod nip_fi_admission_trace;
 
     // ── F6: document fallback (postgres-only) ───────────────────────────────────
     //
@@ -3576,7 +3651,7 @@ mod tests {
                     .await
                     .expect("pubsub manager"),
             );
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
@@ -3992,6 +4067,35 @@ mod tests {
         assert!(is_exempt("/repos/owner/name"));
     }
 
+    #[tokio::test]
+    async fn nip_fi_allowlist_management_exemption_matches_only_get_and_post() {
+        use axum::http::Method;
+
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://127.0.0.1:1/none",
+        )
+        .await;
+        for (method, path, exempt) in [
+            (Method::GET, "/api/nip-fi/allowlist", true),
+            (Method::POST, "/api/nip-fi/allowlist", true),
+            (Method::HEAD, "/api/nip-fi/allowlist", false),
+            (Method::DELETE, "/api/nip-fi/allowlist", false),
+            (Method::POST, "/api/nip-fi/allowlist/extra", false),
+            (Method::POST, "/events", false),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                nip_fi_guard_exempts(&state, &request),
+                exempt,
+                "{request:?}"
+            );
+        }
+    }
+
     // Protected paths — guard must deny these in Enforce mode.
     #[test]
     fn protected_paths_are_not_exempt() {
@@ -4167,7 +4271,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4266,7 +4370,7 @@ mod tests {
                     .expect("pubsub manager"),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -4671,7 +4775,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

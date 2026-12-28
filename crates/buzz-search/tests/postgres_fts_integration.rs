@@ -656,6 +656,7 @@ async fn abandoned_search_cancels_its_statement() {
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     abandon_under_lock(&pool, "search", || svc.search(&message_query)).await;
     abandon_under_lock(&pool, "search_profile_names", || {

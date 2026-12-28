@@ -4,6 +4,8 @@
 pub mod activity;
 /// Explicit deployment-global admin report reads.
 pub mod admin_moderation;
+/// Agent roles an owner delegates to groups (NIP-OA).
+pub mod agent_grant;
 /// Community-scoped authentication allowlist persistence.
 pub mod allowlist;
 /// API token storage and lookup.
@@ -16,6 +18,8 @@ pub mod audit_log;
 pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
+/// Opt-in per-channel historical import jobs and batched event writes.
+pub mod channel_import;
 /// Channel membership and roster persistence.
 pub mod channel_members;
 /// Community lifecycle and host-map persistence.
@@ -41,6 +45,8 @@ pub mod git_visibility;
 pub mod nip_fi_binding;
 /// Operator-global NIP-FI command replay seen-set and durable disconnect store.
 pub mod nip_fi_disconnect;
+/// Community allowlist storage and grant generations.
+pub mod nip_fi_virtual;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.
@@ -49,6 +55,10 @@ pub(crate) mod reference_check;
 pub mod user_deletion;
 /// Operator-global user restrictions and identity-lock primitives.
 pub mod user_deletion_fences;
+/// The per-user mentions index, written by an outbox worker.
+pub mod user_mentions;
+#[cfg(test)]
+mod user_mentions_postgres_tests;
 
 #[cfg(test)]
 mod event_follow_up_postgres_tests;
@@ -169,6 +179,9 @@ mod channel_name_postgres_tests;
 
 #[cfg(test)]
 mod admission_postgres_tests;
+
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 
 #[cfg(test)]
 mod reference_check_postgres_tests;

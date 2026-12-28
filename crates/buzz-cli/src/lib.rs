@@ -40,7 +40,7 @@ where
     // and aws-lc-rs (from reqwest's rustls feature via hyper-rustls). With both on,
     // rustls cannot auto-select a provider, and any code that reaches
     // ClientConfig::builder() — specifically the WSS path in publish_ephemeral_event
-    // used by `agents draft-create`, `agents draft-update`, and `users set-presence`
+    // used by `users set-presence`
     // — panics at rustls crypto/mod.rs. The `let _ =` swallow is intentional: an
     // embedding caller may have installed ring already; the double-install
     // returns Err and is harmless.
@@ -283,7 +283,7 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Draft owner-reviewed agent creation and updates
+    /// Archive, unarchive, and list archived agent identities, and delete your agent records
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Send, read, search, and manage messages
@@ -293,7 +293,7 @@ enum Cmd {
     #[command(subcommand)]
     Channels(ChannelsCmd),
     /// Create and manage groups: named lists of people (people only, never
-    /// agents) that only their owners and admins can add to
+    /// agents) that by default only their owners and admins can add to
     #[command(subcommand)]
     Groups(GroupsCmd),
     /// Get and set channel canvas documents
@@ -552,59 +552,19 @@ async fn run_auth(_: AuthCmd, _: Option<&str>) -> Result<(), CliError> {
     ))
 }
 
-#[derive(Clone, Copy, clap::ValueEnum)]
-pub enum RespondToArg {
-    #[value(name = "owner-only")]
-    OwnerOnly,
-    #[value(name = "anyone")]
-    Anyone,
-}
-
-impl RespondToArg {
-    fn to_wire(self) -> String {
-        match self {
-            Self::OwnerOnly => "owner-only",
-            Self::Anyone => "anyone",
-        }
-        .to_string()
-    }
-}
-
 #[derive(Subcommand)]
 pub enum AgentsCmd {
-    /// Open a prefilled create-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftCreate {
-        /// Current channel UUID; the new agent is added here after save
-        #[arg(long)]
-        channel: String,
-        /// Proposed agent name
-        #[arg(long)]
-        display_name: String,
-        /// Proposed instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
-    /// Open a prefilled edit-agent form in the owner's Buzz Desktop
+    /// Removed: Buzz Desktop no longer accepts agent drafts from the CLI
+    #[command(hide = true, disable_help_flag = true)]
     DraftUpdate {
-        /// Current channel UUID
-        #[arg(long)]
-        channel: String,
-        /// Current name of the personal agent to update
-        #[arg(long)]
-        agent_name: String,
-        #[arg(long)]
-        display_name: Option<String>,
-        /// Replacement instructions; use '-' to read from stdin
-        #[arg(long)]
-        system_prompt: Option<String>,
-        #[arg(long)]
-        runtime: Option<String>,
-        #[arg(long)]
-        provider: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long, value_enum)]
-        respond_to: Option<RespondToArg>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        _args: Vec<String>,
     },
     /// Submit a NIP-IA archive request for an identity (kind 9035)
     #[command(
@@ -675,6 +635,24 @@ Examples:\n  \
 buzz agents archived"
     )]
     Archived,
+    /// Delete your record for an agent (kind 30177) from the relay, so it
+    /// drops off your Agents list
+    #[command(
+        after_help = "Publishes a NIP-09 deletion (kind 5) for the coordinate \
+30177:<your pubkey>:<agent pubkey>, as Buzz Desktop's Delete does. Use it for an \
+agent whose device is gone, where Desktop only shows the row read-only. It does \
+not archive the agent or remove it from channels: run `agents archive` and \
+`channels remove-member` for those. Succeeds only once a read confirms the \
+record is gone. An open Buzz Desktop keeps showing its cached row until its \
+session changes (for example, a restart). A Desktop that still runs the agent \
+publishes the record again; delete the agent there instead.\n\n\
+Examples:\n  \
+buzz agents delete-record <AGENT_PUBKEY>"
+    )]
+    DeleteRecord {
+        /// Agent identity pubkey (hex)
+        agent_pubkey: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -708,6 +686,11 @@ pub enum MessagesCmd {
         /// Pubkey to mention (hex or npub; repeatable). Write each recipient's tag in the text as `@username` (or the name `users get` shows): send refuses an @name that wouldn't show as their tag, and an untagged recipient beside an @name that matches no one or several members.
         #[arg(long = "mention")]
         mentions: Vec<String>,
+        /// Handle of a mentionable group to mention, notifying its members
+        /// (repeatable). The text gets `@handle` if it lacks it. Refused if
+        /// the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long = "mention-group", value_name = "HANDLE")]
+        mention_groups: Vec<String>,
     },
     /// Send a code diff / patch to a channel
     SendDiff {
@@ -881,7 +864,8 @@ pub enum MessagesCmd {
 
 /// `buzz groups`. A group is a named list of people: always open, so anyone
 /// in the community can read its name, description and members; only its
-/// owners and admins add or remove people; and agents can never be members.
+/// owners and admins remove others, and by default (`admin_adds` on) only
+/// they add people; and agents can never be members.
 /// Refused if the relay does not advertise `buzz-groups`.
 #[derive(Subcommand)]
 pub enum GroupsCmd {
@@ -897,6 +881,19 @@ pub enum GroupsCmd {
         /// at most 32
         #[arg(long)]
         member: Vec<String>,
+        /// Only owners and admins add people (default). With `false`, people
+        /// join and add others under the channel rules (`join_role`).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        admin_adds: bool,
+        /// What people write after `@` to mention the group: lowercase
+        /// letters, digits and `-`, at most 64. Defaults to the group's name.
+        /// Refused if the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        handle: Option<String>,
+        /// Let anyone mention the group, notifying its members. Refused if
+        /// the relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        mentionable: bool,
     },
     /// List groups in the community
     List {
@@ -916,7 +913,8 @@ pub enum GroupsCmd {
         #[arg(long)]
         group: String,
     },
-    /// Rename a group or change its description (owners and admins)
+    /// Change a group's name, description, handle or whether people can
+    /// mention it (owners and admins)
     Update {
         /// Group UUID
         #[arg(long)]
@@ -927,8 +925,18 @@ pub enum GroupsCmd {
         /// New description
         #[arg(long)]
         description: Option<String>,
+        /// New handle, what people write after `@` to mention the group:
+        /// lowercase letters, digits and `-`, at most 64. Refused if the
+        /// relay does not advertise `buzz-mentionable-groups`.
+        #[arg(long)]
+        handle: Option<String>,
+        /// `true` lets anyone mention the group, notifying its members;
+        /// `false` stops it. Refused if the relay does not advertise
+        /// `buzz-mentionable-groups`.
+        #[arg(long, value_name = "BOOL", action = clap::ArgAction::Set)]
+        mentionable: Option<bool>,
     },
-    /// Add people to a group (owners and admins)
+    /// Add people to a group (owners and admins by default)
     Add {
         /// Group UUID
         #[arg(long)]
@@ -2952,6 +2960,10 @@ pub(crate) async fn connect(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    if let Cmd::Agents(AgentsCmd::DraftCreate { .. } | AgentsCmd::DraftUpdate { .. }) = cli.command
+    {
+        return Err(commands::agents::retired_draft());
+    }
     // Pack commands are local-only — no relay connection needed.
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
@@ -3396,6 +3408,7 @@ mod tests {
             vec![
                 "archive",
                 "archived",
+                "delete-record",
                 "draft-create",
                 "draft-update",
                 "unarchive"
@@ -3563,7 +3576,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("agents", 5),
+            ("agents", 6),
             ("canvas", 4),
             ("channels", 17),
             ("dms", 4),

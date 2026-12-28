@@ -103,14 +103,6 @@ struct ProvenIdentity {
     nip_fi: Option<NipFiSession>,
 }
 
-impl ProvenIdentity {
-    fn matches(&self, issuer: &str, pubkey: &[u8], scope: buzz_auth::DenyScope) -> bool {
-        self.nip_fi
-            .as_ref()
-            .is_some_and(|session| session.matches(issuer, &self.pubkey, pubkey, scope))
-    }
-}
-
 /// Per-socket lifecycle controls shared by the registry and the writer.
 #[derive(Clone)]
 pub(crate) struct CommunityConnectionControl {
@@ -141,6 +133,12 @@ pub(crate) struct CommunityConnectionControl {
 }
 
 impl CommunityConnectionControl {
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let identity = self.proven_identity.read().ok()?;
+        let id = identity.as_ref()?;
+        Some(visit(id.nip_fi.as_ref()?, &id.pubkey))
+    }
+
     pub(crate) fn new(cancel: CancellationToken) -> Self {
         let (reason_tx, _reason_rx) = watch::channel(None);
         Self {
@@ -266,6 +264,16 @@ impl CommunityConnectionControl {
         if let Ok(mut slot) = self.proven_identity.write() {
             *slot = Some(ProvenIdentity { pubkey, nip_fi });
         }
+    }
+
+    /// The live grant for a virtual audio session, including its role.
+    pub(crate) fn virtual_grant(&self) -> Option<crate::nip_fi_virtual_trust::Grant> {
+        let identity = self.proven_identity.read().ok()?;
+        let identity = identity.as_ref()?;
+        crate::nip_fi_virtual_trust::Grant::from_session(
+            identity.nip_fi.as_ref()?,
+            &identity.pubkey,
+        )
     }
 
     /// Registers the audio terminal-frame sender so `disconnect_nip_fi` can
@@ -574,17 +582,27 @@ impl CommunityConnectionRegistry {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.value().1.with_nip_fi(&mut visit);
+        }
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a socket's NIP-FI
+    /// session and proven key; the same denial transition closes each match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0;
         for entry in self.connections.iter() {
-            let matches = entry
-                .value()
-                .1
-                .proven_identity
-                .read()
-                .ok()
-                .and_then(|v| v.as_ref().map(|id| id.matches(issuer, pubkey, scope)))
-                .unwrap_or(false);
-            if matches {
+            if entry.value().1.with_nip_fi(&matches).unwrap_or(false) {
                 let control = &entry.value().1;
                 control.disconnect_nip_fi();
                 closed += 1;
@@ -920,6 +938,15 @@ pub struct ConnectionManager {
     draining: AtomicBool,
 }
 
+impl ConnEntry {
+    fn with_nip_fi<T>(&self, visit: impl FnOnce(&NipFiSession, &[u8]) -> T) -> Option<T> {
+        let stored = self.authenticated_pubkey.read().ok()?;
+        let proven = stored.as_deref()?;
+        let session = self.nip_fi.read().ok()?;
+        Some(visit(session.as_ref()?, proven))
+    }
+}
+
 impl ConnectionManager {
     /// Creates a new, empty connection manager.
     pub fn new() -> Self {
@@ -1063,6 +1090,21 @@ impl ConnectionManager {
             .admitted
             .load(Ordering::Acquire)
             .then(|| entry.admitted_owner.get().is_some())
+    }
+
+    /// The live grant and handshake community for a virtual root session.
+    pub(crate) fn virtual_grant(
+        &self,
+        conn_id: Uuid,
+    ) -> Option<(CommunityId, crate::nip_fi_virtual_trust::Grant)> {
+        let entry = self.connections.get(&conn_id)?;
+        let proven = entry.authenticated_pubkey.read().ok()?;
+        let session = entry.nip_fi.read().ok()?;
+        let grant = crate::nip_fi_virtual_trust::Grant::from_session(
+            session.as_ref()?,
+            proven.as_deref()?,
+        )?;
+        Some((entry.community_id, grant))
     }
 
     /// Mark `conn_id` admitted, once AUTH has succeeded.
@@ -1285,23 +1327,41 @@ impl ConnectionManager {
         pubkey: &[u8],
         scope: buzz_auth::DenyScope,
     ) -> usize {
+        self.disconnect_nip_fi_where(|session, proven| {
+            session.matches(issuer, proven, pubkey, scope)
+        })
+    }
+
+    /// Visit proven sessions synchronously, releasing registry guards before I/O.
+    pub(crate) fn visit_nip_fi_sessions(&self, mut visit: impl FnMut(&NipFiSession, &[u8])) {
+        for entry in self.connections.iter() {
+            let _ = entry.with_nip_fi(&mut visit);
+        }
+    }
+
+    /// Disconnects a single connection `conn_id` through the NIP-FI denial
+    /// transition (enqueuing the denial NOTICE and Policy close, then
+    /// cancelling the socket).
+    pub(crate) fn disconnect_nip_fi_conn(&self, conn_id: Uuid) -> bool {
+        let Some(entry) = self.connections.get(&conn_id) else {
+            return false;
+        };
+        entry
+            .community_control
+            .manager_disconnect_nip_fi(&entry.terminal_ctrl_tx);
+        true
+    }
+
+    /// The `disconnect_nip_fi` scan for any predicate over a connection's
+    /// NIP-FI session and proven key; the same denial transition closes each
+    /// match.
+    pub(crate) fn disconnect_nip_fi_where(
+        &self,
+        matches: impl Fn(&NipFiSession, &[u8]) -> bool,
+    ) -> usize {
         let mut closed = 0usize;
         for entry in self.connections.iter() {
-            let matches = entry
-                .authenticated_pubkey
-                .read()
-                .ok()
-                .map(|stored| {
-                    stored.as_deref().is_some_and(|proven| {
-                        entry.nip_fi.read().is_ok_and(|session| {
-                            session
-                                .as_ref()
-                                .is_some_and(|s| s.matches(issuer, proven, pubkey, scope))
-                        })
-                    })
-                })
-                .unwrap_or(false);
-            if matches {
+            if entry.with_nip_fi(&matches).unwrap_or(false) {
                 // Winner-only enqueue on the terminal channel, then cancel.
                 entry
                     .community_control
@@ -1833,6 +1893,9 @@ pub struct AppState {
     /// Per-uploader sliding-window rate limiter for media upload starts.
     /// Key: (community_id, uploader pubkey bytes). Value: (count, window_start).
     pub media_upload_rate_limiter: Arc<ScopedRateLimiter>,
+    /// Background shadow media-read evaluations this relay runs at once.
+    /// A read that finds none free skips its evaluation (`reason="skipped"`).
+    pub media_shadow_permits: Arc<tokio::sync::Semaphore>,
     /// Per-claimer fixed-window rate limiter for invite claim attempts
     /// (`POST /api/invites/claim`). Entries expire after the claim window and
     /// the cache has a hard capacity because pre-membership callers can cheaply
@@ -1909,6 +1972,8 @@ pub struct AppState {
     pub tracer: Arc<dyn buzz_conformance::Tracer>,
     /// The Git land's conformance trace (`buzz_conformance::git_land`).
     pub land_tracer: Arc<dyn buzz_conformance::git_land::LandTracer>,
+    /// The NIP-FI allowlist conformance trace (`buzz_conformance::nip_fi`).
+    pub fi_tracer: Arc<dyn buzz_conformance::nip_fi::FiTracer>,
 
     /// Inter-relay mesh handle, set once by `main.rs` after `mesh_boot` (never
     /// a constructor parameter, so `AppState::new` call sites are untouched).
@@ -1968,12 +2033,29 @@ pub struct AppState {
     /// lets tests wait for every publish to finish; nothing waits on it in
     /// production.
     pub nip_fi_publish_tasks: tokio_util::task::TaskTracker,
+    /// Detached read-state signal sends (`api::buzz_v1::signal`). Spawning
+    /// through it lets tests wait for every send to finish and then count
+    /// what arrived; nothing waits on it in production.
+    pub read_state_signal_tasks: tokio_util::task::TaskTracker,
+    /// The read-state signals this process is about to send, one per person,
+    /// each by the content it will carry (`api::buzz_v1::signal`).
+    pub(crate) read_state_signals_pending: Arc<DashMap<(CommunityId, nostr::PublicKey), String>>,
     /// Shadow-mode sessions a shadow disconnect records a would-close for.
     pub(crate) nip_fi_shadow_sessions: Arc<crate::nip_fi_shadow_session::ShadowSessions>,
+    pub(crate) nip_fi_candidate_lookups: Arc<crate::nip_fi_core::CandidateLookups>,
+    /// Shared across all tenants and ingress adapters. Candidate lookups
+    /// must leave writer capacity for authenticated traffic.
+    pub(crate) nip_fi_candidate_reads: Arc<tokio::sync::Semaphore>,
+    /// Zero-TTL per-community batcher coalescing concurrent live virtual-grant
+    /// checks across audio frames and participants into one fresh DB query.
+    pub(crate) nip_fi_virtual_grant_batcher: Arc<crate::nip_fi_virtual_trust::VirtualGrantBatcher>,
+    /// Wakes the virtual trust poller for a prompt rescan after a missed
+    /// revocation notification (subscription reconnect or broadcast lag).
+    pub(crate) nip_fi_virtual_rescan: Arc<tokio::sync::Notify>,
 
     /// The process feature flags. Declared defaults until `main.rs` installs
     /// the provider chosen at startup.
-    pub feature_flags: Arc<crate::feature_flags::FeatureFlags>,
+    pub feature_flags: Arc<crate::settings::provider::FeatureFlags>,
 }
 
 impl AppState {
@@ -1983,10 +2065,23 @@ impl AppState {
         crate::nip_fi_policy::required_dependencies_ready(self)
     }
 
-    /// The NIP-FI community source admission resolves against.
+    /// The NIP-FI community source admission resolves against: the JWT
+    /// source, with the virtual-only fallback.
     pub(crate) fn nip_fi_communities(&self) -> crate::nip_fi_core::Communities<'_> {
+        crate::nip_fi_core::Communities::Relay(self)
+    }
+
+    /// The JWT community source alone.
+    pub(crate) fn nip_fi_jwt_communities(&self) -> crate::nip_fi_core::Communities<'_> {
         use crate::nip_fi_config::CommunitySource;
         use crate::nip_fi_core::Communities;
+        if self.config.nip_fi.is_virtual_only() || self.config.nip_fi.mode.is_off() {
+            // Off also deliberately skips the database resolver, even with
+            // issuers configured. Explicit virtual evidence still resolves.
+            // Empty static map: every JWT lookup is a confirmed unmapped miss
+            // (never grants JWT access, never masquerades as a resolver outage).
+            return Communities::Env(&self.config.nip_fi.communities);
+        }
         match (self.config.nip_fi.source, &self.nip_fi_resolver) {
             (CommunitySource::Env, _) => Communities::Env(&self.config.nip_fi.communities),
             (CommunitySource::Database, Some(resolver)) => Communities::Database(resolver),
@@ -2088,6 +2183,9 @@ impl AppState {
         let audit_enabled = audit_arc.is_some();
         // Build NIP-FI components before moving config into the state Arc.
         let (nip_fi_verifier, nip_fi_jwks_source) = build_nip_fi_components(&config);
+        // At most a quarter of the writer pool for pre-admission lookups,
+        // with one slot even on a single-connection development relay.
+        let candidate_slots = (db.pool_stats().max / 4).max(1) as usize;
         let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             config: Arc::new(config),
@@ -2184,6 +2282,9 @@ impl AppState {
             admission_rate_limiter,
             observer_rate_limiter: Arc::new(DashMap::new()),
             media_upload_rate_limiter: Arc::new(DashMap::new()),
+            media_shadow_permits: Arc::new(tokio::sync::Semaphore::new(
+                crate::api::media_access::SHADOW_EVALUATIONS,
+            )),
             invite_claim_rate_limiter: Arc::new(
                 moka::sync::Cache::builder()
                     .max_capacity(crate::api::invites::CLAIM_RATE_CACHE_CAPACITY)
@@ -2235,6 +2336,7 @@ impl AppState {
             // `crates/buzz-test-client` once those land).
             tracer: Arc::new(crate::conformance::NoopTracer),
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
+            fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,
             nip_fi_policy,
@@ -2248,10 +2350,18 @@ impl AppState {
             nip_fi_command_verifier: None,
             nip_fi_command_replay,
             nip_fi_publish_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signal_tasks: tokio_util::task::TaskTracker::new(),
+            read_state_signals_pending: Arc::default(),
             nip_fi_shadow_sessions: Arc::default(),
-            feature_flags: Arc::new(crate::feature_flags::FeatureFlags::from_evaluator(
+            nip_fi_candidate_lookups: Arc::new(crate::nip_fi_core::CandidateLookups::new(
+                shared_read_wait,
+            )),
+            nip_fi_candidate_reads: Arc::new(tokio::sync::Semaphore::new(candidate_slots)),
+            nip_fi_virtual_grant_batcher: Arc::default(),
+            nip_fi_virtual_rescan: Arc::default(),
+            feature_flags: Arc::new(crate::settings::provider::FeatureFlags::from_evaluator(
                 "static",
-                Arc::new(buzz_feature_flags::StaticEvaluator),
+                Arc::new(crate::settings::flags::StaticEvaluator),
             )),
         };
         (
@@ -3621,8 +3731,9 @@ type NipFiComponents = (
 fn build_nip_fi_components(config: &crate::config::Config) -> NipFiComponents {
     use buzz_auth::{FederatedAssertionVerifier, HttpJwksFetcher, ProductionJwksSource};
 
-    if !config.nip_fi.mode.evaluates() {
+    if !config.nip_fi.mode.evaluates() || config.nip_fi.is_virtual_only() {
         // Off: no enforcement. DenyProtected: verifier never consulted (always 503).
+        // Virtual-only: explicit BUZZ_NIP_FI_ISSUERS=[]; no external JWT issuers or JWKS.
         return (None, None);
     }
 
@@ -3735,8 +3846,17 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn fi_components_exist_only_in_evaluating_modes() {
+    fn fi_components_exist_only_in_evaluating_modes_with_external_issuers() {
         let mut config = crate::config::Config::for_test();
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        for mode in [buzz_auth::NipFiMode::Shadow, buzz_auth::NipFiMode::Enforce] {
+            config.nip_fi.mode = mode;
+            let (verifier, jwks) = build_nip_fi_components(&config);
+            assert!(
+                verifier.is_none() && jwks.is_none(),
+                "virtual-only {mode:?}"
+            );
+        }
         config.nip_fi.jwks_configs = vec![buzz_auth::IssuerJwksConfig {
             issuer: "https://issuer.example".to_owned(),
             contract: buzz_auth::JwksSourceContract::new(
@@ -3746,6 +3866,21 @@ pub(crate) mod tests {
             )
             .expect("valid test contract"),
         }];
+        let keys = &config.nip_fi.jwks_configs[0];
+        config.nip_fi.registry.insert(
+            buzz_auth::IssuerPolicy::new(
+                keys.issuer.clone(),
+                vec!["https://community.example".to_owned()],
+                buzz_auth::TokenClass::DedicatedNipFi,
+                buzz_auth::FreshnessClass::OfflineJwt,
+                vec![jsonwebtoken::Algorithm::ES256],
+                30,
+                3600,
+                None,
+                keys.contract.clone(),
+            )
+            .expect("valid external issuer"),
+        );
         for source in [
             crate::nip_fi_config::CommunitySource::Env,
             crate::nip_fi_config::CommunitySource::Database,
@@ -4438,7 +4573,7 @@ pub(crate) mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

@@ -20,7 +20,38 @@ use crate::observability::WriterOperation;
 use crate::store::nip_fi_disconnect::{
     lock_nip_fi_targets_shared, nip_fi_fence_sql, storage_clock_now_on, NipFiDisconnectMode,
 };
+use crate::store::nip_fi_virtual::virtual_grant_is_current;
+use crate::user_mentions::MentionRow;
 use crate::{CommunityTx, Db, WriteScope};
+
+/// Namespaces used to fence deferred actions under the relay's shadow bridge policy.
+pub const fn deferred_disconnect_modes(accept_shadow: bool) -> &'static [NipFiDisconnectMode] {
+    use NipFiDisconnectMode::{Enforce, Shadow};
+    if accept_shadow {
+        &[Enforce, Shadow]
+    } else {
+        &[Enforce]
+    }
+}
+
+/// Latest record in the selected namespaces, including in-place scope merges.
+pub(super) async fn latest_disconnect_recorded(
+    conn: &mut sqlx::PgConnection,
+    modes: &[NipFiDisconnectMode],
+) -> Result<Option<(i64, i32)>> {
+    let mut latest = None;
+    for mode in modes {
+        let recorded: Option<(i64, i32)> = sqlx::query_as(
+            "SELECT recorded_at_secs, recorded_at_nanos FROM nip_fi_disconnects \
+             WHERE mode = $1 ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC LIMIT 1",
+        )
+        .bind(mode.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        latest = latest.max(recorded);
+    }
+    Ok(latest)
+}
 
 /// The stored head of one schedule address.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -53,6 +84,24 @@ pub enum NipFiAdmissionTime {
     Exact(i64, i32),
 }
 
+impl NipFiAdmissionTime {
+    pub(super) async fn on_storage_clock(
+        self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<(i64, i32)> {
+        match self {
+            Self::Monotonic(admitted_at_mono) => {
+                let (_, secs, nanos) = storage_clock_now_on(conn).await?;
+                Ok(reconstruct_admission_time(
+                    (secs, nanos),
+                    admitted_at_mono.elapsed(),
+                ))
+            }
+            Self::Exact(secs, nanos) => Ok((secs, nanos)),
+        }
+    }
+}
+
 /// NIP-FI admission metadata carried by a deferred-action instruction.
 ///
 /// Checked inside the acceptance transaction against durable disconnect records
@@ -73,6 +122,14 @@ pub struct NipFiAdmissionContext<'a> {
     /// Recorded owner of the admitting session/request, if any (checked on
     /// both active instructions and cancels).
     pub admission_owner: Option<[u8; 32]>,
+    /// Grant generation a virtual-issuer admission captured; `None` for a
+    /// JWT issuer. Acceptance requires the principal's grant to still carry it.
+    pub grant_generation: Option<i64>,
+    /// Earliest upstream authority deadline `(secs, nanos)` from the verified
+    /// assertion (`exp`, `iat + max_age`, and any NIP-OA `created_at < T`).
+    /// Acceptance checks `clock_timestamp() < deadline` after lock acquisition;
+    /// already-accepted releases remain independent of expiry.
+    pub authority_deadline: Option<(i64, i32)>,
 }
 
 /// Outcome of [`mark_schedule_sent_in_transaction`].
@@ -111,6 +168,8 @@ pub struct DueNipFi<'a> {
     pub admitted_at_nanos: i32,
     /// Verified owner recorded at acceptance, if any.
     pub owner: Option<[u8; 32]>,
+    /// Grant generation stored at acceptance for a virtual issuer.
+    pub grant_generation: Option<i64>,
 }
 
 /// Small fixed floor (10 ms) added to the back-projection drift margin.
@@ -397,6 +456,8 @@ pub struct DueSchedule {
     pub admitted_at_secs: Option<i64>,
     /// Reconstructed storage-clock admission time (nanoseconds), if any.
     pub admitted_at_nanos: Option<i32>,
+    /// Virtual-issuer grant generation captured at acceptance, if any.
+    pub virtual_grant_generation: Option<i64>,
 }
 
 /// A schedule the relay cancelled whose status is not stored yet.
@@ -464,13 +525,30 @@ async fn delete_schedule_event(
     .execute(tx.conn())
     .await?;
     if kind == KIND_SCHEDULE_STATUS {
-        sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2")
-            .bind(tx.community().as_uuid())
-            .bind(id)
-            .execute(tx.conn())
-            .await?;
+        let gone: Vec<MentionRow> = sqlx::query_as(
+            "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = $2 \
+             RETURNING event_id, event_created_at, channel_id, pubkey_hex",
+        )
+        .bind(tx.community().as_uuid())
+        .bind(id)
+        .fetch_all(tx.conn())
+        .await?;
+        stage_removed_status_events(tx, gone).await?;
     }
     Ok(())
+}
+
+/// Queue the per-user index cleanup of the status events whose mention rows
+/// were just deleted. Status events belong to no channel.
+async fn stage_removed_status_events(tx: &mut CommunityTx, gone: Vec<MentionRow>) -> Result<()> {
+    let removed: Vec<_> = crate::user_mentions::removed_from_rows(gone)
+        .into_iter()
+        .map(|removed| crate::user_mentions::Removed {
+            channel_id: None,
+            ..removed
+        })
+        .collect();
+    crate::user_mentions::stage_removed(tx, &removed).await
 }
 
 /// Set-based batch deletion of stored schedule events by `(community_id,
@@ -504,11 +582,15 @@ async fn delete_schedule_events_batch(
         .await?;
     }
     if kind == KIND_SCHEDULE_STATUS {
-        sqlx::query("DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2)")
-            .bind(tx.community().as_uuid())
-            .bind(ids)
-            .execute(tx.conn())
-            .await?;
+        let gone: Vec<MentionRow> = sqlx::query_as(
+            "DELETE FROM event_mentions WHERE community_id = $1 AND event_id = ANY($2) \
+             RETURNING event_id, event_created_at, channel_id, pubkey_hex",
+        )
+        .bind(tx.community().as_uuid())
+        .bind(ids)
+        .fetch_all(tx.conn())
+        .await?;
+        stage_removed_status_events(tx, gone).await?;
     }
     Ok(())
 }
@@ -611,7 +693,7 @@ async fn lock_author_schedules(tx: &mut CommunityTx, author: &[u8]) -> Result<()
 /// Whether any durable NIP-FI disconnect record in `modes` fences an admission
 /// with `(issuer, iat, admitted_at)` for `author` or `owner`.
 #[allow(clippy::too_many_arguments)]
-async fn is_admission_fenced(
+pub(super) async fn is_admission_fenced(
     conn: &mut sqlx::PgConnection,
     modes: &[NipFiDisconnectMode],
     issuer: &str,
@@ -656,6 +738,39 @@ async fn is_admission_fenced(
     Ok(fenced)
 }
 
+/// Whether a virtual-issuer admission lost its grant: the principal (the
+/// recorded owner of an agent, else the author) no longer holds a grant in
+/// the transaction's community carrying `generation`. Locks the grant row
+/// `FOR SHARE`, so a removal serializes with this transaction. Expiry plays
+/// no part.
+pub(super) async fn is_grant_withdrawn(
+    tx: &mut CommunityTx,
+    generation: Option<i64>,
+    author: &[u8; 32],
+    owner: Option<[u8; 32]>,
+) -> Result<bool> {
+    let Some(generation) = generation else {
+        return Ok(false);
+    };
+    let principal = owner.as_ref().unwrap_or(author);
+    let community = tx.community();
+    Ok(!virtual_grant_is_current(tx.conn(), community, principal, generation).await?)
+}
+
+/// Whether the verified assertion's earliest upstream authority deadline has
+/// been reached on the shared storage clock (`now >= deadline`). Equality is
+/// expired per NIP-FI.
+pub(super) async fn is_authority_expired(
+    conn: &mut sqlx::PgConnection,
+    deadline: Option<(i64, i32)>,
+) -> Result<bool> {
+    let Some((deadline_secs, deadline_nanos)) = deadline else {
+        return Ok(false);
+    };
+    let (_, now_secs, now_nanos) = storage_clock_now_on(conn).await?;
+    Ok((now_secs, now_nanos) >= (deadline_secs, deadline_nanos))
+}
+
 /// Write `instruction` over the locked head of its address.
 ///
 /// Returns `(outcome, should_commit)`: `should_commit` is true when the
@@ -675,7 +790,8 @@ async fn write_instruction(
 
     let head_row = sqlx::query(
         "SELECT generation, state, instruction_id, instruction_created_at, instruction_stored, \
-                issuer, owner, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos \
+                issuer, owner, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
+                virtual_grant_generation \
          FROM scheduled_sends \
          WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
          FOR UPDATE",
@@ -703,19 +819,10 @@ async fn write_instruction(
     // Even if a disconnect commits concurrently without blocking this write,
     // `admitted_at <= recorded_at` holds on the shared storage clock so the
     // disconnect sweep and release-time check cancel it before execution.
+    let grant_generation = instruction.nip_fi.and_then(|fi| fi.grant_generation);
     let (issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos) =
         if let Some(fi) = instruction.nip_fi {
-            let (admitted_secs, admitted_nanos) = match fi.admission {
-                NipFiAdmissionTime::Monotonic(admitted_at_mono) => {
-                    let (_, secs, nanos) = storage_clock_now_on(tx.conn()).await?;
-                    // Sample `.elapsed()` right AFTER `clock_timestamp()` returns
-                    // (after pool and lock waits) so any wait biases `T0` slightly
-                    // early (fail-closed) and never late.
-                    let elapsed = admitted_at_mono.elapsed();
-                    reconstruct_admission_time((secs, nanos), elapsed)
-                }
-                NipFiAdmissionTime::Exact(secs, nanos) => (secs, nanos),
-            };
+            let (admitted_secs, admitted_nanos) = fi.admission.on_storage_clock(tx.conn()).await?;
             let owner = fi
                 .admission_owner
                 .or_else(|| instruction.active.and_then(|a| a.owner));
@@ -731,6 +838,8 @@ async fn write_instruction(
                 owner,
             )
             .await?
+                || is_grant_withdrawn(tx, fi.grant_generation, &author, owner).await?
+                || is_authority_expired(tx.conn(), fi.authority_deadline).await?
             {
                 return Ok((InstructionOutcome::Disconnected, false));
             }
@@ -759,6 +868,7 @@ async fn write_instruction(
             let stored_owner: Option<[u8; 32]> = row
                 .try_get::<Option<Vec<u8>>, _>("owner")?
                 .and_then(|bytes| bytes.try_into().ok());
+            let stored_grant: Option<i64> = row.try_get("virtual_grant_generation")?;
             if let (Some(s_iss), Some(s_iat_s), Some(s_iat_n), Some(s_adm_s), Some(s_adm_n)) = (
                 stored_issuer.as_deref(),
                 stored_iat_secs,
@@ -778,6 +888,7 @@ async fn write_instruction(
                     stored_owner,
                 )
                 .await?
+                    || is_grant_withdrawn(tx, stored_grant, &author, stored_owner).await?
                 {
                     cancel_schedules_in_transaction(
                         tx,
@@ -818,8 +929,8 @@ async fn write_instruction(
             "INSERT INTO scheduled_sends (community_id, author, schedule_id, generation, state, \
                  not_before, instruction_id, instruction_created_at, instruction_stored, \
                  channel_id, issuer, iat_secs, iat_nanos, admitted_at_secs, admitted_at_nanos, \
-                 owner, owner_provenance) \
-             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14)",
+                 owner, owner_provenance, virtual_grant_generation) \
+             VALUES ($1, $2, $3, 1, 'pending', $4, $5, $6, true, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
         )
         .bind(community.as_uuid())
         .bind(author.as_slice())
@@ -835,6 +946,7 @@ async fn write_instruction(
         .bind(admitted_at_nanos)
         .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
         .bind(owner_provenance.as_str())
+        .bind(grant_generation)
         .execute(tx.conn())
         .await?;
         insert_schedule_event(tx, event).await?;
@@ -851,7 +963,8 @@ async fn write_instruction(
                 "UPDATE scheduled_sends SET generation = $5, not_before = $6, instruction_id = $7, \
                      instruction_created_at = $8, channel_id = $9, issuer = $10, iat_secs = $11, \
                      iat_nanos = $12, admitted_at_secs = $13, admitted_at_nanos = $14, \
-                     owner = $15, owner_provenance = $16, claimed_until = NULL \
+                     owner = $15, owner_provenance = $16, virtual_grant_generation = $17, \
+                     claimed_until = NULL \
                  WHERE community_id = $1 AND author = $2 AND schedule_id = $3 \
                    AND state = 'pending' AND generation = $4",
             )
@@ -871,6 +984,7 @@ async fn write_instruction(
             .bind(admitted_at_nanos)
             .bind(active.owner.as_ref().map(<[u8; 32]>::as_slice))
             .bind(owner_provenance.as_str())
+            .bind(grant_generation)
         }
         None => sqlx::query(
             "UPDATE scheduled_sends SET generation = $5, state = 'author_cancelled', \
@@ -1077,7 +1191,9 @@ pub async fn cancel_schedules_in_transaction(
     Ok(cancelled.len() as u64)
 }
 
-/// End a pending schedule as `sent` in the caller's transaction.
+/// End a pending schedule as `sent` in the caller's transaction, which has
+/// already stored its message. That message does not move its author's read
+/// position, since they may be away when it is sent.
 ///
 /// If `due_nip_fi` is present, acquires shared per-`(issuer, target)` advisory
 /// locks and re-checks `nip_fi_disconnects` inside the same transaction,
@@ -1124,6 +1240,9 @@ where
         {
             return Ok(MarkSentOutcome::Disconnected);
         }
+        if is_grant_withdrawn(tx, fi.grant_generation, &author, fi.owner).await? {
+            return Ok(MarkSentOutcome::Disconnected);
+        }
     }
     let not_before: Option<i64> = sqlx::query_scalar(
         "SELECT not_before FROM scheduled_sends \
@@ -1158,6 +1277,7 @@ where
     )
     .await?
     {
+        crate::store::activity::released(tx, schedule.author);
         Ok(MarkSentOutcome::Sent(Box::new(status)))
     } else {
         Ok(MarkSentOutcome::AlreadyEnded)
@@ -1345,7 +1465,7 @@ impl Db {
             "SELECT s.community_id, c.host, c.requires_nip_fi, s.author, s.schedule_id, \
                     s.generation, s.not_before, s.instruction_id, s.instruction_created_at, \
                     s.owner, s.owner_provenance, s.issuer, s.iat_secs, s.iat_nanos, \
-                    s.admitted_at_secs, s.admitted_at_nanos \
+                    s.admitted_at_secs, s.admitted_at_nanos, s.virtual_grant_generation \
              FROM scheduled_sends s JOIN communities c ON c.id = s.community_id \
              WHERE c.deleted_at IS NULL AND c.deletion_state = 'active' \
                AND s.state = 'pending' AND s.not_before <= $1 \
@@ -1381,6 +1501,7 @@ impl Db {
                     iat_nanos: row.try_get("iat_nanos")?,
                     admitted_at_secs: row.try_get("admitted_at_secs")?,
                     admitted_at_nanos: row.try_get("admitted_at_nanos")?,
+                    virtual_grant_generation: row.try_get("virtual_grant_generation")?,
                 })
             })
             .collect()
@@ -1621,26 +1742,7 @@ impl Db {
         let mode_strs: Vec<&str> = modes.iter().map(|m| m.as_str()).collect();
         let mut conn =
             crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
-        let mut max_recorded: Option<(i64, i32)> = None;
-        for &mode in modes {
-            let row = sqlx::query(
-                "SELECT recorded_at_secs, recorded_at_nanos \
-                 FROM nip_fi_disconnects \
-                 WHERE mode = $1 \
-                 ORDER BY recorded_at_secs DESC, recorded_at_nanos DESC, id DESC \
-                 LIMIT 1",
-            )
-            .bind(mode.as_str())
-            .fetch_optional(&mut *conn)
-            .await?;
-            if let Some(row) = row {
-                let rec = (
-                    row.try_get::<i64, _>("recorded_at_secs")?,
-                    row.try_get::<i32, _>("recorded_at_nanos")?,
-                );
-                max_recorded = Some(max_recorded.map_or(rec, |prev| prev.max(rec)));
-            }
-        }
+        let max_recorded = latest_disconnect_recorded(&mut conn, modes).await?;
 
         let Some(max_rec) = max_recorded else {
             return Ok(DisconnectSweepOutcome {
@@ -1726,6 +1828,61 @@ impl Db {
             });
         }
 
+        let (total, committed) = self.cancel_as_disconnected(rows, now).await?;
+        drained &= committed;
+        Ok(DisconnectSweepOutcome {
+            cancelled: total,
+            max_recorded: Some(max_rec),
+            drained,
+        })
+    }
+
+    /// Cancel up to `limit` pending schedules a virtual issuer admitted whose
+    /// principal (the recorded owner, else the author) no longer holds a grant
+    /// with the generation captured at acceptance. Returns how many were
+    /// cancelled and whether none remain.
+    ///
+    /// When NIP-FI evaluates JWTs, the worker sweeps a bounded number of batches
+    /// each pass. Release itself checks the grant in every mode.
+    #[datastore_span(name = "cancel_ungranted_schedules", system = "postgresql")]
+    pub async fn cancel_ungranted_schedules(&self, now: i64, limit: i64) -> Result<(u64, bool)> {
+        let mut conn =
+            crate::observability::acquire_writer(&self.pool, WriterOperation::Maintenance).await?;
+        // scope-lint: fleet: grant sweep spans every active community; cancellations run per community
+        let rows = sqlx::query(
+            "SELECT s.community_id, s.author, s.schedule_id, s.generation \
+             FROM scheduled_sends s \
+             JOIN communities c \
+               ON c.id = s.community_id AND c.deleted_at IS NULL \
+              AND c.deletion_state = 'active' \
+             WHERE s.state = 'pending' AND s.virtual_grant_generation IS NOT NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM nip_fi_virtual_grants g \
+                   WHERE g.community_id = s.community_id \
+                     AND g.pubkey = COALESCE(s.owner, s.author) \
+                     AND g.generation = s.virtual_grant_generation) \
+             ORDER BY s.community_id, s.author, s.schedule_id \
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&mut *conn)
+        .await?;
+        drop(conn);
+        let drained = (rows.len() as i64) < limit;
+        let (cancelled, committed) = self.cancel_as_disconnected(rows, now).await?;
+        Ok((cancelled, drained && committed))
+    }
+
+    /// Cancel the given pending schedules (`community_id, author,
+    /// schedule_id, generation` rows) as `disconnected`, one admitted
+    /// community per transaction. Returns how many were cancelled and whether
+    /// every community's batch committed.
+    async fn cancel_as_disconnected(
+        &self,
+        rows: Vec<sqlx::postgres::PgRow>,
+        now: i64,
+    ) -> Result<(u64, bool)> {
+        let mut committed = true;
         #[derive(Default)]
         struct CancelBatch {
             authors: Vec<Vec<u8>>,
@@ -1800,15 +1957,11 @@ impl Db {
             )
             .await;
             if batch.is_empty() {
-                drained = false;
+                committed = false;
             }
             total += batch.into_iter().sum::<u64>();
         }
-        Ok(DisconnectSweepOutcome {
-            cancelled: total,
-            max_recorded: Some(max_rec),
-            drained,
-        })
+        Ok((total, committed))
     }
 
     /// Apply the retention periods in every community that has something past

@@ -14,6 +14,7 @@ use image::{
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::BlobMeta;
+use crate::usage::Usage;
 
 /// One stored variant of an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,6 +177,22 @@ fn is_apng(bytes: &[u8]) -> bool {
     false
 }
 
+/// The variant an upload builds after it responds, for how it will be used,
+/// if the image is bigger than the variant's edge. Without a hint nothing is
+/// built: only clients that send one read medium.
+pub fn upload_variant(bytes: &[u8], mime: &str, usage: Option<Usage>) -> Option<Variant> {
+    let variant = match usage? {
+        Usage::Emoji => EMOJI,
+        // Medium and large serve an animation's original.
+        Usage::Attachment if is_animated(bytes, mime) => return None,
+        Usage::Attachment => MEDIUM,
+        // An avatar is drawn from its thumbnail.
+        Usage::Avatar => return None,
+    };
+    let size = imagesize::blob_size(bytes).ok()?;
+    (size.width.max(size.height) > variant.edge as usize).then_some(variant)
+}
+
 /// Generate an image's metadata and its thumbnails, the variants stored at
 /// upload.
 ///
@@ -188,15 +205,34 @@ pub fn generate_image_metadata_sync(
     mime: &str,
     ext: &str,
 ) -> Result<(BlobMeta, VariantBytes), MediaError> {
+    generate_upload_sync(config, sha256, bytes, mime, ext, false)
+        .map(|(meta, thumbs, _)| (meta, thumbs))
+}
+
+/// [`generate_image_metadata_sync`], also returning the decoded image when
+/// `keep` is set, so a variant can be built from it with [`still_variant`].
+pub fn generate_upload_sync(
+    config: &MediaConfig,
+    sha256: &str,
+    bytes: &[u8],
+    mime: &str,
+    ext: &str,
+    keep: bool,
+) -> Result<(BlobMeta, VariantBytes, Option<DynamicImage>), MediaError> {
     if !mime.starts_with("image/") {
-        return Ok((BlobMeta::default(), Vec::new()));
+        return Ok((BlobMeta::default(), Vec::new(), None));
     }
 
     crate::validation::check_image_pixels(bytes)?;
     let img = decode_upright(bytes)?;
     let (w, h) = (img.width(), img.height());
 
+    // From the full decode, even when a medium copy will be made: shrinking
+    // that copy again loses fine detail at some sizes, since each shrink
+    // averages whole pixels.
     let thumb = shrink(&img, WEBP.edge);
+    let img = keep.then_some(img);
+
     let rgba = thumb.to_rgba8();
     let webp = encode_webp(&rgba, WEBP_QUALITY)?;
     let mut jpeg = Vec::new();
@@ -217,6 +253,7 @@ pub fn generate_image_metadata_sync(
             ..BlobMeta::default() // uploaded_at set by caller (process_upload)
         },
         vec![(WEBP, webp), (JPEG, jpeg)],
+        img,
     ))
 }
 
@@ -235,14 +272,20 @@ pub fn generate_variant_sync(
             return Ok(webp);
         }
     }
+    still_variant(decode_upright(bytes)?, variant)
+}
+
+/// Build a still `variant` from a decoded image bigger than its edge.
+pub fn still_variant(img: DynamicImage, variant: Variant) -> Result<Vec<u8>, MediaError> {
     let quality = if variant == LARGE {
         LARGE_QUALITY
     } else {
         WEBP_QUALITY
     };
-    // Each image is dropped at the end of this statement, so neither the
-    // full-size decode nor the resized copy is alive while the encoder runs.
-    let rgba = shrink(&decode_upright(bytes)?, variant.edge).to_rgba8();
+    // Neither the full-size decode nor the resized copy is alive while the
+    // encoder runs.
+    let rgba = shrink(&img, variant.edge).to_rgba8();
+    drop(img);
     encode_webp(&rgba, quality)
 }
 
@@ -503,6 +546,107 @@ mod tests {
             sizes(&variants),
             [("thumb", "webp", (320, 213)), ("thumb", "jpg", (320, 213))]
         );
+    }
+
+    /// Fine detail that shows where a resize misplaces pixels: text-like
+    /// strokes, noise, rings that tighten toward the edge, and hard edges.
+    fn detailed(width: u32, height: u32) -> Vec<u8> {
+        let noise = |x: u32, y: u32| {
+            let h = x.wrapping_mul(0x9E37_79B9) ^ y.wrapping_mul(0x85EB_CA6B);
+            (h ^ (h >> 15)).wrapping_mul(0x2C1B_3C6D) >> 24
+        };
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            let (u, v) = (x * 2 / width, y * 2 / height);
+            image::Rgb(match (u, v) {
+                (0, 0) => {
+                    let glyph = noise(x / 10, y / 16);
+                    let (gx, gy) = (x % 10, y % 16);
+                    let ink = (glyph & 1 != 0 && gx < 3)
+                        || (glyph & 2 != 0 && gy < 2)
+                        || (glyph & 4 != 0 && (7..9).contains(&gx))
+                        || (glyph & 8 != 0 && (8..10).contains(&gy));
+                    if ink && gy < 13 {
+                        [20, 20, 30]
+                    } else {
+                        [250, 248, 240]
+                    }
+                }
+                (1, 0) => {
+                    let n = noise(x, y) as u8;
+                    [n / 2, n / 3 + 80, 200 - n / 2]
+                }
+                (0, 1) => {
+                    let (dx, dy) = (f64::from(x), f64::from(y - height / 2));
+                    let ring = 127.5 + 127.5 * ((dx * dx + dy * dy) * 0.0009).sin();
+                    [ring as u8; 3]
+                }
+                _ => {
+                    let (cx, cy) = (x % 300, y % 300);
+                    let inside = cx.abs_diff(150).pow(2) + cy.abs_diff(150).pow(2) < 100 * 100;
+                    if inside {
+                        [230, 30, 40]
+                    } else {
+                        [(x / 37 * 53 % 256) as u8, (y % 256) as u8, 120]
+                    }
+                }
+            })
+        });
+        let mut bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+            .unwrap();
+        bytes
+    }
+
+    /// At this size, a thumbnail shrunk from the 1280 copy differs from one
+    /// shrunk from the full image by up to 31 levels a channel (PSNR 32 dB).
+    #[test]
+    fn an_upload_thumbnail_comes_from_the_full_image_and_its_medium_matches_a_build_on_request() {
+        let bytes = detailed(2000, 1500);
+        let (_, thumbs, decoded) = generate_upload_sync(
+            &config(),
+            &"a".repeat(64),
+            &bytes,
+            "image/jpeg",
+            "jpg",
+            true,
+        )
+        .unwrap();
+        let direct = shrink(&decode_upright(&bytes).unwrap(), WEBP.edge).to_rgba8();
+        assert_eq!(
+            thumbs[0],
+            (WEBP, encode_webp(&direct, WEBP_QUALITY).unwrap())
+        );
+        let medium = still_variant(decoded.expect("kept decode"), MEDIUM).unwrap();
+        assert!(
+            medium == generate_variant_sync(&bytes, "image/jpeg", MEDIUM).unwrap(),
+            "medium differs from a build on request"
+        );
+    }
+
+    #[test]
+    fn an_upload_builds_the_variant_its_usage_reads_when_bigger() {
+        use Usage::{Attachment, Avatar, Emoji};
+        let photo = still(1281, 40, ImageFormat::Png);
+        let cases = [
+            (&photo, "image/png", Some(Attachment), Some(MEDIUM)),
+            (&photo, "image/png", Some(Emoji), Some(EMOJI)),
+            (&photo, "image/png", Some(Avatar), None),
+            (&photo, "image/png", None, None),
+            (
+                &still(1280, 1280, ImageFormat::Jpeg),
+                "image/jpeg",
+                Some(Attachment),
+                None,
+            ),
+            (&gif(1281, &[50, 50]), "image/gif", Some(Attachment), None),
+            (&gif(129, &[50, 50]), "image/gif", Some(Emoji), Some(EMOJI)),
+            (&gif(129, &[50, 50]), "image/gif", None, None),
+            (&gif(128, &[50, 50]), "image/gif", Some(Emoji), None),
+            (&apng(1281, &[40, 80]), "image/png", Some(Attachment), None),
+        ];
+        for (i, (bytes, mime, usage, want)) in cases.into_iter().enumerate() {
+            assert_eq!(upload_variant(bytes, mime, usage), want, "case {i}");
+        }
     }
 
     #[test]

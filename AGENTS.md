@@ -59,6 +59,14 @@ confirmation, not app runs.
    If later edits change behavior, remove it and return the PR to draft until the
    affected steps are redone.
 
+If an upgrade requires operator action, add an **Upgrade notes** section to
+the PR before requesting review. Write it for someone running their own Buzz
+instance. State which installations are affected, when operators need to act,
+what they need to do, and how they can verify it is safe to proceed. Link
+public documentation for longer procedures. Keep environment names, internal
+topology, contacts, schedules, and private links in the affected deployment's
+private coordination channel.
+
 ## Reviewing
 
 - Before reviewing, read [VISION.md](VISION.md), the `VISION_*.md` docs for the affected surface, and the PR's stated goal and linked
@@ -86,7 +94,13 @@ The rule covers functionality, not only identifiers. Every feature here must be 
 
 Tests, fixtures, docs, and examples use example values (`example.org`, `example-org`, fictional names).
 
-The same goes for issues, PR text, commit messages and reviews: no quotes, links or attributions from internal discussions.
+These restrictions also apply to issues, PR text, commit messages and reviews. Keep quotes, attributions and links from internal discussions private except as described below.
+
+**Buzz citations.** As an exception to the rules above, public PR descriptions, GitHub comments and reviews, and checked-in documentation may cite Buzz messages, threads and artifacts using `buzz://` URLs containing only opaque IDs, such as channel UUIDs and event IDs. The citation may carry over when GitHub copies the PR description into a squash commit.
+
+If an artifact URL requires anything beyond opaque IDs, such as a project slug or community host, cite the Buzz message that shared it instead. Keep private content, internal hosts and access tokens out of citations. Show the full URL in inline code because GitHub strips `buzz://` destinations from Markdown links. Explain the relevant context for readers without access.
+
+The team discussed this exception in `buzz://message?channel=dcbc45d2-e9cc-45b3-940b-568dd06652ff&id=4ecc1e7d704937a87f45bc30935ba7a407f2ac16b2a73dc30db06dbf48fdb8a9`.
 
 Reviewers treat a violation as a blocking finding.
 
@@ -101,7 +115,7 @@ This repository (`block/buzz`) holds the relay and the web pages it serves (invi
 | [block/buzz-mobile](https://github.com/block/buzz-mobile) | iOS and Android app |
 | [block/buzz-plugins](https://github.com/block/buzz-plugins) | Directory of publicly installable Buzz plugins |
 
-See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. File issues in the repo that holds the code.
+See [RELEASING.md](RELEASING.md) for the relay release flow. Protocol changes (event kinds, NIPs) start in block/buzz; the apps follow its specs. Every NIP spec lives in block/buzz `docs/nips/`, and its formal models in `docs/formal/nip-<name>/`; never in block/buzz-app or block/buzz-mobile. File issues in the repo that holds the code.
 
 ---
 

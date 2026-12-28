@@ -5,6 +5,9 @@ pub mod admin_action_worker;
 #[cfg(test)]
 mod admin_adds_postgres_tests;
 pub mod admin_outbox_worker;
+mod agent_grant;
+#[cfg(test)]
+mod agent_grant_postgres_tests;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]
@@ -18,6 +21,8 @@ pub mod close;
 pub mod coalesced_refresh;
 /// Command executor — transactional processing for command kinds.
 pub mod command_executor;
+#[cfg(test)]
+mod community_grants_postgres_tests;
 /// Relay-operator community provisioning HTTP support.
 pub mod community_provisioning;
 /// NIP-45 COUNT handler.
@@ -37,12 +42,16 @@ mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod event_virtual_fanout_postgres_tests;
+#[cfg(test)]
 mod git_grant_postgres_tests;
 mod governance;
 #[cfg(test)]
 mod governance_postgres_tests;
 #[cfg(test)]
 mod group_gates_postgres_tests;
+#[cfg(test)]
+mod group_mentions_postgres_tests;
 #[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
 /// Rules for groups (`channel_type = group`).
@@ -61,6 +70,8 @@ pub mod ingest;
 pub mod media_access;
 #[cfg(test)]
 mod membership_notice_postgres_tests;
+#[cfg(test)]
+mod mentionable_groups_postgres_tests;
 /// Community moderation authorization seam (capability helper).
 pub mod moderation_authz;
 /// Community moderation command handler (kinds 9040–9044).
@@ -104,6 +115,8 @@ mod schedule_privacy_postgres_tests;
 pub mod scheduled_release;
 #[cfg(test)]
 mod scheduled_release_postgres_tests;
+#[cfg(test)]
+mod scheduled_release_ungranted_postgres_tests;
 /// NIP-SL scheduled sends.
 pub(crate) mod scheduled_send;
 #[cfg(test)]

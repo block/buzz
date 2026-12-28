@@ -605,7 +605,9 @@ async fn operator_skip_and_missing_account_survive_restart_without_a_delete_call
             .unwrap();
         assert_eq!(final_stage.metadata_json["result"], expected);
         assert_eq!(f.run("complete", &options).await.unwrap(), 0);
-        assert_eq!(f.inspect().await.request.status, "completed");
+        let done = f.inspect().await;
+        assert_eq!(done.request.status, "completed");
+        crate::user::delete_account::assert_saved_warning(&done.stage_history);
         f.assert_no_more_http().await;
     }
 }

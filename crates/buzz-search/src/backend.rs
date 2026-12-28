@@ -1,16 +1,16 @@
 //! Which engine answers a message search, chosen for the whole relay by the
-//! `buzz.relay.search.backend` flag, and the shadow comparison between the two.
+//! relay's search backend setting, and the shadow comparison between the two.
 //!
-//! | Flag value | Setting | Who serves | OpenSearch |
-//! |---|---|---|---|
-//! | 0 (default, and unknown values) | [`BackendSetting::Postgres`] | Postgres | not queried |
-//! | 1 | [`BackendSetting::Shadow`] | Postgres | queried off the response path and compared |
-//! | 2 | [`BackendSetting::OpenSearch`] | OpenSearch | its failures fail the search |
+//! | Setting | Who serves | OpenSearch |
+//! |---|---|---|
+//! | [`BackendSetting::Postgres`] (default) | Postgres | not queried |
+//! | [`BackendSetting::Shadow`] | Postgres | queried off the response path and compared |
+//! | [`BackendSetting::OpenSearch`] | OpenSearch | its failures fail the search |
 //!
-//! The flag is evaluated for the relay process, not the searched community,
-//! so a relay never serves some communities from one engine and some from
-//! the other. It is read on every search, so a provider that changes values
-//! while the relay runs switches it without a restart.
+//! The relay reads the setting for its process, not the searched community,
+//! so it never serves some communities from one engine and some from the
+//! other. It is read on every search, so a value that changes while the
+//! relay runs switches it without a restart.
 //!
 //! A search that names a kind outside
 //! [`buzz_db::search_outbox::SEARCHABLE_KINDS`], or names no kinds, stays on
@@ -20,10 +20,10 @@
 //! before the search runs, not a fallback: an
 //! OpenSearch failure at setting 2 still fails the search.
 //!
-//! At setting 1, [`SHADOW_SAMPLE_PERCENT_FLAG`] sets the share of
-//! shadow-eligible searches that are shadowed, so shadow load can be ramped
-//! without a deploy. It is read per search, for the relay process, like the backend
-//! flag; a search sampled out runs on Postgres alone.
+//! In shadow mode the sample percent read alongside the setting gives the
+//! share of shadow-eligible searches that are shadowed, so shadow load can be
+//! ramped without a deploy. Out-of-range values clamp to `0..=100`; a search
+//! sampled out runs on Postgres alone.
 //!
 //! Metrics and the shadow log line never carry query text.
 
@@ -31,7 +31,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use buzz_feature_flags::{EvaluationContext, FlagEvaluator, IntegerFlag};
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
@@ -41,20 +40,8 @@ use crate::opensearch::SearchIndex;
 use crate::target::IndexTarget;
 use crate::{ChannelScope, SearchError, SearchMode, SearchQuery, SearchResult, SearchSort};
 
-/// Integer flag choosing the search backend for the relay; see the module
-/// docs. Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND`.
-pub const SEARCH_BACKEND_FLAG: IntegerFlag = IntegerFlag::new("buzz.relay.search.backend", 0);
-
-/// Integer flag giving the percentage (`0..=100`, out-of-range values clamp)
-/// of shadow-eligible searches that run the shadow OpenSearch query at
-/// setting 1. The default, 100, shadows every eligible search, so a relay
-/// without a flag provider shadows as it did before this flag existed.
-/// The flag only changes off-path shadow work and never a response, so it
-/// is not an operational limit under the feature-flag guardrails: 0 is a
-/// valid value, not a stand-in for the ceiling.
-/// Environment form: `BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_SHADOW_SAMPLE_PERCENT`.
-pub const SHADOW_SAMPLE_PERCENT_FLAG: IntegerFlag =
-    IntegerFlag::new("buzz.relay.search.shadow-sample-percent", 100);
+/// Reads the backend setting and the shadow sample percent, on every search.
+pub type BackendGetter = Arc<dyn Fn() -> (BackendSetting, i64) + Send + Sync>;
 
 /// Longest a shadow OpenSearch query may run before it is abandoned and
 /// counted as a timeout.
@@ -67,31 +54,18 @@ pub const SHADOW_MAX_IN_FLIGHT: usize = 32;
 /// How many top hits the shadow overlap compares.
 pub const OVERLAP_TOP: usize = 10;
 
-/// What the relay's `buzz.relay.search.backend` value asks for.
+/// Which engine the relay's search backend setting asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendSetting {
-    /// Postgres serves; OpenSearch is not queried (0, and unknown values).
+    /// Postgres serves; OpenSearch is not queried.
     Postgres,
-    /// Postgres serves; OpenSearch runs alongside and is compared (1).
+    /// Postgres serves; OpenSearch runs alongside and is compared.
     Shadow,
-    /// OpenSearch serves (2).
+    /// OpenSearch serves.
     OpenSearch,
 }
 
 impl BackendSetting {
-    /// The setting a flag value selects. Unknown values select Postgres.
-    pub fn from_flag_value(value: i64) -> Self {
-        match value {
-            0 => Self::Postgres,
-            1 => Self::Shadow,
-            2 => Self::OpenSearch,
-            _ => {
-                metrics::counter!("buzz_search_backend_flag_invalid_total").increment(1);
-                Self::Postgres
-            }
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             Self::Postgres => "postgres",
@@ -104,43 +78,30 @@ impl BackendSetting {
 /// How the setting is chosen.
 #[derive(Clone)]
 pub(crate) enum Selection {
-    /// Always this setting (tests and tools).
+    /// Always this setting, shadowing every search (tests and tools).
     Fixed(BackendSetting),
-    /// [`SEARCH_BACKEND_FLAG`], evaluated for the relay process.
-    Flag(Arc<dyn FlagEvaluator>),
+    /// The relay's getter, read on every search.
+    Live(BackendGetter),
 }
 
 impl std::fmt::Debug for Selection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fixed(setting) => f.debug_tuple("Fixed").field(setting).finish(),
-            Self::Flag(_) => f.write_str("Flag"),
+            Self::Live(_) => f.write_str("Live"),
         }
     }
 }
 
 impl Selection {
-    /// The one place the switch is read.
-    fn setting(&self) -> BackendSetting {
+    /// The one place the switch is read: the setting, and the percentage of
+    /// shadow-eligible searches to shadow, clamped to `0..=100`.
+    fn read(&self) -> (BackendSetting, u8) {
         match self {
-            Self::Fixed(setting) => *setting,
-            Self::Flag(flags) => BackendSetting::from_flag_value(
-                flags.evaluate_int(SEARCH_BACKEND_FLAG, &EvaluationContext::for_process()),
-            ),
-        }
-    }
-
-    /// The percentage of shadow-eligible searches to shadow, in `0..=100`.
-    /// A fixed selection names no flags, so it shadows every one.
-    fn shadow_sample_percent(&self) -> u8 {
-        match self {
-            Self::Fixed(_) => 100,
-            Self::Flag(flags) => {
-                let value = flags.evaluate_int(
-                    SHADOW_SAMPLE_PERCENT_FLAG,
-                    &EvaluationContext::for_process(),
-                );
-                u8::try_from(value.clamp(0, 100)).unwrap_or(100)
+            Self::Fixed(setting) => (*setting, 100),
+            Self::Live(get) => {
+                let (setting, percent) = get();
+                (setting, u8::try_from(percent.clamp(0, 100)).unwrap_or(100))
             }
         }
     }
@@ -217,43 +178,70 @@ impl OpenSearchBackend {
         self.index = IndexTarget::recorded(self.index.base().clone(), store);
     }
 
+    /// Whether the relay's current setting routes message searches to OpenSearch.
+    pub(crate) fn is_opensearch_serving(&self) -> bool {
+        self.selection.read().0 == BackendSetting::OpenSearch
+    }
+
+    /// The target index this backend searches.
+    pub(crate) fn target(&self) -> &IndexTarget {
+        &self.index
+    }
+
     /// The index serving `query`, if the setting is OpenSearch and the
-    /// index can serve it.
-    pub(crate) fn serving(&self, query: &SearchQuery) -> Option<&IndexTarget> {
-        (self.selection.setting() == BackendSetting::OpenSearch && postgres_only(query).is_none())
-            .then_some(&self.index)
+    /// index can serve it. Rejects `has:` queries in the same setting read so
+    /// a concurrent switch flip can never route a `has:` query to Postgres.
+    pub(crate) fn serving(&self, query: &SearchQuery) -> Result<Option<&IndexTarget>, SearchError> {
+        let (setting, _) = self.selection.read();
+        if !query.has.is_empty() {
+            if setting != BackendSetting::OpenSearch {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            }
+            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+            return Ok(Some(&self.index));
+        }
+        Ok(
+            (setting == BackendSetting::OpenSearch && postgres_only(query).is_none())
+                .then_some(&self.index),
+        )
     }
 
     /// Decide where `query` runs, starting the shadow search if it gets one.
-    pub(crate) fn route(&self, query: &SearchQuery) -> Route<'_> {
-        let setting = self.selection.setting();
+    /// Reads the backend setting once and rejects `has:` queries before any
+    /// Postgres or shadow fallback.
+    pub(crate) fn route(&self, query: &SearchQuery) -> Result<Route<'_>, SearchError> {
+        let (setting, shadow_percent) = self.selection.read();
+        if !query.has.is_empty() {
+            if setting != BackendSetting::OpenSearch {
+                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
+            }
+            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+            return Ok(Route::OpenSearch(&self.index));
+        }
         if setting == BackendSetting::Postgres {
-            return Route::Postgres;
+            return Ok(Route::Postgres);
         }
         if let Some(reason) = postgres_only(query) {
             skipped(setting, reason);
-            return Route::Postgres;
+            return Ok(Route::Postgres);
         }
         if setting == BackendSetting::OpenSearch {
-            return Route::OpenSearch(&self.index);
+            return Ok(Route::OpenSearch(&self.index));
         }
         // One comparison per search: later pages of the same query would
         // multiply the shadow's load without saying much more.
         if query.page > 1 {
-            return Route::Postgres;
+            return Ok(Route::Postgres);
         }
         // Sample before taking a slot, so a search sampled out never holds
         // one or counts as `shadow_busy`.
-        if !sampled_in(
-            self.selection.shadow_sample_percent(),
-            rand::random_range(0..100),
-        ) {
+        if !sampled_in(shadow_percent, rand::random_range(0..100)) {
             skipped(setting, "shadow_sampled_out");
-            return Route::Postgres;
+            return Ok(Route::Postgres);
         }
         let Ok(permit) = Arc::clone(&self.shadow_slots).try_acquire_owned() else {
             skipped(setting, "shadow_busy");
-            return Route::Postgres;
+            return Ok(Route::Postgres);
         };
         let (postgres_tx, postgres_rx) = oneshot::channel();
         tokio::spawn(shadow(
@@ -263,15 +251,38 @@ impl OpenSearchBackend {
             postgres_rx,
             permit,
         ));
-        Route::Shadow(postgres_tx)
+        Ok(Route::Shadow(postgres_tx))
+    }
+}
+
+/// Validate that a filter with `search_has` does not combine `has:` with
+/// unindexed kinds or Postgres-only search syntax (`"`, `-word`, `OR`).
+pub fn validate_search_has_filter(
+    kinds: Option<&[i32]>,
+    q: &str,
+    mode: SearchMode,
+) -> Result<(), SearchError> {
+    match postgres_only_parts(kinds, q, mode) {
+        Some("unindexed_kinds") => Err(SearchError::Unsupported(
+            "search_has is only supported for searchable message kinds",
+        )),
+        Some("unsupported_syntax") => Err(SearchError::Unsupported(
+            "search_has cannot be combined with phrase, exclusion, or OR syntax",
+        )),
+        Some(_) => Err(SearchError::Unsupported("search_has requires OpenSearch")),
+        None => Ok(()),
     }
 }
 
 /// Why `query` must run on Postgres whatever the setting, if it must.
 fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
-    if !index_holds_kinds(query) {
+    postgres_only_parts(query.kinds.as_deref(), &query.q, query.mode)
+}
+
+fn postgres_only_parts(kinds: Option<&[i32]>, q: &str, mode: SearchMode) -> Option<&'static str> {
+    if !index_holds_kinds_slice(kinds) {
         Some("unindexed_kinds")
-    } else if query.mode == SearchMode::FullText && uses_search_syntax(&query.q) {
+    } else if mode == SearchMode::FullText && uses_search_syntax(q) {
         Some("unsupported_syntax")
     } else {
         None
@@ -292,10 +303,15 @@ fn uses_search_syntax(text: &str) -> bool {
             .any(|word| word.starts_with('-') || word.eq_ignore_ascii_case("or"))
 }
 
-/// Whether the index holds every kind `query` can return: it names kinds,
-/// and all of them are indexed. No kinds means every kind.
+#[cfg(test)]
 fn index_holds_kinds(query: &SearchQuery) -> bool {
-    query.kinds.as_ref().is_some_and(|kinds| {
+    index_holds_kinds_slice(query.kinds.as_deref())
+}
+
+/// Whether the index holds every kind `kinds` can return: it names kinds,
+/// and all of them are indexed. No kinds means every kind.
+fn index_holds_kinds_slice(kinds: Option<&[i32]>) -> bool {
+    kinds.is_some_and(|kinds| {
         !kinds.is_empty() && kinds.iter().all(|kind| SEARCHABLE_KINDS.contains(kind))
     })
 }
@@ -629,19 +645,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flag_values_select_settings_and_unknown_values_mean_postgres() {
-        for (value, setting) in [
-            (0, BackendSetting::Postgres),
-            (1, BackendSetting::Shadow),
-            (2, BackendSetting::OpenSearch),
-            (3, BackendSetting::Postgres),
-            (-1, BackendSetting::Postgres),
-        ] {
-            assert_eq!(BackendSetting::from_flag_value(value), setting, "{value}");
-        }
-    }
-
-    #[test]
     fn sampled_in_admits_exactly_percent_of_the_draws() {
         for percent in 0..=100u8 {
             let admitted = (0..100u8).filter(|&draw| sampled_in(percent, draw)).count();
@@ -649,32 +652,12 @@ mod tests {
         }
     }
 
-    /// Answers [`SHADOW_SAMPLE_PERCENT_FLAG`] with its value, and only for
-    /// the process context.
-    struct SamplePercent(i64);
-
-    impl FlagEvaluator for SamplePercent {
-        fn evaluate_bool(
-            &self,
-            flag: buzz_feature_flags::BooleanFlag,
-            _: &EvaluationContext,
-        ) -> bool {
-            flag.default()
-        }
-
-        fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-            assert_eq!(*context, EvaluationContext::for_process());
-            if flag == SHADOW_SAMPLE_PERCENT_FLAG {
-                self.0
-            } else {
-                1
-            }
-        }
+    fn sample_percent(percent: i64) -> Selection {
+        Selection::Live(Arc::new(move || (BackendSetting::Shadow, percent)))
     }
 
     #[test]
-    fn the_sample_percent_clamps_and_defaults_to_every_search() {
-        let flagged = |value| Selection::Flag(Arc::new(SamplePercent(value)));
+    fn the_sample_percent_clamps_and_fixed_selections_shadow_every_search() {
         for (value, percent) in [
             (i64::MIN, 0),
             (-1, 0),
@@ -684,14 +667,9 @@ mod tests {
             (101, 100),
             (i64::MAX, 100),
         ] {
-            assert_eq!(flagged(value).shadow_sample_percent(), percent, "{value}");
+            assert_eq!(sample_percent(value).read().1, percent, "{value}");
         }
-        let unprovided = Selection::Flag(Arc::new(buzz_feature_flags::StaticEvaluator));
-        assert_eq!(unprovided.shadow_sample_percent(), 100);
-        assert_eq!(
-            Selection::Fixed(BackendSetting::Shadow).shadow_sample_percent(),
-            100
-        );
+        assert_eq!(Selection::Fixed(BackendSetting::Shadow).read().1, 100);
     }
 
     #[test]
@@ -709,6 +687,7 @@ mod tests {
             mode: crate::SearchMode::FullText,
             sort: crate::SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
         for (kinds, indexed) in [
             (Some(vec![9]), true),
@@ -863,6 +842,7 @@ mod tests {
             mode: SearchMode::FullText,
             sort: SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
 
         let route = backend.route(&query);
@@ -926,19 +906,17 @@ mod tests {
             mode: SearchMode::FullText,
             sort: SearchSort::Relevance,
             from: None,
+            has: Vec::new(),
         };
 
         let all_slots = u32::try_from(SHADOW_MAX_IN_FLIGHT).expect("slot count fits u32");
         let route_with_full_slots = |percent| {
-            let backend = OpenSearchBackend::new(
-                index.clone(),
-                Selection::Flag(Arc::new(SamplePercent(percent))),
-            );
+            let backend = OpenSearchBackend::new(index.clone(), sample_percent(percent));
             let _held = backend
                 .shadow_slots
                 .try_acquire_many(all_slots)
                 .expect("every slot is free");
-            matches!(backend.route(&query), Route::Postgres)
+            matches!(backend.route(&query), Ok(Route::Postgres))
         };
 
         assert!(route_with_full_slots(0));
@@ -952,5 +930,64 @@ mod tests {
             (skipped("shadow_sampled_out"), skipped("shadow_busy")),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn has_query_reads_backend_setting_once_and_never_routes_to_postgres() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let flipping = |reads: Arc<AtomicUsize>| -> Selection {
+            Selection::Live(Arc::new(move || {
+                let setting = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    BackendSetting::OpenSearch
+                } else {
+                    BackendSetting::Postgres
+                };
+                (setting, 100)
+            }))
+        };
+
+        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
+            url: "http://127.0.0.1:9200".into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: "test-".into(),
+            index_settings: Default::default(),
+        })
+        .expect("client");
+
+        let query = SearchQuery {
+            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
+            q: "hello".into(),
+            channel_scope: crate::ChannelScope::Any,
+            kinds: Some(vec![9]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 20,
+            mode: SearchMode::FullText,
+            sort: crate::SearchSort::Relevance,
+            from: None,
+            has: vec![crate::SearchHas::Link],
+        };
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let backend = OpenSearchBackend::new(index.clone(), flipping(Arc::clone(&reads)));
+        assert!(matches!(backend.route(&query), Ok(Route::OpenSearch(_))));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            backend.route(&query),
+            Err(SearchError::Unsupported(_))
+        ));
+
+        let reads_scored = Arc::new(AtomicUsize::new(0));
+        let backend_scored = OpenSearchBackend::new(index, flipping(Arc::clone(&reads_scored)));
+        assert!(matches!(backend_scored.serving(&query), Ok(Some(_))));
+        assert_eq!(reads_scored.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            backend_scored.serving(&query),
+            Err(SearchError::Unsupported(_))
+        ));
     }
 }

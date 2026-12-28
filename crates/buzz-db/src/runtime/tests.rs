@@ -724,6 +724,10 @@ async fn match_nothing_reads_take_no_connection() {
         ("limit 0", page(0)),
         ("max_limit 0", with(|q| q.max_limit = Some(0))),
         ("empty kinds", with(|q| q.kinds = Some(vec![]))),
+        (
+            "ephemeral kinds",
+            with(|q| q.kinds = Some(vec![20001, 24260])),
+        ),
         ("empty authors", with(|q| q.authors = Some(vec![]))),
         ("empty ids", with(|q| q.ids = Some(vec![]))),
         ("empty #e", with(|q| q.e_tags = Some(vec![]))),
@@ -991,15 +995,16 @@ fn for_query_predicate_truth_table() {
 /// old paths route at budget-unset; only the new seams go dark).
 #[test]
 fn channel_cursor_predicate_is_not_budget_gated() {
+    let community = CommunityId::from_uuid(Uuid::new_v4());
     let channel = Uuid::new_v4();
     let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(channel, &cursor),
+        RoutePredicate::from_channel_cursor(community, channel, &cursor),
         RoutePredicate::Covered { .. }
     ));
     // Head fetch (no cursor) is bounded — gated by the budget.
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(channel, &None),
+        RoutePredicate::from_channel_cursor(community, channel, &None),
         RoutePredicate::Bounded
     ));
 }
@@ -1008,9 +1013,10 @@ fn channel_cursor_predicate_is_not_budget_gated() {
 /// floor check, so a read pinned to the home id is no covered-read proof.
 #[test]
 fn a_home_id_pin_is_no_covered_read_proof() {
+    let community = CommunityId::from_uuid(Uuid::new_v4());
     let cursor = Some((chrono::Utc::now(), vec![1u8; 32]));
     assert!(matches!(
-        RoutePredicate::from_channel_cursor(HOME_CHANNEL_ID, &cursor),
+        RoutePredicate::from_channel_cursor(community, HOME_CHANNEL_ID, &cursor),
         RoutePredicate::Bounded
     ));
 
@@ -2035,6 +2041,7 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         mode: crate::search::SearchMode::FullText,
         sort: crate::search::SearchSort::Newest,
         from: None,
+        has: Vec::new(),
     };
     let reader = crate::git_visibility::Reader {
         pubkey: owner.public_key().to_bytes(),
@@ -4368,6 +4375,12 @@ mod listed_channel_name_postgres_tests;
 
 #[path = "tests/auto_join_index_postgres_tests.rs"]
 mod auto_join_index_postgres_tests;
+
+#[path = "tests/virtual_allowlist_index_postgres_tests.rs"]
+mod virtual_allowlist_index_postgres_tests;
+
+#[path = "tests/moderation_not_null_postgres_tests.rs"]
+mod moderation_not_null_postgres_tests;
 
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;

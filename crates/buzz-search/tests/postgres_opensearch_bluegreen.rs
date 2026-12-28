@@ -30,8 +30,8 @@ use opensearch::GetParts;
 use uuid::Uuid;
 
 use opensearch_support::{
-    channel, channel_message, delete, document_of, find, message, message_at, next_version,
-    opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version, BackendFlag,
+    channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
+    next_version, opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version,
     Create, Proxy,
 };
 
@@ -183,6 +183,28 @@ fn shape_fields(version: i32) -> (&'static str, &'static str) {
 ///   returns the same hits from it as from the demoted one.
 /// - `retire` refuses during the 65s drain window, then succeeds once the window has elapsed.
 async fn bluegreen_lifecycle(active_version: i32) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let indexed = |series: &str| -> u64 {
+        scrape
+            .render()
+            .lines()
+            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
+            .map_or(0, |value| {
+                value.parse::<f64>().expect("metric value") as u64
+            })
+    };
+    let indexed_counts = || {
+        [
+            "buzz_search_indexed_documents_total{op=\"write\"}",
+            "buzz_search_indexed_documents_total{op=\"remove\"}",
+            "buzz_search_building_indexed_documents_total{op=\"write\"}",
+            "buzz_search_building_indexed_documents_total{op=\"remove\"}",
+        ]
+        .map(indexed)
+    };
+
     let db = sync_db().await;
     let community = search_suite::mk_community(
         db.pool(),
@@ -250,7 +272,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     let svc = SearchService::with_opensearch_switch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         base.clone(),
-        std::sync::Arc::new(BackendFlag(2)),
+        fixed_backend(buzz_search::BackendSetting::OpenSearch),
     )
     .with_index_registry(db.search_index_store());
     assert_eq!(
@@ -260,6 +282,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     );
 
     // Run the indexer task so it creates gen 2, backfills it, and dual-writes live events.
+    let before_backfill = indexed_counts();
     let task = tokio::spawn(indexer.clone().run());
 
     // Wait for gen 2 to be created and backfilled.
@@ -285,6 +308,30 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("indexer created and backfilled gen 2");
+
+    // The backfill counts every document it put in gen 2 on the building
+    // counter alone. The indexer task counts a batch after its commit, so wait
+    // for the counts to settle; on a timeout the assertions report them.
+    let idx2 = base.at(&gen2);
+    idx2.refresh().await.expect("refresh gen 2");
+    let backfilled = idx2.count_documents().await.expect("count gen 2");
+    let backfill_deltas = || {
+        let now = indexed_counts();
+        [0, 1, 2, 3].map(|i| now[i] - before_backfill[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while backfill_deltas() != [0, 0, backfilled, 0] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(backfilled >= 2, "gen 2 holds the stored messages");
+    assert_eq!(
+        backfill_deltas(),
+        [0, 0, backfilled, 0],
+        "the backfill counts gen 2's documents on the building counter only"
+    );
+    let before = indexed_counts();
 
     // Live insert, edit, and delete during the build.
     let live_insert = channel_message(&keys, ch, 9, "liveinsertduringbuild", &[], -5);
@@ -323,11 +370,42 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("live insert/edit/delete drained to both generations");
+    // Each dual-written document is counted once for `active` and once for
+    // `building`, never twice on the `active` series. The indexer task counts
+    // a batch after its commit, so wait for the counts to settle; on a timeout
+    // the assertions below report what was counted.
+    let deltas = || {
+        let after = indexed_counts();
+        [0, 1, 2, 3].map(|i| after[i] - before[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let [active_written, active_removed, building_written, building_removed] = deltas();
+            if active_written > 0
+                && active_removed > 0
+                && (building_written, building_removed) == (active_written, active_removed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
     task.abort();
+    let after = indexed_counts();
+    let [active_written, active_removed, building_written, building_removed] = deltas();
+    assert!(
+        active_written > 0 && active_removed > 0,
+        "the live writes and delete reach active: {after:?} after {before:?}"
+    );
+    assert_eq!(
+        (building_written, building_removed),
+        (active_written, active_removed),
+        "building counts the same live writes and delete as active"
+    );
 
     // Verify BOTH gen 1 and gen 2 have the exact same state for pre-existing,
     // live insert, live edit (new text, not old), and live delete (absent).
-    let idx2 = base.at(&gen2);
     idx1.refresh().await.expect("refresh gen 1");
     idx2.refresh().await.expect("refresh gen 2");
     for (label, idx, version) in [

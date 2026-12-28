@@ -8,6 +8,15 @@ on:
       lane:
         required: true
         type: string
+      # runs-on specs (JSON) from ci.yml's changes job.
+      runner_8core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
+      runner_16core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
     outputs:
       relay_test_artifacts_result:
         value: ${{ jobs.results.outputs.relay_test_artifacts_result }}
@@ -32,7 +41,7 @@ jobs:
   # every consumer downloads what it needs into target/ci.
   relay-test-artifacts:
     name: Relay Test Artifacts (${{ matrix.artifact }})
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs[matrix.runner]) }}
     timeout-minutes: 45
     if: inputs.lane == 'artifacts' && (github.event_name == 'push' || inputs.rust)
     strategy:
@@ -40,10 +49,12 @@ jobs:
       matrix:
         include:
           - artifact: relay-binaries
+            runner: runner_8core
             paths: |
               target/ci/buzz-relay
               target/ci/git-credential-nostr
           - artifact: test-archive
+            runner: runner_16core
             paths: target/ci/test-archive.tar.zst
     permissions:
       contents: read
@@ -150,7 +161,7 @@ jobs:
   # Runs a quarter of the shared test archive on each of four runners.
   postgres-tests:
     name: PostgreSQL Tests (${{ matrix.partition }}/4)
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
     timeout-minutes: 45
     if: inputs.lane == 'postgres' && (github.event_name == 'push' || inputs.rust)
     strategy:
@@ -254,7 +265,7 @@ jobs:
 
   backend-integration:
     name: Backend Integration (relay e2e)
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -489,7 +500,7 @@ jobs:
 
   relay-e2e:
     name: Relay E2E
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
     timeout-minutes: 20
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:

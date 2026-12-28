@@ -14,7 +14,6 @@ use axum::{
 use buzz_webhook_gateway::{
     config::RelayScheme,
     http::IntakeLimits,
-    intake::RateLimiter,
     private_router, router,
     secrets::{SecretKey, SecretKeyring},
     store::MemoryStore,
@@ -47,13 +46,16 @@ fn memory_state() -> AppState {
         user_management: None,
         intake: IntakeLimits {
             max_body_bytes: 1024,
+            concurrency: 32,
+            timeout: std::time::Duration::from_secs(10),
             timestamp_tolerance_seconds: 30,
         },
-        rate_limiter: Arc::new(RateLimiter::new(100)),
+        rate_limit_per_minute: 100,
         now: Utc::now,
         draining: CancellationToken::new(),
         public_scheme: RelayScheme::Https,
         public_host: None,
+        provider_hosts: Default::default(),
     }
 }
 

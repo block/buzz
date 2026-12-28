@@ -5,7 +5,6 @@ use buzz_webhook_gateway::{
     fanout::Fanout,
     forwarder::Forwarder,
     http::IntakeLimits,
-    intake::RateLimiter,
     postgres::PostgresStore,
     private_router,
     relay_client::NetworkRelayClient,
@@ -104,6 +103,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.forward_concurrency,
         retry_max_age,
     );
+    let fanout = if let Some((integration, relay_pubkey)) = c.channel_names_integration {
+        fanout.with_channel_names(Arc::new(
+            buzz_webhook_gateway::channel_names::ChannelNames::new(
+                store.pool().clone(),
+                Arc::clone(&signer),
+                c.relay_scheme,
+                c.relay_auth_scheme,
+                integration,
+                relay_pubkey,
+            ),
+        ))
+    } else {
+        fanout
+    };
     let fanout = tokio::spawn(fanout.run());
     let forwarder = tokio::spawn(
         Forwarder {
@@ -124,7 +137,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use buzz_webhook_gateway::management::user::UserManagement;
         Some(Arc::new(
             UserManagement::new(c.management_origins, c.relay_scheme, signer)?
-                .with_auth_scheme(c.relay_auth_scheme),
+                .with_auth_scheme(c.relay_auth_scheme)
+                .with_shared_sources(c.shared_sources),
         ))
     };
     let state = AppState {
@@ -133,13 +147,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secrets,
         intake: IntakeLimits {
             max_body_bytes: c.max_body_bytes,
+            concurrency: c.intake_concurrency,
+            timeout: std::time::Duration::from_millis(c.intake_timeout_ms),
             timestamp_tolerance_seconds: c.timestamp_tolerance_seconds,
         },
-        rate_limiter: Arc::new(RateLimiter::new(c.rate_limit_per_minute)),
+        rate_limit_per_minute: c.rate_limit_per_minute,
         now: chrono::Utc::now,
         draining: draining.clone(),
         public_scheme: c.public_scheme,
         public_host: c.public_host.map(Arc::from),
+        provider_hosts: Arc::new(c.provider_hosts),
     };
     let public = router(state.clone());
     let private = private_router(state, metrics_handle);

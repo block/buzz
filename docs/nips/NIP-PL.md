@@ -100,9 +100,11 @@ This document uses MUST, MUST NOT, SHOULD, SHOULD NOT, MAY, and RECOMMENDED as d
 }
 ```
 
-The plaintext MUST be a single JSON object. Parsers MUST reject duplicate object keys anywhere in the plaintext, and executors MUST reject a plaintext containing members not defined for its `v` (`invalid: unknown field`) — schema evolution happens by version bump, not by silent extension. Size bounds are advertised in the descriptor and enforced before parsing: `.content` ciphertext ≤ `max_content_len` bytes, decrypted plaintext ≤ `max_plaintext_len` bytes, `d` ≤ 64 bytes, `endpoint` ≤ `max_endpoint_len` bytes, every string value ≤ `max_string_len` bytes.
+The plaintext MUST be a single JSON object. Parsers MUST reject duplicate object keys anywhere in the plaintext, and executors MUST reject a plaintext containing members not defined for its `v` (`invalid: unknown field`) — schema evolution happens by version bump, not by silent extension. An executor MUST reject a `v` it does not implement (`invalid: unsupported version`). Size bounds are advertised in the descriptor and enforced before parsing: `.content` ciphertext ≤ `max_content_len` bytes, decrypted plaintext ≤ `max_plaintext_len` bytes, `d` ≤ 64 bytes, `endpoint` ≤ `max_endpoint_len` bytes, every string value ≤ `max_string_len` bytes.
 
-**Schema (v=1).** For an active lease, required members are exactly `v`, `origin`, `app_profile`, `transport`, `endpoint`, `generation`, `active`, `subscriptions`; there are no optional top-level members. Types: `v` is a non-negative integer ≤ 2^53−1 and `generation` is a positive integer ≤ 2^53−1; `active` is a JSON boolean; `origin`, `app_profile`, `transport`, `endpoint` are strings; `subscriptions` is a non-empty array of subscription objects, each with required `filter` (object) and `class` (string from the class registry) and optional `ignore` (array of filter objects) and `suppress` (object with the single member `p_tags_max`, a positive integer). All timestamps anywhere in this NIP are integer Unix seconds; all descriptor limits are positive integers.
+**Schema (v=1).** For an active lease, members are exactly `v`, `origin`, `app_profile`, `transport`, `endpoint`, `generation`, `active`, `subscriptions`; an inactive lease has no optional members. Types: `v` is a non-negative integer ≤ 2^53−1 and `generation` is a positive integer ≤ 2^53−1; `active` is a JSON boolean; `origin`, `app_profile`, `transport`, `endpoint` are strings; `subscriptions` is a non-empty array of subscription objects, each with required `filter` (object) and `class` (string from the class registry) and optional `ignore` (array of filter objects) and `suppress` (object with the single member `p_tags_max`, a positive integer). All timestamps anywhere in this NIP are integer Unix seconds; all descriptor limits are positive integers.
+
+**Schema (v=2).** Identical to v=1, except that an active lease MAY also carry the optional top-level member `skip_aware`, a JSON boolean whose absence means `false` (see [Suppression](#suppression)). An inactive v=2 lease has the same members as an inactive v=1 lease. A client MUST send v=2 only to an origin that advertises it (see [Suppression](#suppression)); every other lease is v=1.
 
 Validation is fail-closed: if any rule in this document fails, the executor MUST reject the entire lease with `invalid: <reason>` without disturbing a previously accepted lease at the same address.
 
@@ -139,6 +141,10 @@ Each subscription `filter` is a NIP-01 filter object under these restrictions �
 ### Suppression
 
 A subscription MAY carry `ignore` (≤ `max_ignore` NIP-01 filters) and `suppress` (`p_tags_max` ≥ 1). Suppression evaluates after a positive match: if the matched event matches any `ignore` filter or carries more than `p_tags_max` `p` tags (the hellthread gate), the wake is dropped. `ignore` filters obey the grammar above *except* the narrowing-selector rule — they only subtract from an already-narrowed stream and cannot amplify. Suppression is safe to skip: a minimal executor MAY ignore it and remain correct, since extra wakes are harmless. Consequently a client MUST NOT infer from any observed behavior that suppression was enforced; it is best-effort noise reduction, not policy.
+
+After a positive match an executor MAY suppress a wake for an agents-only message only if the active v2 lease sets `skip_aware` to `true`. This opt-in applies to one installation and generation. It means the installation can exclude skipped messages from previews of opaque wakes. Existing `ignore` and `suppress` rules still apply.
+
+An executor that accepts v=2 lists `"nip-pl-v2"` in NIP-11 `supported_extensions` beside its push advertisement (a deployment profile that advertises push under its own name may use its own name for this too). It is an extension name rather than a descriptor member because clients may reject a descriptor with members they do not know. An origin served by several executors MUST list it only once every executor behind the origin accepts v=2, since an executor that implements only v=1 rejects the whole lease (`invalid: unsupported version`, or `invalid: unknown field` for `skip_aware`) and the installation would then get no wakes from it. A client MUST NOT send v=2 to an origin that does not list the name. If an executor rejects a v=2 lease with either of those errors, including on renewal, the client MUST drop its cached view that the origin accepts v=2 and retry that publication once as v=1; it may try v=2 again after it next reads the origin's NIP-11 document and finds the name listed.
 
 ### Priority Classes
 
@@ -470,7 +476,7 @@ Zombie leases (e.g. `#h` after leaving a channel) are neutralized by match-time 
 
 - `kind:30350`: push lease (addressable)
 - `exec` tag: executor encryption-key identifier for `kind:30350`
-- NIP-11 `supported_extensions`: contains `"nip-pl"` pre-numbering; descriptor object `push` as specified in Executor Discovery
+- NIP-11 `supported_extensions`: contains `"nip-pl"` pre-numbering; descriptor object `push` as specified in Executor Discovery; `"nip-pl-v2"` where every executor behind the origin accepts lease plaintext v=2 (Suppression)
 - Classes: `silent`, `default`, `time_sensitive`, `urgent`
 - `h_grammar` values: `"uuid-v4-lowercase"` (initial entry; origins may register additional grammars with this NIP)
 - Public APNs gateway profile: base URL `https://push.buzz.xyz`; app profile `buzz-ios-dogfood`; wire version `1`

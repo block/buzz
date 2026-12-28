@@ -2,6 +2,7 @@
 use super::testing::{build_test_attestation_with_auth_data, TEST_ROOT_CA_CERT_PEM};
 use super::{error::AppAttestError as Error, proof};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rustls_pki_types::UnixTime;
 
 const APP: &str = "TEAMID.test.compatibility";
 const TRANSCRIPT: &str = "test enrollment transcript";
@@ -19,6 +20,7 @@ fn enroll(bytes: &[u8], key_id: &str) -> Result<proof::Enrollment, Error> {
         key_id,
         TEST_ROOT_CA_CERT_PEM,
         false,
+        super::testing::now(),
     )
 }
 
@@ -126,7 +128,7 @@ fn certificate_nonce_authenticates_every_extension_byte() {
 #[test]
 fn shared_signed_certificate_constraint_corpus() {
     super::testing::compare_certificate_constraints(
-        super::certificate::verify_chain,
+        |chain, root| super::certificate::verify_chain(chain, root, UnixTime::now()),
         super::certificate::verify_nonce,
     );
 }
@@ -150,7 +152,7 @@ fn certificate_rejections_name_the_failed_check() {
     assert_eq!(cases.len(), expected.len());
     for ((name, chain), (expected_name, expected)) in cases.iter().zip(expected) {
         assert_eq!(*name, expected_name);
-        let error = super::certificate::verify_chain(chain, &root).unwrap_err();
+        let error = super::certificate::verify_chain(chain, &root, UnixTime::now()).unwrap_err();
         match expected {
             Ok(expected) => assert_eq!(error, expected, "{name}"),
             Err(variant) => assert!(
@@ -164,11 +166,15 @@ fn certificate_rejections_name_the_failed_check() {
         "invalid certificate path or structure (path rejected: UnknownIssuer)"
     );
     assert_eq!(
-        super::certificate::verify_chain(&[], &root),
+        super::certificate::verify_chain(&[], &root, UnixTime::now()),
         Err(Error::InvalidCertificate(Check::Chain))
     );
     assert_eq!(
-        super::certificate::verify_chain(&valid_certificate_chain(), b"not a certificate"),
+        super::certificate::verify_chain(
+            &valid_certificate_chain(),
+            b"not a certificate",
+            UnixTime::now()
+        ),
         Err(Error::InvalidCertificate(Check::Root))
     );
 }

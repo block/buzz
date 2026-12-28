@@ -136,7 +136,7 @@ mod tests {
             "subcommand line missing or misaligned:\n{help}"
         );
         assert!(
-            help.contains("\n    draft-create                Open a prefilled create-agent form in the owner's Buzz Desktop\n"),
+            help.contains("\n    archive                     Submit a NIP-IA archive request for an identity (kind 9035)\n"),
             "subcommand line missing or misaligned:\n{help}"
         );
     }

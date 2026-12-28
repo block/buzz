@@ -39,7 +39,12 @@ fn path_rejected(error: webpki::Error) -> Error {
     Error::InvalidCertificate(Check::Path(format!("{error:?}")))
 }
 
-pub(super) fn verify_chain(certificates: &[Vec<u8>], root: &[u8]) -> Result<(), Error> {
+/// Validate the chain to `root` as of `at`.
+pub(super) fn verify_chain(
+    certificates: &[Vec<u8>],
+    root: &[u8],
+    at: UnixTime,
+) -> Result<(), Error> {
     let leaf = certificates
         .first()
         .ok_or(Error::InvalidCertificate(Check::Chain))?;
@@ -56,7 +61,7 @@ pub(super) fn verify_chain(certificates: &[Vec<u8>], root: &[u8]) -> Result<(), 
         SIGNATURE_ALGORITHMS,
         &[anchor],
         &intermediates,
-        UnixTime::now(),
+        at,
         AppleUsage,
         None,
         None,
@@ -76,6 +81,11 @@ pub(super) fn verify_chain(certificates: &[Vec<u8>], root: &[u8]) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// The certificate's notAfter, in Unix seconds.
+pub(super) fn not_after(bytes: &[u8]) -> Result<i64, Error> {
+    Ok(parsed(bytes, 0)?.validity().not_after.timestamp())
 }
 
 pub(super) fn public_key(bytes: &[u8]) -> Result<[u8; 65], Error> {

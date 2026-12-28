@@ -197,7 +197,7 @@ async fn find_dm_in<'e>(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels
         WHERE community_id = $1
           AND participant_hash = $2
@@ -414,17 +414,20 @@ async fn find_or_create_dm(
 
     // Add all participants as members with role='member'.
     for pk in participants {
-        sqlx::query(
-            r#"
+        sqlx::query(concat!(
+        r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member', $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+        r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+    ))
         .bind(community_id.as_uuid())
         .bind(id)
         .bind(*pk)
@@ -440,7 +443,7 @@ async fn find_or_create_dm(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -829,18 +832,21 @@ pub async fn grow_dm(
     // have elsewhere.
     check_joining_agents(tx.conn(), community_id, actor, &added, policy).await?;
     for pk in &added {
-        sqlx::query(
+        sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member', $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = clock_timestamp(),
+                "#,
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 hidden_at = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(*pk)
@@ -916,7 +922,9 @@ pub async fn fork_dm(
     if !created {
         // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
-            "UPDATE channel_members SET hidden_at = NULL \
+            "UPDATE channel_members SET hidden_at = NULL, \
+                 unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at \
+                     ELSE clock_timestamp() END \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
         )
         .bind(community_id.as_uuid())
@@ -1167,7 +1175,8 @@ pub async fn unhide_dm(
     sqlx::query(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL,
+            unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at ELSE clock_timestamp() END
         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL
         "#,
     )
@@ -1220,6 +1229,10 @@ pub async fn lock_dm_for_unhide(
 /// cleared, sorted so callers lock them in one order. A new message from
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
+///
+/// A resurfaced DM counts in its member's `/buzz/v1` totals again, but a
+/// reply moves no row a `since` read looks at, so clearing a hide stamps that
+/// member's own `unhidden_at`.
 pub async fn unhide_dm_for_recipients(
     tx: &mut CommunityTx,
     channel_id: Uuid,
@@ -1230,7 +1243,7 @@ pub async fn unhide_dm_for_recipients(
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL, unhidden_at = clock_timestamp()
         WHERE community_id = $1 AND channel_id = $2 AND pubkey IN (
             SELECT pubkey FROM channel_members
             WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3
@@ -1392,6 +1405,8 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
         admin_adds: row.try_get("admin_adds")?,
+        mentionable: row.try_get("mentionable")?,
+        handle: row.try_get("handle")?,
     })
 }
 

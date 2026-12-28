@@ -100,13 +100,18 @@ impl ProvisionBindingPolicy {
     /// binding at creation. Whatever the NIP-FI mode, the suffix must not
     /// cover a `BUZZ_NIP_FI_COMMUNITIES` host.
     pub fn from_env() -> Result<Option<Self>, ProvisionBindingError> {
-        let binding = std::env::var(PROVISION_BINDING_ENV).unwrap_or_default();
+        Self::from_vars(|name| std::env::var(name).unwrap_or_default())
+    }
+
+    /// [`Self::from_env`] over `var`, which returns a variable's value or an
+    /// empty string when unset.
+    pub fn from_vars(var: impl Fn(&str) -> String) -> Result<Option<Self>, ProvisionBindingError> {
+        let binding = var(PROVISION_BINDING_ENV);
         if binding.trim().is_empty() {
             return Ok(None);
         }
-        let issuers = std::env::var(ISSUERS_ENV).unwrap_or_default();
-        let policy = Self::parse(&binding, &issuers)?;
-        policy.reject_overlap(&std::env::var(COMMUNITIES_ENV).unwrap_or_default())?;
+        let policy = Self::parse(&binding, &var(ISSUERS_ENV))?;
+        policy.reject_overlap(&var(COMMUNITIES_ENV))?;
         Ok(Some(policy))
     }
 

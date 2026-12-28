@@ -684,7 +684,7 @@ async fn personal_read_writer_requires_application_admission() {
         db.apply_personal_read_intent(Scope::User(communities[0], actor.public_key()), &intent)
             .await
             .expect("active personal read succeeds"),
-        super::personal_read::IntentOutcome::Applied
+        super::personal_read::IntentResult::applied(true)
     );
 }
 
@@ -800,7 +800,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             quiescing,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)
@@ -823,7 +824,8 @@ async fn owner_mutations_report_pending_deletion_when_admission_refuses() {
             fenced,
             &next_owner,
             &owner,
-            &nostr::Keys::generate()
+            &nostr::Keys::generate(),
+            super::relay_members::MAX_COMMUNITIES_PER_OWNER
         )
         .await
         .map(|write| write.outcome)
@@ -1110,6 +1112,7 @@ async fn match_claim_admits_active_tenant_and_skips_quiescing_tenant() {
     // terminal cleanup case, so it returns None after claiming and pruning.
     assert!(super::push::claim_due_match_batch(
         &db.pool,
+        super::push::MatchStage::Ordinary,
         8,
         chrono::Utc::now() + chrono::Duration::minutes(1)
     )
@@ -1248,6 +1251,7 @@ async fn match_claim_rechecks_admission_and_continues_after_candidate_read() {
     crate::test_support::fence_while_sweep_waits(CommunityId::from_uuid(ids[0]), async move {
         super::push::claim_due_match_batch(
             &pool,
+            super::push::MatchStage::Ordinary,
             8,
             chrono::Utc::now() + chrono::Duration::minutes(1),
         )

@@ -11,7 +11,9 @@ rules.
 - **Clients load what they draw.** Fetching and decoding a 5 MB photo to fill
   a 360 px tile wastes network, memory and battery, and slows scrolling. A
   client asks for the variant that fits its drawn size and fetches the
-  original only when someone zooms or downloads.
+  original only for zoom or download. A viewer may preload the selected
+  photo's original for zoom while respecting the user's data-saving
+  preferences.
 - **The variant name says how an image is used.** Small, frequently drawn
   copies (thumbnails, emoji, timeline images) are worth keeping on disk for
   a long time. Large copies are opened on demand and can be evicted soon
@@ -47,15 +49,24 @@ suffixes:
 | Variant | Suffix | Long edge | Animation | Built | Use |
 |---|---|---|---|---|---|
 | Thumbnail | `.thumb.webp` (`.thumb.jpg` for older clients) | 320 | always a still | at upload | avatars, composer previews, blurhash |
-| Emoji | `.emoji.webp` | 128 | kept | on first request | custom emoji |
-| Medium | `.medium.webp` | 1280 | original served | on first request | timeline images, mobile |
+| Emoji | `.emoji.webp` | 128 | kept | at upload for emoji, else on first request | custom emoji |
+| Medium | `.medium.webp` | 1280 | original served | at upload for still attachments, else on first request | timeline images, mobile |
 | Large | `.large.webp` | 2560 | original served | on first request | gallery on high-density screens |
 | Original | `.<ext>` | as uploaded | as uploaded | — | zoom, download |
 
-Uploads build only the thumbnails, so an upload doesn't pay for variants a
-client may never read. Other variants, and thumbnails missing from images
-uploaded before them, are built on first request. At most two are built at a
-time. A request that finds both slots busy gets:
+An upload builds the thumbnails before it responds. Right after, from the
+same decode, it builds the variant its [usage](#upload-usage) reads, holding
+the upload's lease until that variant is stored, so deleting the uploader's
+media waits for it. Every other variant is built on first request.
+
+Each relay process builds at most two variants at a time, counting the ones
+uploads start, and one build per variant: a request for a variant being built
+waits up to 5 seconds for it. A build runs to the end even if the request that
+started it goes away. If a build ends without a result, such as an upload's
+that failed or one whose storage read or write failed, a waiting request
+builds the variant itself; if the original can't make the variant, it gets
+404. An upload that finds both slots busy leaves its variant to the first
+request. A request that finds both slots busy gets:
 
 - **Thumbnails:** 404, as before variants. Shipped clients then try
   `.thumb.jpg`, and show initials if that fails too.
@@ -67,6 +78,36 @@ the object is already there. Storage reads retry only transient failures
 (timeouts, rate limiting, server errors), so a missing object answers at once
 and a new upload or first variant read doesn't wait on a retry. Writes and
 deletes aren't retried.
+
+Private-media read checks gate a read only in `enforce` mode. In `shadow`
+mode the relay serves the read at once and runs the check in the background;
+reads beyond a per-process cap are not checked. See
+[operator-private-media.md](operator-private-media.md).
+
+Two metrics show what clients read and what building costs (uploads are
+counted [by usage](#upload-usage)):
+
+- `buzz_media_reads_total` counts every authenticated GET and HEAD of a
+  media path once its response status is known, including each range
+  request, by `variant` (`original`, `thumb_webp`, `thumb_jpg`, `emoji`,
+  `medium`, `large`) and `outcome`:
+  - `stored`: served from storage.
+  - `built`: built for this request, or by a build it waited for.
+  - `original`: a variant path served the original, which fits the variant
+    or is an animation it keeps whole.
+  - `busy`: every build slot was taken.
+  - `missing`: 404, including a read the access gate refuses.
+  - `error`: any other failure, such as an unsatisfiable range or a failed
+    storage fetch.
+- `buzz_media_build_seconds` times each successful build, by `build`:
+  - `upload`: everything after the original is stored, from its one decode
+    until its last output is stored: the thumbnails, and the variant its
+    usage reads. Receiving and validating the body is left out.
+  - `thumb`, `emoji`, `medium`, `large`: a build on request, from taking a
+    slot (fetching the original, decoding, resizing, encoding) until the
+    variant is stored. A `thumb` build stores both thumbnail formats.
+
+  Waiting for a slot is not a build; a request turned away counts as `busy`.
 
 ### Rules for every variant
 
@@ -91,8 +132,7 @@ deletes aren't retried.
 ### Emoji variant
 
 Emoji are drawn at 56 px or smaller, so a 128 px file covers a 2× screen.
-The relay can't tell an emoji upload from a GIF attachment, so this variant
-is built only when someone requests it. In order:
+In order:
 
 1. **128 px or smaller:** serve the original. Nothing is decoded.
 2. **More than 500 frames, or more than 200 million pixels across all
@@ -109,6 +149,37 @@ encoding near 1 s (about 2 ms a frame at 128 px) and the frames held in
 memory at 32 MB; a 2 MB GIF of small frames can hold 12,000 of them. File
 size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
 
+## Blossom authorization
+
+Uploads, GET and HEAD use the request’s effective [NIP-FI](nips/NIP-FI.md)
+mode. Virtual evidence requires strict proofs even in Off or Shadow. A
+matching server cannot override a mismatched `x` hash on a read. Off requests
+without virtual evidence retain permissive verification.
+
+## Upload usage
+
+An upload may say how its image will be displayed with one `usage` tag in its
+kind 24242 Blossom auth event: `emoji`, `attachment` or `avatar`
+([NIP-B7-labels](nips/NIP-B7-labels.md)). A missing, repeated or unknown tag
+counts as no hint. Every image upload stores its thumbnails; the hint picks
+the variant also built right after the upload responds:
+
+| `usage` | Also built at upload |
+|---|---|
+| `emoji` | emoji |
+| `attachment` | medium |
+| `avatar` | nothing: avatars draw the thumbnail |
+| no hint | nothing |
+
+Nothing is built when the original already serves as the variant: when it
+fits within the variant's edge, or for an animated attachment, whose medium is
+its original. Only clients that send the hint read medium, so an upload without
+one builds nothing ahead of a request. Every variant URL works for every
+upload, so a wrong or missing hint costs one build on request, never a
+missing image. `buzz_media_upload_usage_total` counts accepted image uploads
+by `usage`: one of the values, `none` without a tag, or `unknown` for any
+other tag.
+
 ## Loading media in clients
 
 - **Publish the original URL.** Events keep `{sha256}.{ext}`, and clients
@@ -119,6 +190,15 @@ size is not a useful cap: a 334 KB GIF can decode to 200 million pixels.
   their widths. Use emoji for custom emoji and the thumbnail for avatars.
 - **Read the content type, not the URL.** A variant URL can return the
   original's bytes, for example a GIF from `.emoji.webp`.
+- **Avoid downloading the same image twice.** Medium and large can already be
+  the original ([rules for every variant](#rules-for-every-variant)). When a
+  client can tell that the copy it has, or is still downloading, is the
+  original or has as many pixels, it should reuse that copy instead of loading
+  the original or a larger variant. How it tells is up to the client: the
+  bytes may match the hash in the URL, or the image may not be the size a
+  resized variant would be. This is best effort; when unsure, load the file
+  the view needs. The sender's `imeta` is only a hint: it may save a download,
+  but never justify loading the original where a variant would do.
 - **Fall back to the original** when a variant returns 404. Relays without
   variants still serve the thumbnail and the original. For emoji, a client
   may show a placeholder instead.

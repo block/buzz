@@ -1,18 +1,23 @@
 //! `buzz groups`: groups are named lists of people, kept as channels of type
-//! `group` (NOSTR.md, "Groups"). A group is always open, only its owners and
-//! admins add people, and its members are people, never agents; the relay
-//! enforces all three. Ordinary channel reads leave groups out, so these
+//! `group` (NOSTR.md, "Groups"). A group is always open, its members are
+//! people, never agents, and it keeps `admin_adds` on unless told otherwise;
+//! the relay enforces all three. Ordinary channel reads leave groups out, so these
 //! commands ask for them with `#t:["group"]` or by ID.
 //!
 //! Every command checks that the relay advertises `buzz-groups`, after its
 //! own flags are checked, so an older relay is reported as such instead of
 //! looking like a community with no groups.
+//!
+//! A group's `handle` and `mentionable` settings, and mentioning a group
+//! with `messages send --mention-group`, need the relay to advertise
+//! `buzz-mentionable-groups` too: a relay without it would ignore them.
 
 use uuid::Uuid;
 
+use crate::client::normalize_write_response;
 use crate::client::{extract_d_tag, extract_p_tags, print_create_response, BuzzClient};
 use crate::commands::channels::{
-    add_channel_members, cmd_remove_channel_member, cmd_update_channel, read_member_pubkeys,
+    add_channel_members, cmd_remove_channel_member, read_member_pubkeys, relay_extensions,
     relay_supports, ChannelSummary,
 };
 use crate::error::CliError;
@@ -22,14 +27,27 @@ use crate::OutputFormat;
 /// The NIP-11 extension a relay advertises when it supports groups.
 const GROUPS_EXTENSION: &str = "buzz-groups";
 
+/// The NIP-11 extension a relay advertises when it honors group handles,
+/// the `mentionable` setting and `g` mention tags.
+pub(crate) const MENTIONABLE_GROUPS_EXTENSION: &str = "buzz-mentionable-groups";
+
 /// The channel type of a group.
 const GROUP_TYPE: &str = "group";
 
 /// Most kind:39002 memberships `groups list --member` reads.
 const MAX_LISTED_MEMBERSHIPS: u32 = 10_000;
 
-/// A group as `groups list` and `get` print it. Channel settings that a group
-/// cannot change (type, visibility, `admin_adds`, `ttl`) are left out.
+/// The label a relay with [`MENTIONABLE_GROUPS_EXTENSION`] puts on every
+/// mentionable group's kind:39000, beside the bare `["mentionable"]` flag.
+const MENTIONABLE_LABEL: &str = "mentionable";
+
+/// Most mentionable groups `messages send --mention-group` reads to resolve
+/// handles.
+/// More is an error rather than a handle wrongly reported missing.
+const MAX_RESOLVED_GROUPS: u32 = 10_000;
+
+/// A group as `groups list` and `get` print it. Channel settings that this
+/// command does not manage (type, visibility, `admin_adds`, `ttl`) are left out.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct GroupSummary {
     group_id: String,
@@ -37,18 +55,38 @@ pub(crate) struct GroupSummary {
     description: Option<String>,
     /// Labels: the `t` tags after the type.
     labels: Vec<String>,
+    /// What people write after `@` to mention the group, from `["handle", ...]`.
+    handle: Option<String>,
+    /// Whether people can mention the group, from the bare `["mentionable"]`
+    /// flag.
+    mentionable: bool,
     archived: bool,
     created_at: Option<u64>,
     updated_at: Option<u64>,
 }
 
-impl From<ChannelSummary> for GroupSummary {
-    fn from(channel: ChannelSummary) -> Self {
+impl GroupSummary {
+    /// The group a kind:39000 describes.
+    fn from_event(event: &serde_json::Value) -> Self {
+        let channel = ChannelSummary::from_event(event);
+        let (mut handle, mut mentionable) = (None, false);
+        let tags = event.get("tags").and_then(|t| t.as_array());
+        for tag in tags.into_iter().flatten().filter_map(|t| t.as_array()) {
+            match tag.first().and_then(|v| v.as_str()) {
+                Some("handle") if handle.is_none() => {
+                    handle = tag.get(1).and_then(|v| v.as_str()).map(str::to_string);
+                }
+                Some("mentionable") => mentionable = true,
+                _ => {}
+            }
+        }
         Self {
             group_id: channel.channel_id,
             name: channel.name,
             description: channel.description,
             labels: channel.labels,
+            handle,
+            mentionable,
             archived: channel.archived,
             created_at: channel.created_at,
             updated_at: channel.updated_at,
@@ -76,9 +114,80 @@ async fn require_groups_support(client: &BuzzClient) -> Result<(), CliError> {
     if relay_supports(client, GROUPS_EXTENSION).await? {
         Ok(())
     } else {
-        Err(CliError::Other(format!(
-            "this relay does not support groups (missing \"{GROUPS_EXTENSION}\" in supported_extensions)"
-        )))
+        Err(no_groups_support())
+    }
+}
+
+fn no_groups_support() -> CliError {
+    CliError::Other(format!(
+        "this relay does not support groups (missing \"{GROUPS_EXTENSION}\" in supported_extensions)"
+    ))
+}
+
+/// The refusal for `what` on a relay without [`MENTIONABLE_GROUPS_EXTENSION`].
+fn no_mentionable_groups_support(what: &str) -> CliError {
+    CliError::Other(format!(
+        "this relay does not support mentionable groups (missing \"{MENTIONABLE_GROUPS_EXTENSION}\" in supported_extensions); it would ignore {what}"
+    ))
+}
+
+/// Refuse a handle or `mentionable` setting, or a group mention, on a relay
+/// that does not advertise [`MENTIONABLE_GROUPS_EXTENSION`]. Call it before
+/// anything is written.
+pub(crate) async fn require_mentionable_groups_support(
+    client: &BuzzClient,
+    what: &str,
+) -> Result<(), CliError> {
+    if relay_supports(client, MENTIONABLE_GROUPS_EXTENSION).await? {
+        Ok(())
+    } else {
+        Err(no_mentionable_groups_support(what))
+    }
+}
+
+/// Refuse unless the relay advertises groups and, when `flags` names
+/// mentionable settings, [`MENTIONABLE_GROUPS_EXTENSION`] too, from one
+/// NIP-11 read.
+async fn require_group_settings_support(
+    client: &BuzzClient,
+    flags: Option<&str>,
+) -> Result<(), CliError> {
+    let Some(flags) = flags else {
+        return require_groups_support(client).await;
+    };
+    let extensions = relay_extensions(client).await?;
+    if !extensions.iter().any(|e| e == GROUPS_EXTENSION) {
+        return Err(no_groups_support());
+    }
+    if !extensions.iter().any(|e| e == MENTIONABLE_GROUPS_EXTENSION) {
+        return Err(no_mentionable_groups_support(flags));
+    }
+    Ok(())
+}
+
+/// `handle` as the relay stores it: without a leading `@`, in lowercase.
+/// A usage error when it is not a valid handle.
+pub(crate) fn normalize_handle(handle: &str) -> Result<String, CliError> {
+    let handle = handle
+        .strip_prefix('@')
+        .unwrap_or(handle)
+        .to_ascii_lowercase();
+    match buzz_sdk::group_handle_error(&handle) {
+        Some(error) => Err(CliError::Usage(error)),
+        None => Ok(handle),
+    }
+}
+
+/// The settings flags that need [`MENTIONABLE_GROUPS_EXTENSION`], for its
+/// refusal: a handle, or `mentionable` either way. A relay without the
+/// extension does not apply `["mentionable", "false"]` either: it ignores
+/// the tag beside other edits, and refuses a kind:9002 with nothing else.
+fn mentionable_flags(handle: Option<&str>, mentionable: Option<bool>) -> Option<&'static str> {
+    match (handle.is_some(), mentionable.is_some()) {
+        (true, true) => Some("--handle and --mentionable"),
+        (true, false) => Some("--handle"),
+        (false, true) => Some("--mentionable"),
+        (false, false) => None,
     }
 }
 
@@ -123,24 +232,39 @@ async fn require_group(client: &BuzzClient, group_id: Uuid) -> Result<(), CliErr
     }
 }
 
-/// Create a group; the caller becomes its owner, and `members` join it.
+/// Create a group; the caller becomes its owner, and `members` join it. With
+/// `admin_adds` off, people join and add others under the channel rules.
+/// `handle` and `mentionable` set how people mention it; without a handle
+/// the relay uses the group's name.
 pub async fn cmd_create_group(
     client: &BuzzClient,
     name: &str,
     description: Option<&str>,
     members: &[String],
+    admin_adds: bool,
+    handle: Option<&str>,
+    mentionable: bool,
 ) -> Result<(), CliError> {
     let group_id = Uuid::new_v4();
     let members: Vec<&str> = members.iter().map(String::as_str).collect();
+    let handle = handle.map(normalize_handle).transpose()?;
+    let settings = buzz_sdk::group_settings_tags(handle.as_deref(), mentionable.then_some(true))
+        .map_err(|e| CliError::Usage(format!("{e}")))?;
     let builder = buzz_sdk::build_create_group(
         group_id,
         name,
         description,
         &client.public_key().to_hex(),
         &members,
+        admin_adds,
     )
-    .map_err(|e| CliError::Usage(format!("{e}")))?;
-    require_groups_support(client).await?;
+    .map_err(|e| CliError::Usage(format!("{e}")))?
+    .tags(settings);
+    require_group_settings_support(
+        client,
+        mentionable_flags(handle.as_deref(), mentionable.then_some(true)),
+    )
+    .await?;
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
     print_create_response(&resp, "group_id", &group_id.to_string());
@@ -201,10 +325,7 @@ pub(crate) async fn list_groups(
             )
             .await?
     };
-    Ok(events
-        .iter()
-        .map(|event| ChannelSummary::from_event(event).into())
-        .collect())
+    Ok(events.iter().map(GroupSummary::from_event).collect())
 }
 
 /// List groups; see [`list_groups`]. `compact` prints only `group_id` and
@@ -248,7 +369,7 @@ pub(crate) async fn get_group(
     )
     .await?;
     Ok(Some(GroupWithMembers {
-        group: ChannelSummary::from_event(&event).into(),
+        group: GroupSummary::from_event(&event),
         members: members.as_ref().map(extract_p_tags).unwrap_or_default(),
     }))
 }
@@ -276,42 +397,120 @@ pub async fn cmd_get_group(
     Ok(())
 }
 
-/// Rename a group or change its description. Owners and admins only.
+/// Rename a group, change its description or handle, or turn mentioning it
+/// on or off. Owners and admins only.
 pub async fn cmd_update_group(
     client: &BuzzClient,
     group_id: &str,
     name: Option<&str>,
     description: Option<&str>,
+    handle: Option<&str>,
+    mentionable: Option<bool>,
 ) -> Result<(), CliError> {
-    if name.is_none() && description.is_none() {
+    if name.is_none() && description.is_none() && handle.is_none() && mentionable.is_none() {
         return Err(CliError::Usage(
-            "give --name or --description to change".into(),
+            "give --name, --description, --handle or --mentionable to change".into(),
         ));
     }
     if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
         return Err(CliError::Usage(error.replacen("channel", "group", 1)));
     }
+    let handle = handle.map(normalize_handle).transpose()?;
     let group_id = parse_uuid(group_id)?;
-    require_groups_support(client).await?;
+    let builder =
+        buzz_sdk::build_update_group(group_id, name, description, handle.as_deref(), mentionable)
+            .map_err(|e| CliError::Usage(format!("{e}")))?;
+    require_group_settings_support(client, mentionable_flags(handle.as_deref(), mentionable))
+        .await?;
     require_group(client, group_id).await?;
-    cmd_update_channel(
-        client,
-        &group_id.to_string(),
-        name,
-        description,
-        None,
-        None,
-        false,
-        None,
-        None,
-        None,
-        None,
-    )
-    .await
+    let event = client.sign_event(builder).await?;
+    let resp = client.submit_event(event).await?;
+    println!("{}", normalize_write_response(&resp));
+    Ok(())
+}
+
+/// The group ID behind each of `handles`, in order, for a message that
+/// mentions them, among unarchived mentionable groups. Refuses a handle no
+/// such group has, or more than one has, and a relay without
+/// [`MENTIONABLE_GROUPS_EXTENSION`].
+pub(crate) async fn resolve_mention_groups(
+    client: &BuzzClient,
+    handles: &[String],
+) -> Result<Vec<(String, Uuid)>, CliError> {
+    resolve_mention_groups_capped(client, handles, MAX_RESOLVED_GROUPS).await
+}
+
+/// [`resolve_mention_groups`], reading at most `cap` labeled channels.
+async fn resolve_mention_groups_capped(
+    client: &BuzzClient,
+    handles: &[String],
+    cap: u32,
+) -> Result<Vec<(String, Uuid)>, CliError> {
+    let mut wanted: Vec<String> = Vec::new();
+    for handle in handles {
+        let handle = normalize_handle(handle)?;
+        if !wanted.contains(&handle) {
+            wanted.push(handle);
+        }
+    }
+    require_mentionable_groups_support(client, "--mention-group").await?;
+    // Only mentionable groups count: turning mentionable on stores a unique
+    // handle, but a group nobody edited since handles arrived shows one
+    // derived from its name, which may repeat another's. A relay that
+    // advertises the extension labels every mentionable group
+    // `["t", "mentionable"]`, so one read of that label serves every handle;
+    // the type and flag are still checked. The read is from the writer: a
+    // replica that has not seen a handle move to another group would mention
+    // the group that gave it up.
+    let events = client
+        .query_paginated(
+            serde_json::json!({
+                "kinds": [39000],
+                "#t": [MENTIONABLE_LABEL],
+                "consistency": "strong",
+            }),
+            cap + 1,
+        )
+        .await?;
+    if events.len() > cap as usize {
+        return Err(CliError::Other(format!(
+            "could not resolve group handles: more than {cap} channels carry the mentionable label"
+        )));
+    }
+    let groups: Vec<GroupSummary> = events
+        .iter()
+        .filter(|event| is_group(&ChannelSummary::from_event(event)))
+        .map(GroupSummary::from_event)
+        .filter(|group| !group.archived && group.mentionable)
+        .collect();
+    wanted
+        .into_iter()
+        .map(|handle| {
+            let matching: Vec<&GroupSummary> = groups
+                .iter()
+                .filter(|g| g.handle.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&handle)))
+                .collect();
+            let group = match matching.as_slice() {
+                [group] => group,
+                [] => {
+                    return Err(CliError::NotFound(format!(
+                        "no mentionable group has the handle @{handle}; its owners or admins can turn mentioning on with `buzz groups update --group <id> --mentionable true`"
+                    )))
+                }
+                _ => {
+                    return Err(CliError::Usage(format!(
+                        "more than one mentionable group has the handle @{handle}"
+                    )))
+                }
+            };
+            Ok((handle, parse_uuid(&group.group_id)?))
+        })
+        .collect()
 }
 
 /// Add people to a group, or change the role of people already in it, with
-/// `role`. Owners and admins only; the relay refuses agents.
+/// `role`. Owners and admins only while `admin_adds` is on (the default);
+/// the relay refuses agents.
 pub async fn cmd_add_group_members(
     client: &BuzzClient,
     group_id: &str,
@@ -357,7 +556,21 @@ pub async fn dispatch(
             name,
             description,
             member,
-        } => cmd_create_group(client, &name, description.as_deref(), &member).await,
+            admin_adds,
+            handle,
+            mentionable,
+        } => {
+            cmd_create_group(
+                client,
+                &name,
+                description.as_deref(),
+                &member,
+                admin_adds,
+                handle.as_deref(),
+                mentionable,
+            )
+            .await
+        }
         GroupsCmd::List {
             member,
             include_archived,
@@ -368,7 +581,19 @@ pub async fn dispatch(
             group,
             name,
             description,
-        } => cmd_update_group(client, &group, name.as_deref(), description.as_deref()).await,
+            handle,
+            mentionable,
+        } => {
+            cmd_update_group(
+                client,
+                &group,
+                name.as_deref(),
+                description.as_deref(),
+                handle.as_deref(),
+                mentionable,
+            )
+            .await
+        }
         GroupsCmd::Add {
             group,
             pubkey,
@@ -399,6 +624,8 @@ mod tests {
     const ARCHIVED: &str = "7a2d0b63-5c7f-4d2e-8e1f-3b8c9d4e5f60";
     const STREAM: &str = "8b3e1c74-6d80-4e3f-9f20-4c9d0e5f6071";
     const LABELED: &str = "9c4f2d85-7e91-4f40-a031-5d0e1f607182";
+    const QUIET: &str = "ad503e96-8fa2-4051-b142-6e1f20718293";
+    const CREATOR: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
     fn metadata(id: &str, tags: &[&[&str]]) -> Value {
         let mut all = vec![json!(["d", id]), json!(["name", format!("n-{id}")])];
@@ -406,14 +633,54 @@ mod tests {
         json!({"id": "0".repeat(64), "kind": 39000, "created_at": 1, "tags": all})
     }
 
-    /// A group, an archived group, a stream, and a stream labeled `group`.
-    /// The labeled stream matches `#t:["group"]`, as on a real relay.
+    /// A mentionable group, an archived group, a stream, a stream labeled
+    /// `group`, and a group nobody can mention. The labeled stream matches
+    /// `#t:["group"]`, as on a real relay.
     fn channels() -> Vec<Value> {
         vec![
-            metadata(GROUP, &[&["t", "group"], &["public"], &["admin_adds"]]),
-            metadata(ARCHIVED, &[&["t", "group"], &["archived", "true"]]),
-            metadata(STREAM, &[&["t", "stream"], &["public"]]),
-            metadata(LABELED, &[&["t", "stream"], &["t", "group"]]),
+            metadata(
+                GROUP,
+                &[
+                    &["t", "group"],
+                    &["public"],
+                    &["admin_adds"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
+                    &["t", "mentionable"],
+                    &["handle", "reviewers"],
+                    &["mentionable"],
+                ],
+            ),
+            metadata(
+                ARCHIVED,
+                &[
+                    &["t", "group"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
+                    &["t", "mentionable"],
+                    &["archived", "true"],
+                    &["handle", "retired"],
+                    &["mentionable"],
+                ],
+            ),
+            metadata(
+                STREAM,
+                // A stream that claims the label and flag is still no group.
+                &[
+                    &["t", "stream"],
+                    // The relay writes the marker after `P`, as #10472 does.
+                    &["P", CREATOR],
+                    &["t", "mentionable"],
+                    &["public"],
+                    &["handle", "stream"],
+                    &["mentionable"],
+                ],
+            ),
+            metadata(
+                LABELED,
+                &[&["t", "stream"], &["t", "group"], &["handle", "labeled"]],
+            ),
+            metadata(QUIET, &[&["t", "group"], &["handle", "quiet"]]),
         ]
     }
 
@@ -463,6 +730,7 @@ mod tests {
     #[derive(Clone)]
     struct Relay {
         extensions: Arc<Vec<&'static str>>,
+        info_reads: Arc<Mutex<u32>>,
         member: Arc<String>,
         filters: Arc<Mutex<Vec<Value>>>,
         submitted: Arc<Mutex<Vec<Value>>>,
@@ -474,6 +742,7 @@ mod tests {
         let keys = Keys::generate();
         let state = Relay {
             extensions: Arc::new(extensions),
+            info_reads: Arc::default(),
             member: Arc::new(keys.public_key().to_hex()),
             filters: Arc::default(),
             submitted: Arc::default(),
@@ -482,6 +751,7 @@ mod tests {
             .route(
                 "/info",
                 get(|State(s): State<Relay>| async move {
+                    *s.info_reads.lock().unwrap() += 1;
                     json!({"supported_extensions": *s.extensions}).to_string()
                 }),
             )
@@ -548,7 +818,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
-            let error = cmd_update_group(&client, id, Some("renamed"), None)
+            let error = cmd_update_group(&client, id, Some("renamed"), None, None, None)
                 .await
                 .unwrap_err();
             assert!(matches!(error, CliError::NotFound(_)), "{id}: {error:?}");
@@ -580,7 +850,7 @@ mod tests {
     async fn bad_input_fails_before_any_relay_call() {
         let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
         for name in ["", "###"] {
-            let error = cmd_update_group(&client, GROUP, Some(name), None)
+            let error = cmd_update_group(&client, GROUP, Some(name), None, None, None)
                 .await
                 .unwrap_err();
             let CliError::Usage(message) = error else {
@@ -603,9 +873,16 @@ mod tests {
     #[tokio::test]
     async fn the_group_check_before_a_write_is_strong() {
         let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
-        cmd_update_group(&client, &GROUP.to_ascii_uppercase(), Some("renamed"), None)
-            .await
-            .unwrap();
+        cmd_update_group(
+            &client,
+            &GROUP.to_ascii_uppercase(),
+            Some("renamed"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let filters = relay.filters.lock().unwrap().clone();
         let check = filters
             .iter()
@@ -629,11 +906,11 @@ mod tests {
                 "{error:?}"
             );
         };
-        unsupported(cmd_create_group(&client, "reviewers", None, &[]).await);
+        unsupported(cmd_create_group(&client, "reviewers", None, &[], true, None, false).await);
         unsupported(list_groups(&client, false, false, 10).await.map(drop));
         unsupported(list_groups(&client, true, false, 10).await.map(drop));
         unsupported(get_group(&client, GROUP).await.map(drop));
-        unsupported(cmd_update_group(&client, GROUP, Some("x"), None).await);
+        unsupported(cmd_update_group(&client, GROUP, Some("x"), None, None, None).await);
         unsupported(
             cmd_add_group_members(&client, GROUP, std::slice::from_ref(&person), None, None).await,
         );
@@ -656,9 +933,9 @@ mod tests {
     async fn list_keeps_only_groups() {
         let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
         let groups = list_groups(&client, false, false, 10).await.unwrap();
-        assert_eq!(ids(&groups), vec![GROUP]);
+        assert_eq!(ids(&groups), vec![GROUP, QUIET]);
         let groups = list_groups(&client, false, true, 10).await.unwrap();
-        assert_eq!(ids(&groups), vec![GROUP, ARCHIVED]);
+        assert_eq!(ids(&groups), vec![GROUP, ARCHIVED, QUIET]);
         let filters = relay.filters.lock().unwrap().clone();
         assert!(filters
             .iter()
@@ -666,7 +943,7 @@ mod tests {
 
         relay.filters.lock().unwrap().clear();
         let groups = list_groups(&client, true, false, 10).await.unwrap();
-        assert_eq!(ids(&groups), vec![GROUP]);
+        assert_eq!(ids(&groups), vec![GROUP, QUIET]);
         let filters = relay.filters.lock().unwrap().clone();
         assert_eq!(filters[0]["kinds"], json!([39002]));
         assert_eq!(strings(&filters[0], "#p"), vec![relay.member.as_str()]);
@@ -674,6 +951,12 @@ mod tests {
         assert_eq!(filters[1]["kinds"], json!([39000]));
         let output = serde_json::to_value(&groups).unwrap();
         assert_eq!(output[0]["group_id"], GROUP);
+        assert_eq!(output[0]["handle"], "reviewers");
+        assert_eq!(output[0]["mentionable"], true);
+        // The relay's `["t", "mentionable"]` marker follows `P`, so it is no label.
+        assert_eq!(output[0]["labels"], json!([]));
+        assert_eq!(output[1]["handle"], "quiet");
+        assert_eq!(output[1]["mentionable"], false);
         assert!(output[0].get("channel_id").is_none(), "{output}");
     }
 
@@ -687,9 +970,221 @@ mod tests {
         let group = get_group(&client, GROUP).await.unwrap().expect("group");
         let output = serde_json::to_value(&group).unwrap();
         assert_eq!(output["group_id"], GROUP);
+        assert_eq!(output["handle"], "reviewers");
+        assert_eq!(output["mentionable"], true);
         assert_eq!(
             output["members"],
             json!([{"pubkey": relay.member.as_str(), "role": "admin"}])
         );
+    }
+
+    /// A handle or `mentionable`, either way, needs the relay to honor them.
+    /// Mutation: drop either `require_mentionable_groups_support` call, or
+    /// exempt `false` → RED.
+    #[tokio::test]
+    async fn mentionable_settings_need_the_extension() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION]).await;
+        let refused = |result: Result<(), CliError>, flags: &str| {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(MENTIONABLE_GROUPS_EXTENSION) && error.contains(flags),
+                "{error}"
+            );
+        };
+        refused(
+            cmd_create_group(&client, "reviewers", None, &[], true, None, true).await,
+            "ignore --mentionable",
+        );
+        refused(
+            cmd_create_group(&client, "reviewers", None, &[], true, Some("rev"), false).await,
+            "ignore --handle",
+        );
+        refused(
+            cmd_update_group(&client, GROUP, None, None, Some("rev"), Some(true)).await,
+            "ignore --handle and --mentionable",
+        );
+        for mentionable in [true, false] {
+            refused(
+                cmd_update_group(&client, GROUP, None, None, None, Some(mentionable)).await,
+                "ignore --mentionable",
+            );
+            refused(
+                cmd_update_group(&client, GROUP, Some("x"), None, None, Some(mentionable)).await,
+                "ignore --mentionable",
+            );
+        }
+        assert!(relay.submitted.lock().unwrap().is_empty());
+
+        cmd_create_group(&client, "reviewers", None, &[], true, None, false)
+            .await
+            .unwrap();
+        let submitted = relay.submitted.lock().unwrap().clone();
+        assert_eq!(submitted[0]["kind"], 9007);
+        assert!(tag_values(&submitted[0], "mentionable").is_empty());
+        assert!(tag_values(&submitted[0], "handle").is_empty());
+    }
+
+    /// Create and update carry the handle, in its stored form, and the
+    /// setting; a bad handle fails before any relay call.
+    #[tokio::test]
+    async fn create_and_update_set_handle_and_mentionable() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        cmd_create_group(
+            &client,
+            "Reviewers",
+            None,
+            &[],
+            true,
+            Some("@Reviewers"),
+            true,
+        )
+        .await
+        .unwrap();
+        cmd_update_group(&client, GROUP, None, None, Some("design-2"), None)
+            .await
+            .unwrap();
+        let submitted = relay.submitted.lock().unwrap().clone();
+        assert_eq!(submitted[0]["kind"], 9007);
+        assert_eq!(tag_values(&submitted[0], "channel_type"), vec!["group"]);
+        assert_eq!(tag_values(&submitted[0], "handle"), vec!["reviewers"]);
+        assert_eq!(tag_values(&submitted[0], "mentionable"), vec!["true"]);
+        assert_eq!(submitted[1]["kind"], 9002);
+        assert_eq!(tag_values(&submitted[1], "h"), vec![GROUP]);
+        assert_eq!(tag_values(&submitted[1], "handle"), vec!["design-2"]);
+        assert!(tag_values(&submitted[1], "mentionable").is_empty());
+        assert!(tag_values(&submitted[1], "name").is_empty());
+
+        relay.filters.lock().unwrap().clear();
+        for bad in ["design team", "", &"x".repeat(65)] {
+            let error = cmd_update_group(&client, GROUP, None, None, Some(bad), None)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CliError::Usage(_)), "{bad:?}: {error:?}");
+            let error = cmd_create_group(&client, "r", None, &[], true, Some(bad), false)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, CliError::Usage(_)), "{bad:?}: {error:?}");
+        }
+        let error = cmd_update_group(&client, GROUP, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+        assert!(relay.filters.lock().unwrap().is_empty());
+        assert_eq!(relay.submitted.lock().unwrap().len(), 2);
+    }
+
+    /// A handle resolves only to an unarchived, mentionable group, and never
+    /// to another channel type. Mutation: drop the `is_group`, archived or
+    /// mentionable check → RED.
+    #[tokio::test]
+    async fn mention_groups_resolve_to_current_mentionable_groups() {
+        let (client, state) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        let found = resolve_mention_groups(&client, &["@Reviewers".into(), "reviewers".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![("reviewers".to_string(), Uuid::parse_str(GROUP).unwrap())]
+        );
+        let filters = state.filters.lock().unwrap().clone();
+        assert!(
+            filters.iter().all(
+                |f| f["consistency"] == "strong" && strings(f, "#t") == vec![MENTIONABLE_LABEL]
+            ),
+            "{filters:?}"
+        );
+        for handle in ["quiet", "retired", "stream", "labeled"] {
+            let refusal = "no mentionable group";
+            let error = resolve_mention_groups(&client, &[handle.into()])
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(refusal), "{handle}: {error}");
+        }
+        assert!(state.submitted.lock().unwrap().is_empty());
+
+        let (client, old) = relay(vec![GROUPS_EXTENSION]).await;
+        let error = resolve_mention_groups(&client, &["reviewers".into()])
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(MENTIONABLE_GROUPS_EXTENSION),
+            "{error}"
+        );
+        assert!(old.filters.lock().unwrap().is_empty());
+    }
+
+    /// The flags reach the relay through parsing and dispatch, the way the
+    /// binary runs them. Mutation: drop a flag from the `Create` or
+    /// `Update` dispatch arm → RED.
+    #[tokio::test]
+    async fn flags_reach_the_relay_through_dispatch() {
+        use clap::Parser;
+        let (client, relay) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        let run = |argv: &[&str]| {
+            let cli = crate::Cli::try_parse_from(argv).unwrap();
+            let crate::Cmd::Groups(cmd) = cli.command else {
+                panic!("not a groups command");
+            };
+            dispatch(cmd, &client, &OutputFormat::Json)
+        };
+        run(&[
+            "buzz",
+            "groups",
+            "create",
+            "--name",
+            "r",
+            "--handle",
+            "rev",
+            "--mentionable",
+            "--admin-adds",
+            "false",
+        ])
+        .await
+        .unwrap();
+        run(&[
+            "buzz",
+            "groups",
+            "update",
+            "--group",
+            GROUP,
+            "--handle",
+            "rev2",
+            "--mentionable",
+            "false",
+        ])
+        .await
+        .unwrap();
+        let submitted = relay.submitted.lock().unwrap().clone();
+        assert_eq!(tag_values(&submitted[0], "handle"), vec!["rev"]);
+        assert_eq!(tag_values(&submitted[0], "mentionable"), vec!["true"]);
+        // `--admin-adds` from main sits beside the mention settings.
+        assert_eq!(tag_values(&submitted[0], "admin_adds"), vec!["false"]);
+        assert_eq!(tag_values(&submitted[1], "handle"), vec!["rev2"]);
+        assert_eq!(tag_values(&submitted[1], "mentionable"), vec!["false"]);
+    }
+
+    /// Past the cap the lookup fails rather than report a handle missing.
+    /// Mutation: drop the cap check → RED (it would find "reviewers").
+    #[tokio::test]
+    async fn mention_groups_refuse_past_the_cap() {
+        let (client, _) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        let error = resolve_mention_groups_capped(&client, &["reviewers".into()], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CliError::Other(m) if m.contains("more than 1 channels")),
+            "{error:?}"
+        );
+    }
+
+    /// Mentionable settings read NIP-11 once. Mutation: go back to two
+    /// separate checks → RED.
+    #[tokio::test]
+    async fn settings_checks_read_the_relay_info_once() {
+        let (client, relay) = relay(vec![GROUPS_EXTENSION, MENTIONABLE_GROUPS_EXTENSION]).await;
+        cmd_update_group(&client, GROUP, None, None, Some("rev"), Some(true))
+            .await
+            .unwrap();
+        assert_eq!(*relay.info_reads.lock().unwrap(), 1);
     }
 }

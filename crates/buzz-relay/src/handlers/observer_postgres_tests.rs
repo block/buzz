@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use super::group_state_postgres_tests::test_conn;
+use super::group_state_postgres_tests::live_test_conn;
 use crate::state::AppState;
 
 struct Fixture {
@@ -100,24 +100,7 @@ impl Fixture {
         Arc<crate::connection::ConnectionState>,
         tokio::sync::mpsc::Receiver<Message>,
     ) {
-        let (conn, rx) = test_conn(&self.tenant, reader);
-        self.state.conn_manager.register(
-            conn.conn_id,
-            conn.send_tx.clone(),
-            tokio::sync::mpsc::channel(4).0,
-            tokio::sync::mpsc::channel(1).0,
-            None,
-            conn.cancel.clone(),
-            self.tenant.community(),
-            Arc::new(std::sync::atomic::AtomicU8::new(0)),
-            Arc::new(tokio::sync::Mutex::new(Default::default())),
-            3,
-            crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
-        );
-        self.state
-            .conn_manager
-            .set_authenticated_pubkey(conn.conn_id, reader.public_key().to_bytes().to_vec());
-        (conn, rx)
+        live_test_conn(&self.state, &self.tenant, reader)
     }
 
     /// Sends one REQ on `conn` and returns its answer: `Ok(())` at EOSE,

@@ -8,10 +8,12 @@ mod community_policy;
 mod invites;
 mod members;
 mod membership_policy;
+mod nip_fi_allowlist;
 pub use community_policy::{community_nip_fi_policy_status, set_community_nip_fi_policy};
 pub use invites::mint_community_invite;
 pub use members::{list_community_members, write_community_member};
 pub use membership_policy::{community_membership_policy, set_community_membership_policy};
+pub use nip_fi_allowlist::{read_community_nip_fi_allowlist, set_community_nip_fi_allowlist};
 
 use crate::access::{AccessSlot, AuthMethod, AuthResult};
 use buzz_db::Scope;
@@ -1279,6 +1281,7 @@ mod postgres_tests {
     mod invite_postgres_tests;
     mod member_postgres_tests;
     mod membership_policy_postgres_tests;
+    mod nip_fi_allowlist_trace_postgres_tests;
     mod operator_grant_postgres_tests;
     use std::{
         collections::HashSet,
@@ -1416,7 +1419,7 @@ mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -4468,7 +4471,7 @@ mod postgres_tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),

@@ -4,7 +4,7 @@ use super::{
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
     FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
     MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
-    Store, StoreError,
+    Store, StoreError, VerifiedOwner,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -77,6 +77,7 @@ struct MemoryState {
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
     deliveries: HashMap<(Uuid, String), StoredDelivery>,
+    quotas: HashMap<Uuid, (i64, u32)>,
     messages: HashMap<MessageKey, StoredMessage>,
 }
 
@@ -150,23 +151,25 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if s.integrations
-            .get(&id)
-            .is_some_and(|i| i.community_host == community)
-            && s.owners.contains_key(&id)
-        {
-            return Ok(s
-                .bindings
-                .iter()
-                .find_map(|(agent, bound)| (*bound == id).then_some(*agent)));
-        }
-        Ok(None)
+        let Some(&owner) = s.owners.get(&id).filter(|_| {
+            s.integrations
+                .get(&id)
+                .is_some_and(|i| i.community_host == community)
+        }) else {
+            return Ok(None);
+        };
+        Ok(s.bindings.iter().find_map(|(agent, bound)| {
+            (*bound == id).then_some(VerifiedOwner {
+                agent: *agent,
+                owner,
+            })
+        }))
     }
 
     async fn owned_integrations(
@@ -216,6 +219,7 @@ impl Store for MemoryStore {
             return Ok(false);
         }
         s.integrations.remove(&id);
+        s.quotas.remove(&id);
         s.secrets.remove(&id);
         s.owners.remove(&id);
         s.bindings.retain(|_, bound| *bound != id);
@@ -299,6 +303,9 @@ impl Store for MemoryStore {
             if s.bindings
                 .get(&r.agent)
                 .map_or(integration.is_some(), |id| *id != operation.integration_id)
+                || operation.recorded_owner().is_some_and(|recorded| {
+                    s.owners.get(&operation.integration_id) != Some(&recorded)
+                })
             {
                 return Ok(ApplyOutcome::BindingConflict);
             }
@@ -331,7 +338,11 @@ impl Store for MemoryStore {
         Ok(ApplyOutcome::Applied(applied))
     }
 
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         if !s.integrations.contains_key(&delivery.integration_id) {
             return Ok(InsertOutcome::MissingIntegration);
@@ -348,6 +359,18 @@ impl Store for MemoryStore {
         if !valid_secret {
             return Ok(InsertOutcome::InvalidSecret);
         }
+        let minute = now.timestamp().div_euclid(60);
+        let quota = s
+            .quotas
+            .entry(delivery.integration_id)
+            .or_insert((minute, 0));
+        if quota.0 != minute {
+            *quota = (minute, 0);
+        }
+        if quota.1 >= per_minute {
+            return Ok(InsertOutcome::RateLimited);
+        }
+        quota.1 += 1;
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);

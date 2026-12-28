@@ -10,8 +10,13 @@
 
 /// NIP-AM: Agent Turn Metric — payload type and encrypt/decrypt helpers.
 pub mod agent_turn_metric;
+/// Whether a message earns a person's attention: the one rule unread,
+/// mentions and DM resurfacing share.
+pub mod attention;
 /// Channel and membership enums shared across crates.
 pub mod channel;
+/// Community roles, grants and settings shared across crates.
+pub mod community;
 /// NIP-AE Agent Engrams — slug grammar, conversation key, d-tag derivation,
 /// body parse/serialize, envelope build/validate, head selection.
 pub mod engram;
@@ -32,10 +37,14 @@ pub mod http;
 pub mod invite;
 /// Buzz kind number registry — custom event type constants.
 pub mod kind;
+/// NIP-MA membership authority — reading an authority-signed member list.
+pub mod membership_authority;
 /// Network utilities — SSRF-safe IP classification.
 pub mod network;
 /// NIP-10 thread-marker parsing — shared `root`/`reply` marker resolver.
 pub mod nip10;
+/// NIP-FI mode and community rollout policy, shared by the relay and DB writes.
+pub mod nip_fi;
 /// Agent observer frame helpers.
 pub mod observer;
 /// NIP-AB device pairing — crypto primitives, message types, and errors.

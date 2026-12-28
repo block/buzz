@@ -221,11 +221,6 @@ run_unit_tests() {
   run_test_step "buzz-webhook-gateway tests" \
     cargo test -p buzz-webhook-gateway -- --nocapture
 
-  # Keep fallback parity with `just test-unit`: one LaunchDarkly-feature run
-  # exercises both default and feature-gated buzz-feature-flags tests.
-  run_test_step "buzz-feature-flags tests (launchdarkly)" \
-    cargo test -p buzz-feature-flags --features launchdarkly -- --nocapture
-
   # Mirror the relay filters from `just test-unit`: the three handler modules,
   # storage-snapshot helpers, readiness and router unit suites, and the single
   # scoped admission regression in state::tests, plus the REQ lifecycle tests.
@@ -330,7 +325,8 @@ run_unit_tests() {
       handlers::req::tests::dropped_terminal_frame_cancels_connection \
       handlers::req::tests::revoke_dropped_terminal_frame_cancels_connection \
       handlers::req::tests::count_fallback_covers_filters_that_can_match_private_deletions \
-      handlers::req::tests::group_state_t_and_creator_tags_reach_sql_only_for_group_state_kinds
+      handlers::req::tests::group_state_t_and_creator_tags_reach_sql_only_for_group_state_kinds \
+      handlers::req::tests::profile_tags_reach_sql_only_for_profile_kinds
 
   # Access log line tests, mirroring `just test-unit`'s module filters.
   run_test_step "buzz-relay access log tests" \
@@ -582,8 +578,12 @@ run_unit_tests() {
 
   run_test_step "buzz-relay runtime concurrency caps" \
     cargo test -p buzz-relay --lib concurrency_limits::tests:: -- --nocapture
-  run_test_step "buzz-relay feature-flag provider selection" \
-    cargo test -p buzz-relay --lib feature_flags::tests:: -- --nocapture
+  run_test_step "buzz-relay settings registry and provider" \
+    cargo test -p buzz-relay --lib settings:: -- --nocapture
+  run_test_step "buzz-relay process env parse rules" \
+    cargo test -p buzz-relay --lib process_env:: -- --nocapture
+  run_test_step "buzz-relay clippy env-read ban config" \
+    cargo test -p buzz-relay --lib clippy_ban_witness:: -- --nocapture
   run_test_step "buzz-relay AUTH concurrency shed" \
     cargo test -p buzz-relay --lib handlers::auth::tests::auth_cap_sheds_a_verified_login_with_a_bare_close -- --exact --nocapture
 

@@ -297,6 +297,27 @@ pub struct AuthorFilter {
     pub relay: [u8; 32],
 }
 
+/// Content or attachment facet required on a searched message (`search_has`).
+///
+/// Supported on OpenSearch only (`buzz-search-has`). Multiple entries in
+/// [`SearchQuery::has`] are ANDed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchHas {
+    /// External HTTP(S) URL (excluding Buzz `/media/` attachments) or a
+    /// `buzz://message?...` / `buzz://repo?...` cross-link.
+    Link,
+    /// Image or video attachment (`image` OR `video`).
+    Media,
+    /// Image attachment (`imeta` with `m image/*`).
+    Image,
+    /// Video attachment (`imeta` with `m video/*`).
+    Video,
+    /// Generic non-image, non-video file attachment (`imeta`).
+    File,
+    /// Fenced code block (```` ``` ```` or `~~~` at line start).
+    Code,
+}
+
 /// A community-scoped FTS query.
 ///
 /// The community is REQUIRED at the type level — there is no construction path
@@ -306,8 +327,9 @@ pub struct AuthorFilter {
 pub struct SearchQuery {
     /// Server-resolved community. Required.
     pub community: CommunityId,
-    /// NIP-50 search text. Empty string is rejected by `search()` early
-    /// (no hits, no SQL roundtrip).
+    /// NIP-50 search text. Empty string is rejected by Postgres `search()`
+    /// early (no hits, no SQL roundtrip); on OpenSearch it is allowed when
+    /// [`Self::has`] is non-empty.
     pub q: String,
     /// How to scope hits by channel. See [`ChannelScope`] — the four variants
     /// are 1-to-1 with the legacy `(accessible_channels, include_global)`
@@ -332,6 +354,8 @@ pub struct SearchQuery {
     pub sort: SearchSort,
     /// Keep only one kind of author. None = every author.
     pub from: Option<AuthorFilter>,
+    /// Require every listed content or attachment facet (ANDed). OpenSearch only.
+    pub has: Vec<SearchHas>,
 }
 
 /// A single FTS hit. The relay refetches the canonical `StoredEvent` and

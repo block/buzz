@@ -145,6 +145,12 @@ const GIT_DURATION_BUCKETS_S: [f64; 13] = [
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
+/// Media build buckets: thumbnails and medium take tens to hundreds of
+/// milliseconds, and an animated emoji up to a few seconds.
+const MEDIA_BUILD_BUCKETS_S: [f64; 12] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0,
+];
+
 /// Mesh dial and reconcile-pass buckets. A pass dials peers serially, so a
 /// large or stale peer table can stretch it to minutes; the default
 /// five-second ceiling would hide exactly the stall these exist to show.
@@ -253,6 +259,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_readiness_check_duration_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_media_build_seconds".to_owned()),
+            &MEDIA_BUILD_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_redis_ping_seconds".to_owned()),
@@ -369,8 +379,13 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_community_admission_metrics();
     describe_db_pool_metrics();
     describe_redis_metrics();
+    describe_media_metrics();
     describe_auth_metrics();
     describe_ws_read_metrics();
+    metrics::describe_counter!(
+        "buzz_read_state_signals_total",
+        "Read-state signals by outcome: sent to a person's connections, failed to reach the other nodes, or coalesced into one already about to be sent"
+    );
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
@@ -438,6 +453,23 @@ pub(crate) fn describe_redis_metrics() {
     metrics::describe_counter!(
         "buzz_redis_ping_failures_total",
         "Periodic PINGs on the shared Redis command connection that failed or timed out"
+    );
+}
+
+/// Register the media upload, read and build metrics.
+pub(crate) fn describe_media_metrics() {
+    metrics::describe_counter!(
+        "buzz_media_upload_usage_total",
+        "Accepted image uploads by the usage their auth event names"
+    );
+    metrics::describe_counter!(
+        "buzz_media_reads_total",
+        "Media GET and HEAD requests by variant and how they were answered"
+    );
+    metrics::describe_histogram!(
+        "buzz_media_build_seconds",
+        metrics::Unit::Seconds,
+        "Wall time to produce and store media, by build: the upload pass or a variant built on request"
     );
 }
 

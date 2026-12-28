@@ -13,6 +13,7 @@
 //! unshared read does, so sharing never widens what a viewer sees.
 
 use std::future::Future;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,38 +151,53 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
     })
 }
 
-/// A read in flight: `None` until it finishes, then its rows, or `None` again
-/// inside `Some` when it failed.
-type Outcome = Option<Option<Arc<Vec<StoredEvent>>>>;
+pub(crate) type SharedLookups = InFlight<LookupKey, Arc<Vec<StoredEvent>>>;
 
-struct Flight {
-    id: u64,
-    done: watch::Receiver<Outcome>,
+impl SharedLookups {
+    pub(crate) async fn read<F, Fut>(
+        &self,
+        key: LookupKey,
+        read: F,
+    ) -> Result<Arc<Vec<StoredEvent>>, DbError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<StoredEvent>, DbError>>,
+    {
+        self.share(key, "buzz_shared_lookups_total", || async {
+            read().await.map(Arc::new)
+        })
+        .await
+    }
 }
 
-/// The reads in flight, one per [`LookupKey`]. An entry lives only while its
-/// read runs, so the map holds at most one key per concurrent request filter.
-pub(crate) struct SharedLookups {
-    flights: DashMap<LookupKey, Flight>,
+/// A read in flight: pending, then either a successful value or a failure.
+type Outcome<V> = Option<Option<V>>;
+
+struct Flight<V> {
+    id: u64,
+    done: watch::Receiver<Outcome<V>>,
+}
+
+/// Shares only pending reads. Completed values are never cached.
+pub(crate) struct InFlight<K, V> {
+    flights: DashMap<K, Flight<V>>,
     next_id: AtomicU64,
     wait: Duration,
 }
 
-/// A caller's part in a key's read: run it, or wait for whoever does.
-enum Role<'a> {
-    Leader(Leader<'a>, watch::Sender<Outcome>),
-    Waiter(watch::Receiver<Outcome>),
+enum Role<'a, K: Eq + Hash, V> {
+    Leader(Leader<'a, K, V>, watch::Sender<Outcome<V>>),
+    Waiter(watch::Receiver<Outcome<V>>),
 }
 
-/// Removes its flight when the leader finishes, fails or is cancelled, so a
-/// key never outlives its read.
-struct Leader<'a> {
-    lookups: &'a SharedLookups,
-    key: LookupKey,
+/// Removes its flight when the leader finishes, fails or is cancelled.
+struct Leader<'a, K: Eq + Hash, V> {
+    lookups: &'a InFlight<K, V>,
+    key: K,
     id: u64,
 }
 
-impl Drop for Leader<'_> {
+impl<K: Eq + Hash, V> Drop for Leader<'_, K, V> {
     fn drop(&mut self) {
         self.lookups
             .flights
@@ -189,7 +205,7 @@ impl Drop for Leader<'_> {
     }
 }
 
-impl SharedLookups {
+impl<K: Clone + Eq + Hash, V: Clone> InFlight<K, V> {
     /// Waiters wait at most `wait` for a leader: its wait for a connection
     /// (a history permit, a reader, or the writer it falls back to) plus its
     /// statement.
@@ -201,21 +217,22 @@ impl SharedLookups {
         }
     }
 
-    /// Reads `key`'s rows, sharing one read among concurrent callers.
+    /// Shares one pending read among concurrent callers for `key`.
     ///
-    /// The first caller runs `read` and hands its rows to everyone who
+    /// The first caller runs `read` and hands its result to everyone who
     /// arrived while it ran. A waiter whose leader failed, was cancelled, or
     /// has not finished within this map's wait reads on its own, without
     /// queueing behind another leader, so a hung read stalls each waiter for
     /// at most that long.
-    pub(crate) async fn read<F, Fut>(
+    pub(crate) async fn share<F, Fut, E>(
         &self,
-        key: LookupKey,
+        key: K,
+        metric: &'static str,
         read: F,
-    ) -> Result<Arc<Vec<StoredEvent>>, DbError>
+    ) -> Result<V, E>
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = Result<Vec<StoredEvent>, DbError>>,
+        Fut: Future<Output = Result<V, E>>,
     {
         // The map entry is released at the end of this statement, before any
         // await.
@@ -237,8 +254,8 @@ impl SharedLookups {
         };
         let mut done = match role {
             Role::Leader(leader, sender) => {
-                metrics::counter!("buzz_shared_lookups_total", "outcome" => "leader").increment(1);
-                let rows = read().await.map(Arc::new);
+                metrics::counter!(metric, "outcome" => "leader").increment(1);
+                let rows = read().await;
                 // Release the key before waking waiters, so a caller that
                 // arrives after this read finished starts a fresh one.
                 drop(leader);
@@ -255,8 +272,7 @@ impl SharedLookups {
         let outcome = match shared {
             Ok(Ok(rows)) => match rows {
                 Some(rows) => {
-                    metrics::counter!("buzz_shared_lookups_total", "outcome" => "shared")
-                        .increment(1);
+                    metrics::counter!(metric, "outcome" => "shared").increment(1);
                     return Ok(rows);
                 }
                 None => "leader_failed",
@@ -265,8 +281,8 @@ impl SharedLookups {
             Ok(Err(_)) => "leader_cancelled",
             Err(_) => "leader_slow",
         };
-        metrics::counter!("buzz_shared_lookups_total", "outcome" => outcome).increment(1);
-        read().await.map(Arc::new)
+        metrics::counter!(metric, "outcome" => outcome).increment(1);
+        read().await
     }
 
     /// How many reads are in flight.

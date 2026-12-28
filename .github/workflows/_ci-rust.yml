@@ -11,6 +11,15 @@ on:
       lane:
         required: true
         type: string
+      # runs-on specs (JSON) from ci.yml's changes job.
+      runner_8core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
+      runner_16core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
     outputs:
       rust_lint_result:
         value: ${{ jobs.results.outputs.rust_lint_result }}
@@ -50,7 +59,7 @@ jobs:
 
   unit-tests:
     name: Unit Tests
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_16core) }}
     timeout-minutes: 30
     if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
     permissions:
@@ -108,7 +117,7 @@ jobs:
 
   server-cross-compile:
     name: Server Cross-Compile
-    runs-on: ubuntu-26.04
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
     timeout-minutes: 30
     if: inputs.lane == 'cross-compile' && (github.event_name == 'push' || inputs.rust)
     permissions:

@@ -51,8 +51,6 @@ pub mod conformance;
 pub mod connection;
 /// Relay error types.
 pub mod error;
-/// The feature-flag provider, chosen once at startup.
-pub mod feature_flags;
 /// WebSocket message handlers for NIP-01 client commands.
 pub mod handlers;
 /// Stateless HMAC-signed relay invite tokens (mint/verify).
@@ -75,12 +73,18 @@ pub mod nip_fi_config;
 /// NIP-FI HTTP ingress enforcement: assertion extraction, verification,
 /// key-pairing check, and deny-map gate for every protected HTTP surface.
 pub(crate) mod nip_fi_http;
+/// NIP-FI Nostr issuer policy for host-bound communities.
+pub mod nip_fi_nostr_policy;
 pub(crate) mod nip_fi_policy;
 pub mod nip_fi_resolver;
 /// PostgreSQL-backed NIP-FI command replay guard, disconnect store, and pruner.
 pub mod nip_fi_store;
+/// Live session reconciliation after community allowlist changes.
+pub mod nip_fi_virtual_trust;
 /// Deployment-global operator-listener mention delivery worker.
 pub mod operator_listener;
+/// Parsers for env vars read outside `Config`.
+pub mod process_env;
 /// NIP-01 client/relay message parsing.
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.
@@ -89,6 +93,7 @@ pub mod push_runtime;
 pub mod readiness;
 /// Axum router construction.
 pub mod router;
+pub mod settings;
 /// Lets concurrent identical author lookups on `/query` share one read.
 mod shared_lookups;
 /// Per-key gates that let concurrent cache misses share one database read.
@@ -110,6 +115,8 @@ pub mod tenant;
 mod test_support;
 /// Relay-side tunnel session directory and routing.
 pub mod tunnel;
+/// The worker that fills the per-user mentions index from the outbox.
+pub mod user_mentions_index;
 /// Webhook secret generation and constant-time comparison.
 pub mod webhook_secret;
 /// Workflow action sink — relay-side implementation of [`buzz_workflow::ActionSink`].

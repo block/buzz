@@ -6,7 +6,7 @@ Federated identity authorization — stateless core
 
 `draft` `optional` `relay`
 
-**Protocol dependencies**: NIP-01, NIP-42, NIP-98.
+**Protocol dependencies**: NIP-01, NIP-42, NIP-98, and [NIP-OA](NIP-OA.md) for virtual issuer delegation.
 
 The key words "MUST", "MUST NOT", "REQUIRED", "SHOULD", "SHOULD NOT", and
 "MAY" in this document are to be interpreted as described in BCP 14 (RFC 2119
@@ -14,20 +14,19 @@ and RFC 8174) when, and only when, they appear in all capitals.
 
 ## Abstract
 
-NIP-FI authorizes a Nostr key when two independent facts agree: a valid
-issuer-qualified identity assertion that names the key, and fresh NIP-42 proof
-of possession of that key.  No relay-side identity state is required.  The
-relay verifies the assertion offline against configured per-issuer JWKS
-snapshots and enforces the resolved community's audience and issuer
-authorization policy; other identity decisions remain the assertion issuer's
-responsibility.  A relay that executes deferred actions also keeps durable
-disconnect records (see Deferred actions).
+NIP-FI authorizes a Nostr key when an identity assertion names the same key
+that the client proves through NIP-42 or an accepted HTTP possession proof.
+The relay verifies JWT assertions offline against configured per-issuer JWKS
+snapshots. An optional [relay virtual issuer](#relay-virtual-issuer) verifies
+signed Nostr assertions when the operator enables the feature and the
+resolved community trusts the signing principal.
+A relay that executes deferred actions also keeps durable revocation state.
 
-This NIP defines the assertion contract, the offline verification procedure,
-session lifetime policy, and an authenticated issuer→relay disconnect API.
-Enrollment, rotation, revocation decisions, identity↔key registry, one-identity
-one-key enforcement, audit, and directory integration are issuer concerns outside
-this spec.
+This NIP defines the assertion contract, verification, session lifetime, the
+authority for managing the virtual issuer, and an authenticated issuer→relay
+disconnect API for external issuers. Enrollment, rotation, upstream revocation
+decisions, identity↔key registry, one-identity one-key enforcement, audit, and
+directory integration are outside this spec.
 
 ## Terms
 
@@ -35,20 +34,20 @@ this spec.
   validation.  Email, display name, opaque user ID, and a bare `sub` are not
   identities.  Equal `sub` values under different `iss` values are distinct
   identities.  [FI-TRACE-CROSS-DOMAIN-COLLISION]
-- **actor** (`k`): the 32-byte public key returned by NIP-42 proof validation.
-- **assertion**: a compact JWS minted by the assertion issuer, binding `i`
-  to `k`.
-- **assertion issuer**: the deployment-specific identity authority (e.g. an
-  OIDC identity provider integration) that authenticates users and mints
-  assertions.  The relay trusts only the issuer's assertion; it does not
-  contact the IdP directly.
+- **actor** (`k`): the 32-byte public key returned by possession-proof validation.
+- **assertion**: evidence binding `i` to `k`, either a compact JWS or a signed
+  Nostr event under the relay virtual issuer profile.
+- **assertion issuer**: the authority whose policy determines whether an
+  assertion is valid. An external issuer authenticates subjects and mints
+  JWTs. The virtual issuer verifies signed Nostr events using the resolved
+  community's allowlist and the operator's enablement policy.
 - **community**: the tenant resolved from a connection's `Host`.  A community
-  has one configured canonical host URI, which is its assertion audience, and
-  an explicit set of issuer URIs authorized to mint assertions for it.
+  has one canonical host URI, which is its assertion audience. Its policy
+  names the external issuers and virtual issuer keys it trusts.
 
 ## Assertion contract
 
-The assertion is a compact JWS carrying the following claims.
+A JWT assertion is a compact JWS carrying the following claims.
 
 ### Required claims
 
@@ -69,7 +68,7 @@ The assertion is a compact JWS carrying the following claims.
 
 ### Token type
 
-Policy selects exactly one token class before parsing claims:
+JWT policy selects exactly one token class before parsing claims:
 
 - **Dedicated NIP-FI assertion**: a dedicated assertion whose protected `typ`
   is exactly `nip-fi+jwt` (a human assertion) or exactly `nip-fi-agent+jwt`
@@ -113,8 +112,9 @@ it narrows acceptable bounds and cannot be omitted to mean "unchecked".
 
 ### Assertion–key binding
 
-`nostr_pubkey` MUST name the exact key the client proves via NIP-42.  The relay
-denies any token whose `nostr_pubkey` does not match the NIP-42 `pubkey`.
+The JWT claim `nostr_pubkey` MUST name the exact key the client proves via
+NIP-42. The relay denies any token whose `nostr_pubkey` does not match
+the NIP-42 `pubkey`.
 [FI-TRACE-ASSERTION-KEY-MISMATCH]
 
 This is the entire identity-to-key binding.  There is no relay-side binding
@@ -190,28 +190,227 @@ the absence of that tag.
 `TransportContractId` covers the client-attached field, parsing, attachment,
 and no-fallback semantics.
 
+## Relay virtual issuer
+
+A relay MAY support admission using a community-managed list of Nostr keys.
+The virtual issuer authenticates a listed service as a Client and an attested
+agent as an Agent. It requires no external identity service or JWKS.
+
+### Community policy
+
+The relay operator controls whether the virtual issuer is enabled in each
+community. It is off by default. Each community controls one allowlist of
+Nostr keys. Admission requires both operator enablement and a listed
+principal in the resolved community. An empty list authorizes no principals.
+
+A signed command to add or remove a key MUST be authorized by the signer's
+roster role as owner or admin in the bound community. The relay MUST check
+that role and the enabled state in the same transaction as the mutation.
+Operator status alone grants no entry rights, and community roster roles
+grant no right to change enablement. Disabled communities reject entry
+changes. Reads of the list MUST be scoped to the bound community and
+subject to its management authorization.
+[FI-TRACE-VIRTUAL-AUTHORITY]
+
+The relay MUST bind the request's Host to the serving community before
+loading its enabled state and allowlist, including for dynamically
+provisioned communities. The assertion audience is the community's exact
+canonical HTTPS URI, `https://<normalized host>`. A community with only the
+virtual issuer rejects Bearer evidence. An unavailable JWT resolver cannot
+establish that a JWT binding is absent.
+[FI-TRACE-VIRTUAL-COMMUNITY]
+
+### Allowlist management
+
+The operator submits a NIP-98 signed
+`POST /operator/communities/nip-fi-allowlist` with a JSON body containing
+`community_id`, `expected_host`, and the boolean `enabled`. The signed
+request MUST bind the body. The operator can read the enabled state by
+signing a `GET` to the same path with `community_id` and `expected_host`
+query parameters. The relay MUST check operator authority and require
+the named community to match the expected host for both operations.
+
+Community owners and admins send a NIP-98 signed `POST /api/nip-fi/allowlist`
+with the raw signed NIP-01 event as its JSON body. Kind `9037` adds an entry
+and kind `9038` removes one. The NIP-98 proof MUST bind the exact body bytes
+and use the command signer's key. Each command MUST have empty content and
+exactly these two tags.
+
+| Tag | Meaning |
+|---|---|
+| `["p", "<key hex>"]` | Target Nostr public key as 32 bytes of lowercase hexadecimal. |
+| `["aud", "<community URI>"]` | Exact canonical HTTPS URI of the bound community. |
+
+The relay MUST verify the event ID, signature, and freshness, and check the
+audience against the bound community. It MUST consume the event ID atomically
+with the authorized mutation so delivery of the same command cannot reapply
+a stale change. The relay processes the command directly, outside the event
+store.
+
+A relay MAY bound the number of entries per community. A command adding a
+new key to a full list MUST fail with `409` and error `allowlist_full`
+without consuming its event ID. Adding a key already on the list and
+removing a key are unaffected.
+
+A community owner or admin can read the bound community's list with a
+NIP-98 signed `GET /api/nip-fi/allowlist`, which returns an object with a
+boolean `enabled` and a `keys` array of lowercase hex pubkeys.
+
+When the community has a JWT issuer binding, both management operations
+MUST also require a current JWT assertion paired with the NIP-98 signer.
+A virtual assertion cannot authorize changes to its own trust list.
+Only a community without a JWT binding can bootstrap with NIP-98 alone.
+
+### Signed assertion
+
+The assertion is an ephemeral NIP-01 event of kind `27236`. Its JSON object
+MUST have exactly the seven NIP-01 member names (`id`, `pubkey`, `created_at`,
+`kind`, `tags`, `content`, and `sig`), with no duplicates. Its `pubkey` is the
+asserted key, `created_at` is its issuance time in positive Unix seconds
+(`iat`), and `content` MUST be the empty string. The `id`, `pubkey`, and `sig`
+use lowercase hex. The relay MUST verify the event ID and BIP-340 signature.
+Only these tags are allowed, each with exactly the elements shown.
+
+| Tag | Cardinality | Validation |
+|---|---|---|
+| `["aud", "<community URI>"]` | Exactly one | Exact byte match to the canonical URI of the Host-resolved community. |
+| `["expiration", "<Unix seconds>"]` | Exactly one | Canonical positive decimal seconds, with no leading zeroes. The value is `exp` and MUST exceed `iat`. |
+| `["auth", "<owner hex>", "<conditions>", "<signature hex>"]` | Zero or one | A [NIP-OA](NIP-OA.md) attestation from a key distinct from the asserted key. |
+
+The relay MUST require `iat <= now + skew`, `now < iat + maximum_assertion_age`,
+and `now < exp`. The default virtual issuer bounds are 60 seconds of future
+skew and 300 seconds of maximum assertion age. Equality at expiry or the
+maximum age denies. The assertion is ingress evidence and MUST NOT be
+published, stored as a relay event, or used as a possession proof.
+
+A delegated assertion MUST satisfy the NIP-OA signature and every signed
+condition. The conditions MUST be at most 1,024 bytes and include at least
+one `kind=27236` and one `created_at<T` clause. Every kind clause MUST name
+`27236`. In addition to
+checking each timestamp condition against `iat`, the relay MUST require
+`now < T` for every such upper bound. The earliest `T` bounds live admission
+and use, including acceptance of deferred actions. This check prevents a new
+assertion with a backdated event timestamp from extending the owner's grant.
+
+### Authorization after verification
+
+When the feature is enabled, an assertion with no `auth` tag can admit
+the signer as Client if the community allowlists that key. An assertion with
+one valid `auth` tag can admit the signer as Agent if the community
+allowlists the attesting owner.
+The agent remains the actor and the relay records the owner separately.
+Invalid or untrusted delegation evidence denies without trying Client
+admission. [FI-TRACE-VIRTUAL-DELEGATION]
+
+After possession-proof pairing, the relay MUST check the actor's recorded
+owner in the resolved community. A key with a recorded owner MUST use an
+Agent assertion from that owner. A Client assertion for such a key or an
+Agent assertion naming a different owner denies `authorization_denied`.
+Unavailable ownership state denies `authorization_unavailable`. An owner
+attestation on a separate possession proof cannot substitute for the signed
+assertion's owner attestation. A new owner link MUST end live Client
+sessions for that key in that community.
+[FI-TRACE-VIRTUAL-SELF] [FI-TRACE-VIRTUAL-DELEGATION]
+
+The relay constructs `iss` as `urn:buzz:nip-fi:allowlist:<community URI>`
+from the verified audience. For Client, `sub` is `client:<asserted key hex>`.
+For Agent, `sub` is `agent:<owner key hex>:<asserted key hex>`. External JWT
+issuer configuration MUST reject this reserved namespace. The verified
+assertion carries no publishable profile and grants no issuer capabilities.
+
+The relay MUST pair the verified asserted key with the independently proven
+NIP-42 key on WebSocket (including audio) or the key from the accepted HTTP
+possession proof. Both transports MUST use the same virtual issuer identity
+and actor class for the same verified assertion. Virtual issuer admission
+does not create community membership, enroll a key in a channel, or confer
+operator privileges or person status. Existing membership rules, including
+the rules for an agent with a verified owner, channel access checks, bans,
+and owner consistency checks continue to apply.
+[FI-TRACE-VIRTUAL-MEMBERSHIP]
+
+### Trust removal
+
+Removing an allowlisted key revokes Client admissions by that key and Agent
+admissions delegated by it in that community. Disabling a community's
+virtual issuer revokes all its effective grants and preserves its allowlist
+entries. Admissions in unaffected communities or under other issuers keep
+their own authority.
+
+Removal and disablement take effect when the shared durable update commits.
+A grant carries a generation that remains stable while the grant stays
+effective. Re-adding a removed entry or re-enabling a community creates
+fresh grant generations. New admissions can use these generations.
+
+Every serving process MUST check authoritative grant state at admission
+and enforce the captured generation at live use. Once removal or
+disablement commits, the next HTTP request, WebSocket admission, or live
+operation using the revoked grant MUST deny, even if the relay missed a
+notification or restarted. A racing admission MUST be refused or caught
+by termination.
+
+On commit, the relay MUST reuse the local NIP-FI disconnect path for both
+root and audio sockets. It uses the [issuer and key-or-owner match](#deny-scope)
+with the community's virtual issuer and the removed key, and additionally
+matches the revoked grant generation. The relay MUST notify peers of the
+commit on a channel that every serving process hears in every mode, never a
+shadow-only one. A disablement is one notification for the whole community:
+grant generations increase across all communities, so it closes the
+issuer's sessions at or below the highest retired generation. Peers MUST poll
+shared state to cover missed notifications, and MUST rescan promptly after
+reconnecting to the notification channel or falling behind it. Peer socket
+closure may follow asynchronously. Generation matching preserves
+sessions established under a fresh grant when a close arrives late.
+[FI-TRACE-VIRTUAL-LIVE-TRUST]
+
+Relays that support deferred actions MUST bind each accepted action to its
+admitting community, virtual issuer, role, actor, verified owner if
+present, and grant generation. Acceptance MUST require fresh evidence and a
+matching generation, serialized with the shared removal update. Before
+execution, the relay MUST check applicable permissions and require a matching
+grant generation inside the execution transaction, serialized against removal.
+A missing grant or a different generation fences the stored admission.
+Fenced work MUST be cancelled and remains fenced across process restarts
+and regrant. Unavailable policy or revocation state MUST prevent admission,
+live use, and execution until the relay can verify that state.
+
+A send accepted while the assertion and any NIP-OA delegation are fresh
+may execute after their deadlines, including at equality, if it still
+passes the execution checks. Reaching either deadline ends live authority
+and the right to enqueue further work under that admission.
+[FI-TRACE-VIRTUAL-DEFERRED-TRUST]
+
 ## Client-attached transport
 
 The client sends exactly one `Nostr-Federated-Identity` field on the
-WebSocket upgrade request or protected HTTP request (see HTTP ingress):
+WebSocket upgrade request or protected HTTP request, using one of the two
+forms below. The case-sensitive scheme and value are separated by one space.
 
 ```text
 Nostr-Federated-Identity: Bearer <compact-JWS>
+Nostr-Federated-Identity: Nostr <base64-kind-27236-event>
 ```
 
-`Authorization` remains reserved for NIP-98.  Missing, repeated,
-comma-combined, empty, malformed, non-Bearer, or mixed-profile fields deny.
-Assertions MUST NOT appear in URLs, query parameters, Nostr events, tags, or
-filters.  [FI-TRACE-TRANSPORT-CLOSED]
+`Bearer` selects JWT verification. `Nostr` selects virtual issuer verification
+and carries the UTF-8 JSON event encoded with standard padded RFC 4648 base64.
+The maximum decoded event size is 16,384 bytes. Shared parsing rules reject
+repeated, comma-combined, empty, malformed, unknown-scheme, or mixed-profile
+fields and whitespace within a value. The NIP-FI header is distinct from the
+HTTP possession-proof header `Authorization`. Assertions MUST appear only in
+the designated header, never in URLs, query parameters, published Nostr
+events, tags, or filters. [FI-TRACE-TRANSPORT-CLOSED]
 
-Server configuration selects `client-attached` before any protected traffic is
-accepted.  Request fields cannot select, negotiate, or downgrade the transport.
-Failure never falls back to another transport.
+Server policy determines which profiles are authorized for the resolved
+community. A supplied assertion cannot enable either profile. Verification
+failure never falls back to the other profile or to proof of possession
+alone on a protected surface. A missing field yields `missing_evidence`
+where required. Invalid, disabled, or untrusted virtual issuer evidence
+yields `evidence_rejected`.
 
 ## Verification
 
-The relay verifies assertions **offline** against configured per-issuer JWKS
-snapshots.  No IdP contact occurs at admission time.
+The relay verifies JWT assertions **offline** against configured per-issuer
+JWKS snapshots. The [relay virtual issuer](#relay-virtual-issuer) uses local
+policy. No IdP contact occurs at admission time.
 
 ### Community issuer authorization
 
@@ -328,7 +527,13 @@ with `evidence_rejected`.
 
 ### Admission at connection
 
-On WebSocket upgrade:
+On WebSocket upgrade, steps 2 and 3 below describe JWT admission. For the
+`Nostr` scheme, extract and verify the [signed assertion](#signed-assertion)
+against the [community policy](#community-policy) for the resolved community.
+Use steps 4–6 to prove and register the actor and owner, then check the
+authoritative grant and record its generation in place of step 7's JWT
+deny-set check. Admit only while live and uncancelled, as in step 8. The
+[trust removal](#trust-removal) rules govern subsequent use.
 
 1. Resolve the connection's `Host` to `community`, including its canonical
    `expected_aud` and configured issuer allowlist; unknown, ambiguous, or
@@ -378,11 +583,13 @@ The effective session deadline is:
 session_deadline = min(
     connection_time + max_connection_lifetime_seconds,
     min(authority_deadlines),        // from VerifiedAssertion
-    key_snapshot_hard_deadline       // from the issuer policy
+    key_snapshot_hard_deadline       // for JWT assertions
 )
 ```
 
-Equality at any deadline is expired.  Arithmetic is overflow-safe.
+For a virtual issuer, authority deadlines are `exp`,
+`iat + maximum_assertion_age`, and the earliest NIP-OA upper bound if present.
+Equality at any deadline is expired. Arithmetic is overflow-safe.
 [FI-TRACE-LEASE-BOUND]
 
 ### Re-authentication
@@ -404,8 +611,9 @@ out of band rather than an in-band session operation.
 
 ## Admin disconnect API
 
-The assertion issuer can terminate live relay sessions for a specific public key via an
-authenticated `disconnect` call.
+An external JWT issuer can terminate live relay sessions for a specific
+public key via an authenticated `disconnect` call. The virtual issuer uses
+[community entry removal or operator disablement](#trust-removal).
 
 ### Semantics (deny-until-TTL)
 
@@ -798,6 +1006,12 @@ disconnect API.  It carries `Nostr-Federated-Identity` for its command JWS,
 not for an identity assertion, and MUST NOT be subjected to the HTTP ingress
 admission procedure.
 
+Only `GET` and `POST /api/nip-fi/allowlist` use the separate
+[community management authorization](#allowlist-management). This lets the
+community add its first key in enforce mode with an empty list. The
+management authorization carries no authority to publish ordinary events
+or open an authenticated session.
+
 > **Non-normative examples of surfaces that may appear in a protected set:**
 > HTTP API bridge, invite redemption, media storage, git smart-HTTP.
 
@@ -817,11 +1031,11 @@ receives only credential metadata and never sees request bodies, so a body
 hash cannot exist in the signed event. This limitation is architectural to
 Git's credential protocol.
 
-The NIP-FI assertion and pairing requirement is unchanged and applies per
-request on every one of these endpoints. Each request MUST still carry and
-pass a verified NIP-FI assertion, satisfy `nostr_pubkey` == the NIP-98 event
-pubkey, and pass the deny-map check. These requirements are not satisfied by a
-prior request or by reuse of the NIP-98 event. The offboarding guarantee is
+The NIP-FI assertion and pairing requirement applies per request on every
+one of these endpoints. Each request MUST carry a verified NIP-FI assertion,
+prove possession of the asserted key, and pass the admitting issuer's
+revocation check. The relay repeats these checks even when Git reuses the
+NIP-98 event. The offboarding guarantee is
 therefore fully intact on Git: an offboarded key is denied on its next request.
 
 The following compensating controls are REQUIRED for this proof pattern:
@@ -925,10 +1139,9 @@ The following cardinality rules apply to all kind-24242 proofs:
 
 #### Per-request pairing
 
-Every kind-24242 proof MUST be subject to the full NIP-FI per-request pairing
-requirement: full assertion verification, exact key equality between the
-assertion's `nostr_pubkey` claim and the kind-24242 event's public key, and
-deny-map enforcement (see Admission procedure, steps 1–6).
+Every kind-24242 proof MUST pass full assertion verification, exact key
+equality between the asserted key and the kind-24242 event's public key, and
+the issuer's per-request revocation check (see Admission procedure).
 
 ### Request format
 
@@ -946,17 +1159,20 @@ empty, use an alternative scheme, or carry a fallback credential.  Missing,
 repeated, comma-combined, empty, malformed, non-`Nostr`, or wrong-scheme
 `Authorization` values deny.
 
-`Nostr-Federated-Identity` carries the compact-JWS assertion, identical in
-format to the WebSocket transport field.  The field names are distinct; they
-serve different roles and MUST NOT be combined or substituted for each other.
-A request presenting only one of the two is denied.  The rules for
-`Nostr-Federated-Identity` from Client-attached transport apply unchanged:
-missing, repeated, comma-combined, empty, malformed, non-Bearer, or
-mixed-profile fields deny.  [FI-TRACE-TRANSPORT-CLOSED]
+`Nostr-Federated-Identity` uses the same [client-attached transport](#client-attached-transport)
+as WebSocket. A virtual issuer request substitutes the `Nostr` assertion
+format in that field and still sends its separate HTTP possession proof in
+`Authorization`. Missing either field denies on a protected HTTP request.
+[FI-TRACE-TRANSPORT-CLOSED]
 
 ### Admission procedure
 
-On each protected HTTP request:
+On each protected HTTP request, steps 2 and 3 below describe JWT admission.
+For the `Nostr` scheme, extract and verify the [signed assertion](#signed-assertion)
+against the resolved community's [community policy](#community-policy).
+Use steps 4 and 5 to prove possession and pair the actor, then check the
+authoritative grant in place of step 6's JWT deny-set check before admission.
+The [trust removal](#trust-removal) rules apply on every request.
 
 1. Resolve the connection's `Host` to `community`, including its canonical
    `expected_aud` and configured issuer allowlist; unknown, ambiguous, or
@@ -1020,8 +1236,8 @@ is unavailable.
 |---|---|---|---|
 | assertion or proof absent | `missing_evidence` | `auth-required: authentication required` | `401`; `WWW-Authenticate: Nostr`; `Content-Type: text/plain; charset=utf-8`; body `authentication required\n` |
 | unknown or community-unauthorized issuer; malformed, invalid, or expired evidence | `evidence_rejected` | `restricted: evidence rejected` | `403`; `Content-Type: text/plain; charset=utf-8`; body `evidence rejected\n` |
-| assertion–key mismatch; unauthorized issuer principal, signed-target–body mismatch, or replayed `jti` on a signed command; active deny-set entry for pubkey | `authorization_denied` | `restricted: authorization denied` | `403`; `Content-Type: text/plain; charset=utf-8`; body `authorization denied\n` |
-| required JWKS snapshot, community/Host resolution, or restored deny set unavailable | `authorization_unavailable` | `restricted: authorization unavailable` | `503`; `Content-Type: text/plain; charset=utf-8`; body `authorization unavailable\n` |
+| assertion–key mismatch; disagreement with recorded agent ownership; revoked virtual trust; unauthorized issuer principal, signed-target–body mismatch, or replayed `jti` on a signed command; active deny-set entry for pubkey | `authorization_denied` | `restricted: authorization denied` | `403`; `Content-Type: text/plain; charset=utf-8`; body `authorization denied\n` |
+| required JWKS snapshot, community/Host resolution, restored deny set, ownership state, or durable virtual trust state unavailable | `authorization_unavailable` | `restricted: authorization unavailable` | `503`; `Content-Type: text/plain; charset=utf-8`; body `authorization unavailable\n` |
 
 A denial decided on a WebSocket upgrade is the HTTP response in place of `101`.
 A denial decided on a protected HTTP request is the HTTP response.
@@ -1109,28 +1325,80 @@ deployment-local identifiers.  [FI-TRACE-DISCOVERY-PRIVATE]
 
 | ID | Required outcome |
 |---|---|
-| `FI-TRACE-TRANSPORT-CLOSED` | Exact one-header input succeeds; missing, repeated, combined, malformed, and fallback variants deny. |
+| `FI-TRACE-TRANSPORT-CLOSED` | Exact one-header input succeeds for either authorized scheme. Missing, repeated, combined, malformed, mixed-scheme, oversized, and fallback variants deny. A kind-27236 assertion cannot substitute for a possession proof or a disconnect command. |
 | `FI-TRACE-ASSERTION-VALIDATION` | Valid boundary input passes; each signature, key-selection, issuer, audience, time, size, and missing-configuration negative denies; a missing or unavailable community configuration denies `authorization_unavailable`; a known-but-community-unauthorized issuer denies `evidence_rejected` without touching its key source, indistinguishably from an unknown issuer, including when that issuer's snapshot is unavailable; an issuer authorized only for community A cannot authorize community B merely by signing an assertion with community B's audience; an assertion for community A presented on a `Host` resolved to community B denies on the community binding; an unknown, ambiguous, or unresolvable `Host` denies `authorization_unavailable`. |
 | `FI-TRACE-TOKEN-CLASS` | `at+jwt`, `nip-fi+jwt`, and `nip-fi-agent+jwt` pass only their selected class; ID tokens, wrong or generic types, `nip-fi-agent+jwt` under an `at+jwt` policy, and cross-class fallback deny. |
 | `FI-TRACE-AGENT-OWNER` | A `nip-fi-agent+jwt` with a valid `nostr_owner_pubkey` distinct from `nostr_pubkey` passes verification and records that owner; a `nip-fi-agent+jwt` whose `nostr_owner_pubkey` is absent, malformed, or equal to `nostr_pubkey` denies `evidence_rejected`; a `nip-fi+jwt` or `at+jwt` carrying `nostr_owner_pubkey` with any value denies `evidence_rejected`; an agent assertion denies when the community bans the asserted key or the owner, or the issuer has denied either key, even when the asserted key is itself authorized; an asserted key already associated with a different owner in the community denies `authorization_denied`; an agent whose key is not itself authorized is admitted only while its owner is authorized in the community. |
-| `FI-TRACE-ASSERTION-KEY-MISMATCH` | Mismatch between `nostr_pubkey` and the NIP-42 proven key denies with the private-state response. |
+| `FI-TRACE-ASSERTION-KEY-MISMATCH` | Mismatch between the asserted key and the key proven by NIP-42 or HTTP possession proof denies with `authorization_denied`. |
 | `FI-TRACE-JWKS-ADD` | A key added to the JWKS is accepted after the next snapshot refresh. |
 | `FI-TRACE-JWKS-REMOVE` | Connections verified under a removed key deny on next revalidation or reconnect. |
-| `FI-TRACE-DEPENDENCY-FAIL-CLOSED` | An unreadable JWKS snapshot denies `authorization_unavailable`; no degraded Nostr-only access. |
+| `FI-TRACE-DEPENDENCY-FAIL-CLOSED` | An unreadable JWKS snapshot denies `authorization_unavailable`; no fallback to possession proof alone. |
 | `FI-TRACE-LEASE-BOUND` | A session closes at its earliest deadline; equality at any deadline is expired. |
 | `FI-TRACE-DENY-SET` | A pubkey in the deny set is denied `authorization_denied` on admission until `now >= until` when the entry covers the assertion — a whole-key entry covers every assertion, a cutoff entry only those with verified `iat <= C`, so `iat = C` denies and `iat = C + 0.5` admits; an expired or absent entry does not deny; a disconnect with C closes only sessions with `iat <= C`, and a session with `iat > C` survives every redelivery unless a stronger active merged entry widens the close scope (see Deny scope); a whole-key entry beats a same-deadline cutoff and the later of two cutoffs wins, in either order; an entry that expires before a merge is applied contributes nothing to it; a past-`until` command performs its scoped close — absent an active same-key entry it creates no future denial, while an active entry remains unchanged under the merge rule; a deny-set-full command is rejected `503` without closing sessions and without removing any existing entry; capacity is evaluated per issuer — one issuer's capacity exhaustion MUST NOT reject another issuer's command; a connection within the effective close scope that passes the deny-set check before a concurrent deny-entry insertion but completes admission after MUST still be terminated (the session's proven `k` and admitting issuer are registered before the deny-set check, ensuring the close scan catches it); a registered-but-not-admitted connection caught by the close scan MUST be cancelled terminally and MUST NOT later be admitted; a disconnect command from one issuer MUST NOT close a same-key connection registered under a different issuer, whether or not admission has completed; two overlapping commands for the same `(iss, pubkey)` in either delivery order result in `until = max(until_A, until_B)` — delivery order does not shorten the longer deny; a past-`until` command arriving over an active entry leaves the active entry's `until` unchanged; a successful disconnect responds `{"disconnected": true}` regardless of how many sessions were closed; the deny entry applies across all communities served by the relay under that issuer. |
 | `FI-TRACE-DEFERRED-ACTIONS` | A disconnect command commits its durable disconnect record atomically with its replay claim (including immutable historical rows for past-`until` commands without touching active entries or active capacity), closes matching live sessions, and propagates cross-pod before answering `200`; a command whose write fails or exceeds the per-issuer active or retained record bound is rejected `503` (capacity exhaustion leaves `jti` retryable), and a freshly signed retry writes its own record with its own `recorded_at`; a deferred action is not accepted while any process answering disconnect commands for the same storage does not record disconnects, and processes that do not enforce this section do not run against storage holding pending deferred actions; admission times and `recorded_at` use the durable storage clock with admission time no later than the deny-set check; acceptance refuses any fenced admission `authorization_denied` and refuses replacing a fenced-but-unswept pending action while cancelling it; execution re-checks durable disconnect records inside the execution transaction serialized against disconnect recording so a fenced action never commits after `200` and cancels instead; asynchronous sweeps cancel pending fenced actions of the target key and agents it owns under the command's issuer and scope across active communities (never cancelling actions accepted under another issuer or with `iat > C`); a disconnect record is retained until at least `max(recorded_at, until) + L` (plus drift) and thereafter while any pending deferred action it fences remains; a cancelled deferred action is not restored by a later assertion. |
-| `FI-TRACE-HTTP-INGRESS` | A protected HTTP request with both valid headers and matching pubkeys is admitted; absent, mismatched, or invalid assertion or NIP-98 event denies; a request presenting only one of the two denies; an active deny-set entry that covers the assertion denies; a route that cannot be classified as exempt is treated as protected; repeated, comma-combined, wrong-scheme, or alternative-credential `Authorization` fields deny `evidence_rejected`; a missing `Authorization` field denies `missing_evidence`; an authorization-relevant body without exactly one matching `payload` tag denies; the NIP-FI administrative API is not a protected surface.  For kind-24242 (Blossom) proofs on media routes: a `t=upload` proof with valid `x`, `server`, `expiration`, and freshness is admitted on `PUT /upload`; a `t=get` proof with valid `server`, `expiration`, and freshness is admitted on `GET\|HEAD /media/{hash…}`; a kind-24242 proof on any other route denies; an upload proof with absent or mismatched `server` tag denies; a read proof with absent or mismatched `server` tag denies; a proof with a duplicate, missing, or out-of-range `expiration` tag denies; a proof dated more than 120 seconds in the future denies; a proof older than 120 seconds denies; key mismatch between assertion `nostr_pubkey` and the kind-24242 event pubkey denies; an active deny-set entry that covers the assertion denies. |
+| `FI-TRACE-HTTP-INGRESS` | A protected HTTP request with both valid headers and matching pubkeys is admitted; absent, mismatched, or invalid assertion or NIP-98 event denies; a request presenting only one of the two denies; an active deny-set entry that covers the assertion denies; a route that cannot be classified as exempt is treated as protected; repeated, comma-combined, wrong-scheme, or alternative-credential `Authorization` fields deny `evidence_rejected`; a missing `Authorization` field denies `missing_evidence`; an authorization-relevant body without exactly one matching `payload` tag denies; the NIP-FI administrative API is not a protected surface.  For kind-24242 (Blossom) proofs on media routes: a `t=upload` proof with valid `x`, `server`, `expiration`, and freshness is admitted on `PUT /upload`; a `t=get` proof with valid `server`, `expiration`, and freshness is admitted on `GET\|HEAD /media/{hash…}`; a kind-24242 proof on any other route denies; an upload proof with absent or mismatched `server` tag denies; a read proof with absent or mismatched `server` tag denies; a proof with a duplicate, missing, or out-of-range `expiration` tag denies; a proof dated more than 120 seconds in the future denies; a proof older than 120 seconds denies; key mismatch between the asserted key and the kind-24242 event pubkey denies; an active deny-set entry that covers the assertion denies. |
 | `FI-TRACE-DENIAL-ORACLE` | Each public-class row produces its exact fixed bytes; all private-state rows compare byte-identical. |
 | `FI-TRACE-DISCOVERY-PRIVATE` | Complete discovery bytes do not expose issuer, audience, or deployment-private state. |
 | `FI-TRACE-CROSS-DOMAIN-COLLISION` | Equal `sub` values under different `iss` values remain distinct identities. |
 | `FI-TRACE-PRIVACY-NONPUBLIC` | Private identity does not enter public surfaces. |
 
+The [NipFi model](../spec/NipFi.tla) follows one virtual admission in a
+host-bound community. It varies the list in a second community independently.
+It abstracts signature, pairing, and time checks into evidence and freshness.
+It tracks one representative add command across removal and redelivery.
+The [disconnect model](../spec/NipFiDisconnect.tla) follows two pods, root
+and audio sockets, and two generations of a grant, retired either by one
+removal or by switching the whole list off. It checks safety before and after
+a peer scan without imposing a delivery or polling deadline.
+
+| Model decision | [Replay action](../../crates/buzz-conformance/src/nip_fi.rs) | [Relay observation](../../crates/buzz-relay/src/conformance/nip_fi.rs) when tracing is enabled |
+|---|---|---|
+| Enable, disable | `Enable`, `Disable` | Authenticated operator switches answered by the store. |
+| Add, regrant, remove | `Grant`, `Remove` | Signed edits with the transaction's roster role and outcome. |
+| Admit | `Verified` then `Admit` | A verified virtual assertion on HTTP, root WebSocket or audio has exactly one terminal allow or deny for the same session, community and transport. Earlier refusals have no such pair. |
+| Record an owner | `OwnerLink` | Fixture only. Linking ends live Client use. Previously accepted work retains its grant and still needs release checks. |
+| Use live, enqueue, release | `Use(Live)`, `Use(Enqueue)`, `Execute` | Fixture only. Replay infers generation changes from committed policy actions. |
+| Read authoritative state, close sockets | No dedicated action | Exercise failed reads and actual socket effects in relay tests. |
+
+A runtime witness must exercise the decision and observe its effect. Replay
+must be independent of the relay's policy helpers and fail when a required
+decision is absent. Each required decision needs a distinct observation for
+its transport. The [fixtures](../../crates/buzz-conformance/tests/nip_fi_fixtures.rs)
+test the checker. Implementation tests also cover parsing, cryptography,
+transport behavior, and the cases without emitted observations. The
+[compatibility model](../spec/NipFiCompatibility.tla) compares the protected
+HTTP assertion guard and WebSocket upgrade gate on main (`aa6b70a7c`) and
+the virtual issuer implementation. It assumes a served host, healthy dependencies and stable
+policy. A JWT miss means a confirmed absent binding. Required shadow
+communities follow enforce. A mixed neighbor can change its binding and
+list independently.
+
+| Request | Comparison at the assertion gate |
+|---|---|
+| No attached evidence or Bearer | Same pass or deny decision. Under enforcement on a JWT-unmapped host, only an enabled list with at least one active key changes 503 to 401 for missing evidence or 403 for Bearer. Other modeled denial classes stay the same. |
+| Explicit Nostr | Off and optional shadow previously passed through. Enforce previously returned 403 on a JWT binding and 503 without one. Now valid evidence for a listed principal on an enabled host passes as virtual, otherwise the gate returns 403. |
+| Any request in deny-protected | Both return 503. |
+
+Passing this gate leaves possession proof and application permissions to
+later checks. The comparison abstracts evidence validation to its result
+and excludes startup configuration, exempt routes, ordinary event publishing,
+shadow telemetry and downstream effects. Those require separate tests.
+
+| ID | Model invariant | Required outcome |
+|---|---|---|
+| `FI-TRACE-VIRTUAL-SELF` | `SelfTrusted` | A trusted key proves possession and is classified as Client on HTTP and WebSocket. An unlisted key or an assertion signed by a key other than the proven actor denies. A listed key with a recorded owner cannot self-admit in that community. |
+| `FI-TRACE-VIRTUAL-DELEGATION` | `DelegationTrusted` | An agent with valid scoped NIP-OA evidence from an explicitly trusted owner is classified as Agent with that owner. A listed owner can also sign in as Client. An unlisted agent can sign in under a listed owner with valid evidence. Missing, malformed, out-of-scope or expired owner evidence, an unlisted owner, or a conflicting recorded owner denies delegated admission. A listed Client key presenting invalid delegation evidence cannot fall back to Client admission. |
+| `FI-TRACE-VIRTUAL-COMMUNITY` | `CommunityBound` | Evidence for community A denies on B, including when both communities list the same key. A key listed only in A cannot sign in for B even with a valid assertion naming B. Enablement and the applicable allowlist are both required, including for dynamically provisioned communities. Unknown or ambiguous Host resolution cannot bind an assertion. |
+| `FI-TRACE-VIRTUAL-AUTHORITY` | `AuthoritySeparated` | Only the operator changes enablement. While enabled, only the bound community’s owner or admins can add or remove keys. Operator status alone, authority in a different community, and an entry edit while disabled all deny without mutating the list. Wrong audience, NIP-98 body or signer mismatch, and replay all leave the list unchanged. A valid first add succeeds with an empty list in enforce mode. Ordinary HTTP and WebSocket access remain gated. Reads stay scoped to the bound community. |
+| `FI-TRACE-VIRTUAL-MEMBERSHIP` | `MembershipIndependent` | Both Client and Agent admission still require any applicable independent membership and permission checks. Adding a key to a policy never mutates a roster. Membership alone never grants virtual issuer admission. A banned actor or owner is denied. |
+| `FI-TRACE-VIRTUAL-LIVE-TRUST` | `LiveTrustCurrent`, `StateAvailable`, `ImmediateRevocation`, `ScopedDisconnect` | With peer notification withheld, removal and disablement refuse the next HTTP request, WebSocket admission, and live REQ or EVENT under a revoked grant. Root and audio sockets match by issuer, actor or verified owner, and revoked generation. A session under another issuer or a fresh grant survives delayed closure. |
+| `FI-TRACE-VIRTUAL-DEFERRED-TRUST` | `DeferredTrustCurrent`, `StateAvailable` | A send accepted before assertion expiry and before its NIP-OA deadline can execute at or after those deadlines while trust and permissions still hold. Enqueue at either deadline denies. Removal and disablement both fence past admissions across processes and restarts, including after re-add or re-enable. |
+
 ## Security considerations
 
 **Assertion theft.** A stolen assertion cannot authorize without also proving
-the named `nostr_pubkey` via NIP-42.  The relay's assertion–key binding check
-is the primary control against assertion replay across keys.
+possession of the asserted key through NIP-42 or an accepted HTTP proof.
+This binding prevents assertion replay with another key.
 
 **TTL window after revocation.** Offline JWT verification means the relay
 cannot observe IdP-side revocation until the current assertion expires.  The
@@ -1182,14 +1450,14 @@ continues issuing or re-push does not complete in time, that formula does
 not apply and access may continue beyond it.
 
 **Deferred actions.** A deferred action executes with no live session, so
-session expiry never stops it.  Under this NIP only a disconnect command does:
-the durable record cancels the matching actions and fences the admissions the
-command covers, in every relay process and across restarts.  An issuer that
-only stops issuing assertions leaves every accepted deferred action in place
-for as long as it can stay pending.  A deployment that enables deferred actions
-in a community that requires NIP-FI MUST have each authorized issuer send a
-disconnect command when an identity loses access.  A community ban of the key
-remains available to the relay operator.
+session expiry never stops it. For JWT admissions, a disconnect command
+writes the durable record that cancels matching actions and fences the
+admissions the command covers, in every relay process and across restarts.
+An issuer that only stops issuing assertions leaves accepted deferred actions
+pending. A deployment that enables deferred actions in a community that requires
+NIP-FI MUST have each authorized JWT issuer send a disconnect command when an
+identity loses access. A community ban of the key remains available to the
+relay operator.
 
 **HTTP ingress bypass.** Without the pairing rule, a principal holding an
 active key can mint fresh NIP-98 events indefinitely and retain HTTP access

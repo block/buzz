@@ -1,12 +1,13 @@
 //! Postgres-backed tests for groups (`channel_type = group`) through the
-//! real ingest and REQ paths: a group is open with `admin_adds` on, holds
-//! only people, takes no posts, has a name no other group has, and is read
+//! real ingest and REQ paths: a group is open, takes channel access
+//! semantics (`admin_adds` on unless turned off), holds only people, takes no
+//! posts, has a name no other group has, and is read
 //! only by naming it or with `#t:["group"]`.
 
 use std::sync::Arc;
 
 use buzz_core::TenantContext;
-use nostr::{EventBuilder, Keys, Kind, Tag};
+use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -15,8 +16,8 @@ use super::group_state_postgres_tests::{
     metadata_event_id, req_event_ids, state, try_make_group,
 };
 use super::groups::{
-    GROUP_ADMIN_ADDS_REQUIRED, GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN,
-    GROUP_NEVER_EXPIRES, GROUP_NO_WRITERS, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
+    GROUP_CREATION_OFF, GROUP_MUST_BE_LISTED, GROUP_MUST_BE_OPEN, GROUP_NEVER_EXPIRES,
+    GROUP_NO_WRITERS, GROUP_PEOPLE_ONLY, GROUP_TAKES_NO_POSTS,
 };
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
@@ -29,12 +30,26 @@ async fn try_publish(
     kind: u16,
     tags: &[&[&str]],
 ) -> Result<(), String> {
+    try_publish_at(state, tenant, keys, kind, tags, Timestamp::now()).await
+}
+
+/// [`try_publish`] with the event's `created_at`, so that two events with the
+/// same kind, tags and signer get distinct IDs.
+async fn try_publish_at(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    keys: &Keys,
+    kind: u16,
+    tags: &[&[&str]],
+    created_at: Timestamp,
+) -> Result<(), String> {
     let tags: Vec<Tag> = tags
         .iter()
         .map(|tag| Tag::parse(tag.iter().copied()).expect("tag"))
         .collect();
     let event = EventBuilder::new(Kind::Custom(kind), "")
         .tags(tags)
+        .custom_created_at(created_at)
         .sign_with_keys(keys)
         .expect("sign");
     match ingest_event(state, tenant, event, http_auth(keys)).await {
@@ -99,8 +114,8 @@ fn refused_with(result: Result<(), String>, reason: &str) {
 
 /// A group is open and listed with `admin_adds` on, whatever the create
 /// leaves out, and neither a create nor an edit can make it private or
-/// unlisted, give it a `ttl`, or turn `admin_adds` off. Other edits still
-/// work, and so does asking for `admin_adds` by tag, at create or by edit.
+/// unlisted or give it a `ttl`. Other edits still work, and so does asking
+/// for `admin_adds` by tag, at create or by edit.
 /// Mutation: drop `create_admin_adds` from ingest, or `tag_error` from the
 /// kind:9002 validation, or drop `Group` from the store's
 /// `ADMIN_ADDS_CHANNEL_TYPES` → RED.
@@ -142,7 +157,6 @@ async fn a_group_is_always_open_and_admin_adds() {
         GROUP_MUST_BE_OPEN,
     );
     for (tag, reason) in [
-        (["admin_adds", "false"], GROUP_ADMIN_ADDS_REQUIRED),
         (["unlisted", "true"], GROUP_MUST_BE_LISTED),
         (["ttl", "3600"], GROUP_NEVER_EXPIRES),
     ] {
@@ -171,7 +185,6 @@ async fn a_group_is_always_open_and_admin_adds() {
         GROUP_MUST_BE_OPEN,
     );
     for (tag, reason) in [
-        (["admin_adds", "false"], GROUP_ADMIN_ADDS_REQUIRED),
         (["unlisted", "true"], GROUP_MUST_BE_LISTED),
         (["ttl", "3600"], GROUP_NEVER_EXPIRES),
     ] {
@@ -202,8 +215,8 @@ async fn a_group_is_always_open_and_admin_adds() {
 
 /// Only people are members: an agent cannot create a group, start one with
 /// an agent in it, or be added with kind:9000, and nobody can be added with
-/// the `bot` role. Only owners and admins add people, and nobody joins on
-/// their own.
+/// the `bot` role. With `admin_adds` on, as it is by default, only owners and
+/// admins add people, and nobody joins on their own.
 /// Mutation: drop `require_people` from the kind:9007 validation, or
 /// `put_error` from `validate_put_user`, or let `create_channel_type` take
 /// the first `channel_type` tag → RED.
@@ -349,6 +362,325 @@ async fn a_group_holds_only_people_added_by_its_admins() {
     }
 }
 
+/// The role `keys` holds in `channel`, or `None` when they hold none.
+async fn role_of(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+    keys: &Keys,
+) -> Option<String> {
+    state
+        .db
+        .get_member_role(
+            buzz_db::Scope::Channel(tenant.community(), channel),
+            keys.public_key().as_bytes(),
+        )
+        .await
+        .expect("member role")
+}
+
+/// How many kind:40099 `member_joined` notices `channel` holds.
+async fn member_joined_count(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE community_id = $1 AND channel_id = $2 AND kind = 40099 \
+         AND content::jsonb ->> 'type' = 'member_joined'",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count member_joined notices")
+}
+
+/// A group may turn `admin_adds` off, at create or by edit, and a create
+/// without the tag still gets it on. The other group rules still hold beside
+/// it.
+/// Mutation: make `create_admin_adds` return `Ok(true)` for every group, or
+/// refuse `["admin_adds", "false"]` in `tag_error` again → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_may_turn_admin_adds_off() {
+    let state = state().await;
+    let tenant = community(&state, "groups-admin-adds-off").await;
+    let creator = Keys::generate();
+
+    let (off, created) =
+        try_create_group(&state, &tenant, &creator, &[&["admin_adds", "false"]]).await;
+    created.expect("create a group with admin_adds off");
+    let tags = group_state_tags(&state, &tenant, off, 39000).await;
+    assert!(!has_marker(&tags, "admin_adds"), "{tags:?}");
+    assert!(!has_marker(&tags, "restricted"), "{tags:?}");
+    assert!(!has_marker(&tags, "closed"), "{tags:?}");
+    assert!(has_marker(&tags, "public"), "{tags:?}");
+
+    let default = make_group(&state, &tenant, &creator, &[]).await;
+    let tags = group_state_tags(&state, &tenant, default, 39000).await;
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+
+    // An edit turns it off, and on again.
+    edit_channel(
+        &state,
+        &tenant,
+        &creator,
+        default,
+        &[&["admin_adds", "false"]],
+    )
+    .await
+    .expect("edit admin_adds off");
+    let tags = group_state_tags(&state, &tenant, default, 39000).await;
+    assert!(!has_marker(&tags, "admin_adds"), "{tags:?}");
+    edit_channel(
+        &state,
+        &tenant,
+        &creator,
+        default,
+        &[&["admin_adds", "true"]],
+    )
+    .await
+    .expect("edit admin_adds on");
+    let tags = group_state_tags(&state, &tenant, default, 39000).await;
+    assert!(has_marker(&tags, "admin_adds"), "{tags:?}");
+
+    // The other rules hold with it off.
+    for (tag, reason) in [
+        (["visibility", "private"], GROUP_MUST_BE_OPEN),
+        (["unlisted", "true"], GROUP_MUST_BE_LISTED),
+        (["ttl", "3600"], GROUP_NEVER_EXPIRES),
+    ] {
+        refused_with(
+            try_create_group(&state, &tenant, &creator, &[&["admin_adds", "false"], &tag])
+                .await
+                .1,
+            reason,
+        );
+        refused_with(
+            edit_channel(&state, &tenant, &creator, off, &[&tag]).await,
+            reason,
+        );
+    }
+}
+
+/// With `admin_adds` off a group follows the channel rules for joins and for
+/// a member's adds, and still holds only people: a person joins with
+/// kind:9021 and gets `join_role`, an agent is refused, `join_role` cannot
+/// be `bot` or `writer`, and a member adds people as in an ordinary channel.
+/// Mutation: drop `require_person_joining` from the kind:9021 branch of
+/// ingest, or have it ignore the owner → RED; refuse every group join again
+/// in ingest → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_with_admin_adds_off_follows_channel_rules() {
+    let state = state().await;
+    let tenant = community(&state, "groups-channel-rules").await;
+    let (owner, agent) = person_and_agent(&state, &tenant).await;
+    let (joiner, guest, added) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (group, created) =
+        try_create_group(&state, &tenant, &owner, &[&["admin_adds", "false"]]).await;
+    created.expect("create a group with admin_adds off");
+    let h = group.to_string();
+
+    // A person joins and gets `join_role`; joining again changes nothing.
+    // The second join is a distinct event (an earlier `created_at`), so it
+    // takes the already-member branch, not the duplicate-event path.
+    let now = Timestamp::now();
+    try_publish_at(&state, &tenant, &joiner, 9021, &[&["h", &h]], now)
+        .await
+        .expect("a person joins");
+    assert_eq!(
+        role_of(&state, &tenant, group, &joiner).await.as_deref(),
+        Some("member")
+    );
+    let joins_before = member_joined_count(&state, &tenant, group).await;
+    try_publish_at(
+        &state,
+        &tenant,
+        &joiner,
+        9021,
+        &[&["h", &h]],
+        Timestamp::from(now.as_secs() - 1),
+    )
+    .await
+    .expect("a member joins again");
+    assert_eq!(
+        role_of(&state, &tenant, group, &joiner).await.as_deref(),
+        Some("member")
+    );
+    assert_eq!(
+        member_joined_count(&state, &tenant, group).await,
+        joins_before
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE community_id = $1 AND channel_id = $2 AND kind = 9021",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(group)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count joins");
+    assert_eq!(stored, 2, "the second join was a duplicate of the first");
+
+    // An agent is refused, whatever the group's `join_role`.
+    refused_with(
+        try_publish(&state, &tenant, &agent, 9021, &[&["h", &h]]).await,
+        GROUP_PEOPLE_ONLY,
+    );
+    assert_eq!(role_of(&state, &tenant, group, &agent).await, None);
+
+    // `join_role` guest gives a joiner guest, as in any channel.
+    edit_channel(&state, &tenant, &owner, group, &[&["join_role", "guest"]])
+        .await
+        .expect("set join_role guest");
+    try_publish(&state, &tenant, &guest, 9021, &[&["h", &h]])
+        .await
+        .expect("a person joins as a guest");
+    assert_eq!(
+        role_of(&state, &tenant, group, &guest).await.as_deref(),
+        Some("guest")
+    );
+    refused_with(
+        try_publish(&state, &tenant, &agent, 9021, &[&["h", &h]]).await,
+        GROUP_PEOPLE_ONLY,
+    );
+    edit_channel(&state, &tenant, &owner, group, &[&["join_role", "member"]])
+        .await
+        .expect("set join_role member");
+
+    // `join_role` is never `bot` or `writer`, so no join can give either.
+    for role in ["bot", "writer"] {
+        assert!(
+            edit_channel(&state, &tenant, &owner, group, &[&["join_role", role]])
+                .await
+                .is_err(),
+            "join_role {role} accepted"
+        );
+    }
+
+    // A member who is not an admin adds a person, but not an agent or a bot.
+    let added_hex = added.public_key().to_hex();
+    try_publish(
+        &state,
+        &tenant,
+        &joiner,
+        9000,
+        &[&["h", &h], &["p", &added_hex]],
+    )
+    .await
+    .expect("a member adds a person");
+    assert_eq!(
+        role_of(&state, &tenant, group, &added).await.as_deref(),
+        Some("member")
+    );
+    refused_with(
+        try_publish(
+            &state,
+            &tenant,
+            &joiner,
+            9000,
+            &[&["h", &h], &["p", &agent.public_key().to_hex()]],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+    refused_with(
+        try_publish(
+            &state,
+            &tenant,
+            &joiner,
+            9000,
+            &[
+                &["h", &h],
+                &["p", &Keys::generate().public_key().to_hex(), "bot"],
+            ],
+        )
+        .await,
+        GROUP_PEOPLE_ONLY,
+    );
+
+    // What else a member may do follows the channel rules: an ordinary
+    // stream with `admin_adds` off decides these the same way.
+    let stream = create_channel(&state, &tenant, &owner, &[]).await;
+    let stream_h = stream.to_string();
+    try_publish(&state, &tenant, &joiner, 9021, &[&["h", &stream_h]])
+        .await
+        .expect("join the stream");
+    // The group's guest is already a guest; put one in the stream too, then
+    // let a member try to promote them and to hand out admin.
+    try_publish(
+        &state,
+        &tenant,
+        &owner,
+        9000,
+        &[
+            &["h", &stream_h],
+            &["p", &guest.public_key().to_hex(), "guest"],
+        ],
+    )
+    .await
+    .expect("the owner adds a guest to the stream");
+    let mut outcomes = Vec::new();
+    for channel in [&h, &stream_h] {
+        let promote = try_publish(
+            &state,
+            &tenant,
+            &joiner,
+            9000,
+            &[
+                &["h", channel],
+                &["p", &guest.public_key().to_hex(), "member"],
+            ],
+        )
+        .await;
+        let make_admin = try_publish(
+            &state,
+            &tenant,
+            &joiner,
+            9000,
+            &[&["h", channel], &["p", &added_hex, "admin"]],
+        )
+        .await;
+        outcomes.push((promote.is_ok(), make_admin.is_ok()));
+    }
+    // Promoting a guest is allowed and handing out admin is not, in both.
+    assert_eq!(outcomes, [(true, false), (true, false)]);
+}
+
+/// With `admin_adds` on, as it is by default, a non-member's kind:9021 is
+/// refused exactly as an ordinary channel with `admin_adds` on refuses it.
+/// A group also refuses a member's, which would change nothing but still be
+/// stored in the open group (`a_group_takes_no_join_and_no_content`); the
+/// channel takes it.
+/// Mutation: let a group skip the `admin_adds` check for kind:9021 in
+/// ingest → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_group_with_admin_adds_on_refuses_a_join_like_a_channel() {
+    let state = state().await;
+    let tenant = community(&state, "groups-join-admin-adds-on").await;
+    let owner = Keys::generate();
+    let stranger = Keys::generate();
+    let group = make_group(&state, &tenant, &owner, &[]).await;
+    let stream = create_channel(&state, &tenant, &owner, &[&["admin_adds", "true"]]).await;
+
+    let mut refusals = Vec::new();
+    for channel in [group, stream] {
+        let h = channel.to_string();
+        let refusal = try_publish(&state, &tenant, &stranger, 9021, &[&["h", &h]])
+            .await
+            .expect_err("a non-member joined with admin_adds on");
+        assert!(
+            refusal.contains("only owners and admins can add people"),
+            "{refusal:?}"
+        );
+        refusals.push(refusal);
+        assert_eq!(role_of(&state, &tenant, channel, &stranger).await, None);
+        let member_join = try_publish(&state, &tenant, &owner, 9021, &[&["h", &h]]).await;
+        assert_eq!(member_join.is_ok(), channel == stream, "{member_join:?}");
+    }
+    assert_eq!(refusals[0], refusals[1]);
+}
+
 /// Anyone in the community reads a group by naming it or with
 /// `#t:["group"]`; ordinary reads and the system-channel opt-in leave it
 /// out.
@@ -486,7 +818,7 @@ async fn a_group_takes_no_posts() {
 /// share a stream's name, whichever came first, since a group is mentioned
 /// with `@` and a channel with `#`.
 /// Mutation: drop migration 0122's index, or the `GROUP_NAME_INDEX` arm of
-/// `listed_name_taken`, or the `GroupNameTaken` arms in ingest → RED.
+/// `name_or_handle_taken`, or the `GroupNameTaken` arms in ingest → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn group_names_are_unique_among_groups() {
@@ -846,12 +1178,13 @@ async fn a_workflow_send_message_is_refused_in_a_group() {
 
 /// A group is open and its current members are already public in its
 /// kind:39002, so it keeps no kind:40099 join, removal or leave notices:
-/// adding, removing and leaving, by kind:9000, 9001 and 9022, store none, and
-/// neither do a create's initial members, while the same steps in a stream
-/// store them. The group's `channel_created` notice is unchanged.
+/// adding, removing and leaving, by kind:9000, 9001 and 9022, store none,
+/// nor does a person's kind:9021 into a group with `admin_adds` off, nor a
+/// create's initial members, while the same steps in a stream store them.
+/// The group's `channel_created` notice is unchanged.
 /// Mutation: drop the `group` skip from `emit_member_notice`, or make
-/// `persist_put_user`, `persist_remove_user`, `handle_leave_request` or
-/// `handle_create_group` pass `false` for it → RED.
+/// `persist_put_user`, `persist_remove_user`, `handle_leave_request`,
+/// `handle_create_group` or `join_channel_as_self` pass `false` for it → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_group_stores_no_member_notices() {
@@ -936,6 +1269,34 @@ async fn a_group_stores_no_member_notices() {
         create_channel(&state, &tenant, &owner, &[&["p", founder_hex.as_str()]]).await;
     assert_eq!(
         notices(founded_stream).await,
+        ["channel_created", "member_joined"]
+    );
+
+    // A person's kind:9021 into a group with `admin_adds` off joins them
+    // with no notice; the same join into a stream stores `member_joined`.
+    let (open_group, created) =
+        try_create_group(&state, &tenant, &owner, &[&["admin_adds", "false"]]).await;
+    created.expect("create a group with admin_adds off");
+    let open_stream = create_channel(&state, &tenant, &owner, &[]).await;
+    let joiner = Keys::generate();
+    for channel in [open_group, open_stream] {
+        try_publish(
+            &state,
+            &tenant,
+            &joiner,
+            9021,
+            &[&["h", &channel.to_string()]],
+        )
+        .await
+        .expect("a person joins");
+        assert_eq!(
+            role_of(&state, &tenant, channel, &joiner).await.as_deref(),
+            Some("member")
+        );
+    }
+    assert_eq!(notices(open_group).await, ["channel_created"]);
+    assert_eq!(
+        notices(open_stream).await,
         ["channel_created", "member_joined"]
     );
 

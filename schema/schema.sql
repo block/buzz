@@ -59,6 +59,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i types/approval_status.sql
 \i types/channel_add_policy.sql
 \i sequences/search_index_version.sql
+\i sequences/nip_fi_virtual_grant_generation.sql
 
 -- tables
 \i tables/public/communities.sql
@@ -69,6 +70,8 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/personal_read_frontiers.sql
 \i tables/public/events.sql
 \i tables/public/event_mentions.sql
+\i tables/public/user_mentions.sql
+\i tables/public/user_mentions_activation.sql
 \i tables/public/workflows.sql
 \i tables/public/workflow_runs.sql
 \i tables/public/workflow_approvals.sql
@@ -166,6 +169,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/community_auth_upgrades.sql
 \i seeds/community_auth_upgrades.sql
 \i seeds/search_index_generations.sql
+\i seeds/user_mentions_activation.sql
 
 \i tables/public/media_uploaders.sql
 \i tables/public/media_backfill_requests.sql
@@ -175,12 +179,17 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/nip_fi_command_replays.sql
 \i tables/public/nip_fi_disconnects.sql
 \i seeds/nip_fi_disconnects.sql
+\i tables/public/nip_fi_virtual_grants.sql
+\i tables/public/nip_fi_virtual_replays.sql
 \i tables/public/backfills.sql
 \i seeds/backfills.sql
 \i tables/public/backfill_audit.sql
 \i seeds/backfill_audit.sql
 
 \i tables/public/scheduled_sends.sql
+\i tables/public/agent_grant_admissions.sql
+\i tables/public/channel_import_jobs.sql
+\i tables/public/channel_import_event_map.sql
 
 \i tables/public/channel_heads.sql
 \i tables/public/thread_heads.sql

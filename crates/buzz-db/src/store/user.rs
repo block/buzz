@@ -1,6 +1,7 @@
 //! User CRUD operations.
 
 use crate::error::Result;
+use crate::CommunityTx;
 use crate::Db;
 use crate::Scope;
 use buzz_core::CommunityId;
@@ -61,7 +62,7 @@ async fn ensure_user_with_operation(
     // Almost every call finds the user already registered. Answer that with
     // one read, so the hot path skips the admission round trips; no write
     // happens, so the fence contract is unaffected.
-    let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    let mut connection = crate::runtime::request_deadline::acquire_read(pool, operation).await?;
     let exists: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM users WHERE community_id = $1 AND pubkey = $2)",
     )
@@ -75,6 +76,7 @@ async fn ensure_user_with_operation(
     drop(connection);
 
     let mut tx = crate::begin_community_write_transaction(pool, community_id, operation).await?;
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     let result = sqlx::query(
         r#"
         INSERT INTO users (community_id, pubkey)
@@ -326,6 +328,7 @@ pub async fn set_agent_owner(
         agent_pubkey,
         owner_pubkey,
         crate::observability::WriterOperation::EventWrite,
+        None,
     )
     .await
 }
@@ -336,8 +339,9 @@ async fn set_agent_owner_with_operation(
     agent_pubkey: &[u8],
     owner_pubkey: &[u8],
     operation: crate::observability::WriterOperation,
+    grant: Option<crate::nip_fi_virtual::VirtualGrant>,
 ) -> Result<bool> {
-    let mut connection = crate::observability::acquire_writer(pool, operation).await?;
+    let mut connection = crate::runtime::request_deadline::acquire_read(pool, operation).await?;
     // Ownership is first-write-wins and is never cleared by supported writers.
     // Already-linked agents are the common authorization path: avoid queuing
     // those read-only calls behind a community's claim/restriction transaction.
@@ -359,12 +363,22 @@ async fn set_agent_owner_with_operation(
     }
     drop(connection);
     let mut tx = crate::begin_community_write_transaction(pool, community_id, operation).await?;
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     crate::relay_invite::lock_admission(tx.conn(), community_id).await?;
-    // Lock order: admission, then the agent row, then the owner row. The agent
+    // Hold the captured grant until commit. Removal and disablement must
+    // serialize with the first owner association and its reindexing.
+    if let Some(grant) = grant {
+        crate::runtime::request_deadline::limit(tx.conn()).await?;
+        if !grant.lock_current(&mut tx).await? {
+            return Err(crate::DbError::AccessDenied("retired virtual grant".into()));
+        }
+    }
+    // After admission and any grant, lock the agent row, then the owner row. The agent
     // row is read `FOR NO KEY UPDATE` (the lock the UPDATE below takes), so the
     // outcomes below are decided on a row nothing else can change, and the
     // owner is checked before the UPDATE, so a missing owner is the `NotFound`
     // this function promises.
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     let locked: Option<Option<Vec<u8>>> = sqlx::query_scalar(
         "SELECT agent_owner_pubkey FROM users \
          WHERE community_id = $1 AND pubkey = $2 FOR NO KEY UPDATE",
@@ -386,6 +400,7 @@ async fn set_agent_owner_with_operation(
         }
         Some(None) => {}
     }
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     crate::store::reference_check::require_user(
         tx.conn(),
         community_id,
@@ -393,26 +408,43 @@ async fn set_agent_owner_with_operation(
         "agent owner user",
     )
     .await?;
-    // First mint wins: the locked read above saw no owner, and the lock keeps
-    // it that way until this transaction ends.
-    sqlx::query(
-        r#"UPDATE users SET agent_owner_pubkey = $1 WHERE community_id = $2 AND pubkey = $3 AND agent_owner_pubkey IS NULL"#,
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
+    let linked = write_agent_owner_in_transaction(&mut tx, agent_pubkey, owner_pubkey).await?;
+    tx.commit().await?;
+    Ok(linked)
+}
+
+/// Record an agent's first owner and its side effects under the admission lock.
+/// Callers validate the claim and ensure both users exist before writing.
+pub(super) async fn write_agent_owner_in_transaction(
+    tx: &mut CommunityTx,
+    agent_pubkey: &[u8],
+    owner_pubkey: &[u8],
+) -> Result<bool> {
+    let community = tx.community();
+    let updated = sqlx::query(
+        "UPDATE users SET agent_owner_pubkey = $3 \
+         WHERE community_id = $1 AND pubkey = $2 AND agent_owner_pubkey IS NULL",
     )
-    .bind(owner_pubkey)
-    .bind(community_id.as_uuid())
+    .bind(community.as_uuid())
     .bind(agent_pubkey)
+    .bind(owner_pubkey)
     .execute(tx.conn())
-    .await?;
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Ok(false);
+    }
+    // PostgreSQL restarts statement_timeout for every statement.
+    crate::runtime::request_deadline::limit(tx.conn()).await?;
     crate::relay_invite::revoke_restricted_agent_invites(
         tx.conn(),
-        community_id,
+        community,
         agent_pubkey,
         owner_pubkey,
     )
     .await?;
-    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community_id, agent_pubkey)
-        .await?;
-    tx.commit().await?;
+    crate::search_outbox::enqueue_author_in_transaction(tx.conn(), community, agent_pubkey).await?;
     Ok(true)
 }
 
@@ -424,7 +456,7 @@ pub async fn get_agent_channel_policy(
     community_id: CommunityId,
     pubkey: &[u8],
 ) -> Result<Option<(String, Option<Vec<u8>>)>> {
-    let mut connection = crate::observability::acquire_writer(
+    let mut connection = crate::runtime::request_deadline::acquire_read(
         pool,
         crate::observability::WriterOperation::Authorization,
     )
@@ -743,6 +775,28 @@ impl Db {
             agent_pubkey,
             owner_pubkey,
             crate::observability::WriterOperation::Authorization,
+            None,
+        )
+        .await
+    }
+
+    /// Record the delegating owner only while its captured grant is current.
+    /// Scope: [`Scope::Home`]. Like [`Self::set_agent_owner_for_authorization`],
+    /// the first association also queues the agent's events for reindexing.
+    #[datastore_span(name = "set_agent_owner_for_virtual_grant", system = "postgresql")]
+    pub async fn set_agent_owner_for_virtual_grant(
+        &self,
+        scope: Scope,
+        agent_pubkey: &[u8],
+        grant: crate::nip_fi_virtual::VirtualGrant,
+    ) -> Result<bool> {
+        set_agent_owner_with_operation(
+            &self.pool,
+            scope.home_key()?,
+            agent_pubkey,
+            &grant.principal,
+            crate::observability::WriterOperation::Authorization,
+            Some(grant),
         )
         .await
     }

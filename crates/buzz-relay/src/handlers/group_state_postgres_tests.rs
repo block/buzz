@@ -677,6 +677,36 @@ pub(crate) fn test_conn(
     test_conn_with_buffer(tenant, reader, 256)
 }
 
+/// A [`test_conn`] that local fan-out reaches: registered with the
+/// connection manager under `reader`'s pubkey.
+pub(crate) fn live_test_conn(
+    state: &crate::state::AppState,
+    tenant: &TenantContext,
+    reader: &Keys,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
+    let (conn, rx) = test_conn(tenant, reader);
+    state.conn_manager.register(
+        conn.conn_id,
+        conn.send_tx.clone(),
+        tokio::sync::mpsc::channel(4).0,
+        tokio::sync::mpsc::channel(1).0,
+        None,
+        conn.cancel.clone(),
+        tenant.community(),
+        Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        Arc::new(tokio::sync::Mutex::new(Default::default())),
+        3,
+        crate::state::CommunityConnectionControl::new(conn.cancel.clone()),
+    );
+    state
+        .conn_manager
+        .set_authenticated_pubkey(conn.conn_id, reader.public_key().to_bytes().to_vec());
+    (conn, rx)
+}
+
 /// [`test_conn`] with an outbound buffer of `buffer` frames.
 pub(crate) fn test_conn_with_buffer(
     tenant: &TenantContext,
@@ -1650,7 +1680,7 @@ async fn an_operator_rename_is_refused_when_the_channel_stops_being_listed() {
         .unwrap_or_else(|error| panic!("{change:?}: owner change: {error:?}"));
         assert!(hidden.accepted, "{change:?}: {}", hidden.message);
 
-        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state)
+        let error = super::side_effects::persist_edit_metadata(&tenant, &rename, &state, false)
             .await
             .err()
             .unwrap_or_else(|| panic!("{change:?}: the rename must be refused"));
@@ -1910,5 +1940,56 @@ async fn a_writer_rejoining_an_open_channel_is_not_announced_again() {
             .as_deref(),
         Some("writer"),
         "the writer keeps its role"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_writer_counts_its_own_entry_only_where_its_token_reaches() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-writer-self-count").await;
+    let owner = Keys::generate();
+    let writer = Keys::generate();
+    let channel_a = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    let channel_b = create_channel(&state, &tenant, &owner, &[&["visibility", "private"]]).await;
+    put_role(&state, &tenant, &owner, channel_a, &writer, "writer").await;
+
+    let own_entry: nostr::Filter = serde_json::from_value(serde_json::json!({
+        "kinds": [39002],
+        "#d": [channel_a.to_string()],
+        "#p": [writer.public_key().to_hex()],
+    }))
+    .expect("filter");
+    let count_scoped_to = |channels: Option<Vec<Uuid>>| {
+        let (conn, mut rx) = test_conn(&tenant, &writer);
+        if channels.is_some() {
+            let mut auth = conn.auth_state.lock().expect("auth state");
+            let crate::connection::AuthState::Authenticated(ctx) = &mut *auth else {
+                panic!("test connection is authenticated");
+            };
+            ctx.channel_ids = channels;
+        }
+        let (state, filter) = (state.clone(), own_entry.clone());
+        async move {
+            crate::handlers::count::handle_count("c".into(), vec![filter], conn, state).await;
+            let axum::extract::ws::Message::Text(text) = rx.try_recv().expect("COUNT reply") else {
+                panic!("expected a text frame");
+            };
+            let reply: serde_json::Value = serde_json::from_str(&text).expect("relay frame");
+            assert_eq!(reply[0], "COUNT", "{reply}");
+            reply[2]["count"].as_u64().expect("count")
+        }
+    };
+
+    assert_eq!(count_scoped_to(None).await, 1, "an unscoped token");
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_a])).await,
+        1,
+        "a token scoped to the channel"
+    );
+    assert_eq!(
+        count_scoped_to(Some(vec![channel_b])).await,
+        0,
+        "a token scoped to another channel must not learn the membership"
     );
 }

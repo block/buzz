@@ -10,9 +10,10 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use buzz_db::Scope;
 use buzz_db::{
     activity::{
-        self, Cursor, Marker, Page, Removed, Row, RowKind, Select, Totals, DEFAULT_LIMIT, MAX_LIMIT,
+        self, Cursor, FollowChanges, Marker, Page, Removed, Row, RowKind, Select, Totals,
+        UnreadMentions, DEFAULT_LIMIT, MAX_LIMIT,
     },
-    personal_read::{parse_event_id, ReadIntent, ReadTarget, MAX_INTENTS},
+    personal_read::{parse_event_id, FollowPage, ReadIntent, ReadTarget, MAX_INTENTS},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -40,6 +41,14 @@ pub(super) struct MentionsQuery {
     limit: Option<usize>,
     /// Only the mentions not yet read.
     unread: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FollowsQuery {
+    /// The `next` of an earlier read: only what changed after it.
+    after: Option<u64>,
+    limit: Option<usize>,
 }
 
 /// Unique kinds in wire order; `None` when a name is unknown, repeated, or
@@ -151,6 +160,9 @@ struct Listing<'a> {
     next: Option<String>,
     marker: Option<String>,
     reset: bool,
+    unread_mentions: Option<&'a UnreadMentions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow_changes: Option<FollowChanges>,
 }
 
 /// A page of the mention feed: only rows and where they continue.
@@ -166,6 +178,29 @@ enum Shape {
     Page,
     Since,
     Mentions,
+}
+
+/// The most a row's read anchor adds to its serialized row: both ids and the
+/// longest `at`.
+const ANCHOR_BYTES: usize = 196;
+/// The most `unread_mentions` adds to a response: each quoted id and its
+/// comma, and the object around them.
+const UNREAD_MENTIONS_BYTES: usize = activity::MAX_UNREAD_MENTIONS * 67 + 64;
+
+impl Shape {
+    /// The response limit. A `since` read has room for every changed row's
+    /// read anchor and the unread mentions on top of the usual limit, so a
+    /// delta does not start over only because it carries them.
+    fn limit(self) -> usize {
+        match self {
+            Shape::Since => {
+                auth::MAX_RESPONSE_BYTES
+                    + activity::MAX_SINCE_ROWS * ANCHOR_BYTES
+                    + UNREAD_MENTIONS_BYTES
+            }
+            Shape::Page | Shape::Mentions => auth::MAX_RESPONSE_BYTES,
+        }
+    }
 }
 
 /// The serialized response body, at most `limit` bytes unless a single row
@@ -189,6 +224,8 @@ fn body(mut page: Page, filter: &str, shape: Shape, limit: usize) -> Result<Vec<
                 next,
                 marker: page.marker.map(Marker::encode),
                 reset: page.reset,
+                unread_mentions: page.unread_mentions.as_ref(),
+                follow_changes: page.follow_changes,
             }),
         }
         .map_err(|_| Error::unavailable())?;
@@ -223,7 +260,7 @@ pub(super) async fn activity(
             Select::Since(_) => Shape::Since,
             _ => Shape::Page,
         };
-        auth::json_response(body(page, &filter, shape, auth::MAX_RESPONSE_BYTES)?)
+        auth::json_response(body(page, &filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
@@ -242,20 +279,14 @@ pub(super) async fn mentions(
         let Query(query) = query.map_err(|_| Error::invalid())?;
         let (query, filter) = parse_mentions(query).ok_or_else(Error::invalid)?;
         let page = read(&state, &headers, &principal, &query).await?;
-        auth::json_response(body(
-            page,
-            filter,
-            Shape::Mentions,
-            auth::MAX_RESPONSE_BYTES,
-        )?)
+        let shape = Shape::Mentions;
+        auth::json_response(body(page, filter, shape, shape.limit())?, shape.limit())
     })
     .await
     .map_err(|_| Error::unavailable())?
 }
 
-/// Read rows and release them only after admission and the actor's
-/// membership of every row's channel are rechecked outside the read's
-/// snapshot.
+/// Read rows and [`release`] them.
 async fn read(
     state: &AppState,
     headers: &HeaderMap,
@@ -277,18 +308,48 @@ async fn read(
             }
             _ => Error::unavailable(),
         })?;
-    auth::recheck(state, headers, principal).await?;
-    let channels: Vec<Uuid> = page
+    release(state, headers, principal, page).await
+}
+
+/// Release a page only after admission and the actor's membership of the
+/// channel of every row and unread mention are rechecked outside the read's
+/// snapshot.
+pub(super) async fn release(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    page: Page,
+) -> Result<Page, Error> {
+    let mentioned = page
+        .unread_mentions
+        .iter()
+        .flat_map(|unread| &unread.channels);
+    let channels = page
         .rows
         .iter()
         .map(|row| row.channel_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .chain(mentioned.copied())
         .collect();
+    recheck_members(state, headers, principal, channels).await?;
+    Ok(page)
+}
+
+/// Admission, and the actor's membership of every channel in `channels`, as
+/// they are now.
+async fn recheck_members(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    channels: BTreeSet<Uuid>,
+) -> Result<(), Error> {
+    auth::recheck(state, headers, principal).await?;
     let memberships = state
         .db
         .membership_pairs(
-            Scope::Channels(principal.tenant.community(), channels.to_vec()),
+            Scope::Channels(
+                principal.tenant.community(),
+                channels.iter().copied().collect(),
+            ),
             &[principal.actor.to_bytes().to_vec()],
         )
         .await
@@ -296,7 +357,58 @@ async fn read(
     if memberships.len() != channels.len() {
         return Err(Error::unavailable());
     }
+    Ok(())
+}
+
+/// The person's thread choices, released as [`read`] releases rows.
+async fn read_follows(
+    state: &AppState,
+    headers: &HeaderMap,
+    principal: &auth::Principal,
+    after: i64,
+    limit: usize,
+    roots: Option<&[[u8; 32]]>,
+) -> Result<FollowPage, Error> {
+    let page = state
+        .db
+        .personal_thread_follows(
+            Scope::User(principal.tenant.community(), principal.actor),
+            after,
+            limit,
+            roots,
+        )
+        .await
+        .map_err(|_| Error::unavailable())?;
+    let channels = page
+        .follows
+        .iter()
+        .map(|follow| follow.channel_id)
+        .collect();
+    recheck_members(state, headers, principal, channels).await?;
     Ok(page)
+}
+
+/// `GET /me/follows`: the person's thread choices, in the order they changed.
+pub(super) async fn follows(
+    State(state): State<Arc<AppState>>,
+    slot: crate::access::AccessSlot,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+    query: Result<Query<FollowsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Response, Error> {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let principal = auth::authorize(&state, &slot, &headers, &uri, "GET", None).await?;
+        let Query(query) = query.map_err(|_| Error::invalid())?;
+        let after = i64::try_from(query.after.unwrap_or(0)).map_err(|_| Error::invalid())?;
+        let limit = query.limit.unwrap_or(DEFAULT_LIMIT);
+        if !(1..=MAX_LIMIT).contains(&limit) {
+            return Err(Error::invalid());
+        }
+        let page = read_follows(&state, &headers, &principal, after, limit, None).await?;
+        auth::response(json!(page))
+    })
+    .await
+    .map_err(|_| Error::unavailable())?
 }
 
 /// Updated rows for the contexts a batch applied to. A context in a channel
@@ -355,6 +467,8 @@ pub(super) async fn write(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut outcomes = Vec::with_capacity(batch.intents.len());
     let mut applied = Vec::new();
+    let mut followed = BTreeSet::new();
+    let mut changed = false;
     for item in batch.intents {
         let Ok(intent) = serde_json::from_value::<ReadIntent>(item) else {
             outcomes.push(json!({"status":"invalid"}));
@@ -362,18 +476,43 @@ pub(super) async fn write(
         };
         // A deadline/DB failure after commit is ambiguous, not a false failure.
         // Earlier acknowledged commits survive all later projection/item failures.
-        let outcome = tokio::time::timeout_at(
+        let (outcome, intent_changed, conversation) = tokio::time::timeout_at(
             deadline,
             write_intent(&state, &headers, &principal, &intent),
         )
         .await
-        .unwrap_or_else(|_| json!({"status":"unknown","retryable":true}));
+        .unwrap_or_else(|_| (json!({"status":"unknown","retryable":true}), false, false));
         if outcome["status"] == "applied" && !applied.contains(intent.target()) {
             applied.push(intent.target().clone());
         }
+        if outcome["status"] == "applied" && matches!(intent, ReadIntent::SetFollow { .. }) {
+            // An applied intent's root was valid.
+            followed.extend(intent.target().root_id.as_deref().and_then(parse_event_id));
+        }
+        if conversation {
+            let channel = ReadTarget {
+                channel_id: intent.target().channel_id,
+                root_id: None,
+            };
+            if !applied.contains(&channel) {
+                applied.push(channel);
+            }
+        }
+        changed |= intent_changed;
         outcomes.push(outcome);
     }
+    // One signal per request that changed read state, to every connection
+    // of this person that asked for it, the writing device's included. An
+    // `applied` intent that changed nothing tells no other device anything.
+    let signal = changed
+        .then(|| super::signal::spawn(&state, &principal.tenant, principal.actor))
+        .flatten();
     let mut body = json!({ "outcomes": outcomes });
+    // The content of the signal that covers this request and no other, so
+    // the device that sent it can tell its own.
+    if let Some(signal) = signal {
+        body["signal"] = json!(signal);
+    }
     // Committed outcomes stand even when their rows cannot be read in the
     // remaining budget: omit them. The person's other devices learn of the
     // change from their next `since` read.
@@ -382,23 +521,39 @@ pub(super) async fn write(
     {
         body["rows"] = json!(rows);
     }
+    // What each followed thread is now: a newer choice may have stood, and a
+    // thread with no reply has no row to say so.
+    if !followed.is_empty() {
+        let roots: Vec<[u8; 32]> = followed.into_iter().collect();
+        let read = read_follows(&state, &headers, &principal, 0, roots.len(), Some(&roots));
+        if let Ok(Ok(page)) = tokio::time::timeout_at(deadline, read).await {
+            body["follows"] = json!(page.follows);
+        }
+    }
     auth::response(body)
 }
 
 // Preserve earlier committed outcomes while distinguishing a definite denial
-// before the transaction from an ambiguous storage/timeout failure.
+// before the transaction from an ambiguous storage/timeout failure. The
+// outcome is the wire value. The two flags, which the wire does not carry,
+// say whether the intent changed read state and whether it also changed its
+// conversation's row.
 pub(super) async fn write_intent(
     state: &AppState,
     headers: &HeaderMap,
     principal: &auth::Principal,
     intent: &ReadIntent,
-) -> Value {
+) -> (Value, bool, bool) {
     if let Err(error) = auth::recheck(state, headers, principal).await {
-        return if error.terminal_denial() {
-            json!({"status":"blocked"})
-        } else {
-            json!({"status":"unknown","retryable":true})
-        };
+        return (
+            if error.terminal_denial() {
+                json!({"status":"blocked"})
+            } else {
+                json!({"status":"unknown","retryable":true})
+            },
+            false,
+            false,
+        );
     }
     match state
         .db
@@ -408,8 +563,8 @@ pub(super) async fn write_intent(
         )
         .await
     {
-        Ok(outcome) => json!(outcome),
-        Err(_) => json!({"status":"unknown","retryable":true}),
+        Ok(result) => (json!(result.outcome), result.changed, result.conversation),
+        Err(_) => (json!({"status":"unknown","retryable":true}), false, false),
     }
 }
 
@@ -451,6 +606,8 @@ mod tests {
             }),
             unread: true,
             state: "default",
+            follow: None,
+            anchor: None,
             sort_at: 1_700_000_000_000_000 - i as i64,
         }
     }
@@ -498,7 +655,7 @@ mod tests {
         assert_eq!(
             since,
             json!({"rows":[],"removed":[],"totals":null,"next":null,"marker":null,
-                "reset":true})
+                "reset":true,"unread_mentions":null})
         );
 
         // The mention feed is only rows and where they continue, cut the same way.
@@ -511,12 +668,109 @@ mod tests {
     }
 
     #[test]
+    fn a_since_read_that_fit_before_anchors_still_fits_with_them() {
+        let page = |text: &str, anchor: Option<&activity::Anchor>| Page {
+            rows: (0..activity::MAX_SINCE_ROWS)
+                .map(|i| Row {
+                    anchor: anchor.cloned(),
+                    ..row(i, text)
+                })
+                .collect(),
+            totals: Some(Totals::default()),
+            marker: Some(Marker {
+                seq: i64::MAX,
+                micros: i64::MAX,
+            }),
+            ..Page::default()
+        };
+        let filter = filter_tag(&RowKind::LIST);
+        let size = |page: Page| {
+            body(page, &filter, Shape::Since, usize::MAX)
+                .unwrap_or_else(|_| panic!("body"))
+                .len()
+        };
+
+        // Previews as long as fit the response limit without anchors.
+        let slack = auth::MAX_RESPONSE_BYTES - size(page("", None));
+        let preview_bytes = slack / activity::MAX_SINCE_ROWS;
+        let wide = "\u{4e2d}".repeat(preview_bytes / 3);
+        let text = wide + &"x".repeat(preview_bytes % 3);
+        assert!(text.chars().count() <= activity::PREVIEW_CHARS);
+
+        // The anchor a read row carries pushes them over it.
+        let read = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: 1_700_000_000,
+            }),
+            unread_from: None,
+        };
+        assert!(size(page(&text, None)) <= auth::MAX_RESPONSE_BYTES);
+        assert!(size(page(&text, Some(&read))) > auth::MAX_RESPONSE_BYTES);
+
+        // No anchor adds more than `ANCHOR_BYTES` to its row.
+        let largest = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        let row_bytes = |row: &Row| serde_json::to_vec(row).unwrap().len();
+        let plain = row(0, &text);
+        let anchored = Row {
+            anchor: Some(largest.clone()),
+            ..plain.clone()
+        };
+        assert!(row_bytes(&anchored) <= row_bytes(&plain) + ANCHOR_BYTES);
+
+        // A `since` read returns every row, each with the largest anchor, and
+        // as many unread mentions as it names.
+        let since = Shape::Since.limit();
+        let fullest = Page {
+            unread_mentions: Some(UnreadMentions {
+                ids: vec!["ab".repeat(32); activity::MAX_UNREAD_MENTIONS],
+                after: i64::MIN,
+                channels: BTreeSet::new(),
+            }),
+            follow_changes: Some(FollowChanges {
+                after: i64::MAX,
+                next: i64::MAX,
+                changed: true,
+            }),
+            ..page(&text, Some(&largest))
+        };
+        let bytes = body(fullest, &filter, Shape::Since, since).unwrap_or_else(|_| panic!("body"));
+        let parsed = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(parsed["reset"], json!(false));
+        assert_eq!(
+            parsed["rows"].as_array().unwrap().len(),
+            activity::MAX_SINCE_ROWS
+        );
+        assert!(auth::json_response(bytes, since).is_ok());
+    }
+
+    #[test]
     fn largest_write_response_fits_the_response_limit() {
         // A control character is the longest a preview character serializes.
         let text = "\u{1}".repeat(activity::PREVIEW_CHARS);
-        let rows: Vec<Row> = (0..MAX_INTENTS).map(|i| row(i, &text)).collect();
+        // Every conversation row can carry both ids of its read anchor.
+        let anchor = activity::Anchor {
+            read_through: Some(activity::ReadThrough {
+                id: Some("ab".repeat(32)),
+                at: i64::MIN,
+            }),
+            unread_from: Some("ab".repeat(32)),
+        };
+        // Each thread intent can also return its conversation's row.
+        let rows: Vec<Row> = (0..2 * MAX_INTENTS)
+            .map(|i| Row {
+                anchor: Some(anchor.clone()),
+                ..row(i, &text)
+            })
+            .collect();
         let outcomes = vec![json!({"status":"unknown","retryable":true}); MAX_INTENTS];
-        let body = json!({ "outcomes": outcomes, "rows": rows });
+        let body = json!({ "outcomes": outcomes, "rows": rows, "signal": "ab".repeat(16) });
         let bytes = serde_json::to_vec(&body).unwrap().len();
         assert!(bytes <= auth::MAX_RESPONSE_BYTES, "{bytes} bytes");
     }

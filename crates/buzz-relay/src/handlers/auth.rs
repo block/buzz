@@ -403,6 +403,27 @@ pub(crate) async fn admitted_owner(
     }
 }
 
+/// Socket refusal for a virtual-issuer admission check (see
+/// [`crate::nip_fi_core::virtual_admission_denial`]).
+pub(crate) const fn virtual_denial(class: buzz_auth::DenialClass) -> AdmissionDenial {
+    match class {
+        buzz_auth::DenialClass::AuthorizationDenied => AdmissionDenial {
+            metric: "nip_fi_virtual_denied",
+            reason: "restricted: authorization denied",
+            outcome: AuthOutcome::NotRelayMember,
+            class,
+            owner_reason: None,
+        },
+        _ => AdmissionDenial {
+            metric: "nip_fi_virtual_unavailable",
+            reason: "restricted: authorization unavailable",
+            outcome: AuthOutcome::RelayMembershipCheckError,
+            class: buzz_auth::DenialClass::AuthorizationUnavailable,
+            owner_reason: None,
+        },
+    }
+}
+
 /// Refusal when a proven agent's owner link cannot be recorded. Without the
 /// link, revoking the owner cannot find the agent's live sockets.
 pub(crate) const OWNER_LINK_ERROR: &str = "error: internal error recording agent owner";
@@ -417,6 +438,7 @@ pub(crate) fn owner_link_denial(
     use crate::api::relay_members::OwnerLink;
     match link {
         OwnerLink::Linked => None,
+        OwnerLink::Revoked => Some(virtual_denial(buzz_auth::DenialClass::AuthorizationDenied)),
         OwnerLink::Conflict if token_owner => Some(AdmissionDenial {
             metric: "agent_owner_mismatch",
             reason: crate::api::relay_members::OWNER_MISMATCH,
@@ -821,6 +843,19 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
                 )
             });
 
+            if crate::nip_fi_core::virtual_owner_conflict(
+                conn.nip_fi_assertion.as_ref(),
+                nip_oa_owner.is_some(),
+            ) {
+                deny_admission(
+                    &conn,
+                    &attempt,
+                    &event_id_hex,
+                    virtual_denial(buzz_auth::DenialClass::AuthorizationDenied),
+                );
+                return;
+            }
+
             // B2: acquire a session effect permit after the last policy read
             // and before the first persistent write — NIP-OA materialization
             // (users + agent-owner rows) — and hold it through the auth commit.
@@ -863,11 +898,12 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             // A token owner that differs from the stored owner is refused
             // (NIP-FI agent keys); an unset stored owner is recorded.
             if let Some(owner) = nip_oa_owner {
-                let link = crate::api::relay_members::link_agent_owner(
+                let link = crate::api::relay_members::link_admission_owner(
                     &state,
                     &conn.tenant,
                     &pubkey,
                     &owner,
+                    conn.nip_fi_assertion.as_ref(),
                 )
                 .await;
                 if let Some(denial) = owner_link_denial(link, token_owner.is_some()) {
@@ -925,18 +961,34 @@ pub async fn handle_auth(event: nostr::Event, conn: Arc<ConnectionState>, state:
             );
             // An admitted owner (NIP-OA, a NIP-FI agent token, or a stored
             // `agent_owner_pubkey`) makes this socket an agent's.
-            let admitted_agent =
+            let owner =
                 match admitted_owner(&state, conn.tenant.community(), pubkey, nip_oa_owner).await {
-                    Ok(Some(owner)) => {
-                        state.conn_manager.set_admitted_owner(conn_id, owner);
-                        true
-                    }
-                    Ok(None) => false,
+                    Ok(owner) => owner,
                     Err(denial) => {
                         deny_admission(&conn, &attempt, &event_id_hex, denial);
                         return;
                     }
                 };
+            if let Some(owner) = owner {
+                state.conn_manager.set_admitted_owner(conn_id, owner);
+            }
+            let admitted_agent = owner.is_some();
+            // The virtual issuer's last checks, after the bind: a concurrent
+            // owner link or grant removal is either seen here or closes the
+            // bound socket.
+            if let Some(assertion) = &conn.nip_fi_assertion {
+                if let Some(class) = crate::nip_fi_core::virtual_admission_denial(
+                    &state,
+                    conn.tenant.community(),
+                    assertion,
+                    owner,
+                )
+                .await
+                {
+                    deny_admission(&conn, &attempt, &event_id_hex, virtual_denial(class));
+                    return;
+                }
+            }
             let denial = match final_admission_denial(
                 &state,
                 conn.tenant.community(),
@@ -1317,7 +1369,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -1733,7 +1785,7 @@ mod tests {
                 .expect("pubsub manager"),
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let db = buzz_db::Db::from_pool(pool);
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -2625,6 +2677,86 @@ mod tests {
                 builder = builder.tag(Tag::parse(tag).unwrap());
             }
             builder.sign_with_keys(keys).unwrap()
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_root_refuses_separate_owner_before_link() {
+            let f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let client = nostr::Keys::generate();
+            f.edit(&client, true).await;
+            let key = client.public_key();
+            let tag = buzz_sdk::nip_oa::compute_auth_tag(&f.owner, &key, "").unwrap();
+            let (mut conn, _ctrl) = registered_pending_conn(&f.state, f.community, "client");
+            std::sync::Arc::get_mut(&mut conn).unwrap().nip_fi_assertion =
+                Some(f.assertion(&client, None).await);
+            handle_auth(
+                signed_auth(&client, "client", Some(serde_json::from_str(&tag).unwrap())),
+                conn.clone(),
+                f.state.clone(),
+            )
+            .await;
+            assert!(conn.cancel.is_cancelled());
+            assert!(
+                crate::handlers::auth::admitted_owner(&f.state, f.community, key, None)
+                    .await
+                    .unwrap_or_else(|_| panic!("read owner"))
+                    .is_none(),
+                "refused proof must not link an owner"
+            );
+        }
+
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn virtual_client_live_checks_observe_new_owner() {
+            let f = crate::nip_fi_core::tests::postgres_tests::Fixture::new(
+                sqlx::PgPool::connect(&crate::test_support::database_url())
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let client = nostr::Keys::generate();
+            f.edit(&client, true).await;
+            let key = client.public_key();
+            use crate::nip_fi_virtual_trust::{
+                live_grant_current, AudioFrameVerdict, AudioLiveGrant,
+            };
+            let session =
+                crate::nip_fi_core::NipFiSession::from_assertion(&f.assertion(&client, None).await);
+            let (conn, _ctrl) = registered_pending_conn(&f.state, f.community, "live");
+            f.state.conn_manager.set_authenticated_identity(
+                conn.conn_id,
+                key.to_bytes().to_vec(),
+                Some(session.clone()),
+            );
+            conn.community_control
+                .set_proven_identity(key.to_bytes().to_vec(), Some(session));
+            let audio =
+                AudioLiveGrant::new(&f.state, f.community, &conn.community_control).unwrap();
+            assert!(live_grant_current(&f.state, conn.conn_id).await.unwrap());
+            assert!(matches!(audio.check().await, AudioFrameVerdict::Admitted));
+            let scope = Scope::Home(f.community);
+            for user in [key, f.owner.public_key()] {
+                f.state
+                    .db
+                    .ensure_user(scope.clone(), user.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            assert!(f
+                .state
+                .db
+                .set_agent_owner(scope, key.as_bytes(), f.owner.public_key().as_bytes())
+                .await
+                .unwrap());
+            let root_current = live_grant_current(&f.state, conn.conn_id).await.unwrap();
+            let audio_current = matches!(audio.check().await, AudioFrameVerdict::Admitted);
+            assert_eq!((root_current, audio_current), (false, false));
         }
 
         /// An owner ban landing after AUTH's first checks but before its final
@@ -3679,7 +3811,7 @@ mod tests {
                     .expect("pubsub manager"),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -4770,7 +4902,7 @@ mod tests {
                     .expect("pubsub manager"),
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(

@@ -10,10 +10,24 @@ use uuid::Uuid;
 
 mod events;
 mod ownership;
+pub use events::{Skipped, SkippedDefinition};
 mod plan;
 #[cfg(test)]
 mod postgres_tests;
 mod rows;
+
+/// Every table profile cleanup changes, from its row tables, for the table
+/// registry's check. `CHILDREN` is the list the cleanup runs; the four
+/// top-level tables are listed by hand, so a new top-level `Table` must be
+/// added here too.
+#[cfg(test)]
+pub(super) fn cleaned_tables() -> Vec<&'static str> {
+    [&rows::EVENTS, &rows::HEADS, &rows::ARCHIVES, &rows::USERS]
+        .into_iter()
+        .chain(rows::CHILDREN)
+        .map(|table| table.name)
+        .collect()
+}
 
 /// Explicit scope for standalone profile preview and deletion.
 pub struct ProfileBatchOptions {
@@ -43,6 +57,11 @@ pub struct ProfileBatchSummary {
     /// Outstanding prerequisites observed before preceding stages have applied changes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub prerequisites: Vec<String>,
+    /// Agent definitions left in place because this community cannot confirm
+    /// they are the target's to delete. They never block cleanup. A workflow
+    /// stage keeps them across retries in its `skipped` metadata.
+    #[serde(skip_serializing_if = "Skipped::is_empty")]
+    pub skipped: Skipped,
 }
 
 #[derive(Clone)]
@@ -58,6 +77,13 @@ struct Plan {
     scope: Scope,
     ops: Vec<rows::Operation>,
     blockers: Vec<String>,
+    skipped: Skipped,
+    /// Agents whose definitions are deleted only because they have no user
+    /// row here; every write rechecks that none has appeared.
+    absent: Vec<String>,
+    /// Lengths of the leading groups of operations that must each commit
+    /// whole: those definitions and their dependents.
+    atomic: Vec<usize>,
 }
 
 impl UserDeletionStore {
@@ -121,7 +147,7 @@ impl UserDeletionStore {
         sqlx::query("SET statement_timeout='30s'")
             .execute(&mut conn)
             .await?;
-        sqlx::query("SET lock_timeout='3s'")
+        sqlx::query("SET lock_timeout='30s'")
             .execute(&mut conn)
             .await?;
         sqlx::query("SET TIME ZONE 'UTC'")
@@ -131,13 +157,41 @@ impl UserDeletionStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *snapshot)
             .await?;
-        let plan = plan::build(&mut snapshot, options).await?;
+        let mut plan = plan::build(&mut snapshot, options).await?;
         snapshot.rollback().await?;
+        // Each group of definitions selected because their agent has no user
+        // row here commits whole with its dependents; the rest one row at a time.
+        let mut units = Vec::new();
+        let mut at = 0;
+        for len in &plan.atomic {
+            units.push(at..at + len);
+            at += len;
+        }
+        units.extend((at..plan.ops.len()).map(|i| i..i + 1));
+        let costs: Vec<usize> = units
+            .iter()
+            .map(|unit| {
+                plan.ops[unit.clone()]
+                    .iter()
+                    .map(rows::Operation::cost)
+                    .sum()
+            })
+            .collect();
+        let largest = costs[..plan.atomic.len()]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        if largest > 100 {
+            plan.blockers.push(format!("an agent definition selected because its agent has no user row here, with its dependents, needs {largest} row mutations in one batch, more than the maximum batch-size of 100; operator review required"));
+        } else if largest > usize::from(options.batch_size) {
+            plan.blockers.push(format!("an agent definition selected because its agent has no user row here, with its dependents, needs one batch; rerun with batch-size of at least {largest}"));
+        }
         line(
             writer,
             &json!({"record":"profile_batches_start", "community":options.community,
             "target_pubkeys":plan.scope.targets, "read_only":!delete,
-            "blockers":plan.blockers,
+            "blockers":plan.blockers, "skipped":plan.skipped,
             "retained":["deletion records", "replay protection", "repositories"],
             "external_work":["media objects", "client caches", "online admission and writer fencing"]}),
         )?;
@@ -156,23 +210,37 @@ impl UserDeletionStore {
                 "profile prerequisites unresolved; see printed blockers; no changes made",
             ));
         }
+        let absent_bytes: Vec<Vec<u8>> = plan
+            .absent
+            .iter()
+            .map(|p| hex::decode(p).map_err(|_| invalid("invalid agent key")))
+            .collect::<Result<_>>()?;
+        // Journal skips before the first write, and again with each agent
+        // removal, so a retry that can no longer discover a removed agent
+        // still reports what was left in place.
+        let mut skipped = plan.skipped.clone();
+        if delete {
+            if let Some(stage) = stage {
+                skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
+            }
+        }
         // Sign before the first mutation: a missing/wrong key cannot strand a partial deletion.
         let replacements = events::sign_snapshots(&plan, signer.as_ref())?;
         let mut groups = Vec::new();
         let mut start = 0;
         let mut count = 0;
-        for (index, op) in plan.ops.iter().enumerate() {
-            if op.cost() > usize::from(options.batch_size) {
+        for (unit, &cost) in units.iter().zip(&costs) {
+            if unit.len() == 1 && cost > usize::from(options.batch_size) {
                 return Err(invalid(
                     "archive replacement needs batch-size of at least 2",
                 ));
             }
-            if count + op.cost() > usize::from(options.batch_size) {
-                groups.push(&plan.ops[start..index]);
-                start = index;
+            if count > 0 && count + cost > usize::from(options.batch_size) {
+                groups.push(&plan.ops[start..unit.start]);
+                start = unit.start;
                 count = 0;
             }
-            count += op.cost();
+            count += cost;
         }
         if start < plan.ops.len() {
             groups.push(&plan.ops[start..]);
@@ -195,7 +263,7 @@ impl UserDeletionStore {
                 let mut raw = self.pool.begin().await?;
                 for setting in [
                     "SET LOCAL statement_timeout='30s'",
-                    "SET LOCAL lock_timeout='3s'",
+                    "SET LOCAL lock_timeout='30s'",
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
                     // scope-lint: manual: SET LOCAL session settings read no table
@@ -222,24 +290,37 @@ impl UserDeletionStore {
                 )
                 .await?;
                 ownership::recheck(tx.conn(), &plan.scope, &remaining_targets).await?;
+                if !absent_bytes.is_empty() {
+                    let appeared: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=ANY($2::bytea[]))")
+                        .bind(plan.scope.community).bind(&absent_bytes).fetch_one(tx.conn()).await?;
+                    if appeared {
+                        return Err(invalid("an agent named by a planned agent definition now has a user row; retry to re-plan, which skips it"));
+                    }
+                }
                 for op in *batch {
                     rows::apply(&mut tx, &plan.scope, op, &replacements).await?;
+                }
+                // Removing an agent's row hides its definitions from later
+                // plans, so record the ones left in place in the same commit.
+                let mut found = Skipped::default();
+                for op in *batch {
+                    if let Some(agent) = removed_agent(op, &plan.scope)? {
+                        found.merge(events::definitions_of(tx.conn(), &plan.scope, agent).await?);
+                    }
+                }
+                if !found.is_empty() {
+                    match stage {
+                        Some((_, id)) => skipped = journal_skipped(tx.conn(), id, &found).await?,
+                        None => skipped.merge(found),
+                    }
                 }
                 if let Some((lease, _)) = stage {
                     crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
                 }
                 tx.commit().await?;
                 for op in *batch {
-                    if op.table.name == "users" {
-                        let key = op.key["pubkey"]
-                            .as_str()
-                            .ok_or_else(|| invalid("invalid identity key"))?;
-                        let key = key
-                            .strip_prefix("\\x")
-                            .ok_or_else(|| invalid("invalid identity key"))?;
-                        if key != plan.scope.human {
-                            remaining_targets.retain(|p| p != key);
-                        }
+                    if let Some(agent) = removed_agent(op, &plan.scope)? {
+                        remaining_targets.retain(|p| p != agent);
                     }
                 }
                 line(
@@ -267,6 +348,37 @@ impl UserDeletionStore {
                 ));
             }
             tx.commit().await?;
+            skipped.merge(remaining.skipped.clone());
+            if let Some(stage) = stage {
+                skipped = self.record_skipped(stage, &plan.scope, &skipped).await?;
+            }
+            // The journal keeps history; the result lists what still exists.
+            // A later attempt may have deleted a definition an earlier one kept.
+            // The final check's definitions come first so a capped journal of
+            // since-deleted events cannot crowd out ones known to remain.
+            let history = surviving(&mut conn, plan.scope.community, skipped).await?;
+            skipped = remaining.skipped;
+            skipped.merge(history);
+            if let Some((lease, id)) = stage {
+                let mut tx = self.pool.begin().await?;
+                super::validate_cleanup_stage(
+                    &mut tx,
+                    lease,
+                    id,
+                    "purge_profile",
+                    Some(plan.scope.community),
+                    &plan.scope.human,
+                )
+                .await?;
+                sqlx::query(
+                    "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped}', $2), updated_at = clock_timestamp() WHERE id = $1",
+                )
+                .bind(id)
+                .bind(serde_json::to_value(&skipped)?)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            }
         }
         let summary = ProfileBatchSummary {
             record: if delete {
@@ -280,6 +392,7 @@ impl UserDeletionStore {
             batches,
             target_pubkeys: plan.scope.targets,
             prerequisites: plan.blockers,
+            skipped,
         };
         line(writer, &summary)?;
         conn.close().await?;
@@ -287,12 +400,108 @@ impl UserDeletionStore {
     }
 }
 
+impl UserDeletionStore {
+    /// Merge `skipped` into the stage's journal, validating the stage first.
+    async fn record_skipped(
+        &self,
+        (lease, stage_id): (&EntityLease, Uuid),
+        scope: &Scope,
+        skipped: &Skipped,
+    ) -> Result<Skipped> {
+        let mut tx = self.pool.begin().await?;
+        super::validate_cleanup_stage(
+            &mut tx,
+            lease,
+            stage_id,
+            "purge_profile",
+            Some(scope.community),
+            &scope.human,
+        )
+        .await?;
+        let merged = journal_skipped(&mut tx, stage_id, skipped).await?;
+        tx.commit().await?;
+        Ok(merged)
+    }
+}
+
+/// Merge `skipped` into the stage's `skipped_journal`, the history of every
+/// definition any attempt left in place, and return the merged journal. The
+/// caller holds the stage's parent lock.
+async fn journal_skipped(
+    conn: &mut PgConnection,
+    stage_id: Uuid,
+    skipped: &Skipped,
+) -> Result<Skipped> {
+    let stored: Option<Value> = sqlx::query_scalar(
+        "SELECT metadata_json->'skipped_journal' FROM entity_deletion_stage_history WHERE id=$1",
+    )
+    .bind(stage_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mut merged: Skipped = match stored {
+        Some(stored) => serde_json::from_value(stored)?,
+        None => Skipped::default(),
+    };
+    merged.merge(skipped.clone());
+    if !merged.is_empty() {
+        sqlx::query(
+            "UPDATE entity_deletion_stage_history SET metadata_json = jsonb_set(metadata_json, '{skipped_journal}', $2), updated_at = clock_timestamp() WHERE id = $1",
+        )
+        .bind(stage_id)
+        .bind(serde_json::to_value(&merged)?)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(merged)
+}
+
+/// Keep only the definitions whose events still exist here.
+async fn surviving(
+    conn: &mut PgConnection,
+    community: Uuid,
+    mut skipped: Skipped,
+) -> Result<Skipped> {
+    let ids: Vec<Vec<u8>> = skipped
+        .definitions
+        .iter()
+        .map(|d| hex::decode(&d.event).map_err(|_| invalid("invalid skipped event id")))
+        .collect::<Result<_>>()?;
+    let kept: Vec<String> = sqlx::query_scalar(
+        "SELECT encode(id,'hex') FROM events WHERE community_id=$1 AND id=ANY($2::bytea[])",
+    )
+    .bind(community)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?;
+    skipped.definitions.retain(|d| kept.contains(&d.event));
+    Ok(skipped)
+}
+
+/// The agent whose identity row `op` removes, if any.
+fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'a str>> {
+    if op.table.name != "users" {
+        return Ok(None);
+    }
+    let key = op.key["pubkey"]
+        .as_str()
+        .and_then(|key| key.strip_prefix("\\x"))
+        .ok_or_else(|| invalid("invalid identity key"))?;
+    Ok((key != scope.human).then_some(key))
+}
+
+/// Take the community deletion lock. Shared, like every serving writer, it
+/// keeps whole-community deletion and content batches out but never waits on
+/// or blocks normal writes; each delete matches its previewed fingerprint, so
+/// a row a writer changes meanwhile rolls the batch back for a rerun.
+/// An agent whose user row is still being created when a batch checks for it
+/// is not seen, and the account's own definition of it goes. That is the same
+/// result as the agent joining just after the batch.
 async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::deletion::SCHEMA_DESTRUCTION_LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))")
         .bind(crate::deletion::community_deletion_lock_key(
             buzz_core::CommunityId::from_uuid(scope.community),
         ))

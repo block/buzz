@@ -126,19 +126,46 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
         } else if matches!(table, "workflow_runs" | "workflow_approvals") {
             workflows::scrub(tx, number, table, expected).await?;
         } else {
+            let mentions = table == "event_mentions";
+            let returning = if mentions {
+                " RETURNING t.event_id, t.event_created_at, t.channel_id, t.pubkey_hex"
+            } else {
+                ""
+            };
             let query = format!(
                 "DELETE FROM {table} t USING content_batch_work w
                 WHERE t.community_id=$1 AND w.table_name=$2 AND w.batch=$3 AND {pred}
-                  AND w.action='would_delete'"
+                  AND w.action='would_delete'{returning}"
             );
-            // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
-            let affected = sqlx::query(sqlx::AssertSqlSafe(query))
-                .bind(community)
-                .bind(table)
-                .bind(number)
-                .execute(tx.conn())
-                .await?
-                .rows_affected();
+            let affected = if mentions {
+                // The mentioned users' index rows are not deleted here: that
+                // is another key. Queue the cleanup, carrying who each event
+                // mentioned, in this transaction.
+                // scope-lint: manual: deletes from event_mentions WHERE t.community_id=$1; content_batch_work is not a tenant table
+                let rows: Vec<crate::user_mentions::MentionRow> =
+                    sqlx::query_as(sqlx::AssertSqlSafe(query))
+                        .bind(community)
+                        .bind(table)
+                        .bind(number)
+                        .fetch_all(tx.conn())
+                        .await?;
+                let affected = rows.len() as u64;
+                crate::user_mentions::stage_removed(
+                    tx,
+                    &crate::user_mentions::removed_from_rows(rows),
+                )
+                .await?;
+                affected
+            } else {
+                // scope-lint: manual: deletes from {table} WHERE t.community_id=$1; content_batch_work is not a tenant table
+                sqlx::query(sqlx::AssertSqlSafe(query))
+                    .bind(community)
+                    .bind(table)
+                    .bind(number)
+                    .execute(tx.conn())
+                    .await?
+                    .rows_affected()
+            };
             if affected as usize != expected {
                 return Err(invalid(
                     "planned rows missing or unsupported action; current batch rolled back",
@@ -203,7 +230,8 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .bind(number)
     .fetch_all(tx.conn())
     .await?;
-    let legacy = legacy_replies::needed(tx.conn(), community, &removed).await?;
+    let legacy =
+        legacy_replies::needed(tx.conn(), community, &removed, legacy_replies::LOCKED).await?;
     if referenced || !legacy.is_empty() {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }
@@ -240,16 +268,7 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
         .execute(tx.conn()).await?;
-    sqlx::query(
-        "DELETE FROM thread_metadata tm USING content_batch_work w
-        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
-          AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
-          AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
-    )
-    .bind(community)
-    .bind(number)
-    .execute(tx.conn())
-    .await?;
+    erase_event_metadata(tx, number).await?;
     sqlx::query(
         "DELETE FROM events e USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -263,9 +282,34 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     Ok(())
 }
 
+async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
+    let community = *tx.community().as_uuid();
+    sqlx::query(
+        "DELETE FROM thread_metadata tm USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
+          AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
+          AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
+        "DELETE FROM agent_grant_admissions a USING content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
+          AND a.community_id=$1 AND a.event_id=decode(w.row_key->>'id','hex')",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
+}
+
 /// Clear the activity list's cached previews of the batch's erased and
 /// scrubbed messages: a channel row whose head or head edit is one, and a
-/// thread row whose newest reply is one. Runs while the events and their
+/// thread row whose newest reply is one. When only a row's `other` is one, the
+/// row loses that and keeps its preview. Runs while the events and their
 /// thread metadata still exist, and finds each row by its primary key. The
 /// rows are left unverified, so the next read rebuilds them from what is
 /// left.
@@ -277,7 +321,8 @@ async fn forget_activity_previews(
     sqlx::query(
         "UPDATE channel_heads h SET head_id = NULL, head_created_at = NULL,
             head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
-            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, other_id = NULL,
+            other_created_at = NULL, other_received_at = NULL, seen_at = NULL,
             updated_at = clock_timestamp()
         FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
             JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
@@ -294,8 +339,26 @@ async fn forget_activity_previews(
     .execute(&mut *conn)
     .await?;
     sqlx::query(
+        "UPDATE channel_heads h SET other_id = NULL, other_created_at = NULL,
+            other_received_at = NULL, seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT e.channel_id, e.id FROM content_batch_work w
+            JOIN events e ON e.community_id = $1 AND e.id = decode(w.row_key->>'id','hex')
+                AND e.created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND e.channel_id IS NOT NULL
+                AND e.channel_id <> '00000000-0000-0000-0000-000000000000'::uuid) gone
+        WHERE h.community_id = $1 AND h.channel_id = gone.channel_id
+            AND h.other_id = gone.id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
         "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL,
             seen_at = NULL, updated_at = clock_timestamp()
         FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
             JOIN thread_metadata tm ON tm.community_id = $1
@@ -306,6 +369,23 @@ async fn forget_activity_previews(
                 AND tm.root_event_id IS NOT NULL) gone
         WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
             AND h.activity_id = gone.event_id",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE thread_heads h SET other_id = NULL, other_created_at = NULL,
+            other_received_at = NULL, seen_at = NULL, updated_at = clock_timestamp()
+        FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
+            JOIN thread_metadata tm ON tm.community_id = $1
+                AND tm.event_id = decode(w.row_key->>'id','hex')
+                AND tm.event_created_at = (w.row_key->>'created_at')::timestamptz
+            WHERE w.table_name = 'events' AND w.batch = $2
+                AND w.action IN ('would_delete','would_scrub')
+                AND tm.root_event_id IS NOT NULL) gone
+        WHERE h.community_id = $1 AND h.root_id = gone.root_event_id
+            AND h.other_id = gone.event_id",
     )
     .bind(community)
     .bind(number)
@@ -388,7 +468,8 @@ pub(super) async fn forget_stale_previews(
     sqlx::query(
         "UPDATE channel_heads SET head_id = NULL, head_created_at = NULL,
             head_received_at = NULL, head_pubkey = NULL, head_text = NULL,
-            head_edit_at = NULL, head_edit_id = NULL, seen_at = NULL,
+            head_edit_at = NULL, head_edit_id = NULL, other_id = NULL,
+            other_created_at = NULL, other_received_at = NULL, seen_at = NULL,
             updated_at = clock_timestamp()
         WHERE community_id = $1 AND channel_id = ANY($2) AND head_pubkey = ANY($3)",
     )
@@ -400,6 +481,7 @@ pub(super) async fn forget_stale_previews(
     sqlx::query(
         "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
+            other_id = NULL, other_created_at = NULL, other_received_at = NULL,
             seen_at = NULL, updated_at = clock_timestamp()
         WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
     )

@@ -1594,18 +1594,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "buzz-feature-flags"
-version = "0.1.0"
-dependencies = [
- "buzz-core",
- "http",
- "launchdarkly-server-sdk",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
 name = "buzz-git-gate"
 version = "0.1.0"
 dependencies = [
@@ -1628,6 +1616,8 @@ dependencies = [
  "imagesize",
  "infer",
  "libwebp-sys",
+ "metrics",
+ "metrics-util",
  "mp4",
  "nostr 0.44.7",
  "png",
@@ -1815,7 +1805,6 @@ dependencies = [
  "buzz-datastore-tracing",
  "buzz-db",
  "buzz-deletion",
- "buzz-feature-flags",
  "buzz-git-gate",
  "buzz-media",
  "buzz-outbox",
@@ -1836,6 +1825,7 @@ dependencies = [
  "http-body-util",
  "infer",
  "jsonwebtoken",
+ "launchdarkly-server-sdk",
  "lru 0.16.4",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1933,7 +1923,6 @@ dependencies = [
  "axum",
  "buzz-core",
  "buzz-db",
- "buzz-feature-flags",
  "buzz-search",
  "chrono",
  "hex",
@@ -9587,7 +9576,7 @@ dependencies = [
  "once_cell",
  "serde",
  "sha2 0.11.0",
- "zbus 5.19.0",
+ "zbus 5.19.1",
 ]
 
 [[package]]
@@ -12984,9 +12973,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "2da099b19fd41254aef284ef9072100ec53f8f456bad64bd819155c333253b0b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -13012,7 +13001,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "winnow 1.0.3",
- "zbus_macros 5.19.0",
+ "zbus_macros 5.19.1",
  "zbus_names 4.3.4",
  "zvariant 5.15.0",
 ]
@@ -13025,7 +13014,7 @@ checksum = "74801d001b9e7729adb4f1825b67b398185fed424749aa3d8bacf70417137d9a"
 dependencies = [
  "keyring-core",
  "secret-service 5.2.0",
- "zbus 5.19.0",
+ "zbus 5.19.1",
 ]
 
 [[package]]
@@ -13043,9 +13032,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "6dc816465340e04d4ee24d162b2884cc783a034fa2ab235a7542a6cc6250abdb"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",

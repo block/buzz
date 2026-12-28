@@ -7,14 +7,24 @@ CREATE TABLE personal_read_frontiers (
     through_timestamp TIMESTAMPTZ,
     -- The message whose arrival is through_timestamp; NULL before 0058.
     through_message_id BYTEA CHECK (octet_length(through_message_id) = 32),
-    -- 'default' or 'muted'.
+    -- 'default' or 'muted'; a thread also 'followed' (set_follow). No CHECK,
+    -- so a new value needs no migration.
     state TEXT NOT NULL DEFAULT 'default',
     -- Manual unread; the next mark_through clears it.
     marked_unread BOOLEAN NOT NULL DEFAULT false,
     -- personal_read_accounts.seq at the actor's last write to this row.
     seq BIGINT NOT NULL DEFAULT 0,
     -- When the actor last posted here, was replied to or was tagged. A thread
-    -- in the default state goes quiet 30 days after it.
+    -- in the default state goes quiet 30 days after it. The epoch: followed
+    -- with no engagement (set_follow), so an older relay's unread is not NULL.
     engaged_at TIMESTAMPTZ,
+    -- The message the last "mark unread from here" that moved the position back
+    -- named, and the position it moved it to; read only while through_timestamp
+    -- is still that and through_message_id is NULL. 20261209170110, without a CHECK.
+    unread_from_message_id BYTEA,
+    unread_from_at TIMESTAMPTZ,
+    -- When set_state or set_follow last wrote state. NULL: never explicitly
+    -- set (or set before 20261219191535), so carry_state may apply.
+    state_set_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)
 );

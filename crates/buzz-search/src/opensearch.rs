@@ -79,7 +79,8 @@ use buzz_db::search::{normalized_search_text, page_bounds, PageBounds};
 /// 3: the agent owner of each message's author (`author_owner`).
 /// 4: drop the `content.prefix` edge n-gram subfield.
 /// 5: keep the message text (`content`) in `_source`.
-pub const MAPPING_VERSION: u32 = 5;
+/// 6: content and attachment facets (`has`).
+pub const MAPPING_VERSION: u32 = 6;
 
 /// The mapping version of the index from before generations, which
 /// [`SearchIndex::new`] names `{prefix}messages-v4`: the last relays from
@@ -534,7 +535,7 @@ impl SearchIndex {
             if status == PAYLOAD_TOO_LARGE {
                 return Ok(BulkResponse::PayloadTooLarge);
             }
-            checked(response).await.map(BulkResponse::Body)
+            checked("bulk", response).await.map(BulkResponse::Body)
         };
         // The request timeout starts only once the request is signed, and
         // SigV4 signing can first wait on a credential refresh: bound the
@@ -622,6 +623,11 @@ impl SearchIndex {
         self.search_scored(query, timeout).await.map(Into::into)
     }
 
+    /// Whether this index's mapping supports `search_has` queries.
+    pub(crate) fn supports_has(&self) -> bool {
+        self.mapping().is_ok_and(Mapping::supports_has)
+    }
+
     /// [`Self::search`], keeping each hit's score parts.
     pub(crate) async fn search_scored(
         &self,
@@ -640,14 +646,21 @@ impl SearchIndex {
             })
         };
         let mapping = self.mapping()?;
-        let Some(text) = normalized_search_text(&query.q) else {
+        if !query.has.is_empty() && !mapping.supports_has() {
+            return Err(SearchError::Unsupported(
+                "search_has requires mapping version 6 or newer",
+            ));
+        }
+        let text = normalized_search_text(&query.q);
+        if text.is_none() && query.has.is_empty() {
             return empty();
-        };
+        }
         if offset + i64::from(per_page) > MAX_RESULT_WINDOW {
             return empty();
         }
         let now = chrono::Utc::now().timestamp();
-        let Some(request) = mapping.search_request(query, &text, offset, per_page, now, timeout)
+        let Some(request) =
+            mapping.search_request(query, text.as_deref(), offset, per_page, now, timeout)
         else {
             return empty();
         };
@@ -663,7 +676,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("search", response).await?;
         // A partly failed search is an error, not fewer hits. Serverless
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
@@ -728,7 +741,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_scan", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine("community purge scan timed out".into()));
         }
@@ -766,7 +779,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("count", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine("index document count timed out".into()));
         }
@@ -800,7 +813,7 @@ impl SearchIndex {
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked(response).await?;
+        let body = checked("purge_count", response).await?;
         if body["timed_out"] == true {
             return Err(SearchError::Engine(
                 "community purge count timed out".into(),
@@ -856,7 +869,7 @@ impl SearchIndex {
             if response.status_code().as_u16() == 404 {
                 return Ok(None);
             }
-            checked(response).await.map(Some)
+            checked("visibility_search", response).await.map(Some)
         };
         let Some(body) = tokio::time::timeout(timeout, exchange)
             .await
@@ -940,6 +953,7 @@ mod tests {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
         }
     }
 
@@ -1281,7 +1295,10 @@ mod tests {
 
         // HTTP error path: sentinel is replaced with fixed "unknown".
         let err = index.preflight().await.expect_err("400");
-        assert_eq!(err.kind(), "opensearch rejected: HTTP 400: unknown");
+        assert_eq!(
+            err.kind(),
+            "opensearch rejected: alias_get: HTTP 400: unknown"
+        );
         assert!(!err.kind().contains(sentinel));
 
         // Bulk item error path: sentinel is replaced with fixed "unknown".

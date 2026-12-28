@@ -195,6 +195,8 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
             "nip_fi_profile_heads",
             "archived_identities",
             "event_mentions",
+            // Removing a mention row queues the cleanup of its index row.
+            "outbox",
         ]
         .contains(&table.as_str())
             && !table.starts_with("events_")
@@ -254,6 +256,73 @@ async fn preview_delete_retry_preserve_other_identities_and_communities() {
         .unwrap();
     assert_eq!(second.items, 0);
     assert_eq!(after, export(&f.pool).await);
+}
+
+/// Profile cleanup deletes the subject's `event_mentions` rows in a
+/// community-keyed transaction. The subject's `user_mentions` row is not
+/// deleted there: the transaction queues an item that names the subject, and
+/// the indexer removes the row in the subject's own transaction.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_cleanup_queues_removal_of_the_subjects_index_row() {
+    let f = Fixture::new().await;
+    crate::user_mentions::activate(&f.pool).await.unwrap();
+    f.profiles().await;
+    let subject = f.human.public_key().to_hex();
+    let event: Vec<u8> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id=$1 AND kind=30382")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO user_mentions(community_id,pubkey_hex,event_id,event_created_at,channel_id,event_kind) VALUES($1,$2,$3,now(),$4,30382)")
+        .bind(f.community).bind(&subject).bind(&event).bind(crate::HOME_CHANNEL_ID)
+        .execute(&f.pool).await.unwrap();
+    let rows = |pool: PgPool| {
+        let subject = subject.clone();
+        let community = f.community;
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM user_mentions WHERE community_id=$1 AND pubkey_hex=$2",
+            )
+            .bind(community)
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    f.store
+        .run_profile_batches(
+            &f.options(2),
+            true,
+            Some(&f.relay.secret_key().to_secret_hex()),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows(f.pool.clone()).await,
+        1,
+        "the community-keyed transaction deletes no user row"
+    );
+    let db = crate::Db::from_pool(f.pool.clone());
+    let items = db
+        .outbox_store()
+        .claim_due(
+            &crate::Scope::Home(buzz_core::CommunityId::from_uuid(f.community)),
+            &[crate::user_mentions::OUTBOX_KIND],
+            100,
+            std::time::Duration::from_secs(300),
+        )
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].payload["recipients"], json!([subject]));
+    db.user_mention_indexer().apply(&items[0]).await.unwrap();
+    assert_eq!(rows(f.pool.clone()).await, 0);
 }
 
 #[tokio::test]
@@ -523,6 +592,8 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
                 labels: &[],
                 unlisted: false,
                 admin_adds: false,
+                handle: Default::default(),
+                mentionable: false,
                 members: std::slice::from_ref(&other_bytes),
             },
             &create,
@@ -1391,4 +1462,708 @@ async fn rebuilt_snapshot_keeps_a_survivor_replacement_and_never_names_a_target(
         "unexpected error: {error}"
     );
     assert_eq!(before, export(&f.pool).await);
+}
+
+/// An agent definition is only its signer's claim. The departing account's
+/// own definition goes even when this community has no row for the agent;
+/// one this community cannot confirm is the account's to delete stays, is
+/// reported as skipped, and does not stop the cleanup. RED-on-revert: restore
+/// either hard stop and the deletion fails.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unconfirmed_agent_definitions_are_skipped_not_blocking() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let definition = |agent: &Keys| vec![vec!["d".into(), agent.public_key().to_hex()]];
+    // An agent never seen in this community.
+    let absent = Keys::generate();
+    let own = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            definition(&absent),
+            "absent agent",
+        )
+        .await;
+    // An agent this community records under another owner.
+    let foreign = Keys::generate();
+    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'foreign agent',$3)")
+        .bind(f.community).bind(foreign.public_key().to_bytes().as_slice())
+        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    let claimed = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            definition(&foreign),
+            "foreign agent",
+        )
+        .await;
+    // Another key's definition of the departing account's agent.
+    let others = f
+        .event(
+            f.community,
+            &f.other,
+            30179,
+            definition(&f.agent),
+            "other's definition",
+        )
+        .await;
+    let preview = f
+        .store
+        .preview_profile_plan(&f.options(1), &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(preview.record, "preview_complete");
+    assert_eq!(
+        preview.skipped.definitions.len(),
+        2,
+        "{:?}",
+        preview.skipped
+    );
+    for kept in [&claimed, &others] {
+        assert!(
+            preview
+                .skipped
+                .definitions
+                .iter()
+                .any(|s| s.event == kept.id.to_hex()),
+            "{:?}",
+            preview.skipped
+        );
+    }
+    let deleted = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(deleted.record, "delete_complete");
+    let remaining: Vec<Vec<u8>> =
+        sqlx::query_scalar("SELECT id FROM events WHERE community_id=$1 AND kind IN (30177,30179)")
+            .bind(f.community)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert!(!remaining.contains(&own.id.to_bytes().to_vec()));
+    assert!(remaining.contains(&claimed.id.to_bytes().to_vec()));
+    assert!(remaining.contains(&others.id.to_bytes().to_vec()));
+    let foreign_kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(foreign.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(foreign_kept);
+}
+
+/// A definition planned for deletion because its agent had no user row here
+/// is not deleted once another owner's row for that agent appears before the
+/// write. The batch rolls back, and the retry skips the definition.
+/// RED-on-revert: drop the per-batch recheck and the definition is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn agent_row_appearing_after_planning_keeps_the_definition() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), late.public_key().to_hex()]],
+            "late agent",
+        )
+        .await;
+    let mut inserted = false;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" && !inserted {
+            inserted = true;
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+                        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+                        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+                })
+            });
+        }
+        Ok(())
+    });
+    let error = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut output)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("now has a user row"), "{error}");
+    assert!(inserted);
+    let retry = f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(retry.record, "delete_complete");
+    assert_eq!(retry.skipped.definitions.len(), 1, "{:?}", retry.skipped);
+    assert_eq!(retry.skipped.definitions[0].event, definition.id.to_hex());
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(definition.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept);
+}
+
+/// A definition selected only because its agent has no user row goes in one
+/// batch with its dependents, so an agent row appearing between batches can
+/// never leave a kept definition without its mention row. RED-on-revert:
+/// with the dependents in an earlier batch, the mention is deleted and the
+/// definition kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn absent_agent_definition_commits_with_its_dependents() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let survivor = f.other.public_key().to_hex();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![
+                vec!["d".into(), late.public_key().to_hex()],
+                vec!["p".into(), survivor.clone()],
+            ],
+            "absent agent",
+        )
+        .await;
+    sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) VALUES($1,$2,$3,now(),30177)")
+        .bind(f.community).bind(&survivor).bind(definition.id.to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    // Order the human's profile first, so without the grouping the mention
+    // and the definition land in different batches.
+    sqlx::query("UPDATE events SET created_at=created_at-interval '1 hour' WHERE community_id=$1 AND kind=0")
+        .bind(f.community)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let narrow = f
+        .store
+        .preview_profile_plan(&f.options(1), &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        narrow
+            .prerequisites
+            .iter()
+            .any(|p| p.contains("batch-size of at least 2")),
+        "{:?}",
+        narrow.prerequisites
+    );
+    let before = export(&f.pool).await;
+    assert!(f
+        .store
+        .run_profile_batches(&f.options(1), true, None, &mut Vec::new())
+        .await
+        .is_err());
+    assert_eq!(before, export(&f.pool).await, "narrow batch changed data");
+    // The agent gains another owner's row right after the batch that
+    // removes the mention commits.
+    let mut mentions_batch = false;
+    let mut inserted = false;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" {
+            mentions_batch = record["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["table"] == "event_mentions");
+        }
+        if record["record"] == "batch_committed" && mentions_batch && !inserted {
+            inserted = true;
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+                        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+                        .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+                })
+            });
+        }
+        Ok(())
+    });
+    let first = f
+        .store
+        .run_profile_batches(&f.options(2), true, None, &mut output)
+        .await;
+    assert!(inserted);
+    if first.is_err() {
+        f.store
+            .run_profile_batches(&f.options(2), true, None, &mut Vec::new())
+            .await
+            .unwrap();
+    }
+    let exists = |sql: &'static str| {
+        let pool = f.pool.clone();
+        let community = f.community;
+        let id = definition.id.to_bytes().to_vec();
+        async move {
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(community)
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let kept = exists("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)").await;
+    let mentioned =
+        exists("SELECT EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=$2)")
+            .await;
+    assert_eq!(
+        kept, mentioned,
+        "definition kept={kept} but mention kept={mentioned}"
+    );
+}
+
+/// Independent definitions selected because their agents have no user row
+/// commit in separate batches, so more of them than one batch holds still
+/// complete. RED-on-revert: with all of them in one group, 101 never fits.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn many_absent_agent_definitions_fit_separate_batches() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    for _ in 0..101 {
+        let agent = Keys::generate();
+        f.event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), agent.public_key().to_hex()]],
+            "absent agent",
+        )
+        .await;
+    }
+    let summary = f
+        .store
+        .run_profile_batches(&f.options(100), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(summary.record, "delete_complete");
+    assert!(summary.batches >= 2);
+    let left: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id=$1 AND kind=30177")
+            .bind(f.community)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// An agent gaining an owner while a later batch is pending rolls back only
+/// that batch: its definition and mention row both survive and are reported,
+/// and the definitions in other batches still go with their mentions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn late_owner_in_a_later_batch_keeps_that_group_whole() {
+    let f = Fixture::new().await;
+    let survivor = f.other.public_key().to_hex();
+    let mut definitions = Vec::new();
+    for _ in 0..3 {
+        let agent = Keys::generate();
+        let event = f
+            .event(
+                f.community,
+                &f.human,
+                30177,
+                vec![
+                    vec!["d".into(), agent.public_key().to_hex()],
+                    vec!["p".into(), survivor.clone()],
+                ],
+                "absent agent",
+            )
+            .await;
+        sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) VALUES($1,$2,$3,now(),30177)")
+            .bind(f.community).bind(&survivor).bind(event.id.to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+        definitions.push((event, agent));
+    }
+    let mut proposed = 0;
+    let mut claimed: Option<String> = None;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" {
+            proposed += 1;
+            if proposed == 2 {
+                let item = record["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|i| i["table"] == "events")
+                    .unwrap();
+                let (event, agent) = definitions
+                    .iter()
+                    .find(|(e, _)| item["key"]["id"] == format!("\\x{}", e.id.to_hex()))
+                    .unwrap();
+                claimed = Some(event.id.to_hex());
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+                            .bind(f.community).bind(agent.public_key().to_bytes().as_slice())
+                            .bind(f.other.public_key().to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+                    })
+                });
+            }
+        }
+        Ok(())
+    });
+    let error = f
+        .store
+        .run_profile_batches(&f.options(2), true, None, &mut output)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("now has a user row"), "{error}");
+    let claimed = claimed.unwrap();
+    let retry = f
+        .store
+        .run_profile_batches(&f.options(2), true, None, &mut Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(retry.record, "delete_complete");
+    assert_eq!(retry.skipped.definitions.len(), 1, "{:?}", retry.skipped);
+    assert_eq!(retry.skipped.definitions[0].event, claimed);
+    for (event, _) in &definitions {
+        let id = event.id.to_bytes().to_vec();
+        let kept: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)",
+        )
+        .bind(f.community)
+        .bind(&id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let mentioned: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=$2)",
+        )
+        .bind(f.community)
+        .bind(&id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        let expected = event.id.to_hex() == claimed;
+        assert_eq!((kept, mentioned), (expected, expected), "{}", event.id);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Postgres"]
+async fn late_malformed_agent_signed_definition_keeps_the_agent() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human profile")
+        .await;
+    let mut inserted = false;
+    let mut output = RecordHook(|record: Value| {
+        if record["record"] == "proposed_batch" && !inserted {
+            inserted = true;
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    f.event(
+                        f.community,
+                        &f.agent,
+                        30177,
+                        vec![
+                            vec!["d".into(), Keys::generate().public_key().to_hex()],
+                            vec!["d".into(), Keys::generate().public_key().to_hex()],
+                        ],
+                        "late malformed",
+                    )
+                    .await;
+                })
+            });
+        }
+        Ok(())
+    });
+    let error = f
+        .store
+        .run_profile_batches(&f.options(100), true, None, &mut output)
+        .await
+        .unwrap_err();
+    assert!(inserted);
+    assert!(
+        error.to_string().contains("exactly one d subject"),
+        "{error}"
+    );
+    let agent_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(f.agent.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(agent_row, "the agent's removal must roll back");
+    let retry = f
+        .store
+        .run_profile_batches(&f.options(100), true, None, &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(
+        retry.to_string().contains("exactly one d subject"),
+        "{retry}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn absent_agent_group_over_the_maximum_needs_operator_review() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), Keys::generate().public_key().to_hex()]],
+            "absent agent",
+        )
+        .await;
+    for _ in 0..100 {
+        sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) VALUES($1,$2,$3,now(),30177)")
+            .bind(f.community).bind(Keys::generate().public_key().to_hex()).bind(definition.id.to_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    }
+    let before = export(&f.pool).await;
+    let preview = f
+        .store
+        .preview_profile_plan(&f.options(100), &mut Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        preview
+            .prerequisites
+            .iter()
+            .any(|p| p.contains("needs 101 row mutations")
+                && p.contains("operator review required")
+                && !p.contains("rerun with")),
+        "{:?}",
+        preview.prerequisites
+    );
+    assert!(f
+        .store
+        .run_profile_batches(&f.options(100), true, None, &mut Vec::new())
+        .await
+        .is_err());
+    assert_eq!(export(&f.pool).await, before);
+}
+
+/// Profile cleanup takes the community deletion lock in shared mode, like a
+/// serving writer, so it finishes while a write holds the lock open.
+/// RED-on-revert: take the lock exclusive, and the cleanup waits for the
+/// writer's transaction and misses the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn cleanup_finishes_while_a_writer_holds_the_community_lock() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let mut writer = f.pool.begin().await.unwrap();
+    crate::deletion::guard_community_write(
+        &mut writer,
+        buzz_core::CommunityId::from_uuid(f.community),
+    )
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.rollback().await.unwrap();
+    let left: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(f.human.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!left, "the human's identity row is removed");
+}
+
+/// Deleting definitions of agents with no user row never waits for the
+/// community's writers, even one that is creating such an agent's row. That
+/// row survives, and the account's own definition goes, as if the agent had
+/// joined just after cleanup. RED-on-revert: take the community lock
+/// exclusively for such a batch, and cleanup waits for the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn absent_agent_cleanup_does_not_wait_for_writers() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), late.public_key().to_hex()]],
+            "late agent",
+        )
+        .await;
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        buzz_core::CommunityId::from_uuid(f.community),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+        .bind(f.other.public_key().to_bytes().as_slice()).execute(writer.conn()).await.unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.commit().await.unwrap();
+    let (kept, joined): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2),
+                EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$3)",
+    )
+    .bind(f.community)
+    .bind(definition.id.to_bytes().as_slice())
+    .bind(late.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!kept, "the account's own definition is deleted");
+    assert!(joined, "the agent's row is untouched");
+}
+
+/// Profile cleanup keeps a target user while another writer is adding a
+/// workflow the user owns: the writer has locked the user row and its insert
+/// is still uncommitted when cleanup reaches the user. RED-on-revert: drop
+/// the FOR UPDATE before the dependency check, and cleanup deletes the user,
+/// orphaning the workflow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn workflow_being_created_keeps_its_owner() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let owner = f.human.public_key().to_bytes();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    crate::store::reference_check::require_user(
+        writer.conn(),
+        community,
+        owner.as_slice(),
+        "owner",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflows(community_id,name,owner_pubkey,definition,definition_hash)
+         VALUES($1,'late workflow',$2,'{}',$3)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .bind(vec![0u8; 32])
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("late workflow"), "{error}");
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(kept, "the workflow's owner is kept");
+}
+
+/// Profile cleanup keeps an event while another writer is reacting to it: the
+/// writer has inserted the reaction and locked the event, uncommitted, when
+/// cleanup reaches the event. RED-on-revert: skip the event's `FOR UPDATE`
+/// and recheck, and cleanup deletes the event, orphaning the reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn reaction_being_added_keeps_its_event() {
+    let f = Fixture::new().await;
+    let profile = f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let created_at =
+        chrono::DateTime::from_timestamp(profile.created_at.as_secs() as i64, 0).unwrap();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reactions (community_id,event_created_at,event_id,pubkey,emoji)
+         VALUES ($1,$2,$3,$4,'+')",
+    )
+    .bind(f.community)
+    .bind(created_at)
+    .bind(profile.id.to_bytes().as_slice())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    assert!(crate::store::reference_check::lock_event(
+        writer.conn(),
+        community,
+        profile.id.to_bytes().as_slice(),
+        created_at,
+        true,
+    )
+    .await
+    .unwrap());
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("new reactions rows"), "{error}");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(profile.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept, "the reacted-to event is kept");
 }

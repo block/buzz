@@ -35,7 +35,8 @@ metrics     = { workspace = true }
 [dev-dependencies]
 # Shared SQL text helpers for the migration tests; the crate has no dependencies.
 buzz-migration-lint = { workspace = true }
-# The source scan the control-plane guard test shares with the scope lint.
+# The SQL source scanner the scope lint uses. The control-plane guard test
+# and the `user_mentions` single-writer guard share it.
 buzz-scope-lint = { path = "../buzz-scope-lint" }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { workspace = true }

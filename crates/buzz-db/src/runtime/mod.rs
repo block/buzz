@@ -9,6 +9,7 @@ pub mod migration;
 pub(crate) mod observability;
 pub(crate) mod push_enqueue;
 pub mod replica_fence;
+pub(crate) mod request_deadline;
 mod scope;
 
 pub use cold_start::ColdStartError;
@@ -30,6 +31,7 @@ use sqlx::{PgPool, QueryBuilder};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use buzz_core::nip_fi::CommunityPolicy;
 use buzz_core::{CommunityId, StoredEvent};
 
 /// Extract p-tag mentions from an event and insert into the `event_mentions` table.
@@ -72,23 +74,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 ) -> Result<()> {
     // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
     let community_id = tx.community();
-    let p_tags: Vec<&str> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let tag_vec = tag.as_slice();
-            if tag_vec.len() >= 2
-                && tag_vec[0] == "p"
-                && !buzz_core::filter::is_workflow_owner_attribution(event, tag)
-            {
-                Some(tag_vec[1].as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    if p_tags.is_empty() {
+    // Valid, lowercased p-tag pubkeys; malformed ones are logged and skipped.
+    let valid_pubkeys = crate::user_mentions::mentioned_pubkeys(event);
+    if valid_pubkeys.is_empty() {
         return Ok(());
     }
 
@@ -97,28 +85,6 @@ pub(crate) async fn insert_mentions_in_transaction(
     let created_at = DateTime::from_timestamp(created_at_secs, 0)
         .ok_or(crate::error::DbError::InvalidTimestamp(created_at_secs))?;
     let kind = event.kind.as_u16() as u32;
-
-    // Validate and normalize pubkeys, logging any malformed ones.
-    let valid_pubkeys: Vec<String> = p_tags
-        .into_iter()
-        .filter(|pk| {
-            if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
-                tracing::debug!(
-                    event_id = %event.id,
-                    invalid_ptag = pk,
-                    "skipping malformed p-tag in insert_mentions"
-                );
-                false
-            } else {
-                true
-            }
-        })
-        .map(|pk| pk.to_ascii_lowercase())
-        .collect();
-
-    if valid_pubkeys.is_empty() {
-        return Ok(());
-    }
 
     // Multi-row INSERT ... ON CONFLICT DO NOTHING, chunked to stay under
     // Postgres's 65,535 bind-parameter statement cap (8 binds per row caps a
@@ -172,6 +138,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 
         qb.build().execute(tx.conn()).await?;
     }
+    // The per-user index is written later by an outbox worker, never here:
+    // this transaction holds the event's key, not the mentioned users'.
+    crate::user_mentions::stage_add(tx, event, channel_id).await?;
     Ok(())
 }
 
@@ -191,7 +160,8 @@ async fn begin_community_write_transaction_with_metric_population(
             observability::acquire_writer_with_legacy_metrics(pool, operation).await?
         }
     };
-    let tx = sqlx::Transaction::begin(connection, None).await?;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    request_deadline::limit(&mut tx).await?;
     // Admission locks the scope's community. Callers that have not moved to a
     // narrower scope yet pass the whole community.
     CommunityTx::admit(tx, &deletion::DeletionStore::new(pool.clone()), scope).await
@@ -315,6 +285,9 @@ pub struct Db {
     pub(crate) host_policy_pool: PgPool,
     /// Maximum connections configured for this pool (from [`DbConfig::max_connections`]).
     pub(crate) max_connections: u32,
+    /// Active communities one owner may hold (from [`DbConfig::max_communities_per_owner`]).
+    pub(crate) max_communities_per_owner: i64,
+    pub(crate) nip_fi_community_policy: CommunityPolicy,
     /// Optional read-replica pool (from [`DbConfig::read_database_url`]).
     ///
     /// `None` means no replica is configured and every read routes to the
@@ -480,6 +453,7 @@ pub(crate) enum RouteDecision {
 /// every descendant module — tuple-struct field privacy is module-scoped —
 /// so the token lives in its own module and E0423 enforces the invariant.
 pub(crate) mod route_proof {
+    use buzz_core::CommunityId;
     use uuid::Uuid;
 
     /// Proof that a query/page can only return rows with a real channel —
@@ -496,7 +470,10 @@ pub(crate) mod route_proof {
     /// `EventQuery` purely to mint a token — the proof must be the SQL's
     /// shape, not "someone assembled a struct".
     #[derive(Clone, Copy)]
-    pub(crate) struct ChannelScoped(());
+    pub(crate) struct ChannelScoped {
+        community_id: CommunityId,
+        channel_id: Option<Uuid>,
+    }
 
     impl ChannelScoped {
         /// Constructor 1: the query pins a single channel
@@ -513,7 +490,10 @@ pub(crate) mod route_proof {
         pub(crate) fn from_pinned_channel(q: &crate::event::EventQuery) -> Option<Self> {
             q.channel_id
                 .filter(|channel| *channel != crate::HOME_CHANNEL_ID)
-                .map(|_| ChannelScoped(()))
+                .map(|channel_id| ChannelScoped {
+                    community_id: q.community_id,
+                    channel_id: Some(channel_id),
+                })
         }
 
         /// Constructor 2 (thread pages): the page is an inner JOIN from
@@ -521,21 +501,42 @@ pub(crate) mod route_proof {
         /// is `UUID NOT NULL` — every writer that creates a row passes a
         /// concrete channel (`ThreadMetadataParams.channel_id: Uuid`,
         /// non-Option). Channel-bearing by construction of the join, not by
-        /// query predicate.
-        pub(crate) fn from_thread_metadata_join() -> Self {
-            ChannelScoped(())
+        /// query predicate; when the caller also binds a specific channel,
+        /// `channel_id` scopes the channel-import pin check to that channel
+        /// rather than the entire community.
+        pub(crate) fn from_thread_metadata_join(
+            community_id: CommunityId,
+            channel_id: Option<Uuid>,
+        ) -> Self {
+            ChannelScoped {
+                community_id,
+                channel_id,
+            }
         }
 
         /// Constructor 3 (channel windows): the channel arrives as a bare
         /// `Uuid` argument and the SQL binds it unconditionally
         /// (`e.channel_id = $2` in `get_channel_window_on`); every served
         /// row is channel-bearing. No `EventQuery` exists on this path.
-        pub(crate) fn from_channel_id(channel_id: Uuid) -> Option<Self> {
-            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped(()))
+        pub(crate) fn from_channel_id(community_id: CommunityId, channel_id: Uuid) -> Option<Self> {
+            (channel_id != crate::HOME_CHANNEL_ID).then_some(ChannelScoped {
+                community_id,
+                channel_id: Some(channel_id),
+            })
+        }
+
+        /// The community this covered read belongs to.
+        pub(crate) fn community_id(self) -> CommunityId {
+            self.community_id
+        }
+
+        /// The specific channel pinned by this proof, if known ahead of the query.
+        pub(crate) fn channel_id(self) -> Option<Uuid> {
+            self.channel_id
         }
     }
 }
-use route_proof::ChannelScoped;
+pub(crate) use route_proof::ChannelScoped;
 
 /// Pauses between proofs of a live-history reader session that has not yet
 /// replayed the heartbeat it needs (see [`Db::route_live_history`]); the
@@ -575,7 +576,12 @@ pub(crate) enum RoutePredicate {
     /// Bounds CONTENT — every row at/below `upper` is present, meaningful
     /// even when the cursor is hours old, where `B`-freshness says nothing.
     /// Sound ONLY on the application floor's domain (channel-bearing rows), hence
-    /// the proof token. `upper` is non-optional: the no-upper-bound
+    /// the proof token. Per-channel historical imports (`store/channel_import.rs`)
+    /// deliberately bypass the `created_at` floor for backdated history; covered
+    /// reads stay sound because [`ReplicaFence::is_channel_import_pinned`] pins
+    /// importing channels (and recently ended imports until the reader proves a
+    /// post-completion writer heartbeat) to the writer in memory with zero extra
+    /// per-read queries. `upper` is non-optional: the no-upper-bound
     /// post-verifying case is [`RoutePredicate::CoveredPostVerified`].
     ///
     /// Bounds INSERT-completeness only — "no missing rows", not "no extra
@@ -619,10 +625,14 @@ impl RoutePredicate {
     /// replayed?" — and a head fetch is bounded. The channel id is the
     /// bare-`Uuid` proof that the window SQL pins a channel.
     pub(crate) fn from_channel_cursor(
+        community_id: CommunityId,
         channel_id: Uuid,
         cursor: &Option<(DateTime<Utc>, Vec<u8>)>,
     ) -> Self {
-        match (cursor, ChannelScoped::from_channel_id(channel_id)) {
+        match (
+            cursor,
+            ChannelScoped::from_channel_id(community_id, channel_id),
+        ) {
             (Some((ts, _)), Some(proof)) => RoutePredicate::Covered { upper: *ts, proof },
             _ => RoutePredicate::Bounded,
         }
@@ -799,9 +809,25 @@ pub enum DbReadinessOutcome {
 /// Configuration for the Postgres connection pool.
 #[derive(Debug, Clone)]
 pub struct DbConfig {
+    /// Active communities one owner may hold. The relay reads
+    /// `BUZZ_MAX_COMMUNITIES_PER_OWNER`; defaults to
+    /// [`crate::relay_members::MAX_COMMUNITIES_PER_OWNER`].
+    pub max_communities_per_owner: i64,
     /// Enable push producers on every writer connection. Defaults to false.
     /// Relay startup copies `BUZZ_PUSH_ENABLED`; auxiliary writers stay off.
     pub push_enabled: bool,
+    /// The relay's deployment-wide membership requirement. Defaults to false.
+    /// Relay startup copies `BUZZ_REQUIRE_RELAY_MEMBERSHIP`. Every writer
+    /// session carries it as `buzz.require_relay_membership`, which agent
+    /// placement reads.
+    pub require_relay_membership: bool,
+    /// Require the owner's allowlist entry when a group places its agent.
+    pub pubkey_allowlist_enabled: bool,
+    /// Also enforce shadow NIP-FI disconnects for deferred agent placement.
+    pub nip_fi_accept_shadow_disconnects: bool,
+    /// NIP-FI policy for delegated membership writes. Defaults to Off.
+    /// Relay startup copies its mode and rollout percentage here.
+    pub nip_fi_community_policy: CommunityPolicy,
     /// Postgres connection URL (usually sourced from `DATABASE_URL`).
     pub database_url: String,
     /// Optional read-replica connection URL (usually sourced from
@@ -887,7 +913,12 @@ impl Default for DbConfig {
     /// At 20 main + 5 audit = 25/pod, four relay pods fit within the PG limit.
     fn default() -> Self {
         Self {
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
             push_enabled: false,
+            require_relay_membership: false,
+            pubkey_allowlist_enabled: false,
+            nip_fi_accept_shadow_disconnects: false,
+            nip_fi_community_policy: CommunityPolicy::default(),
             database_url: "postgres://buzz:buzz_dev@localhost:5432/buzz".to_string(), // sadscan:disable np.postgres.1
             read_database_url: None,
             max_connections: 20,
@@ -954,12 +985,14 @@ impl DbConfig {
     /// This belongs in `buzz-db` so relay, admin, deletion, and audit writers
     /// share one policy. The separately deployed push gateway owns its own
     /// database and session policy.
-    pub fn with_session_timeouts_from_env(mut self) -> Self {
-        fn parse(key: &str) -> Option<u64> {
-            std::env::var(key)
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-        }
+    pub fn with_session_timeouts_from_env(self) -> Self {
+        self.with_session_timeouts(|key| std::env::var(key).ok())
+    }
+
+    /// [`Self::with_session_timeouts_from_env`] over `var`, which returns a
+    /// variable's value when set.
+    pub fn with_session_timeouts(mut self, var: impl Fn(&str) -> Option<String>) -> Self {
+        let parse = |key: &str| var(key).and_then(|value| value.parse::<u64>().ok());
 
         if let Some(value) = parse("BUZZ_DB_LOCK_TIMEOUT_MS") {
             self.lock_timeout_ms = value;
@@ -1013,6 +1046,8 @@ impl Db {
             push_enqueue,
             pool,
             max_connections: config.max_connections,
+            max_communities_per_owner: config.max_communities_per_owner,
+            nip_fi_community_policy: config.nip_fi_community_policy,
             read_pool,
             read_max_connections,
             fence: std::sync::Arc::new(replica_fence::ReplicaFence::new()),
@@ -1087,6 +1122,9 @@ impl Db {
         };
 
         let push_enabled = config.push_enabled;
+        let require_relay_membership = config.require_relay_membership;
+        let pubkey_allowlist_enabled = config.pubkey_allowlist_enabled;
+        let nip_fi_accept_shadow_disconnects = config.nip_fi_accept_shadow_disconnects;
         let lock_timeout_ms = config.lock_timeout_ms;
         let idle_txn_timeout_ms = config.idle_txn_timeout_ms;
         let statement_timeout_ms = config.effective_statement_timeout_ms();
@@ -1138,7 +1176,10 @@ impl Db {
                                 set_config('statement_timeout', $3, false), \
                                 set_config('default_transaction_read_only', $4, false), \
                                 set_config('buzz.push_enabled', $5, false), \
-                                set_config('buzz.push_async_enqueue', 'on', false)",
+                                set_config('buzz.push_async_enqueue', 'on', false), \
+                                set_config('buzz.require_relay_membership', $6, false), \
+                                set_config('buzz.pubkey_allowlist_enabled', CASE WHEN $7 THEN 'on' ELSE 'off' END, false), \
+                                set_config('buzz.nip_fi_accept_shadow_disconnects', CASE WHEN $8 THEN 'on' ELSE 'off' END, false)",
                     )
                     .bind(lock_timeout_ms.to_string())
                     .bind(idle_txn_timeout_ms.to_string())
@@ -1149,6 +1190,9 @@ impl Db {
                         "off"
                     })
                     .bind(if push_enabled { "on" } else { "off" })
+                    .bind(if require_relay_membership { "on" } else { "off" })
+                    .bind(pubkey_allowlist_enabled)
+                    .bind(nip_fi_accept_shadow_disconnects)
                     .execute(&mut *conn)
                     .await
                     {
@@ -1626,6 +1670,8 @@ impl Db {
             host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: pool.options().get_max_connections(),
             history_reads: history_reads::gate_for_read_pool(pool.options().get_max_connections()),
             strong_reads: strong_reads_gate(&pool),
@@ -1652,6 +1698,8 @@ impl Db {
             host_policy_pool: crate::community_auth::connect_host_policy_pool(&pool),
             push_enqueue: None,
             max_connections: pool.options().get_max_connections(),
+            max_communities_per_owner: crate::relay_members::MAX_COMMUNITIES_PER_OWNER,
+            nip_fi_community_policy: CommunityPolicy::default(),
             read_max_connections: read_pool.options().get_max_connections(),
             strong_reads: strong_reads_gate(&pool),
             pool,
@@ -1834,6 +1882,11 @@ impl Db {
                     return Err("reader_validation_error");
                 }
             };
+            // Dropping the proof future alone leaves a blocked heartbeat
+            // running on the reader. Bound it before the first table read.
+            request_deadline::limit(&mut tx)
+                .await
+                .map_err(|_| "reader_validation_error")?;
             let obs = match replica_fence::observe_heartbeat(&mut tx, aurora).await {
                 Ok(Some(observation)) => observation,
                 Ok(None) => return Err("reader_validation_error"),
@@ -2318,24 +2371,44 @@ impl Db {
                     self.replica_read_max_age
                         .is_some_and(|budget| entry.committed_at.elapsed() <= budget)
                 };
-                let verdict: Option<&'static str> = match &predicate {
-                    RoutePredicate::Bounded => bounded_holds().then_some("fresh"),
-                    RoutePredicate::Covered { upper, .. } => {
-                        (*upper <= entry.fence_wall).then_some("covered")
-                    }
-                    // No upper bound: the caller post-verifies the served
-                    // rows against the proved wall.
-                    RoutePredicate::CoveredPostVerified { .. } => Some("covered"),
-                    RoutePredicate::BoundedOrCovered { upper, .. } => {
-                        if *upper <= entry.fence_wall {
-                            Some("covered")
-                        } else {
-                            bounded_holds().then_some("fresh")
+                let (verdict, covered_proof): (Option<&'static str>, Option<ChannelScoped>) =
+                    match &predicate {
+                        RoutePredicate::Bounded => (bounded_holds().then_some("fresh"), None),
+                        RoutePredicate::Covered { upper, proof } => (
+                            (*upper <= entry.fence_wall).then_some("covered"),
+                            Some(*proof),
+                        ),
+                        // No upper bound: the caller post-verifies the served
+                        // rows against the proved wall.
+                        RoutePredicate::CoveredPostVerified { proof } => {
+                            (Some("covered"), Some(*proof))
                         }
-                    }
-                };
+                        RoutePredicate::BoundedOrCovered { upper, proof } => {
+                            if *upper <= entry.fence_wall {
+                                (Some("covered"), Some(*proof))
+                            } else {
+                                (bounded_holds().then_some("fresh"), None)
+                            }
+                        }
+                    };
                 match verdict {
                     Some(reason) => {
+                        // Covered reads depend on the channel-event floor; any
+                        // channel with a running or recently-ended historical
+                        // import stays pinned to the writer via the in-memory
+                        // pin table refreshed by the writer probe (zero extra
+                        // per-read SQL queries).
+                        if let Some(proof) = covered_proof {
+                            if self.fence.is_channel_import_pinned(
+                                proof.community_id(),
+                                proof.channel_id(),
+                                &entry,
+                            ) {
+                                Self::record_route(path, "writer", "channel_import_active");
+                                Self::record_spill(path, "channel_import_active");
+                                return Ok(RouteDecision::Writer);
+                            }
+                        }
                         // Span only: the caller records the metric once the
                         // page is served. Until then, an early return from
                         // replica work is still attributed to the reader.

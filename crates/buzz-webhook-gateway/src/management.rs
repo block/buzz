@@ -6,8 +6,8 @@ use cel_validator::{invalid_expression, refuse_expressions};
 
 use crate::http::{error, AppState};
 use crate::store::{
-    ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, StoreError,
-    VerifiedOwner,
+    ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, OwnerEdit,
+    Provider, StoreError,
 };
 use axum::{
     http::StatusCode,
@@ -77,8 +77,8 @@ struct PutSecretBody {
     secret: String,
 }
 
-fn delivery_url(state: &AppState, community_host: &str, id: Uuid) -> String {
-    let host = state.delivery_host(community_host);
+fn delivery_url(state: &AppState, provider: Provider, community_host: &str, id: Uuid) -> String {
+    let host = state.delivery_host(provider, community_host);
     format!("{}://{host}/v1/webhooks/{id}", state.public_scheme.as_str())
 }
 
@@ -86,7 +86,7 @@ fn integration_json(
     state: &AppState,
     view: IntegrationView,
 ) -> Result<serde_json::Value, StoreError> {
-    let delivery_url = delivery_url(state, &view.community_host, view.id);
+    let delivery_url = delivery_url(state, view.provider, &view.community_host, view.id);
     let mut body = match serde_json::to_value(view) {
         Ok(serde_json::Value::Object(map)) => map,
         _ => return Err(StoreError::Invalid("integration view is not serializable")),
@@ -145,7 +145,7 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
 }
 
 impl ReplaceExpressionsBody {
-    fn operation(self, id: Uuid, binding: VerifiedOwner) -> Operation {
+    fn operation(self, id: Uuid, binding: OwnerEdit) -> Operation {
         Operation {
             operation_id: self.operation_id,
             integration_id: id,
@@ -162,7 +162,7 @@ async fn apply_secret(
     state: &AppState,
     id: Uuid,
     request: PutSecretBody,
-    binding: VerifiedOwner,
+    binding: OwnerEdit,
 ) -> Response {
     let ciphertext = match state.secrets.seal(request.secret.as_bytes()) {
         Ok(ciphertext) => ciphertext,

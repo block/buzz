@@ -8,6 +8,7 @@ use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use super::{
+    attention::earns_attention_sql,
     model::{FILL_SCAN, HORIZON_SECONDS, PREVIEW_CHARS},
     writer::{channel_merge_sql, not_future, thread_merge_sql},
 };
@@ -26,10 +27,11 @@ const MAX_WANTING: i64 = 4096;
 /// finishes; rows not reached are served as stored (a conversation without
 /// its preview, placed by its creation time) and the next read continues.
 const REBUILD_BUDGET: std::time::Duration = std::time::Duration::from_millis(2500);
-/// Most of a person's live threads one read checks for a stale row, most
-/// recently engaged first. A missing row is looked for in every listed
-/// thread: it is one key lookup, and without it the thread is not listed at
-/// all, so a cap there would hide the same threads on every read.
+/// Most of a person's live threads one read checks for a stale row, the ones
+/// they follow and then the most recently engaged first. A missing row is
+/// looked for in every listed thread: it is one key lookup, and without it
+/// the thread is not listed at all, so a cap there would hide the same
+/// threads on every read.
 const MAX_THREAD_PROBES: i64 = 512;
 /// Rebuilds running at once in one relay process, and how long a read waits
 /// for a turn. Rebuilding takes writer connections that message writes need
@@ -61,8 +63,12 @@ const LATE_ARRIVAL: &str = "interval '900 seconds'";
 /// `seen_at`: did a message that could be the head arrive after the head? It
 /// finds a message signed at or before `seen_at` whose hand-off was lost. It
 /// looks only at the newest [`FILL_SCAN`] events, the ones a rebuild reads, so
-/// it costs at most that many rows and a rebuild always clears it.
-fn channel_wanting() -> String {
+/// it costs at most that many rows and a rebuild always clears it. The same
+/// probe finds a message missing from `other`, for example after a relay from
+/// before that column replaced the head. `missing_other` extends that check
+/// when `other_received_at` is NULL (for a reader whose own head sits ahead of
+/// their read position), leaving legacy rows untouched on rollout.
+fn channel_wanting(missing_other: &str) -> String {
     format!(
         "(h.channel_id IS NULL
     OR EXISTS (SELECT 1 FROM events n
@@ -70,27 +76,30 @@ fn channel_wanting() -> String {
             AND n.created_at > COALESCE(h.seen_at, '-infinity')
             AND n.created_at <= clock_timestamp())
     OR EXISTS (SELECT 1 FROM (
-            SELECT id, created_at, received_at, kind, deleted_at, tags FROM events
+            SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags FROM events
             WHERE community_id = c.community_id AND channel_id = c.id
                 AND created_at > h.seen_at - {LATE_ARRIVAL}
             ORDER BY created_at DESC, id LIMIT {FILL_SCAN}
         ) n
         LEFT JOIN thread_metadata tm ON tm.community_id = c.community_id
             AND tm.event_created_at = n.created_at AND tm.event_id = n.id
-        WHERE n.received_at > COALESCE(h.head_received_at, '-infinity')
+        WHERE (n.received_at > COALESCE(h.head_received_at, '-infinity')
+                OR (n.pubkey <> h.head_pubkey
+                    AND (n.received_at > h.other_received_at{missing_other})))
             AND n.kind IN ({kinds}) AND n.deleted_at IS NULL
             AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-            AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
-                    CASE WHEN jsonb_typeof(n.tags) = 'array' THEN n.tags ELSE '[]'::jsonb END
-                ) AS tag
-                WHERE tag->>0 = 'audience' AND tag->>1 = 'agents'))
+            AND {earns})
     OR (h.head_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.head_created_at
             AND e.id = h.head_id AND e.deleted_at IS NULL))
     OR (h.head_edit_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = h.community_id AND e.created_at = h.head_edit_at
-            AND e.id = h.head_edit_id AND e.deleted_at IS NULL)))",
+            AND e.id = h.head_edit_id AND e.deleted_at IS NULL))
+    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+        WHERE e.community_id = h.community_id AND e.created_at = h.other_created_at
+            AND e.id = h.other_id AND e.deleted_at IS NULL)))",
         kinds = eligible_sql(),
+        earns = earns_attention_sql("n.tags"),
     )
 }
 
@@ -98,7 +107,7 @@ fn channel_wanting() -> String {
 /// missing, behind the log, or names a deleted reply: the channel checks of
 /// [`channel_wanting`], over the thread's replies (the newest [`FILL_SCAN`]
 /// of them for the arrival probe, as a rebuild reads).
-fn thread_wanting(root: &str, channel: &str) -> String {
+fn thread_wanting(root: &str, channel: &str, missing_other: &str) -> String {
     format!(
         "(h.root_id IS NULL
     OR EXISTS (SELECT 1 FROM thread_metadata n
@@ -113,12 +122,19 @@ fn thread_wanting(root: &str, channel: &str) -> String {
         ) n
         JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
             AND e.id = n.event_id
-        WHERE e.received_at > COALESCE(h.activity_at, '-infinity')
-            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel})
+        WHERE (e.received_at > COALESCE(h.activity_at, '-infinity')
+                OR (e.pubkey <> h.activity_pubkey
+                    AND (e.received_at > h.other_received_at{missing_other})))
+            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+            AND {earns})
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
-            AND e.id = h.activity_id AND e.deleted_at IS NULL)))",
+            AND e.id = h.activity_id AND e.deleted_at IS NULL))
+    OR (h.other_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
+        WHERE e.community_id = $1 AND e.created_at = h.other_created_at
+            AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns})))",
         kinds = eligible_sql(),
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -161,7 +177,14 @@ pub(super) async fn wanting_channels(
     actor: &[u8; 32],
     only: Option<&[Uuid]>,
 ) -> Result<Vec<Uuid>> {
-    // scope-lint: manual: cm, c, h on community_id = $1; channel_wanting() probes key on c.community_id
+    // scope-lint: manual: cm, c, h, f, a on community_id = $1; channel_wanting() probes key on c.community_id
+    let missing_other = " OR (h.other_received_at IS NULL AND h.head_pubkey = $2 \
+        AND n.received_at > GREATEST(\
+            COALESCE((SELECT f.through_timestamp FROM personal_read_frontiers f \
+                WHERE f.community_id = $1 AND f.actor = $2 \
+                    AND f.channel_id = c.id AND f.root_id = ''::bytea), '-infinity'), \
+            COALESCE((SELECT a.started_at FROM personal_read_accounts a \
+                WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT c.id FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
@@ -171,7 +194,7 @@ pub(super) async fn wanting_channels(
                 AND ($3::uuid[] IS NULL OR c.id = ANY($3))
                 AND {wanting}
             ORDER BY c.id LIMIT $4"#,
-        wanting = channel_wanting(),
+        wanting = channel_wanting(missing_other),
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
@@ -191,11 +214,17 @@ pub(super) async fn wanting_threads(
     actor: &[u8; 32],
     only: Option<&[Vec<u8>]>,
 ) -> Result<Vec<(Uuid, Vec<u8>)>> {
-    // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
+    // scope-lint: manual: f, cm, c, h, a on community_id = $1; thread_wanting() probes bind community_id = $1
+    let missing_other = " OR (h.other_received_at IS NULL AND h.activity_pubkey = $2 \
+        AND e.received_at > GREATEST(\
+            COALESCE(f.through_timestamp, '-infinity'), \
+            COALESCE((SELECT a.started_at FROM personal_read_accounts a \
+                WHERE a.community_id = $1 AND a.actor = $2), 'infinity')))";
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"SELECT f.channel_id, f.root_id FROM (
-                SELECT f.channel_id, f.root_id,
-                    row_number() OVER (ORDER BY f.engaged_at DESC NULLS LAST) AS probe_rank
+                SELECT f.channel_id, f.root_id, f.through_timestamp,
+                    row_number() OVER (ORDER BY (f.state = 'followed') DESC,
+                        f.engaged_at DESC NULLS LAST) AS probe_rank
                 FROM personal_read_frontiers f
                 -- Ranked only among threads the read lists, so a left or
                 -- deleted channel's threads take no probe and are not rebuilt.
@@ -213,7 +242,7 @@ pub(super) async fn wanting_threads(
                 WHEN f.probe_rank <= $6 THEN {wanting}
                 ELSE false END
             ORDER BY f.channel_id, f.root_id LIMIT $4"#,
-        wanting = thread_wanting("f.root_id", "f.channel_id"),
+        wanting = thread_wanting("f.root_id", "f.channel_id", missing_other),
         legacy = legacy_channel_type_sql("c.channel_type"),
     )))
     .bind(community.as_uuid())
@@ -309,6 +338,21 @@ impl Db {
             .bind(batch)
             .execute(tx.conn())
             .await?;
+            // `other` is only defined next to a head, so it goes with a cleared
+            // one. When only `other` was deleted the head stays: the fill may
+            // not reach back far enough to find it again.
+            sqlx::query(
+                "UPDATE channel_heads h SET other_id = NULL, other_created_at = NULL, \
+                    other_received_at = NULL, updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.channel_id = ANY($2) AND h.other_id IS NOT NULL \
+                    AND (h.head_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e \
+                        WHERE e.community_id = $1 AND e.created_at = h.other_created_at \
+                            AND e.id = h.other_id AND e.deleted_at IS NULL))",
+            )
+            .bind(community.as_uuid())
+            .bind(batch)
+            .execute(tx.conn())
+            .await?;
             fill_channels(tx.conn(), community, batch).await?;
             tx.commit().await?;
         }
@@ -345,6 +389,20 @@ impl Db {
             .bind(&roots)
             .execute(tx.conn())
             .await?;
+            // scope-lint: manual: h and e bind community_id = $1
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE thread_heads h SET other_id = NULL, other_created_at = NULL, \
+                    other_received_at = NULL, updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.other_id IS NOT NULL \
+                    AND (h.activity_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e \
+                        WHERE e.community_id = $1 AND e.created_at = h.other_created_at \
+                            AND e.id = h.other_id AND e.deleted_at IS NULL AND {earns}))",
+                earns = earns_attention_sql("e.tags"),
+            )))
+            .bind(community.as_uuid())
+            .bind(&roots)
+            .execute(tx.conn())
+            .await?;
             fill_threads(tx.conn(), community, &channels, &roots).await?;
             tx.commit().await?;
         }
@@ -371,7 +429,7 @@ impl Db {
                  WHERE c.community_id = $1 AND c.deleted_at IS NULL \
                     AND ($2::uuid IS NULL OR c.id > $2) AND {wanting} \
                  ORDER BY c.id LIMIT $3",
-                wanting = channel_wanting(),
+                wanting = channel_wanting(""),
             )))
             .bind(community.as_uuid())
             .bind(after)
@@ -408,7 +466,7 @@ impl Db {
                         AND ($4::bytea IS NULL OR tm.root_event_id > $4) \
                         AND {wanting} \
                      ORDER BY tm.root_event_id LIMIT $5",
-                    wanting = thread_wanting("tm.root_event_id", "tm.channel_id"),
+                    wanting = thread_wanting("tm.root_event_id", "tm.channel_id", ""),
                 )))
                 .bind(community.as_uuid())
                 .bind(from)
@@ -514,6 +572,8 @@ fn eligible() -> Vec<i32> {
 /// Merge each channel's stored history into its row and record how far the
 /// log was read. The caller holds the rows, and this is its own statement, so
 /// its snapshot sees every edit and deletion committed before they were taken.
+/// With only the newest message of each author, newest first, the head is the
+/// first and `other` is the second.
 async fn fill_channels(
     conn: &mut PgConnection,
     community: CommunityId,
@@ -523,9 +583,10 @@ async fn fill_channels(
     let sql = format!(
         r#"INSERT INTO channel_heads AS h (community_id, channel_id, head_id, head_created_at,
                 head_received_at, head_pubkey, head_text, head_edit_at, head_edit_id, seen_at,
-                updated_at)
+                updated_at, other_id, other_created_at, other_received_at)
             SELECT $1, c.id, t.id, t.created_at, t.received_at, t.pubkey, left(COALESCE(edit.content, t.content), $5), edit.created_at, edit.id,
-                newest.created_at, clock_timestamp()
+                newest.created_at, clock_timestamp(), t.other_id, t.other_created_at,
+                t.other_received_at
             FROM unnest($2::uuid[]) AS c(id)
             LEFT JOIN LATERAL (
                 SELECT created_at FROM events
@@ -533,23 +594,27 @@ async fn fill_channels(
                 ORDER BY created_at DESC LIMIT 1
             ) newest ON true
             LEFT JOIN LATERAL (
-                SELECT recent.id, recent.created_at, recent.received_at, recent.pubkey,
-                    recent.content
+                SELECT id, created_at, received_at, pubkey, content, lead(id) OVER w AS other_id,
+                    lead(created_at) OVER w AS other_created_at,
+                    lead(received_at) OVER w AS other_received_at
                 FROM (
-                    SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags, content
-                    FROM events
-                    WHERE community_id = $1 AND channel_id = c.id
-                    ORDER BY created_at DESC, id LIMIT $4
-                ) recent
-                LEFT JOIN thread_metadata tm ON tm.community_id = $1
-                    AND tm.event_created_at = recent.created_at AND tm.event_id = recent.id
-                WHERE recent.kind = ANY($3) AND recent.deleted_at IS NULL
-                    AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(recent.tags)
-                            = 'array' THEN recent.tags ELSE '[]'::jsonb END) AS tag
-                        WHERE tag->>0 = 'audience' AND tag->>1 = 'agents')
-                ORDER BY recent.received_at DESC, recent.id LIMIT 1
+                    SELECT DISTINCT ON (recent.pubkey) recent.id, recent.created_at,
+                        recent.received_at, recent.pubkey, recent.content
+                    FROM (
+                        SELECT id, created_at, received_at, pubkey, kind, deleted_at, tags, content
+                        FROM events
+                        WHERE community_id = $1 AND channel_id = c.id
+                        ORDER BY created_at DESC, id LIMIT $4
+                    ) recent
+                    LEFT JOIN thread_metadata tm ON tm.community_id = $1
+                        AND tm.event_created_at = recent.created_at AND tm.event_id = recent.id
+                    WHERE recent.kind = ANY($3) AND recent.deleted_at IS NULL
+                        AND (tm.depth IS NULL OR tm.depth = 0 OR (tm.depth = 1 AND tm.broadcast))
+                        AND {earns}
+                    ORDER BY recent.pubkey, recent.received_at DESC, recent.id
+                ) authors
+                WINDOW w AS (ORDER BY received_at DESC, id)
+                ORDER BY received_at DESC, id LIMIT 1
             ) t ON true
             LEFT JOIN LATERAL (
                 SELECT content, created_at, id FROM events
@@ -564,6 +629,7 @@ async fn fill_channels(
             &not_future("EXCLUDED.seen_at")
         ),
         target = crate::store::media::MEDIA_EDIT_TARGET_SQL,
+        earns = earns_attention_sql("recent.tags"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())
@@ -588,9 +654,10 @@ async fn fill_threads(
     let sql = format!(
         r#"INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,
-                seen_at, updated_at)
+                seen_at, updated_at, other_id, other_created_at, other_received_at)
             SELECT $1, t.root, t.channel, a.received_at, a.id, a.created_at, a.pubkey,
-                left(a.content, $6), newest.event_created_at, clock_timestamp()
+                left(a.content, $6), newest.event_created_at, clock_timestamp(),
+                a.other_id, a.other_created_at, a.other_received_at
             FROM unnest($2::uuid[], $3::bytea[]) AS t(channel, root)
             LEFT JOIN LATERAL (
                 SELECT event_created_at FROM thread_metadata
@@ -598,15 +665,25 @@ async fn fill_threads(
                 ORDER BY event_created_at DESC LIMIT 1
             ) newest ON true
             LEFT JOIN LATERAL (
-                SELECT e.id, e.created_at, e.received_at, e.pubkey, e.content FROM (
-                    SELECT event_id, event_created_at FROM thread_metadata
-                    WHERE community_id = $1 AND root_event_id = t.root
-                    ORDER BY event_created_at DESC, event_id LIMIT $5
-                ) recent
-                JOIN events e ON e.community_id = $1 AND e.created_at = recent.event_created_at
-                    AND e.id = recent.event_id
-                WHERE e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
-                ORDER BY e.received_at DESC, e.id LIMIT 1
+                SELECT id, created_at, received_at, pubkey, content, lead(id) OVER w AS other_id,
+                    lead(created_at) OVER w AS other_created_at,
+                    lead(received_at) OVER w AS other_received_at
+                FROM (
+                    SELECT DISTINCT ON (e.pubkey) e.id, e.created_at, e.received_at, e.pubkey,
+                        e.content
+                    FROM (
+                        SELECT event_id, event_created_at FROM thread_metadata
+                        WHERE community_id = $1 AND root_event_id = t.root
+                        ORDER BY event_created_at DESC, event_id LIMIT $5
+                    ) recent
+                    JOIN events e ON e.community_id = $1 AND e.created_at = recent.event_created_at
+                        AND e.id = recent.event_id
+                    WHERE e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
+                        AND {earns}
+                    ORDER BY e.pubkey, e.received_at DESC, e.id
+                ) authors
+                WINDOW w AS (ORDER BY received_at DESC, id)
+                ORDER BY received_at DESC, id LIMIT 1
             ) a ON true
             WHERE EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = t.channel)
             ORDER BY t.root
@@ -615,6 +692,7 @@ async fn fill_threads(
             &not_future("EXCLUDED.seen_at"),
             &not_future("EXCLUDED.seen_at")
         ),
+        earns = earns_attention_sql("e.tags"),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(community.as_uuid())

@@ -21,6 +21,7 @@ deploy.
 | `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `index.number_of_replicas` of each index the relay creates: a non-negative integer. Unset leaves the cluster's default. Refused with `aoss` signing. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `index.refresh_interval` of each index the relay creates: a positive OpenSearch time value such as `30s`, `1s` or `500ms`; `-1` and zero are refused. Default `30s`. |
 | `BUZZ_SEARCH_INDEXER_WORKERS` | Indexer workers on the relay that holds the lease: 1 to 32, default 1. Each holds one connection, in an open transaction, for the length of a bulk request. The connections come from the indexer's own writer pool, not `BUZZ_DB_POOL_SIZE`, so a slow cluster never takes connections from serving writes. That pool allows the workers plus two (the lease holder's other queries and the outbox depth sampler) and opens connections only on the relay that holds the lease. A relay that loses the lease keeps its idle ones until the pool's reaper finds them older than `BUZZ_DB_MAX_LIFETIME_SECS` or idle for 10 minutes; the reaper runs every `BUZZ_DB_MAX_LIFETIME_SECS` or every 10 minutes, whichever is shorter, so with the default 300-second lifetime they close within about 10 minutes. Budget Postgres `max_connections` for up to that many writer connections beyond `BUZZ_DB_POOL_SIZE` on the lease holder, and on the previous one until its connections close. The `buzz.relay.search.indexer-workers` flag can lower the count while the relay runs, never raise it ([Controlling the indexer at runtime](#controlling-the-indexer-at-runtime)). |
+| `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | Outbox rows claimed per worker batch (and keys queued per backfill step): 1 to 10,000, default 2,000. Larger batches cut per-batch transaction and bulk round-trip overhead during backfills and scale the backfill outbox bound (`max(4 × batch_size, 2 × workers × batch_size)`). Batches larger than 8 MiB are automatically split into multiple HTTP bulk requests (staying under AWS's 10 MiB limit on small domains); bulk requests that do not finish within the write budget (60 seconds, or three quarters of `BUZZ_DB_IDLE_TXN_TIMEOUT_MS`) leave their rows queued for the next batch. |
 
 ## AWS request signing
 
@@ -32,8 +33,14 @@ profile are picked up without a restart. The identity needs HTTP access to
 the domain or, for Serverless, a data access policy on the collection and its
 `buzz-*` indexes plus `aoss:APIAccessAll`.
 
-When a load fails, the relay logs only the kind of error. For the cause, add
-`aws_config=warn` to `RUST_LOG`. That output can include what a
+When the cluster refuses a call, the relay's error names the call, such
+as `alias_get` or `bulk`, and the action the refusal names, such as
+`indices:admin/aliases/get` (fine-grained access control) or `es:ESHttpGet`
+(an IAM policy): grant that action. The rest of the refusal, including the
+user it names, is not logged.
+
+When a credential load fails, the relay logs only the kind of error. For
+the cause, add `aws_config=warn` to `RUST_LOG`. That output can include what a
 `credential_process` helper printed, so make sure the helper prints no
 secrets. A helper should also bound its own run time: the relay gives up on a
 load that takes too long but does not stop a helper that hangs.
@@ -442,21 +449,22 @@ whatever the flags' defaults say, and starts on the first read that allows
 indexing; `buzz_feature_flags_ready` reads `0` meanwhile. Once initialized,
 LaunchDarkly keeps serving its last-known values through an outage. A
 provider that panics leaves the settings from the last read in force, and a
-panic before any read leaves indexing paused. The `static` and `environment`
-providers are ready at startup, so with them the defaults apply at once. The
-`environment` provider is read only at startup.
+panic before any read leaves indexing paused. The `static` provider is
+ready at startup, so with it the env values and defaults apply at once; env
+values are read only at startup.
 
-| Flag | Default | Effect |
+| Setting (env) | Default | Effect |
 | --- | --- | --- |
-| `buzz.relay.search.indexer-workers` | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
-| `buzz.relay.search.backfill-enabled` | `true` | `false` pauses backfill. |
-| `buzz.relay.search.indexer-enabled` | `true` | `false` pauses all indexing. Indexing is also paused while the `launchdarkly` provider has not initialized; it resumes on the first read of `true` (or of no value) once it has. |
+| `buzz.relay.search.indexer-workers` (`BUZZ_SEARCH_INDEXER_WORKER_LIMIT`) | `0` | A positive value sets the drain workers, clamped to `BUZZ_SEARCH_INDEXER_WORKERS`. `0`, a negative value or no value means `BUZZ_SEARCH_INDEXER_WORKERS`. It also scales the backfill bound (two batches queued per worker) and each batch's share of a community's queue. |
+| `buzz.relay.search.backfill-enabled` (`BUZZ_SEARCH_BACKFILL_ENABLED`) | `true` | `false` pauses backfill. |
+| `buzz.relay.search.indexer-enabled` (`BUZZ_SEARCH_INDEXER_ENABLED`) | `true` | `false` pauses all indexing. Indexing is also paused while the `launchdarkly` provider has not initialized; it resumes on the first read of `true` (or of no value) once it has. |
 
 `BUZZ_SEARCH_INDEXER_WORKERS` stays the ceiling because the indexer's pool is
 sized from it. To ramp throughput without restarts, deploy with a high
 ceiling (up to 32, after budgeting the connections above) and
 `buzz.relay.search.indexer-workers` at `1`, then raise the flag step by step
-while you watch `buzz_search_indexed_documents_total`, the cluster's load and
+while you watch `buzz_search_indexed_documents_total` (and
+`buzz_search_building_indexed_documents_total` during a build), the cluster's load and
 throttling (`buzz_search_indexer_throttled_total`). Set it back to `0` to run
 at the ceiling.
 
@@ -499,22 +507,24 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 
 | Metric | Act when |
 | --- | --- |
-| `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. |
+| `buzz_search_index_lag_seconds` | It keeps growing: the indexer is failing or too slow. Measures active (`parked_at IS NULL`) rows only. After an outage it stays up for up to a minute. Only the indexer lease holder samples it; a relay that loses the lease sets it to `0`, so read it with `max` across relays. |
 | `buzz_search_visibility_seconds` | Its p95 stays above 2 minutes: new messages take too long to show up in search. A sampled histogram of the time from when the relay began storing a message until a search returns it, refresh included ([below](#time-to-searchable)). It has no samples while the indexer is paused or stalled; watch `buzz_search_index_lag_seconds` then. |
 | `buzz_search_visibility_probes_total` | `outcome="timed_out"` rises: a sampled message was not searchable 5 minutes after it was written. `outcome="visible"` counts the probes that succeeded. |
-| `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000, including rows tagged for a `building` generation: while a build is skipped it grows with `buzz_search_building_outbox_depth` even though `active` indexing is healthy. |
-| `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing: unparked `search_outbox` rows tagged for the `building` generation accumulate while `building` is skipped (not created, settling, backing off, or broken). A steady non-zero value up to the 2,000-row backfill bound is normal during an active backfill because backfill rows carry the same tag. If it keeps growing while the build stalls, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
+| `buzz_search_outbox_depth` | It keeps growing, as with the lag. Active (`parked_at IS NULL`) rows counted up to 100,000, including rows tagged for a `building` generation: while a build is skipped it grows with `buzz_search_building_outbox_depth` even though `active` indexing is healthy. Only the indexer lease holder samples it; a relay that loses the lease sets it to `0`. |
+| `buzz_search_building_outbox_depth` | It keeps growing while a blue/green build is not progressing. It counts the unparked `search_outbox` rows tagged for the `building` generation, live writes and backfill rows alike, and the indexer lease holder samples it after each drain (and while indexing is paused). A healthy build writes those rows in the same pass that queues them, so it reads `0` even while a backfill writes many documents; a value that clears on the next pass means that pass spent its drain budget. It does not show build progress: watch `buzz_search_building_indexed_documents_total` for that. It rises and stays up only while `building` is skipped (not created, settling, backing off, or broken) or its writes fail. If it keeps growing, fix the `building` index or run `buzz-admin search-index abort --generation <B>`, which retires the generation so claims drop its rows. `0` when no build exists; only the indexer lease holder sets it. |
+| `buzz_search_building_indexed_documents_total` | It stays flat during a blue/green build while `buzz_search_backfill_queued_total` or live traffic rises: `building` is not being written. Counts documents written (`op="write"`) to and removed (`op="remove"`) from the `building` generation's index; its rate is the build's write throughput. `buzz_search_indexed_documents_total` counts the `active` generation only, so a dual-written document is counted once in each and summing either by `op` never counts it twice. Sum it across relays. With no build running it does not move. |
 | `buzz_search_outbox_parked` | Above `0` for a community: OpenSearch refused those documents for good and the indexer parked their outbox rows. |
 | `buzz_search_index_rejected_total` | It rises steadily: the cluster refuses those documents for good (including rate-limited retries of parked rows). |
 | `buzz_search_index_version_conflicts_total` | It is not zero: the version sequence handed out values again (below). |
 | `buzz_search_index_unavailable` | It is `1` for more than a few minutes: the active generation's index is gone, was created again without its write alias, has a write alias that points at another index, or has a mapping version this relay does not support, so nothing is indexed and `buzz_search_outbox_depth` grows. The relay's error log names the index. [Replace the index](#replacing-the-index). Only the indexer lease holder sets it, and a relay that loses the lease sets it to `0`. |
 | `buzz_search_index_misrouted_total` | It is not zero: the cluster acknowledged writes in an index other than the active generation's. Their rows stay queued and are retried on every pass, so a steady rise stops indexing and grows `buzz_search_outbox_depth`. A short burst after an index is replaced is expected. If it keeps rising, check that the active generation's write alias points only at its index (`GET _alias/<index>-write`) and that the cluster's bulk responses name the physical index in `_index`. If they do not, set `buzz.relay.search.backend` to `0` and turn indexing off until that is fixed. |
 | `buzz_search_backfill_remaining_communities` | It is the number of communities with stored messages not yet queued; `0` means every stored message is queued, not yet indexed. Move searches to OpenSearch once it is `0`, active `search_outbox` rows (`parked_at IS NULL`) have emptied, and `buzz_search_outbox_parked` is `0` (or any parked rows are understood). Right after a replacement it still describes the old generation, so check the new one with `buzz-admin search-index list` instead. Only the relay that holds the indexer lease sets it, once a pass; a relay that lost the lease stops reporting it after `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`, so until then two relays may report it: read the largest (`max`). A missing series is not `0`. |
+| `buzz_search_backfill_cursor_timestamp` | While a community backfills: the creation time, in Unix seconds, of the oldest message queued so far in that community. It falls toward the community's oldest message, so its slope gives an ETA while `buzz_search_backfill_remaining_communities` stays flat on one large community. For the endpoint, find the community with `SELECT community_id FROM search_backfill WHERE completed_at IS NULL AND cursor_created_at IS NOT NULL`, then read `SELECT min(created_at) FROM events WHERE community_id = '<id>' AND deleted_at IS NULL AND kind IN (<kinds>)`, where `<kinds>` are the searchable kinds the backfill visits, listed in `SEARCHABLE_KINDS` in `crates/buzz-db/src/store/search_outbox.rs`. It reads `0` once that community's backfill completes. Only the indexer lease holder sets it, after each backfill step; a relay that loses the lease sets it to `0`. A missing series means no backfill step ran within `BUZZ_USAGE_METRICS_IDLE_TIMEOUT_SECS`. |
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned, labeled by `mode` and `sort`. `sort="newest"` should stay near `1.0` outside refresh lag and edited messages. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page shadow-eligible searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`; searches skipped as `unindexed_kinds` or `unsupported_syntax` keep those reasons. |
-| `buzz_search_backend_flag_invalid_total` | It is not zero: `buzz.relay.search.backend` holds a value other than `0`, `1` or `2`, which means `0`. |
+| `buzz_setting_rejected_total{key="buzz.relay.search.backend"}` | It is not zero: the provider holds a value other than `0`, `1` or `2`; the relay uses the env value or the default instead. |
 | `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
 | `buzz_search_indexer_enabled` | It is `0` for longer than intended: `buzz.relay.search.indexer-enabled` pauses all indexing, and the queue grows. |
 | `buzz_search_backfill_enabled` | It is `0` for longer than intended: `buzz.relay.search.backfill-enabled` pauses backfill. |
@@ -620,34 +630,34 @@ document that is still too large on its own after splitting an HTTP 413 bulk
 request), the indexer sets `parked_at` on those `search_outbox` rows. Whole-
 request HTTP 400s are treated as cluster-wide failures and stay queued rather
 than parking the queue. Parked rows are left out of normal claims, out of the
-active lag and depth gauges, and out of the 2,000-row backfill threshold, so
+active lag and depth gauges, and out of the backfill outbox threshold, so
 they do not delay newer messages or pause backfill. A separate rate-limited
 pass probes up to 50 parked rows every 60 seconds, re-reading each message's
 current state from Postgres; once a retry clears rows, later passes continue
-draining parked rows in full batches (500) immediately without waiting a full
-interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
+draining parked rows in full batches (`BUZZ_SEARCH_INDEXER_BATCH_SIZE`,
+default 2,000) immediately without waiting a full interval. If `buzz_search_outbox_parked` or `buzz_search_index_rejected_total`
 rises, investigate the rejection and fix the cause: once fixed (or once the
 message is edited or deleted), the relay indexes the row on its own and
 `buzz_search_outbox_parked` returns to `0`.
 
 ## Choosing the search backend
 
-The integer flag `buzz.relay.search.backend` holds one value for the whole relay, so a
+The integer flag `buzz.relay.search.backend` (env `BUZZ_SEARCH_BACKEND`, which also takes `postgres`, `shadow` or `opensearch`) holds one value for the whole relay, so a
 relay never serves some communities from one backend and some from the
 other:
 
 | Value | Results from | OpenSearch |
 | --- | --- | --- |
-| `0` (default, and any unknown value) | Postgres | not queried |
+| `0` (default) | Postgres | not queried |
 | `1` (shadow) | Postgres | runs the same first-page query alongside, for the share set by `buzz.relay.search.shadow-sample-percent`; only compared and measured |
 | `2` | OpenSearch | a failed search fails the request; nothing falls back to Postgres |
 
 Move a relay `0` → `1` → `2`, and back to `0` to roll back. With LaunchDarkly
-(the `relay` context) a change applies within seconds. The `environment`
-provider is read at startup, so a change there takes a restart:
+(the `relay` context) a change applies within seconds. Without a provider the
+env var is read at startup, so a change there takes a restart:
 
 ```sh
-BUZZ_FEATURE_FLAGS_PROVIDER=environment BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=1 just relay
+BUZZ_SEARCH_BACKEND=1 just relay
 ```
 
 At `1`, the integer flag `buzz.relay.search.shadow-sample-percent` (`0` to
