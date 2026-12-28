@@ -424,6 +424,16 @@ impl Fixture {
         .expect("parked rows")
     }
 
+    /// Parked rows `promote` counts against the `building` generation, 3.
+    async fn building_parked(&self) -> i64 {
+        self.db
+            .search_outbox_store()
+            .promote_readiness(3)
+            .await
+            .expect("promote readiness")
+            .building_parked
+    }
+
     async fn pending_followups(&self) -> Vec<IndexRequest> {
         let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload FROM outbox WHERE kind = $1 AND state = 'pending' ORDER BY created_at",
@@ -776,8 +786,13 @@ async fn a_refusal_by_active_still_queues_the_building_write() {
     assert!(f.pending_followups().await.is_empty());
 }
 
-/// While `active` is transiently down nothing ends: the whole item defers, and
-/// a refusal by `building` surfaces once the retry reaches `active`.
+/// While `active` is transiently down nothing ends: the whole item defers.
+/// A refusal by `building` is parked on the first tick, so `promote` sees it
+/// before `active` is written, and a retry refused again parks nothing new.
+/// The item fails once the retry reaches `active`.
+///
+/// Mutation: defer before collecting the `building` refusal, or insert a
+/// parked row on every refusal -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_transient_active_miss_defers_the_item_whatever_building_says() {
@@ -786,6 +801,7 @@ async fn a_transient_active_miss_defers_the_item_whatever_building_says() {
     f.engine.set(3, Behavior::RefuseDocuments);
     let event = f.stored("active is down, building refuses").await;
     let id = f.queue(Fixture::request(&event, None)).await;
+    let parked_once = vec![(event.id.to_bytes().to_vec(), Some(3))];
 
     f.tick().await;
 
@@ -794,11 +810,20 @@ async fn a_transient_active_miss_defers_the_item_whatever_building_says() {
         f.pending_followups().await,
         vec![Fixture::request(&event, None)]
     );
+    assert_eq!(f.parked().await, parked_once);
+    assert_eq!(f.building_parked().await, 1);
+
+    f.make_due().await;
+    f.tick().await;
+    assert_eq!(f.item(id).await, Some(("pending".to_owned(), 0)));
+    assert_eq!(f.parked().await, parked_once);
+    assert_eq!(f.building_parked().await, 1);
 
     f.engine.set(2, Behavior::Healthy);
     f.make_due().await;
     f.tick().await;
     assert_eq!(f.state(id).await.as_deref(), Some("failed"));
+    assert_eq!(f.parked().await, parked_once);
 }
 
 /// One worker, four slow communities, a short lease and a slow claim: the

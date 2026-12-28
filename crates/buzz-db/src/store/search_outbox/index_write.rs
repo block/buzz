@@ -122,7 +122,10 @@ impl IndexWrite {
     /// legacy indexer's record of a refusal: the legacy parked retry tries it
     /// again, and `promote` counts the rows of the `building` generation
     /// ([`SearchOutboxStore::promote_readiness`]), so a generation that refused
-    /// a document is not promoted without an operator.
+    /// a document is not promoted without an operator. A refusal that already
+    /// has a parked row adds none: a deferred item that is refused again on
+    /// each retry keeps one row. The partition locks this write holds keep two
+    /// writes of one event from both inserting it.
     pub async fn finish(mut self, follow_ups: &[FollowUp], refused: &[IndexRequest]) -> Result<()> {
         for follow_up in follow_ups {
             let payload = follow_up.request.payload();
@@ -147,9 +150,14 @@ impl IndexWrite {
             sqlx::query(
                 "INSERT INTO search_outbox \
                      (community_id, event_id, event_created_at, parked_at, generation) \
-                 SELECT $1, r.event_id, r.event_created_at, now(), r.generation \
+                 SELECT DISTINCT $1::uuid, r.event_id, r.event_created_at, now(), r.generation \
                  FROM unnest($2::bytea[], $3::timestamptz[], $4::bigint[]) \
-                   AS r(event_id, event_created_at, generation)",
+                   AS r(event_id, event_created_at, generation) \
+                 WHERE NOT EXISTS ( \
+                     SELECT 1 FROM search_outbox p \
+                     WHERE p.community_id = $1 AND p.event_id = r.event_id \
+                       AND p.generation IS NOT DISTINCT FROM r.generation \
+                       AND p.parked_at IS NOT NULL)",
             )
             .bind(self.tx.community().as_uuid())
             .bind(&event_ids)

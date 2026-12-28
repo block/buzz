@@ -6,8 +6,10 @@
 //! (`super::deliver_wake`, the delivery the legacy table's worker also runs),
 //! and returns the item's [`Outcome`]:
 //!
-//! - a suppressed or permanently failed wake, or an item whose payload is not
-//!   canonical (32-byte lowercase hex ids): [`Outcome::Fail`], nothing sent;
+//! - a suppressed or permanently failed wake, an expired one, or an item whose
+//!   payload is not canonical (32-byte lowercase hex ids): [`Outcome::Fail`],
+//!   nothing sent. The payload's deadline is checked before any read, so a
+//!   read that keeps failing cannot keep an expired wake deferring;
 //! - a gateway that asked for a retry: [`Outcome::Retry`] with a doubling
 //!   backoff based on the delay the gateway gave, at most an hour; an
 //!   unreachable or rate-limiting one: [`Outcome::Retry`] with a doubling
@@ -107,6 +109,14 @@ impl Handler for WakeHandler {
                 };
             }
         };
+        // The revalidation read checks the deadline too. Checking it first
+        // also ends an expired wake while that read keeps failing.
+        if payload.expires_at <= chrono::Utc::now().timestamp() {
+            record_delivery("suppressed");
+            return Outcome::Fail {
+                error: "expired".to_owned(),
+            };
+        }
         let disposition = deliver_wake(
             &self.state,
             &self.http,

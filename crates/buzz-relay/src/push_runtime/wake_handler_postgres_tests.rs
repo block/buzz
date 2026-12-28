@@ -168,13 +168,14 @@ async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>,
 /// a backoff based on the delay it gave, suppressed, rejected, malformed
 /// and non-canonical wakes fail, an infrastructure error taking the
 /// community serving lease defers without a send or a spent attempt until it
-/// recovers, an expired 8th claim does not fail the wake, and an archived
-/// community's wake waits for its restore.
+/// recovers, an expired 8th claim does not fail the wake, an archived
+/// community's wake waits for its restore, and an expired wake fails though
+/// its revalidation read keeps failing.
 /// Mutations: map a 503 to `Outcome::Done`, drop the send-time revalidation
 /// (the suppressed wake reaches the gateway), ignore `retry_after_seconds`,
 /// honor it flat on a later attempt, accept uppercase ids, fail or retry a
-/// wake whose serving lease errored, give wake items a claim limit of 8, or
-/// drop the archived check -> RED.
+/// wake whose serving lease errored, give wake items a claim limit of 8,
+/// drop the archived check, or check the deadline only in the read -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
@@ -441,6 +442,37 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
             .filter(|id| **id == shelved)
             .count(),
         1
+    );
+
+    // An expired wake fails before any read, so a revalidation read that
+    // keeps failing cannot keep deferring it; nothing is sent.
+    let expired = seed(&state, 10, |payload| {
+        payload["expires_at"] = 1.into();
+    })
+    .await;
+    replies
+        .lock()
+        .unwrap()
+        .0
+        .insert(expired, (200, serde_json::json!({"status": "accepted"})));
+    sqlx::query("ALTER TABLE push_leases RENAME TO push_leases_away")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    sqlx::query("ALTER TABLE push_leases_away RENAME TO push_leases")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!((report.claimed, report.deferred, report.failed), (1, 0, 1));
+    let (failed, _, error, _) = item_state(&state, expired).await;
+    assert_eq!(
+        (failed.as_str(), error.as_deref()),
+        ("failed", Some("expired"))
+    );
+    assert!(
+        !replies.lock().unwrap().1.contains(&expired),
+        "an expired wake is never sent"
     );
 
     // A fenced community is refused, and that denial is final.

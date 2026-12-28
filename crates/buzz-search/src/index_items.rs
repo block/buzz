@@ -707,27 +707,33 @@ fn settle<T>(
             (None, None) => defer(&entry.call.item),
             (None, Some(active)) => {
                 let active_result = result_of(active, event);
+                let before = refusals.len();
+                if active_result == Written::Refused {
+                    refusals.push(tagged(active));
+                }
+                let mut missed = Vec::new();
+                for target in targets {
+                    let generation = target.generation.generation;
+                    if generation == active {
+                        continue;
+                    }
+                    match result_of(generation, event) {
+                        Written::Yes => {}
+                        Written::Refused => refusals.push(tagged(generation)),
+                        Written::No => missed.push(tagged(generation)),
+                    }
+                }
                 if active_result == Written::No {
+                    // Another generation's refusal is parked now, though the
+                    // item defers: `promote` must see it before `active` is
+                    // written. A retry that is refused again parks nothing
+                    // new (`IndexWrite::finish` skips a parked duplicate).
                     defer(&entry.call.item)
                 } else {
-                    let before = refusals.len();
-                    if active_result == Written::Refused {
-                        refusals.push(tagged(active));
-                    }
-                    for target in targets {
-                        let generation = target.generation.generation;
-                        if generation == active {
-                            continue;
-                        }
-                        match result_of(generation, event) {
-                            Written::Yes => {}
-                            Written::Refused => refusals.push(tagged(generation)),
-                            Written::No => follow_ups.push(FollowUp {
-                                channel_id: entry.call.item.channel_id,
-                                request: tagged(generation),
-                            }),
-                        }
-                    }
+                    follow_ups.extend(missed.into_iter().map(|request| FollowUp {
+                        channel_id: entry.call.item.channel_id,
+                        request,
+                    }));
                     if refusals.len() > before {
                         refused()
                     } else {
