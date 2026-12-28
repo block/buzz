@@ -5934,6 +5934,7 @@ async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() 
         .find(|row| row.kind == RowKind::Thread && row.id == dm_root.id.to_hex())
         .expect("dm thread listed for sender");
     assert!(!sender_thread.unread);
+    assert_eq!(anchor(sender_thread).0, hex(&dm_reply));
 
     // 2. Regular channel: the same self-reply does not list or unread for `me`.
     let ch_root = f.event(&f.other, 9, "channel root", 30, vec![]);
@@ -6118,4 +6119,176 @@ async fn activity_dm_live_member_expansion_caps_pairs_and_reports_truncation() {
     .await
     .expect("check 1025th member");
     assert_eq!((count_a, count_b, has_1025), (1024, 1, false));
+}
+
+/// When a DM reply's personal rows land but its shared `thread_heads` write
+/// retries after lock contention, merging a later unrelated post into the
+/// retrying batch must not re-expand the old thread against the current DM
+/// roster: existing members' `engaged_at` must stay put, and a member added
+/// between attempts must not receive an unread thread row.
+///
+/// Mutation: derive `dm_roots` from `thread.newest.head.is_some()` instead of
+/// `thread.engage_dm_members` (or omit clearing `engage_dm_members` on
+/// `!people_unwritten`) → RED (old `engaged_at` moves and `late_joiner` gets a
+/// frontier row for `dm_root`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_dm_shared_retry_does_not_replay_member_expansion() {
+    let f = fixture().await.in_a_dm().await;
+    f.list().await;
+    let dm_root = f.post(&f.other, "dm root", 10).await;
+    let _first = f.reply(&f.other, &dm_root, "first reply", 20).await;
+
+    // Hold the shared thread_heads row so attempt 1 commits personal rows
+    // (including DM member expansion) while the shared write times out and
+    // queues a retry.
+    let mut holder = f.pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT 1 FROM thread_heads WHERE community_id = $1 AND root_id = $2 FOR UPDATE")
+        .bind(f.community.as_uuid())
+        .bind(dm_root.id.as_bytes().as_slice())
+        .execute(&mut *holder)
+        .await
+        .expect("hold thread_heads row");
+
+    let dm_reply = f.event(&f.other, 9, "second reply", 30, vec![]);
+    f.insert(&dm_reply, f.channel, Some((&dm_root, false)))
+        .await;
+
+    // Wait until attempt 1 commits personal rows (and therefore already rolled
+    // back its failed shared-row savepoint and queued the shared-only retry).
+    let sender_position = |root: Vec<u8>| {
+        let (pool, community, channel) = (f.pool.clone(), f.community, f.channel);
+        let sender = f.other.public_key().to_bytes();
+        async move {
+            sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                "SELECT through_message_id FROM personal_read_frontiers \
+                 WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+            )
+            .bind(community.as_uuid())
+            .bind(sender.as_slice())
+            .bind(channel)
+            .bind(&root)
+            .fetch_optional(&pool)
+            .await
+            .expect("sender position")
+            .flatten()
+        }
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sender_position(dm_root.id.as_bytes().to_vec())
+        .await
+        .as_deref()
+        != Some(dm_reply.id.as_bytes().as_slice())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "attempt 1 committed personal rows"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let me = f.me.public_key().to_bytes();
+    let engaged_before: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT engaged_at FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(me.as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("engaged_at after attempt 1");
+
+    // Add a new DM member between attempts and post an unrelated top-level
+    // message while `holder` still pins `thread_heads`, so `later` merges with
+    // the retrying `dm_root` and triggers `apply_people` again.
+    let late_joiner = Keys::generate();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(late_joiner.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("add late joiner");
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+    let later = f.event(&f.other, 9, "unrelated top-level", 40, vec![]);
+    f.insert(&later, f.channel, None).await;
+
+    // Wait for the merged retry's `apply_people` to commit `later`'s personal
+    // row while `holder` still forces `dm_root` to remain in `staged.threads`.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while sender_position(Vec::new()).await.as_deref() != Some(later.id.as_bytes().as_slice()) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "merged retry committed later's personal row"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    holder.rollback().await.expect("release thread_heads row");
+    assert!(flush_pending(std::time::Duration::from_secs(10)).await);
+
+    // The shared retry succeeded for both the old thread and the new post.
+    let thread_head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT activity_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_optional(&f.pool)
+    .await
+    .expect("thread head")
+    .flatten();
+    assert_eq!(
+        thread_head.as_deref(),
+        Some(dm_reply.id.as_bytes().as_slice())
+    );
+    let channel_head: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT head_id FROM channel_heads WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .fetch_optional(&f.pool)
+    .await
+    .expect("channel head")
+    .flatten();
+    assert_eq!(
+        channel_head.as_deref(),
+        Some(later.id.as_bytes().as_slice())
+    );
+
+    // The old DM root was NOT re-expanded on the merged retry.
+    let engaged_after: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT engaged_at FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(me.as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("engaged_at after retry");
+    assert_eq!(
+        engaged_after, engaged_before,
+        "shared-only retry must not re-engage existing DM members on old root"
+    );
+    let late_joiner_has_row: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM personal_read_frontiers \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(late_joiner.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(dm_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("late joiner frontier");
+    assert!(
+        !late_joiner_has_row,
+        "member added between retry attempts must not get an unread row for the old DM thread"
+    );
 }
