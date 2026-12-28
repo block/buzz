@@ -1955,3 +1955,215 @@ async fn absent_agent_group_over_the_maximum_needs_operator_review() {
         .is_err());
     assert_eq!(export(&f.pool).await, before);
 }
+
+/// Profile cleanup takes the community deletion lock in shared mode, like a
+/// serving writer, so it finishes while a write holds the lock open.
+/// RED-on-revert: take the lock exclusive, and the cleanup waits for the
+/// writer's transaction and misses the deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn cleanup_finishes_while_a_writer_holds_the_community_lock() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let mut writer = f.pool.begin().await.unwrap();
+    crate::deletion::guard_community_write(
+        &mut writer,
+        buzz_core::CommunityId::from_uuid(f.community),
+    )
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.rollback().await.unwrap();
+    let left: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(f.human.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!left, "the human's identity row is removed");
+}
+
+/// Deleting definitions of agents with no user row never waits for the
+/// community's writers, even one that is creating such an agent's row. That
+/// row survives, and the account's own definition goes, as if the agent had
+/// joined just after cleanup. RED-on-revert: take the community lock
+/// exclusively for such a batch, and cleanup waits for the writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn absent_agent_cleanup_does_not_wait_for_writers() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let late = Keys::generate();
+    let definition = f
+        .event(
+            f.community,
+            &f.human,
+            30177,
+            vec![vec!["d".into(), late.public_key().to_hex()]],
+            "late agent",
+        )
+        .await;
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        buzz_core::CommunityId::from_uuid(f.community),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO users(community_id,pubkey,display_name,agent_owner_pubkey) VALUES($1,$2,'late agent',$3)")
+        .bind(f.community).bind(late.public_key().to_bytes().as_slice())
+        .bind(f.other.public_key().to_bytes().as_slice()).execute(writer.conn()).await.unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("cleanup must not wait for the writer")
+        .unwrap();
+    writer.commit().await.unwrap();
+    let (kept, joined): (bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2),
+                EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$3)",
+    )
+    .bind(f.community)
+    .bind(definition.id.to_bytes().as_slice())
+    .bind(late.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!kept, "the account's own definition is deleted");
+    assert!(joined, "the agent's row is untouched");
+}
+
+/// Profile cleanup keeps a target user while another writer is adding a
+/// workflow the user owns: the writer has locked the user row and its insert
+/// is still uncommitted when cleanup reaches the user. RED-on-revert: drop
+/// the FOR UPDATE before the dependency check, and cleanup deletes the user,
+/// orphaning the workflow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn workflow_being_created_keeps_its_owner() {
+    let f = Fixture::new().await;
+    f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let owner = f.human.public_key().to_bytes();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    crate::store::reference_check::require_user(
+        writer.conn(),
+        community,
+        owner.as_slice(),
+        "owner",
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workflows(community_id,name,owner_pubkey,definition,definition_hash)
+         VALUES($1,'late workflow',$2,'{}',$3)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .bind(vec![0u8; 32])
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("late workflow"), "{error}");
+    let kept: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE community_id=$1 AND pubkey=$2)",
+    )
+    .bind(f.community)
+    .bind(owner.as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(kept, "the workflow's owner is kept");
+}
+
+/// Profile cleanup keeps an event while another writer is reacting to it: the
+/// writer has inserted the reaction and locked the event, uncommitted, when
+/// cleanup reaches the event. RED-on-revert: skip the event's `FOR UPDATE`
+/// and recheck, and cleanup deletes the event, orphaning the reaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Postgres"]
+async fn reaction_being_added_keeps_its_event() {
+    let f = Fixture::new().await;
+    let profile = f.event(f.community, &f.human, 0, vec![], "human").await;
+    let community = buzz_core::CommunityId::from_uuid(f.community);
+    let created_at =
+        chrono::DateTime::from_timestamp(profile.created_at.as_secs() as i64, 0).unwrap();
+    let mut writer = crate::begin_community_write_transaction(
+        &f.pool,
+        community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reactions (community_id,event_created_at,event_id,pubkey,emoji)
+         VALUES ($1,$2,$3,$4,'+')",
+    )
+    .bind(f.community)
+    .bind(created_at)
+    .bind(profile.id.to_bytes().as_slice())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(writer.conn())
+    .await
+    .unwrap();
+    assert!(crate::store::reference_check::lock_event(
+        writer.conn(),
+        community,
+        profile.id.to_bytes().as_slice(),
+        created_at,
+        true,
+    )
+    .await
+    .unwrap());
+    let options = f.options(100);
+    let mut output = Vec::new();
+    let run = f
+        .store
+        .run_profile_batches(&options, true, None, &mut output);
+    let commit = async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        writer.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(run, commit);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("new reactions rows"), "{error}");
+    let kept: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)")
+            .bind(f.community)
+            .bind(profile.id.to_bytes().as_slice())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(kept, "the reacted-to event is kept");
+}

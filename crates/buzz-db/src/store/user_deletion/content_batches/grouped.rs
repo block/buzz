@@ -230,7 +230,8 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .bind(number)
     .fetch_all(tx.conn())
     .await?;
-    let legacy = legacy_replies::needed(tx.conn(), community, &removed).await?;
+    let legacy =
+        legacy_replies::needed(tx.conn(), community, &removed, legacy_replies::LOCKED).await?;
     if referenced || !legacy.is_empty() {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }

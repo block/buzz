@@ -799,6 +799,7 @@ impl Fixture {
         self.intent(ReadIntent::SetFollow {
             target: self.target(Some(root)),
             follow,
+            at: None,
         })
         .await
     }
@@ -876,6 +877,7 @@ async fn activity_followed_threads_need_no_engagement() {
     let channel = ReadIntent::SetFollow {
         target: f.target(None),
         follow: Follow::Followed,
+        at: None,
     };
     assert_eq!(f.intent(channel).await, IntentOutcome::Invalid);
 
@@ -901,6 +903,492 @@ async fn activity_followed_threads_need_no_engagement() {
     ];
     expected.sort();
     assert_eq!(mentions, expected);
+}
+
+impl Fixture {
+    /// A follow chosen `at` seconds after the base. Whether it changed my row.
+    async fn follow_at(&self, root: &Event, follow: Follow, at: u64) -> bool {
+        self.changed(ReadIntent::SetFollow {
+            target: self.target(Some(root)),
+            follow,
+            at: Some((self.base + at) as u32),
+        })
+        .await
+    }
+
+    async fn leave(&self) {
+        self.db
+            .remove_member(
+                crate::Scope::Channel(self.community, self.channel),
+                &self.me.public_key().to_bytes(),
+                &self.me.public_key().to_bytes(),
+            )
+            .await
+            .expect("leave");
+    }
+
+    /// My thread choices after `after`, as `(root, follow, at)`.
+    async fn follows(&self, after: i64) -> (Vec<(String, Follow, i64)>, i64) {
+        let scope = crate::Scope::User(self.community, self.me.public_key());
+        let page = self
+            .db
+            .personal_thread_follows(scope, after, MAX_LIMIT, None)
+            .await
+            .expect("read follows");
+        assert!(!page.more && !page.reset);
+        let follows = page
+            .follows
+            .into_iter()
+            .map(|f| (f.root_id, f.follow, f.at))
+            .collect();
+        (follows, page.next)
+    }
+}
+
+/// A follow that says when it was chosen applies only over an older choice,
+/// in whatever order they arrive: a late import or a retry changes nothing.
+///
+/// Mutations: drop `follow_at`'s WHERE → RED (the late follow applies); drop
+/// its equal-time arm → RED (the unfollow of the same second is lost).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_dated_follow_never_undoes_a_newer_choice() {
+    use Follow::{Auto, Followed, Unfollowed};
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let stands = |follow, at: u64| vec![(root.id.to_hex(), follow, (f.base + at) as i64)];
+    for (follow, at, changed, then) in [
+        (Followed, 20, true, (Followed, 20)),
+        // The retry of an applied write.
+        (Followed, 20, false, (Followed, 20)),
+        (Unfollowed, 30, true, (Unfollowed, 30)),
+        // The first device's retry, after the second device's unfollow.
+        (Followed, 20, false, (Unfollowed, 30)),
+        // Made in the same second: the unfollow wins, whichever came first.
+        (Followed, 30, false, (Unfollowed, 30)),
+        (Followed, 40, true, (Followed, 40)),
+        (Unfollowed, 40, true, (Unfollowed, 40)),
+        (Auto, 50, true, (Auto, 50)),
+        // The same choice made again later moves only its time.
+        (Auto, 60, false, (Auto, 60)),
+        // Same-second total order: unfollowed > auto > followed, in any arrival order.
+        (Followed, 60, false, (Auto, 60)),
+        (Followed, 65, true, (Followed, 65)),
+        (Auto, 65, true, (Auto, 65)),
+        (Unfollowed, 65, true, (Unfollowed, 65)),
+        (Auto, 65, false, (Unfollowed, 65)),
+    ] {
+        assert_eq!(
+            f.follow_at(&root, follow, at).await,
+            changed,
+            "{follow:?} {at}"
+        );
+        assert_eq!(
+            f.follows(0).await.0,
+            stands(then.0, then.1),
+            "{follow:?} {at}"
+        );
+    }
+
+    // A choice with no time is made now, so an earlier one never undoes it,
+    // and a mute import does not either.
+    f.follow(&root, Followed).await;
+    assert!(!f.follow_at(&root, Unfollowed, 70).await);
+    let carry = ReadIntent::CarryState {
+        target: f.target(Some(&root)),
+        state: ReadState::Muted,
+    };
+    assert!(!f.changed(carry).await);
+    assert_eq!(f.follows(0).await.0[0].1, Followed);
+
+    // An import with no known time (0) applies where nothing was chosen, and
+    // yields to any real choice.
+    let other = f.post(&f.other, "another", 80).await;
+    let import = |follow| ReadIntent::SetFollow {
+        target: f.target(Some(&other)),
+        follow,
+        at: Some(0),
+    };
+    assert!(f.changed(import(Followed)).await);
+    assert!(f.follow_at(&other, Unfollowed, 90).await);
+    assert!(!f.changed(import(Followed)).await);
+
+    // A time no honest clock could send is refused.
+    let ahead = ReadIntent::SetFollow {
+        target: f.target(Some(&other)),
+        follow: Followed,
+        at: Some((Timestamp::now().as_secs() + 600) as u32),
+    };
+    assert_eq!(f.intent(ahead).await, IntentOutcome::Invalid);
+}
+
+/// A retried follow never undoes the undated mute that came after it: not when
+/// a fast clock dated the follow ahead, nor when the mute, stored within a
+/// second, reads back as made at the next one.
+///
+/// Mutations: stamp an undated state `now()` in `write` → RED (the first);
+/// compare the stored time unrounded in `follow_at` → RED (the second).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_retried_follow_never_undoes_a_later_mute() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let follow = |at: i64| ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Followed,
+        at: Some(at as u32),
+    };
+    let mute = ReadIntent::SetState {
+        target: f.target(Some(&root)),
+        state: ReadState::Muted,
+    };
+    let ahead = Timestamp::now().as_secs() as i64 + 60;
+    assert!(f.changed(follow(ahead)).await);
+    assert!(f.changed(mute.clone()).await);
+    assert!(!f.changed(follow(ahead)).await);
+    let stands = f.follows(0).await.0;
+    assert_eq!(stands[0].1, Follow::Unfollowed);
+    assert!(stands[0].2 > ahead);
+
+    // At the 120 s lead limit, a different undated choice (unmute) still gets
+    // a strictly later visible second so retrying the old unfollow loses, while
+    // repeating that same undated choice does not keep advancing `state_set_at`.
+    let limit = Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS;
+    let unfollow = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Unfollowed,
+        at: Some(limit as u32),
+    };
+    let unmute = ReadIntent::SetState {
+        target: f.target(Some(&root)),
+        state: ReadState::Default,
+    };
+    assert_eq!(f.intent(unfollow.clone()).await, IntentOutcome::Applied);
+    assert_eq!(f.follows(0).await.0[0].2, limit);
+    assert!(f.changed(unmute.clone()).await);
+    assert!(!f.changed(unfollow).await);
+    let after_unmute = f.follows(0).await.0;
+    assert_eq!(after_unmute[0].1, Follow::Auto);
+    assert_eq!(after_unmute[0].2, limit + 1);
+    for _ in 0..5 {
+        assert!(!f.changed(unmute.clone()).await);
+    }
+    assert_eq!(f.follows(0).await.0[0].2, limit + 1);
+
+    // As a relay before this rule stored it.
+    let second = (f.base + 100) as i64;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET state_set_at = to_timestamp($3) + interval '0.4 s' \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(second as f64)
+    .execute(&f.pool)
+    .await
+    .expect("stored within a second");
+    assert_eq!(f.follows(0).await.0[0].2, second + 1);
+    assert!(!f.changed(follow(second + 1)).await);
+    assert!(f.changed(follow(second + 2)).await);
+
+    // Simulate a database clock trailing the relay by 2 s: a stored unfollow
+    // sits past the DB's `now() + 120 s` limit. An undated follow must still
+    // take a strictly later visible second (`skewed + 1`), so retrying the old
+    // unfollow once its timestamp is valid changes nothing. Restoring a
+    // `now() + 120 s` cap on distinct choices fails here.
+    let skewed =
+        Timestamp::now().as_secs() as i64 + crate::personal_read::MAX_FOLLOW_LEAD_SECONDS + 2;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET state = 'muted', state_set_at = to_timestamp($3) \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(skewed as f64)
+    .execute(&f.pool)
+    .await
+    .expect("skewed unfollow past DB lead limit");
+    let undated_follow = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Followed,
+        at: None,
+    };
+    assert!(f.changed(undated_follow).await);
+    let after_skewed_follow = f.follows(0).await.0;
+    assert_eq!(after_skewed_follow[0].1, Follow::Followed);
+    assert_eq!(after_skewed_follow[0].2, skewed + 1);
+    let retry_skewed = ReadIntent::SetFollow {
+        target: f.target(Some(&root)),
+        follow: Follow::Unfollowed,
+        at: Some(skewed as u32),
+    };
+    let skewed_at = DateTime::from_timestamp(skewed, 0).expect("skewed timestamp");
+    while skewed_at
+        > chrono::Utc::now()
+            + chrono::Duration::seconds(crate::personal_read::MAX_FOLLOW_LEAD_SECONDS)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(f.intent(retry_skewed.clone()).await, IntentOutcome::Applied);
+    assert!(!f.changed(retry_skewed).await);
+    assert_eq!(f.follows(0).await.0[0].1, Follow::Followed);
+}
+
+/// The choices read back, a thread with no reply included, in the order they
+/// changed and from where the last read ended. A channel I left hides its
+/// own.
+///
+/// Mutations: drop `state_set_at IS NOT NULL` from `follows_sql` → RED (the
+/// reset is not reported); drop its membership join → RED (the left channel's).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_follows_read_back_without_a_reply() {
+    let f = fixture().await;
+    f.list().await;
+    let first = f.post(&f.other, "no reply yet", 10).await;
+    let second = f.post(&f.other, "nor here", 20).await;
+    assert_eq!(f.follows(0).await.0, []);
+    f.follow_at(&second, Follow::Unfollowed, 30).await;
+    f.follow_at(&first, Follow::Followed, 40).await;
+    assert!(!f.listed(&first).await, "the list needs a reply");
+    let at = |at: u64| (f.base + at) as i64;
+    let (follows, next) = f.follows(0).await;
+    assert_eq!(
+        follows,
+        [
+            (second.id.to_hex(), Follow::Unfollowed, at(30)),
+            (first.id.to_hex(), Follow::Followed, at(40)),
+        ]
+    );
+    // Nothing since; then only what changed, a reset included. A mark on a
+    // thread never chosen is not a choice.
+    assert_eq!(f.follows(next).await, (vec![], next));
+    let read = f.post(&f.other, "only read", 50).await;
+    f.mark_through(Some(&read), &read).await;
+    f.follow_at(&second, Follow::Auto, 60).await;
+    let (follows, last) = f.follows(next).await;
+    assert_eq!(follows, [(second.id.to_hex(), Follow::Auto, at(60))]);
+    // The position passes writes that are no choice, so they are walked once.
+    f.mark_through(Some(&read), &read).await;
+    let unread = f.post(&f.other, "read later", 70).await;
+    f.mark_through(Some(&unread), &unread).await;
+    let (follows, passed) = f.follows(last).await;
+    assert_eq!((follows, passed > last), (vec![], true));
+
+    // Pages, and a position no account of mine reached.
+    let scope = || crate::Scope::User(f.community, f.me.public_key());
+    let page = f.db.personal_thread_follows(scope(), 0, 1, None).await;
+    let page = page.expect("page");
+    assert_eq!((page.follows.len(), page.more), (1, true));
+    let rest = f.follows(page.next).await.0;
+    assert_eq!(rest.len(), 1);
+    assert_ne!(rest[0].0, page.follows[0].root_id);
+    let ahead =
+        f.db.personal_thread_follows(scope(), i64::MAX, 1, None)
+            .await;
+    assert!(ahead.expect("page").reset);
+
+    f.leave().await;
+    assert_eq!(f.follows(0).await.0, []);
+}
+
+/// A complete `since` read covering threads reports `follow_changes` for the
+/// sequence range `(after, next]`, flagging resets, threads with no replies,
+/// and channel joins while staying `false` for channel reads and marks on
+/// unchosen threads; pages, resets, and channel-only `since` reads omit it.
+///
+/// Mutations: omit `state_set_at IS NOT NULL` in `changed_sql` → RED (reset
+/// reported false); drop `changed.joined` propagation → RED (rejoin reported
+/// false); report `follow_changes` when `kinds` omits `thread` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_reports_follow_changes_range() {
+    let f = fixture().await;
+    f.quiet().await;
+    let first = f.list().await;
+    assert_eq!(first.follow_changes, None);
+    let m0 = first.marker.expect("marker");
+    let since_all = |marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+
+    // Channel-only `since` and `reset` omit `follow_changes`.
+    let ch_only = f
+        .read(&Query {
+            kinds: vec![RowKind::Channel],
+            select: Select::Since(m0),
+        })
+        .await;
+    assert_eq!(ch_only.follow_changes, None);
+    let reset = f
+        .read(&since_all(Marker {
+            seq: i64::MAX,
+            micros: m0.micros,
+        }))
+        .await;
+    assert!(reset.reset);
+    assert_eq!(reset.follow_changes, None);
+
+    // Channel read and mark on an unchosen thread move seq without changing follows.
+    let root = f.post(&f.other, "no reply yet", 10).await;
+    let unchosen = f.post(&f.other, "unchosen thread", 15).await;
+    f.mark_through(None, &root).await;
+    f.mark_through(Some(&unchosen), &unchosen).await;
+    let p1 = f.read(&since_all(m0)).await;
+    let m1 = p1.marker.expect("m1");
+    assert_eq!(
+        p1.follow_changes,
+        Some(FollowChanges {
+            after: m0.seq,
+            next: m1.seq,
+            changed: false,
+        })
+    );
+    assert!(m1.seq > m0.seq);
+
+    // Follow on a thread with no replies flips `changed` even with no thread row.
+    assert!(f.follow_at(&root, Follow::Followed, 20).await);
+    let p2 = f.read(&since_all(m1)).await;
+    let m2 = p2.marker.expect("m2");
+    assert!(!p2.rows.iter().any(|r| r.id == root.id.to_hex()));
+    assert_eq!(
+        p2.follow_changes,
+        Some(FollowChanges {
+            after: m1.seq,
+            next: m2.seq,
+            changed: true,
+        })
+    );
+
+    // Reset to `auto` flips `changed` too.
+    assert!(f.follow_at(&root, Follow::Auto, 30).await);
+    let p3 = f.read(&since_all(m2)).await;
+    let m3 = p3.marker.expect("m3");
+    assert_eq!(
+        p3.follow_changes,
+        Some(FollowChanges {
+            after: m2.seq,
+            next: m3.seq,
+            changed: true,
+        })
+    );
+
+    // A later quiet window reports `after == m3.seq`, so a follows cursor stuck
+    // at `m1.seq` sees `m1.seq < after` and does not skip `/me/follows`.
+    let another = f.post(&f.other, "later", 40).await;
+    f.mark_through(None, &another).await;
+    let p4 = f.read(&since_all(m3)).await;
+    let m4 = p4.marker.expect("m4");
+    assert_eq!(
+        p4.follow_changes,
+        Some(FollowChanges {
+            after: m3.seq,
+            next: m4.seq,
+            changed: false,
+        })
+    );
+    assert!(m1.seq < m3.seq && m4.seq > m3.seq);
+
+    // Rejoining a channel flags `changed` even with no new follow write.
+    f.leave().await;
+    f.db.add_member(
+        crate::Scope::Channel(f.community, f.channel),
+        &f.me.public_key().to_bytes(),
+        buzz_core::channel::MemberRole::Member,
+        None,
+    )
+    .await
+    .expect("rejoin");
+    let p5 = f.read(&since_all(m4)).await;
+    assert_eq!(
+        p5.follow_changes,
+        Some(FollowChanges {
+            after: m4.seq,
+            next: p5.marker.expect("m5").seq,
+            changed: true,
+        })
+    );
+}
+
+/// A follow no list would show is refused, not reported applied, and a
+/// target that is itself a reply is refused for good, not retried forever.
+///
+/// Mutations: drop the membership check in `apply_one` → RED (applied); drop
+/// `msg.unresolved` from `valid_target` → RED (applied to a reply).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_a_follow_is_refused_where_no_list_shows_it() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "topic", 10).await;
+    let marker = Tag::parse(["e", &root.id.to_hex(), "", "reply"]).expect("tag");
+    // Stored with no thread row, as before they existed.
+    let reply = f.event(&f.other, 9, "a reply", 20, vec![marker]);
+    f.store(&reply, f.channel, None).await;
+    assert_eq!(
+        f.follow(&reply, Follow::Followed).await,
+        IntentOutcome::Blocked
+    );
+    f.leave().await;
+    assert_eq!(
+        f.follow(&root, Follow::Followed).await,
+        IntentOutcome::Blocked
+    );
+    // Only a follow needs the membership: the channel is open.
+    assert_eq!(f.mark_through(None, &root).await, IntentOutcome::Applied);
+}
+
+/// A followed thread I never took part in is checked for a stale row before
+/// the threads I did, however many those are.
+///
+/// Mutation: rank the probe by `engaged_at` alone → RED (the stale preview).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_repair_checks_followed_threads_first() {
+    let f = fixture().await;
+    f.list().await;
+    let root = f.post(&f.other, "their topic", 10).await;
+    let first = f.reply(&f.other, &root, "first", 20).await;
+    f.reply(&f.other, &root, "second", 30).await;
+    f.follow(&root, Follow::Followed).await;
+    // The second reply's write was lost.
+    sqlx::query(
+        "UPDATE thread_heads SET activity_id = $3, activity_text = 'first', \
+             activity_created_at = to_timestamp($4), seen_at = to_timestamp($4), \
+             activity_at = $5 \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(first.id.as_bytes().as_slice())
+    .bind(first.created_at.as_secs() as f64)
+    .bind(f.received(&first).await)
+    .execute(&f.pool)
+    .await
+    .expect("stale row");
+    // As many engaged threads as one read checks, their rows in place.
+    for sql in [
+        "INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, engaged_at) \
+         SELECT $1, $2, $3, sha256(n::text::bytea), now() FROM generate_series(1, 512) n",
+        "INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at) \
+         SELECT $1, sha256(n::text::bytea), $3, now(), now() FROM generate_series(1, 512) n \
+         WHERE $2::bytea IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(f.community.as_uuid())
+            .bind(f.me.public_key().to_bytes().as_slice())
+            .bind(f.channel)
+            .execute(&f.pool)
+            .await
+            .expect("engaged threads");
+    }
+    assert_eq!(
+        preview_text(&f.row(&root.id.to_hex()).await),
+        Some("second")
+    );
 }
 
 /// Leaving the list is reported to a `since` read: `auto` on a followed
@@ -1092,7 +1580,7 @@ async fn activity_a_relay_older_than_follows_reads_a_followed_thread() {
 /// followed stays unread as long as marks come after the carries. A mark sent
 /// with the carried thread's follow clears the flag, and the first mark closes
 /// the carryover for every thread not yet carried. A follow import
-/// (follow-up 10430-6) has to keep this order.
+/// has to keep this order.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_a_follow_keeps_carried_unread() {
@@ -1168,6 +1656,7 @@ async fn activity_a_dm_thread_cannot_be_unfollowed() {
     let unfollow = ReadIntent::SetFollow {
         target: f.target(Some(&asked)),
         follow: Follow::Unfollowed,
+        at: None,
     };
     let result =
         f.db.apply_personal_read_intent(
@@ -1553,6 +2042,110 @@ async fn activity_mention_scans_skip_home_mentions() {
     let ids: Vec<&str> = feed.rows.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids, [ping.id.to_hex().as_str()]);
     assert!(feed.next.is_none());
+}
+
+/// A forced reset makes a `since` read from an older marker rebuild the list
+/// exactly once: the fresh marker carries the reset's counter, so later reads,
+/// however soon, are ordinary. A reset committed before a marker was taken
+/// never reaches it, and an actor without one is never reset.
+///
+/// Mutation: compare the marker with `reset_seq` by time, or drop the check →
+/// RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_forced_reset_rebuilds_the_list_once() {
+    let f = fixture().await;
+    f.post(&f.other, "first", 10).await;
+    let since = |marker: Marker| Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    let (pool, community) = (f.pool.clone(), f.community);
+    let force = |actors: Vec<Vec<u8>>| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = crate::begin_community_write_transaction(
+                &pool,
+                community,
+                crate::observability::WriterOperation::EventWrite,
+            )
+            .await
+            .expect("tx");
+            super::force_reset(&mut tx, &actors)
+                .await
+                .expect("force reset");
+            tx.commit().await.expect("commit");
+        }
+    };
+    let me = f.me.public_key().to_bytes().to_vec();
+
+    // No reset: an ordinary read.
+    let marker = f.list().await.marker.expect("marker");
+    assert!(!f.read(&since(marker)).await.reset);
+
+    // A reset after the marker rebuilds once, then never again.
+    force(vec![me.clone()]).await;
+    assert!(
+        f.read(&since(marker)).await.reset,
+        "the older marker resets"
+    );
+    let fresh = f.list().await.marker.expect("fresh marker");
+    assert!(fresh.seq > marker.seq);
+    for _ in 0..3 {
+        let page = f.read(&since(fresh)).await;
+        assert!(!page.reset, "the fresh marker never resets again");
+    }
+
+    // Someone else's reset leaves my list alone.
+    let other = f.other.public_key().to_bytes().to_vec();
+    force(vec![other]).await;
+    assert!(!f.read(&since(fresh)).await.reset);
+}
+
+/// A forced reset that races a person's first read is not lost: the read waits
+/// for the reset's account row, so its marker is never older than the reset.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_forced_reset_is_not_lost_to_a_first_read() {
+    let f = fixture().await;
+    f.post(&f.other, "first", 10).await;
+    let me = f.me.public_key().to_bytes().to_vec();
+    let started: Option<Option<chrono::DateTime<chrono::Utc>>> = sqlx::query_scalar(
+        "SELECT started_at FROM personal_read_accounts WHERE community_id=$1 AND actor=$2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&me)
+    .fetch_optional(&f.pool)
+    .await
+    .expect("account");
+    assert!(started.flatten().is_none(), "I have not read the list yet");
+
+    let mut tx = crate::begin_community_write_transaction(
+        &f.pool,
+        f.community,
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .expect("tx");
+    super::force_reset(&mut tx, &[me.clone(), me.clone()])
+        .await
+        .expect("force reset");
+    let first = f.list();
+    tokio::pin!(first);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut first)
+            .await
+            .is_err(),
+        "the first read waits for the reset to commit"
+    );
+    tx.commit().await.expect("commit");
+    let marker = first.await.marker.expect("marker");
+    assert!(marker.seq >= 1, "the marker is taken after the reset");
+    let since = Query {
+        select: Select::Since(marker),
+        ..all()
+    };
+    assert!(!f.read(&since).await.reset, "and it does not reset again");
 }
 
 /// A `since` read returns what changed after its marker, and what left.
@@ -2822,6 +3415,232 @@ async fn activity_one_mention_reads_on_its_own() {
     assert_eq!(f.intent(bad).await, IntentOutcome::Blocked);
 }
 
+/// A `since` read that found a change names the unread mentions, exactly those
+/// the feed shows unread, so an open feed is not read again. Mutations, each
+/// RED: leave out those the totals leave out, or name them only when the read
+/// counts.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_names_the_unread_mentions() {
+    let f = fixture().await;
+    f.list().await;
+    let target = |channel: Uuid, root: Option<&Event>| ReadTarget {
+        channel_id: channel,
+        root_id: root.map(|root| root.id.to_hex()),
+    };
+    let through = |target: ReadTarget, message: &Event| ReadIntent::MarkThrough {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let read = |target: ReadTarget, message: &Event| ReadIntent::MarkRead {
+        target,
+        message_id: message.id.to_hex(),
+    };
+    let unread_from = |target: ReadTarget, message: &Event| ReadIntent::MarkUnread {
+        target,
+        message_id: Some(message.id.to_hex()),
+    };
+    // Age every stamp out of the commit-skew window, then take a marker. The
+    // messages age with their mentions, so "unread from here" still finds them.
+    let marker = async || {
+        f.age().await;
+        sqlx::query(
+            "UPDATE events SET received_at = received_at - interval '1 hour' \
+             WHERE community_id = $1",
+        )
+        .bind(f.community.as_uuid())
+        .execute(&f.pool)
+        .await
+        .expect("age messages");
+        f.list().await.marker.expect("marker")
+    };
+    let since = async |marker: Marker, kinds: &[RowKind]| {
+        let query = Query {
+            kinds: kinds.to_vec(),
+            select: Select::Since(marker),
+        };
+        let page = f.read(&query).await;
+        if let Some(unread) = &page.unread_mentions {
+            let feed: Vec<String> = f.mention_ids(true).await.into_iter().map(|m| m.0).collect();
+            assert_eq!(unread.ids, feed, "as the feed shows them");
+        }
+        page
+    };
+    let named = |page: Page| page.unread_mentions.expect("a change names them").ids;
+    let after = async |intent: ReadIntent| {
+        let marker = marker().await;
+        assert!(f.changed(intent).await);
+        named(since(marker, &RowKind::LIST).await)
+    };
+    let ids = |events: &[&Event]| -> Vec<String> {
+        events.iter().map(|event| event.id.to_hex()).collect()
+    };
+
+    assert!(f.list().await.unread_mentions.is_none(), "`since` only");
+    let start = marker().await;
+    let shout = f.event(&f.other, 9, "hey you", 20, vec![f.tag_me()]);
+    f.store(&shout, f.channel, None).await;
+    let page = since(start, &RowKind::LIST).await;
+    let reach = page.unread_mentions.as_ref().expect("list").after;
+    assert_eq!(named(page), ids(&[&shout]));
+    let started: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "SELECT started_at FROM personal_read_accounts WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("account start");
+    assert_eq!(reach, started.timestamp(), "it reaches the account's start");
+    let start = marker().await;
+    let idle = since(start, &RowKind::LIST).await;
+    assert!(idle.unread_mentions.is_none(), "idle");
+
+    let home = || target(f.channel, None);
+    let elsewhere = f.channel().await;
+    let noise = f.event(&f.other, 9, "noise", 30, vec![]);
+    f.store(&noise, elsewhere, None).await;
+    let unread = after(through(target(elsewhere, None), &noise)).await;
+    assert_eq!(unread, ids(&[&shout]), "a read elsewhere");
+    assert!(after(read(home(), &shout)).await.is_empty(), "on its own");
+    assert_eq!(after(unread_from(home(), &shout)).await, ids(&[&shout]));
+    assert!(after(through(home(), &shout)).await.is_empty(), "channel");
+
+    // A read of threads alone counts nothing for a channel's change, and
+    // still names its mention.
+    let start = marker().await;
+    assert!(f.changed(unread_from(home(), &shout)).await);
+    let page = since(start, &[RowKind::Thread]).await;
+    assert!(page.totals.is_none());
+    assert_eq!(named(page), ids(&[&shout]));
+
+    // My own post reads the channel without moving my counter, once it is no
+    // longer marked unread.
+    assert!(f.changed(through(home(), &shout)).await);
+    let again = f.event(&f.other, 9, "you again", 35, vec![f.tag_me()]);
+    f.store(&again, f.channel, None).await;
+    assert_eq!(f.mention_ids(true).await.len(), 1);
+    let start = marker().await;
+    f.post(&f.me, "on it", 40).await;
+    assert!(named(since(start, &RowKind::LIST).await).is_empty());
+    assert!(named(since(start, &[RowKind::Thread]).await).is_empty());
+
+    // The totals leave out an archived channel and a hidden DM. The feed
+    // still shows their mentions unread, so they are still named.
+    let archived = f.channel().await;
+    let hidden = f.channel().await;
+    sqlx::query("UPDATE channels SET channel_type = 'dm' WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(hidden)
+        .execute(&f.pool)
+        .await
+        .expect("make it a DM");
+    let old = f.event(&f.other, 9, "before the archive", 50, vec![f.tag_me()]);
+    f.store(&old, archived, None).await;
+    let aside = f.event(&f.other, 9, "between us", 60, vec![f.tag_me()]);
+    f.store(&aside, hidden, None).await;
+    let start = marker().await;
+    f.db.archive_channel(crate::Scope::Channel(f.community, archived))
+        .await
+        .expect("archive channel");
+    f.db.hide_dm(
+        crate::Scope::Channel(f.community, hidden),
+        &f.me.public_key().to_bytes(),
+    )
+    .await
+    .expect("hide dm");
+    let page = since(start, &RowKind::LIST).await;
+    assert_eq!(page.totals.expect("totals").mention, 0);
+    let unread = page.unread_mentions.as_ref().expect("list");
+    assert_eq!(unread.channels, [hidden, archived].into());
+    assert_eq!(named(page), ids(&[&aside, &old]));
+    let unread = after(read(target(archived, None), &old)).await;
+    assert_eq!(unread, ids(&[&aside]), "read in the archived channel");
+
+    // Starting over names none: the client reads its open feed again.
+    let page = since(Marker { seq: 0, micros: 0 }, &RowKind::LIST).await;
+    assert!(page.reset && page.unread_mentions.is_none());
+}
+
+/// The unread mentions a `since` read names stop at a cap and at the scan's
+/// bound, and `after` says where, so a client does not take the older ones it
+/// did not name for read. Mutations, each RED: report the floor at either
+/// bound.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_since_says_how_far_back_its_unread_mentions_reach() {
+    let f = fixture().await;
+    let marker = f.list().await.marker.expect("marker");
+    let model = f.post(&f.other, "model", 10).await;
+    sqlx::query(
+        "UPDATE personal_read_accounts SET started_at = now() - interval '1 day' \
+         WHERE community_id = $1",
+    )
+    .bind(f.community.as_uuid())
+    .execute(&f.pool)
+    .await
+    .expect("start earlier");
+    // One unread mention a second, newest first.
+    let most = MAX_UNREAD_MENTIONS as i64;
+    let arrivals: Vec<(Vec<u8>, DateTime<chrono::Utc>)> = sqlx::query_as(
+        "WITH added AS ( \
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                received_at, channel_id) \
+            SELECT e.community_id, sha256(n::text::bytea), e.pubkey, \
+                now() - n * interval '1 second', e.kind, e.tags, e.content, e.sig, \
+                now() - n * interval '1 second', e.channel_id \
+            FROM events e, generate_series(1, $4) AS n WHERE e.community_id = $1 AND e.id = $3 \
+            RETURNING id, created_at, channel_id, received_at), \
+         tagged AS ( \
+            INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+            SELECT $1, $2, id, created_at, channel_id, 9, received_at FROM added) \
+         SELECT id, received_at FROM added ORDER BY received_at DESC",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_hex())
+    .bind(model.id.as_bytes().as_slice())
+    .bind(most + 100)
+    .fetch_all(&f.pool)
+    .await
+    .expect("add mentions");
+    let since = async || {
+        let query = Query {
+            select: Select::Since(marker),
+            ..all()
+        };
+        f.read(&query).await
+    };
+    let page = since().await;
+    assert_eq!(page.totals.expect("totals").mention, MAX_MENTIONS);
+    let unread = page.unread_mentions.expect("list");
+    let newest = &arrivals[..MAX_UNREAD_MENTIONS];
+    let ids: Vec<String> = newest.iter().map(|(id, _)| hex::encode(id)).collect();
+    assert_eq!(unread.ids, ids);
+    assert_eq!(unread.after, newest[newest.len() - 1].1.timestamp());
+
+    // A full scan of newer mentions that cannot be shown hides them all.
+    let oldest: DateTime<chrono::Utc> = sqlx::query_scalar(
+        "WITH added AS ( \
+            INSERT INTO event_mentions (community_id, pubkey_hex, event_id, event_created_at, \
+                channel_id, event_kind, received_at) \
+            SELECT $1, $2, sha256(('gone' || n)::bytea), now(), $3, 9, \
+                now() + n * interval '1 millisecond' \
+            FROM generate_series(1, $4) AS n RETURNING received_at) \
+         SELECT min(received_at) FROM added",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_hex())
+    .bind(f.channel)
+    .bind(MENTION_SCAN)
+    .fetch_one(&f.pool)
+    .await
+    .expect("add unshowable mentions");
+    let unread = since().await.unread_mentions.expect("list");
+    assert!(unread.ids.is_empty());
+    assert_eq!(unread.after, oldest.timestamp());
+}
+
 /// Marking a message unread brings it and everything after it back on every
 /// device, never reading what came before it.
 #[tokio::test]
@@ -2941,6 +3760,7 @@ async fn activity_a_thread_mention_is_read_with_its_thread() {
     .expect("age my part in it");
     f.quiet().await;
     let marker = f.list().await.marker.expect("marker");
+    assert_eq!(f.mention_ids(true).await, [(aside.id.to_hex(), true)]);
     assert_eq!(
         f.intent(mark_read(Some(&theirs), &aside)).await,
         IntentOutcome::Applied
@@ -2957,6 +3777,8 @@ async fn activity_a_thread_mention_is_read_with_its_thread() {
         .rows
         .iter()
         .any(|row| row.id == f.channel.to_string()));
+    let unread = changed.unread_mentions.expect("list");
+    assert!(unread.ids.is_empty(), "read: {unread:?}");
     let stamped: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM personal_read_frontiers \
          WHERE community_id = $1 AND actor = $2 AND root_id = $3 AND seq > 0",
@@ -3329,6 +4151,7 @@ async fn activity_carry_closes_on_any_mark_or_unread_and_on_nothing_else() {
             ReadIntent::SetFollow {
                 target: f.target(Some(&ping)),
                 follow: Follow::Followed,
+                at: None,
             },
             IntentOutcome::Applied,
         ),
@@ -3896,6 +4719,7 @@ async fn activity_carry_state_applies_once_and_never_overwrites_set_state() {
         f.changed(ReadIntent::SetFollow {
             target: thread_target.clone(),
             follow: Follow::Followed,
+            at: None,
         })
         .await
     );

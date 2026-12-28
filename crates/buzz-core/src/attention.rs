@@ -2,13 +2,14 @@
 //!
 //! A message that earns attention can make a conversation or thread unread,
 //! count as a mention, pull the people it tags or answers into its thread and
-//! bring back a hidden DM. One that does not is still stored, delivered and
-//! shown; it only notifies no one. Push does not use the rule yet.
+//! bring back a hidden DM. Other messages are still stored, delivered and shown.
 //!
-//! Today the only input is the signed `["audience","agents"]` tag: a message
-//! meant only for agents, such as coordination between them. It stays quiet
-//! even when it tags a person, because agents use it exactly when people need
-//! not look. Any other `audience` value, or none, is for everyone.
+//! The signed `["audience","agents"]` tag excludes a message from activity
+//! even when it tags a person. Any other audience, or none, is for everyone.
+//!
+//! With agents-only push filtering enabled, opted-in leases skip these
+//! messages unless they mention the reader. Agents-only thread titles stay
+//! quiet even with a mention. See `docs/buzz-v1-activity.md#push`.
 //!
 //! The `/buzz/v1` activity state and DM resurfacing ask this one function, so
 //! they cannot drift apart. The stored-state reads in

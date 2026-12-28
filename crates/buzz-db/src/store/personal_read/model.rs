@@ -68,6 +68,15 @@ pub enum Follow {
 }
 
 impl Follow {
+    /// The follow a thread's stored state means.
+    pub(super) fn of_stored(state: &str) -> Self {
+        match state {
+            FOLLOWED => Follow::Followed,
+            "muted" => Follow::Unfollowed,
+            _ => Follow::Auto,
+        }
+    }
+
     /// The stored state.
     pub fn stored(self) -> &'static str {
         match self {
@@ -77,6 +86,10 @@ impl Follow {
         }
     }
 }
+
+/// How far ahead of the relay's clock a follow's `at` may be: the clock error
+/// NIP-98 allows the request that carries it.
+pub const MAX_FOLLOW_LEAD_SECONDS: i64 = 120;
 
 /// The stored state of a followed thread. Only `set_follow` writes it, and
 /// the list reports it as state `default` with `follow: "followed"`, so a
@@ -147,13 +160,22 @@ pub enum ReadIntent {
         state: ReadState,
     },
     /// Follow, unfollow or reset a thread. A channel target is `invalid`, and
-    /// so is an unfollow of a DM thread.
+    /// so is an unfollow of a DM thread. `blocked` in a channel the person is
+    /// not a member of, whose threads they are never shown.
     /// Advertised as `buzz-v1-thread-follow` in NIP-11 `supported_extensions`.
     SetFollow {
         /// Canonical thread; `root_id` is required.
         target: ReadTarget,
         /// The new follow.
         follow: Follow,
+        /// When the person chose it, Unix seconds. With it the choice applies
+        /// only over an older one, so a late import or retry never undoes a
+        /// newer choice; of two in the same second an unfollow wins. More than
+        /// [`MAX_FOLLOW_LEAD_SECONDS`] ahead of the relay is `invalid`.
+        /// Without it the choice always applies, as made now.
+        /// Advertised as `buzz-v1-follow-sync` in NIP-11 `supported_extensions`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<u32>,
     },
 }
 
@@ -268,6 +290,14 @@ mod tests {
         ));
         assert!(parse(json!({"type":"set_follow","target":target,"follow":"on"})).is_err());
         assert!(parse(json!({"type":"set_follow","target":target})).is_err());
+        let at = |at: serde_json::Value| json!({"type":"set_follow","target":target,"follow":"followed","at":at});
+        assert!(matches!(
+            parse(at(json!(0))),
+            Ok(ReadIntent::SetFollow { at: Some(0), .. })
+        ));
+        for bad in [json!(-1), json!(1.5), json!("1"), json!(4_294_967_296_u64)] {
+            assert!(parse(at(bad)).is_err());
+        }
         // The follow is not a state: `set_state` and `carry_state` keep their two values.
         assert!(parse(json!({"type":"set_state","target":target,"state":"followed"})).is_err());
         assert!(matches!(
