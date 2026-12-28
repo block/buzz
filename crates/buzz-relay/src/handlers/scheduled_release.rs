@@ -155,7 +155,7 @@ pub(crate) async fn store(
     // decided here, under this transaction: then nothing is inserted or
     // delivered, and the schedule ends as sent below. Otherwise the refusal
     // stands and the transaction rolls back.
-    let already_stored = group_refusal.is_some();
+    let refused = group_refusal.is_some();
     if let Some(refusal) = group_refusal {
         if !buzz_db::event::event_key_stored_in_transaction(&mut tx, message)
             .await
@@ -165,7 +165,8 @@ pub(crate) async fn store(
         }
     }
     let (stored, inserted, snapshots) = match dm {
-        _ if already_stored => (
+        // Refused but already stored (checked above): nothing to write.
+        _ if refused => (
             StoredEvent::new(message.clone(), channel.or(dm)),
             false,
             Vec::new(),

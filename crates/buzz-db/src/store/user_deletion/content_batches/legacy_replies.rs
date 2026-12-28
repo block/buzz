@@ -2,12 +2,24 @@
 //! Uses the existing tags GIN index, never a new permanent index. Exceeding
 //! either budget aborts the transaction rather than treating an incomplete
 //! lookup as evidence that an event has no replies.
+//!
+//! The time budget depends on the caller. Planning holds no community lock
+//! and looks up every selected event at once, so it gets [`PLANNING`]. A
+//! batch looks up only its own events while it holds the exclusive community
+//! deletion lock, so it gets the short [`LOCKED`] budget.
 //! Exact probes cover lowercase and uppercase references. Mixed-case references
 //! without thread metadata are not guaranteed; normal metadata uses binary IDs.
 //! A NIP-PM pin or unpin command is never a reply: its `e` tag names its target.
 use super::*;
 
 const MAX_CANDIDATES: i64 = 10_000;
+
+/// Statement timeout for the lookup during planning, which holds no
+/// community lock: other writers never wait on it.
+pub(super) const PLANNING: &str = "30s";
+/// Statement timeout for the lookup inside a batch, which holds the exclusive
+/// community deletion lock: every writer in the community waits on it.
+pub(super) const LOCKED: &str = "1s";
 
 pub(super) const CANDIDATES_SQL: &str = "SELECT e.id,e.created_at,e.tags
          FROM jsonb_array_elements($2::jsonb) AS probe(tags)
@@ -35,6 +47,7 @@ pub(super) async fn needed(
     conn: &mut PgConnection,
     community: Uuid,
     selected: &[(Vec<u8>, DateTime<Utc>)],
+    timeout: &'static str,
 ) -> Result<HashSet<String>> {
     if selected.is_empty() {
         return Ok(HashSet::new());
@@ -51,12 +64,13 @@ pub(super) async fn needed(
     let previous: String = sqlx::query_scalar("SELECT current_setting('statement_timeout')")
         .fetch_one(&mut *conn)
         .await?;
-    sqlx::query("SET LOCAL statement_timeout='1s'")
+    sqlx::query("SELECT set_config('statement_timeout',$1,true)")
+        .bind(timeout)
         .execute(&mut *conn)
         .await?;
     // Each lateral probe searches for a specific ID through the existing GIN
     // index. Its LIMIT keeps the planner from flattening this into a broad join.
-    // One statement bounds all probes together, not one second per selected ID.
+    // One statement bounds all probes together, not one timeout per selected ID.
     // The outer limit counts matches (a reply can match more than one probe).
     // The shared parser below rejects plain links and checks last-marker wins.
     let candidates: Vec<(Vec<u8>, DateTime<Utc>, Value)> = sqlx::query_as(CANDIDATES_SQL)
