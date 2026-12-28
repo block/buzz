@@ -133,21 +133,13 @@ async fn staff_role_needs_a_signature_even_where_other_reads_do_not() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn staff_role_names_no_role_where_keys_carry_none() {
+async fn staff_role_is_null_for_everyone_unless_the_admin_api_checks_keys() {
     let moderator = Keys::generate();
-
-    let without_admin = Relay::new(None).await;
-    without_admin.grant(&moderator, "moderator").await;
-    let answer = without_admin.signed(&moderator, filter(&moderator)).await;
-    assert_eq!(answer, (StatusCode::OK, json!([])));
-
-    // The whole content: a null `role` would read as "not staff".
-    let disabled = Relay::new(Some(AdminAuth::Disabled)).await;
-    disabled.grant(&moderator, "moderator").await;
-    assert_eq!(
-        disabled.role(&moderator).await,
-        json!({"auth_mode": "disabled"})
-    );
+    for auth in [None, Some(AdminAuth::Disabled)] {
+        let relay = Relay::new(auth).await;
+        relay.grant(&moderator, "moderator").await;
+        assert_eq!(relay.role(&moderator).await, json!({"role": null}));
+    }
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ will be removed, what replaces each one, and what must be true first.
 1. The relay adds the replacement and advertises it in its NIP-11 document, so
    clients check for support, not for a version.
 2. Clients use the replacement, and fall back to the old feature only when the
-   relay doesn't answer.
+   relay gives no usable answer.
 3. The relay counts requests to the old HTTP endpoint in
    `buzz_deprecated_requests_total{endpoint="..."}`.
 4. The relay removes the old feature when its removal conditions hold. The
@@ -18,8 +18,10 @@ will be removed, what replaces each one, and what must be true first.
    replacement.
 
 If you run your own relay, check the count before you install a version that
-removes something. Requests that are still counted come from clients that have
-not updated.
+removes something. It counts every request to the endpoint, and doesn't say
+which client sent it. Most come from clients that have not updated, but an
+updated client also sends one when it gets no answer from the replacement, such
+as after a timeout or a 503.
 
 ## Due for removal
 
