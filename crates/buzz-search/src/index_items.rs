@@ -98,7 +98,11 @@ pub fn policy() -> Policy {
     Policy {
         batch: MAX_FLUSH_ITEMS as i64,
         lease: Duration::from_secs(180),
-        poll_interval: Duration::from_secs(2),
+        // No writer queues `search.index` items yet, so an idle pod checks
+        // rarely instead of reading the shared pool every two seconds. The
+        // change that switches writers shortens this; items queued in the
+        // meantime still drain, a poll later.
+        poll_interval: Duration::from_secs(30),
         timeout_defer: Some(TIMEOUT_DEFER),
         ..Policy::new(INDEX_ITEM_KIND)
     }

@@ -40,7 +40,11 @@ pub fn policy() -> Policy {
     Policy {
         batch: 16,
         lease: Duration::from_secs(30),
-        poll_interval: Duration::from_secs(1),
+        // No writer queues wakes here yet, so an idle pod checks rarely
+        // instead of reading the shared pool every second. The change that
+        // switches writers shortens this; items queued in the meantime still
+        // drain, a poll later.
+        poll_interval: Duration::from_secs(30),
         keep_done: true,
         done_retention: Duration::from_secs(24 * 60 * 60),
         failed_retention: Duration::from_secs(7 * 24 * 60 * 60),
@@ -249,22 +253,38 @@ mod tests {
         assert_eq!(super::super::retry_delay(1, -5), Duration::ZERO);
     }
 
-    /// Mutation: scale an explicit gateway delay by the attempt's backoff
-    /// multiplier (`retry_delay(attempt, seconds)`) -> RED.
+    /// Mutation: honor an explicit gateway delay flat instead of using it as
+    /// the backoff base -> RED.
     #[test]
-    fn an_explicit_gateway_delay_is_honored_exactly_and_capped() {
+    fn an_explicit_gateway_delay_backs_off_like_main_and_is_capped() {
         let delay = super::super::gateway_retry_delay;
-        // 7 seconds on the third attempt is 7 seconds, not 28.
-        for attempt in [1, 3, 8] {
-            assert_eq!(delay(attempt, Some(7)), Duration::from_secs(7));
-        }
-        assert_eq!(delay(3, Some(3600)), Duration::from_secs(3600));
+        // A repeated 60 s hint doubles per attempt, as main's legacy queue
+        // does, so 8 attempts outlast the first 7 minutes.
+        assert_eq!(delay(1, Some(60)), Duration::from_secs(60));
+        assert_eq!(delay(3, Some(60)), Duration::from_secs(240));
+        assert_eq!(delay(5, Some(60)), Duration::from_secs(960));
+        assert_eq!(delay(7, Some(60)), Duration::from_secs(3600));
         assert_eq!(delay(1, Some(3601)), Duration::from_secs(3600));
         assert_eq!(delay(3, Some(i64::MAX)), Duration::from_secs(3600));
-        // Backoff is only the fallback for a gateway that named no delay.
+        // A gateway that names no delay gets the 2 s base.
         for none in [None, Some(0), Some(-4)] {
             assert_eq!(delay(3, none), Duration::from_secs(8));
         }
+    }
+
+    /// Mutation: return `Disposition::Retry` for a failed membership read, so
+    /// the queue fails the wake on its last attempt before any gateway call
+    /// -> RED.
+    #[test]
+    fn a_failed_membership_read_never_spends_a_gateway_attempt() {
+        let id = uuid::Uuid::new_v4();
+        let Disposition::Unfinished { label, error } =
+            super::super::membership_read_failure(&id, &"statement timeout")
+        else {
+            panic!("a failed membership read is claimed again, not retried");
+        };
+        assert_eq!(label, "worker_error");
+        assert!(error.contains("statement timeout"), "{error}");
     }
 
     /// Mutation: treat every acquisition error as a fence -> RED.

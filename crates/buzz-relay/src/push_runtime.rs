@@ -1244,13 +1244,26 @@ fn retry_delay(attempt: i32, base_secs: i64) -> Duration {
     Duration::from_secs(u64::try_from(secs).unwrap_or(0)).min(MAX_RETRY_DELAY)
 }
 
-/// The wait before retrying a gateway that answered 503. A positive delay the
-/// gateway gave is honored exactly, at most [`MAX_RETRY_DELAY`]; backoff
-/// applies only when the gateway named none.
+/// The wait before retrying a gateway that answered 503: a positive delay the
+/// gateway gave, or 2 seconds, as the base of [`retry_delay`]. A gateway that
+/// repeats the same hint still sees the wake back off, so its attempts last
+/// as long as main's legacy queue made them.
 fn gateway_retry_delay(attempt: i32, gateway_seconds: Option<i64>) -> Duration {
-    match gateway_seconds.filter(|seconds| *seconds > 0) {
-        Some(seconds) => Duration::from_secs(seconds.unsigned_abs()).min(MAX_RETRY_DELAY),
-        None => retry_delay(attempt, 2),
+    retry_delay(
+        attempt,
+        gateway_seconds.filter(|seconds| *seconds > 0).unwrap_or(2),
+    )
+}
+
+/// What a failed membership read means for a wake. It says nothing about the
+/// reader, so nothing is sent and the claim is taken again, as for any other
+/// database error before the gateway. A failed check never spends one of the
+/// gateway's attempts, so it cannot fail the wake before expiry.
+fn membership_read_failure(wake: &uuid::Uuid, error: &dyn std::fmt::Display) -> Disposition {
+    warn!(%wake, %error, "push membership revalidation failed");
+    Disposition::Unfinished {
+        label: "worker_error",
+        error: format!("membership revalidation: {error}"),
     }
 }
 
@@ -1348,13 +1361,7 @@ async fn deliver_wake(
     match wake_authorized(state, &wake).await {
         Ok(true) => {}
         Ok(false) => return Disposition::Suppress,
-        Err(e) => {
-            warn!(wake=%wake.id, "push membership revalidation failed: {e}");
-            return Disposition::Retry {
-                delay: retry_delay(wake.attempt, 2),
-                reason: "membership revalidation failed",
-            };
-        }
+        Err(error) => return membership_read_failure(&wake.id, &error),
     }
     // Membership I/O above can race lease replacement. Re-run the generation
     // fence as the final database operation before transport.
