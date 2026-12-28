@@ -14,8 +14,11 @@
 //!
 //! - **Done**: every target the item asks for holds the event.
 //! - **Fail**: some index refused this document for good (a per-item 400 or
-//!   413), or the payload is malformed. The replaced generation's backfill
-//!   rewrites every stored event, which is how an operator recovers.
+//!   413), or the payload is malformed. Each refusal also parks a legacy
+//!   `search_outbox` row tagged with the generation that refused, in the
+//!   write's transaction, as the legacy indexer does: its parked retry tries
+//!   the document again, and `promote` will not promote a `building`
+//!   generation with parked rows unless the operator skips that check.
 //! - **Defer**: everything else, so nothing that can heal ever fails an item:
 //!   an engine outage, throttling, a conflict, a request refused as a whole, an
 //!   index that is missing or of a mapping this build cannot write, a busy
@@ -79,6 +82,7 @@ const MAX_DEFER: Duration = Duration::from_secs(60);
 const TIMEOUT_DEFER: Duration = Duration::from_secs(15);
 
 /// Wait before an item whose partition another batch held is claimed again.
+/// Like every deferral it waits at least the worker's poll interval.
 const BUSY_DEFER: Duration = Duration::from_secs(1);
 
 /// A write is not started with less time than this left before its calls give
@@ -515,11 +519,11 @@ async fn write_community<B: IndexBackend>(
     // The write budget, cut short where no call would still be listening.
     let deadline = (Instant::now() + write_budget(write.idle_limit)).min(latest);
     let results = write_targets(targets, community, &write, &entries, deadline).await;
-    let (outcomes, follow_ups) = settle(targets, &entries, &results);
+    let (outcomes, follow_ups, refused) = settle(targets, &entries, &results);
 
     let any_follow_up = !follow_ups.is_empty();
-    if let Err(error) = write.finish(&follow_ups).await {
-        // Rolled back: no follow-up exists, so nothing may be done.
+    if let Err(error) = write.finish(&follow_ups, &refused).await {
+        // Rolled back: no follow-up or parked row exists, so nothing may end.
         warn!(%community, error = %error.kind(), "search index write could not finish; deferring items");
         return reply_all(entries, |entry| defer(&entry.call.item));
     }
@@ -654,7 +658,8 @@ fn count_written(
     }
 }
 
-/// The outcome of each entry, and the follow-up items the outcomes rely on.
+/// The outcome of each entry, the follow-up items the outcomes rely on, and
+/// the refusals to park.
 ///
 /// Each generation settles on its own. A tagged item is its generation's
 /// result. An untagged item defers whole while `active` is not written: the
@@ -662,11 +667,15 @@ fn count_written(
 /// answer the item ends, failed if any generation refused the document, and
 /// each other generation that missed it for a transient reason gets a tagged
 /// follow-up first, so that no ending hides a write that can still happen.
+///
+/// Every refusal that ends an item also gets a request tagged with the
+/// generation that refused, which [`IndexWrite::finish`] parks as the legacy
+/// indexer does, so `promote` sees which generation lacks the document.
 fn settle<T>(
     targets: &[GenerationTarget<T>],
     entries: &[Entry],
     results: &Results,
-) -> (Vec<Outcome>, Vec<FollowUp>) {
+) -> (Vec<Outcome>, Vec<FollowUp>, Vec<IndexRequest>) {
     let active = targets
         .iter()
         .find(|target| target.generation.state == IndexState::Active)
@@ -679,12 +688,20 @@ fn settle<T>(
     };
     let mut outcomes = Vec::with_capacity(entries.len());
     let mut follow_ups = Vec::new();
+    let mut refusals = Vec::new();
     for entry in entries {
         let event = &entry.request.event_id;
+        let tagged = |generation: i64| IndexRequest {
+            generation: Some(generation),
+            ..entry.request
+        };
         let outcome = match (entry.request.generation, active) {
             (Some(tag), _) => match result_of(tag, event) {
                 Written::Yes => Outcome::Done,
-                Written::Refused => refused(),
+                Written::Refused => {
+                    refusals.push(tagged(tag));
+                    refused()
+                }
                 Written::No => defer(&entry.call.item),
             },
             (None, None) => defer(&entry.call.item),
@@ -693,7 +710,10 @@ fn settle<T>(
                 if active_result == Written::No {
                     defer(&entry.call.item)
                 } else {
-                    let mut any_refused = active_result == Written::Refused;
+                    let before = refusals.len();
+                    if active_result == Written::Refused {
+                        refusals.push(tagged(active));
+                    }
                     for target in targets {
                         let generation = target.generation.generation;
                         if generation == active {
@@ -701,17 +721,14 @@ fn settle<T>(
                         }
                         match result_of(generation, event) {
                             Written::Yes => {}
-                            Written::Refused => any_refused = true,
+                            Written::Refused => refusals.push(tagged(generation)),
                             Written::No => follow_ups.push(FollowUp {
                                 channel_id: entry.call.item.channel_id,
-                                request: IndexRequest {
-                                    generation: Some(generation),
-                                    ..entry.request
-                                },
+                                request: tagged(generation),
                             }),
                         }
                     }
-                    if any_refused {
+                    if refusals.len() > before {
                         refused()
                     } else {
                         Outcome::Done
@@ -721,7 +738,7 @@ fn settle<T>(
         };
         outcomes.push(outcome);
     }
-    (outcomes, follow_ups)
+    (outcomes, follow_ups, refusals)
 }
 
 fn refused() -> Outcome {

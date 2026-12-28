@@ -8,7 +8,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::outbox::{self, NewOutboxItem};
-use crate::push::{wake_dedup_key, wake_payload, WAKE_OUTBOX_KIND};
+use crate::push::{WakePayload, WAKE_MAX_ATTEMPTS, WAKE_OUTBOX_KIND};
 use crate::{CommunityId, Db, WriteScope};
 
 /// A kind that carries the same payload as a wake but is not one, so a stage
@@ -26,9 +26,7 @@ pub(super) async fn seed(
     author: &[u8],
     event_id: &[u8],
 ) {
-    let author: &[u8; 32] = author.try_into().expect("a 32-byte author");
-    let event_id: &[u8; 32] = event_id.try_into().expect("a 32-byte event id");
-    let payload = wake_payload(
+    let wake = WakePayload::new(
         author,
         "phone",
         1,
@@ -36,14 +34,16 @@ pub(super) async fn seed(
         event_id,
         "default",
         i64::MAX / 2,
-    );
-    let key = wake_dedup_key(author, event_id);
+    )
+    .expect("32-byte author and event id");
+    let key = wake.dedup_key();
+    let payload = wake.to_value().expect("wake payload");
     let item = NewOutboxItem {
         channel_id: None,
         kind,
         dedup_key: Some(&key),
         payload: &payload,
-        max_attempts: 8,
+        max_attempts: WAKE_MAX_ATTEMPTS,
         run_after: Duration::ZERO,
         expires_after: None,
     };

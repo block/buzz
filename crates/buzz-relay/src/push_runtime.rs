@@ -1229,9 +1229,15 @@ enum Disposition {
     Suppress,
     /// The gateway was called and the wake can never be delivered.
     Fail(&'static str),
-    /// The attempt reached no conclusion. The wake is claimed again, so it
-    /// takes the queue's own retry path.
+    /// The attempt reached no conclusion and nothing was sent: a database or
+    /// configuration error stopped it before the gateway call. The legacy
+    /// queue lets the claim's lease end and claims the wake again; the
+    /// generic outbox defers it without spending an attempt.
     Unfinished { label: &'static str, error: String },
+    /// The community serving lease was lost while the gateway request ran,
+    /// so the wake may have been sent. Each queue retries it as an attempt
+    /// that reached the gateway; the stable request id stops a second send.
+    Interrupted { error: String },
     /// Nothing was sent and the gateway was not called: try again after
     /// `delay` without spending an attempt, so the wake can only expire,
     /// never fail, while the cause lasts.
@@ -1259,8 +1265,12 @@ fn gateway_retry_delay(attempt: i32, gateway_seconds: Option<i64>) -> Duration {
     )
 }
 
-/// How long a wake waits after its membership read failed.
-const MEMBERSHIP_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How long a wake waits after a failure before the send: a membership read,
+/// or (on the generic outbox) any other database or configuration error.
+const UNSENT_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// How long a wake of an archived community waits before it is checked again.
+const ARCHIVED_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// What a failed membership read means for a wake. It says nothing about the
 /// reader, so nothing is sent and the wake is tried again in 2 seconds, as on
@@ -1269,7 +1279,17 @@ const MEMBERSHIP_RETRY_DELAY: Duration = Duration::from_secs(2);
 fn membership_read_failure(wake: &uuid::Uuid, error: &dyn std::fmt::Display) -> Disposition {
     warn!(%wake, %error, "push membership revalidation failed");
     Disposition::Defer {
-        delay: MEMBERSHIP_RETRY_DELAY,
+        delay: UNSENT_RETRY_DELAY,
+    }
+}
+
+/// What an archived community means for a wake. Nothing may be sent while it
+/// stays archived, and archiving changes nothing about the wake, so it waits
+/// without spending an attempt until a restore or its expiry. The legacy
+/// queue never claims such a wake; only a generic outbox item gets here.
+fn archived_wake() -> Disposition {
+    Disposition::Defer {
+        delay: ARCHIVED_RETRY_DELAY,
     }
 }
 
@@ -1334,6 +1354,7 @@ async fn deliver_one(
         }
         // The claim's lease runs out and the row is claimed again.
         Disposition::Unfinished { label, .. } => label,
+        Disposition::Interrupted { .. } => "suppressed",
     };
     record_delivery(label);
 }
@@ -1348,6 +1369,7 @@ async fn deliver_wake(
     let wake = match source.revalidate(state).await {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => return Disposition::Suppress,
+        Ok(buzz_db::push::RevalidateWakeOutcome::Archived) => return archived_wake(),
         Err(e) => {
             warn!("push revalidation failed: {e}");
             return Disposition::Unfinished {
@@ -1374,6 +1396,7 @@ async fn deliver_wake(
     let wake = match source.revalidate(state).await {
         Ok(buzz_db::push::RevalidateWakeOutcome::Deliver(wake)) => wake,
         Ok(buzz_db::push::RevalidateWakeOutcome::Suppressed) => return Disposition::Suppress,
+        Ok(buzz_db::push::RevalidateWakeOutcome::Archived) => return archived_wake(),
         Err(e) => {
             warn!(wake=%wake.id, "final push revalidation failed: {e}");
             return Disposition::Unfinished {
@@ -1436,8 +1459,7 @@ async fn deliver_wake(
         Ok(response) => response,
         Err(error) => {
             warn!(wake=%wake.id, %error, "push serving lease lost during delivery");
-            return Disposition::Unfinished {
-                label: "suppressed",
+            return Disposition::Interrupted {
                 error: error.to_string(),
             };
         }

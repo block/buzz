@@ -8,8 +8,8 @@
 //! event and the item's own claim are all checked in that one read, which is
 //! the send-time fence the worker runs before it calls the gateway.
 //!
-//! An item is queued with [`WAKE_MAX_ATTEMPTS`] attempts and the dedup key
-//! [`WakePayload::dedup_key`], so one endpoint is woken once per event.
+//! An item is queued with [`WAKE_MAX_ATTEMPTS`] (no claim limit) and the dedup
+//! key [`WakePayload::dedup_key`], so one endpoint is woken once per event.
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
@@ -23,8 +23,12 @@ use crate::{DbError, Result};
 /// The outbox kind of push wakes.
 pub const WAKE_OUTBOX_KIND: &str = "push.wake";
 
-/// Claims allowed for one wake before it fails as exhausted.
-pub const WAKE_MAX_ATTEMPTS: i32 = 8;
+/// The `max_attempts` of a wake item: no claim limit. The worker fails a wake
+/// on its 8th attempt only when the gateway answers it with an error, as the
+/// legacy queue does; an attempt that sent nothing spends none, and a claim
+/// whose lease ended without a finish never fails a wake by itself. The
+/// payload's `expires_at` ends every wake within the hour.
+pub const WAKE_MAX_ATTEMPTS: i32 = i32::MAX;
 
 /// What a `push.wake` item says to deliver. Byte values are lowercase hex.
 ///
@@ -150,8 +154,14 @@ fn decode(name: &str, value: &str) -> Result<Vec<u8>> {
 /// from the lease row, only while all of these hold: the item still carries
 /// `item`'s claim and its lease has not ended; the payload has not expired;
 /// the lease is the payload's generation and endpoint, and is active, enabled
-/// and unexpired; and the source event exists and is not deleted. The wake's
-/// channel is the source event's channel now.
+/// and unexpired; the source event exists and is not deleted; and the
+/// community is not archived. The wake's channel is the source event's
+/// channel now.
+///
+/// An archived community gives [`RevalidateWakeOutcome::Archived`] when
+/// everything else holds. The legacy queue never claims its wakes, and
+/// archiving leaves the community active for writes, so this read is the
+/// only check that keeps its wakes from the gateway.
 ///
 /// The returned wake takes `id`, `claim_id`, `attempt` and `queued_at` from
 /// the item, so the gateway request id is the item id on every attempt.
@@ -170,8 +180,10 @@ pub async fn revalidate_wake_item(
     let row = sqlx::query(
         r#"
         SELECT l.endpoint_grant, e.channel_id,
-               l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups
+               l.groups_generation IS NOT DISTINCT FROM l.generation AS lease_groups,
+               c.archived_at IS NOT NULL AS archived
         FROM outbox o
+        JOIN communities c ON c.id = o.community_id
         JOIN push_leases l
           ON l.community_id = o.community_id
          AND l.author = $5
@@ -210,6 +222,9 @@ pub async fn revalidate_wake_item(
     let Some(row) = row else {
         return Ok(RevalidateWakeOutcome::Suppressed);
     };
+    if row.try_get::<bool, _>("archived")? {
+        return Ok(RevalidateWakeOutcome::Archived);
+    }
     let queued_at: DateTime<Utc> = item.created_at;
     Ok(RevalidateWakeOutcome::Deliver(Box::new(ClaimedWake {
         community,

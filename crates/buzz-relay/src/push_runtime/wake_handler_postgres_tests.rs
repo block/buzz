@@ -130,7 +130,19 @@ async fn seed(state: &AppState, n: u8, payload_edit: impl FnOnce(&mut serde_json
         .unwrap()
 }
 
-/// `(state, attempts, last_error, seconds until the next attempt)`.
+/// Archive or restore the community of item `id`.
+async fn set_archived(state: &AppState, id: Uuid, archived: bool) {
+    sqlx::query(
+        "UPDATE communities SET archived_at = CASE WHEN $2 THEN now() END \
+         WHERE id = (SELECT community_id FROM outbox WHERE id = $1)",
+    )
+    .bind(id)
+    .bind(archived)
+    .execute(state.db.pool())
+    .await
+    .unwrap();
+}
+
 /// The database's clock, in seconds since the epoch.
 async fn database_clock(state: &AppState) -> f64 {
     sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM clock_timestamp())::float8")
@@ -139,6 +151,7 @@ async fn database_clock(state: &AppState) -> f64 {
         .unwrap()
 }
 
+/// `(state, attempts, last_error, seconds until the next attempt)`.
 async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>, Option<f64>) {
     sqlx::query_as(
         "SELECT state, attempts, last_error, \
@@ -153,12 +166,15 @@ async fn item_state(state: &AppState, id: Uuid) -> (String, i32, Option<String>,
 
 /// Accepted wakes are done and keep their record, a gateway 503 retries with
 /// a backoff based on the delay it gave, suppressed, rejected, malformed
-/// and non-canonical wakes fail, and an infrastructure error taking the
-/// community serving lease retries without a send until it recovers.
+/// and non-canonical wakes fail, an infrastructure error taking the
+/// community serving lease defers without a send or a spent attempt until it
+/// recovers, an expired 8th claim does not fail the wake, and an archived
+/// community's wake waits for its restore.
 /// Mutations: map a 503 to `Outcome::Done`, drop the send-time revalidation
 /// (the suppressed wake reaches the gateway), ignore `retry_after_seconds`,
-/// honor it flat on a later attempt, accept uppercase ids, or fail a wake whose
-/// serving lease errored for any reason -> RED.
+/// honor it flat on a later attempt, accept uppercase ids, fail or retry a
+/// wake whose serving lease errored, give wake items a claim limit of 8, or
+/// drop the archived check -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
@@ -330,40 +346,55 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
         .unwrap();
 
     // An error taking the community serving lease says nothing about the
-    // community: the wake retries and nothing is sent.
+    // community: on the wake's 8th attempt too, it defers without spending
+    // the attempt and nothing is sent.
     let flaky = seed(&state, 8, |_| {}).await;
     replies
         .lock()
         .unwrap()
         .0
         .insert(flaky, (200, serde_json::json!({"status": "accepted"})));
+    sqlx::query("UPDATE outbox SET attempts = 7 WHERE id = $1")
+        .bind(flaky)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
     sqlx::query("ALTER TABLE community_serving_write_leases RENAME TO serving_leases_away")
         .execute(state.db.pool())
         .await
         .unwrap();
     let report = worker.tick(&CancellationToken::new()).await.unwrap();
-    assert_eq!((report.claimed, report.retried, report.failed), (1, 1, 0));
+    assert_eq!(
+        (
+            report.claimed,
+            report.deferred,
+            report.retried,
+            report.failed
+        ),
+        (1, 1, 0, 0)
+    );
     let (pending, attempts, error, _) = item_state(&state, flaky).await;
-    assert_eq!((pending.as_str(), attempts), ("pending", 1));
-    assert!(error.unwrap().contains("community serving lease"));
+    assert_eq!((pending.as_str(), attempts, error), ("pending", 7, None));
     assert!(
         !replies.lock().unwrap().1.contains(&flaky),
         "nothing is sent while the lease cannot be taken"
     );
-    // The database recovers; the next attempt delivers.
-    sqlx::query("ALTER TABLE serving_leases_away RENAME TO community_serving_write_leases")
-        .execute(state.db.pool())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE id = $1")
+    // The 8th claim then ends without a finish (a pod that died). The next
+    // claim, attempt 9, still runs: an expired claim never fails a wake.
+    sqlx::query("UPDATE outbox SET attempts = 8, next_attempt_at = now() WHERE id = $1")
         .bind(flaky)
         .execute(state.db.pool())
         .await
         .unwrap();
+    // The database recovers; the next attempt delivers before the wake expires.
+    sqlx::query("ALTER TABLE serving_leases_away RENAME TO community_serving_write_leases")
+        .execute(state.db.pool())
+        .await
+        .unwrap();
     let report = worker.tick(&CancellationToken::new()).await.unwrap();
-    assert_eq!((report.claimed, report.done), (1, 1));
+    assert_eq!((report.claimed, report.abandoned, report.done), (1, 0, 1));
     let (done, attempts, _, _) = item_state(&state, flaky).await;
-    assert_eq!((done.as_str(), attempts), ("done", 2));
+    assert_eq!((done.as_str(), attempts), ("done", 9));
     assert_eq!(
         replies
             .lock()
@@ -371,6 +402,43 @@ async fn wake_worker_maps_gateway_answers_to_item_outcomes() {
             .1
             .iter()
             .filter(|id| **id == flaky)
+            .count(),
+        1
+    );
+
+    // An archived community's wake is not sent and spends no attempt; it is
+    // sent once the community is restored.
+    let shelved = seed(&state, 9, |_| {}).await;
+    replies
+        .lock()
+        .unwrap()
+        .0
+        .insert(shelved, (200, serde_json::json!({"status": "accepted"})));
+    set_archived(&state, shelved, true).await;
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    assert_eq!((report.claimed, report.deferred, report.failed), (1, 1, 0));
+    let (pending, attempts, _, next) = item_state(&state, shelved).await;
+    assert_eq!((pending.as_str(), attempts), ("pending", 0));
+    assert!(next.unwrap() > 30.0, "an archived wake waits: {next:?}");
+    assert!(
+        !replies.lock().unwrap().1.contains(&shelved),
+        "nothing is sent for an archived community"
+    );
+    set_archived(&state, shelved, false).await;
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() WHERE id = $1")
+        .bind(shelved)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+    let report = worker.tick(&CancellationToken::new()).await.unwrap();
+    assert_eq!((report.claimed, report.done), (1, 1));
+    assert_eq!(
+        replies
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .filter(|id| **id == shelved)
             .count(),
         1
     );

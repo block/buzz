@@ -1407,7 +1407,7 @@ async fn index_write_reads_current_state_and_versions() {
     assert_eq!(write.documents[0].content, "index me");
     assert!(write.removed.is_empty() && write.busy.is_empty());
     let first = write.version;
-    write.finish(&[]).await.expect("finish");
+    write.finish(&[], &[]).await.expect("finish");
 
     sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
         .bind(community.as_uuid())
@@ -1454,7 +1454,7 @@ async fn index_write_and_legacy_claim_exclude_each_other() {
         .expect("admitted");
     assert_eq!(write.busy, vec![request.event_id]);
     assert!(write.documents.is_empty());
-    write.finish(&[]).await.expect("finish");
+    write.finish(&[], &[]).await.expect("finish");
     drop(claim);
 
     let write = store
@@ -1472,7 +1472,7 @@ async fn index_write_and_legacy_claim_exclude_each_other() {
         .iter()
         .all(|doc| doc.event_id != request.event_id)));
     drop(claim);
-    write.finish(&[]).await.expect("finish");
+    write.finish(&[], &[]).await.expect("finish");
 }
 
 /// Follow-ups are queued by the commit, as pending generic items of the item's
@@ -1517,7 +1517,7 @@ async fn index_write_queues_follow_ups_only_when_it_finishes() {
         .await
         .expect("begin")
         .expect("admitted");
-    write.finish(&[follow_up]).await.expect("finish");
+    write.finish(&[follow_up], &[]).await.expect("finish");
     let queued = items().await;
     assert_eq!(queued.len(), 1);
     assert_eq!(

@@ -113,9 +113,17 @@ pub struct IndexWrite {
 }
 
 impl IndexWrite {
-    /// Queue `follow_ups` and commit, releasing the locks. Call once the index
-    /// holds what this write could write.
-    pub async fn finish(mut self, follow_ups: &[FollowUp]) -> Result<()> {
+    /// Queue `follow_ups`, park a `search_outbox` row for each of `refused`,
+    /// and commit, releasing the locks. Call once the index holds what this
+    /// write could write.
+    ///
+    /// `refused` holds one request per document an index refused for good,
+    /// tagged with the generation that refused it. Its parked row is the
+    /// legacy indexer's record of a refusal: the legacy parked retry tries it
+    /// again, and `promote` counts the rows of the `building` generation
+    /// ([`SearchOutboxStore::promote_readiness`]), so a generation that refused
+    /// a document is not promoted without an operator.
+    pub async fn finish(mut self, follow_ups: &[FollowUp], refused: &[IndexRequest]) -> Result<()> {
         for follow_up in follow_ups {
             let payload = follow_up.request.payload();
             outbox::enqueue_in_transaction(
@@ -130,6 +138,24 @@ impl IndexWrite {
                     expires_after: None,
                 },
             )
+            .await?;
+        }
+        if !refused.is_empty() {
+            let event_ids: Vec<&[u8]> = refused.iter().map(|r| r.event_id.as_slice()).collect();
+            let created: Vec<DateTime<Utc>> = refused.iter().map(|r| r.event_created_at).collect();
+            let generations: Vec<Option<i64>> = refused.iter().map(|r| r.generation).collect();
+            sqlx::query(
+                "INSERT INTO search_outbox \
+                     (community_id, event_id, event_created_at, parked_at, generation) \
+                 SELECT $1, r.event_id, r.event_created_at, now(), r.generation \
+                 FROM unnest($2::bytea[], $3::timestamptz[], $4::bigint[]) \
+                   AS r(event_id, event_created_at, generation)",
+            )
+            .bind(self.tx.community().as_uuid())
+            .bind(&event_ids)
+            .bind(&created)
+            .bind(&generations)
+            .execute(self.tx.conn())
             .await?;
         }
         self.tx.commit().await

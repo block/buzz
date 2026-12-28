@@ -11,13 +11,24 @@
 //! - a gateway that asked for a retry: [`Outcome::Retry`] with a doubling
 //!   backoff based on the delay the gateway gave, at most an hour; an
 //!   unreachable or rate-limiting one: [`Outcome::Retry`] with a doubling
-//!   backoff from 2 seconds;
-//! - a failed membership read: [`Outcome::Defer`] for 2 seconds (at least the
-//!   poll interval), nothing sent and no attempt spent;
-//! - an accepted wake, or a replay of one the gateway finished: [`Outcome::Done`];
-//! - an attempt that reached no conclusion, including a database error taking
-//!   the community serving lease: [`Outcome::Retry`] with the policy's backoff,
-//!   nothing sent. Only a fenced or missing community is a [`Outcome::Fail`].
+//!   backoff from 2 seconds. On attempt 8 (`super::MAX_ATTEMPTS`) either one
+//!   is [`Outcome::Fail`] instead, as on the legacy queue;
+//! - anything that stops the attempt before the gateway call (a failed
+//!   database read, including the membership read and taking the community
+//!   serving lease, or a missing gateway URL): [`Outcome::Defer`], nothing
+//!   sent and no attempt spent, so such a failure can only let the wake
+//!   expire. Only a fenced or missing community is a [`Outcome::Fail`];
+//! - an archived community: [`Outcome::Defer`] until a restore or the wake's
+//!   expiry, nothing sent;
+//! - a serving lease lost while the gateway request ran: [`Outcome::Retry`]
+//!   with the policy's backoff, an attempt that may have reached the gateway;
+//! - an accepted wake, or a replay of one the gateway finished: [`Outcome::Done`].
+//!
+//! A deferral waits at least the worker's poll interval, 30 seconds until
+//! writers queue wakes here. Items carry no claim limit of their own
+//! (`buzz_db::push::WAKE_MAX_ATTEMPTS`), so a claim whose lease ended
+//! without a finish never fails a wake by itself; the 8-attempt limit is read
+//! only after a gateway error, as `docs/buzz-push.md` describes.
 //!
 //! Delivery is at least once. The gateway request id is the item id on every
 //! attempt, so the gateway's replay fence stops a second send.
@@ -29,7 +40,9 @@ use buzz_db::push::{WakePayload, WAKE_OUTBOX_KIND};
 use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
 use tracing::error;
 
-use super::{deliver_wake, record_delivery, Disposition, WakeSource};
+use super::{
+    deliver_wake, record_delivery, Disposition, WakeSource, MAX_ATTEMPTS, UNSENT_RETRY_DELAY,
+};
 use crate::state::AppState;
 
 /// The generic outbox kind of push wakes.
@@ -127,19 +140,28 @@ fn outcome_for(item: &ClaimedItem, disposition: Disposition) -> (Outcome, &'stat
             },
             label,
         ),
+        // The gateway answered with an error on the wake's last attempt.
+        Disposition::Retry { reason, .. } if item.attempt >= MAX_ATTEMPTS => (
+            Outcome::Fail {
+                error: reason.to_owned(),
+            },
+            "exhausted",
+        ),
         Disposition::Retry { delay, reason } => (
             Outcome::Retry {
                 error: reason.to_owned(),
                 after: Some(delay),
             },
-            // The queue fails an item on its last attempt instead.
-            if item.attempt >= item.max_attempts {
-                "exhausted"
-            } else {
-                "retry"
-            },
+            "retry",
         ),
-        Disposition::Unfinished { label, error } => (Outcome::Retry { error, after: None }, label),
+        // Nothing was sent, so the attempt is not spent.
+        Disposition::Unfinished { label, .. } => (
+            Outcome::Defer {
+                after: UNSENT_RETRY_DELAY,
+            },
+            label,
+        ),
+        Disposition::Interrupted { error } => (Outcome::Retry { error, after: None }, "suppressed"),
         Disposition::Defer { delay } => (Outcome::Defer { after: delay }, "retry"),
     }
 }
@@ -173,7 +195,10 @@ mod tests {
         assert!(policy.keep_done);
         assert_eq!(policy.done_retention, Duration::from_secs(24 * 3600));
         assert_eq!(policy.failed_retention, Duration::from_secs(7 * 24 * 3600));
-        assert_eq!(buzz_db::push::WAKE_MAX_ATTEMPTS, 8);
+        // The claim never fails a wake by count; the handler stops gateway
+        // errors at 8.
+        assert_eq!(buzz_db::push::WAKE_MAX_ATTEMPTS, i32::MAX);
+        assert_eq!(MAX_ATTEMPTS, 8);
     }
 
     #[test]
@@ -207,42 +232,96 @@ mod tests {
         }
     }
 
+    /// Mutation: leave the 8-attempt limit to the outbox claim, or apply it
+    /// below attempt 8 -> RED.
     #[test]
-    fn a_gateway_retry_carries_its_delay_and_exhausts_on_the_last_attempt() {
+    fn a_gateway_retry_carries_its_delay_and_fails_on_attempt_8() {
         let retry = |delay| Disposition::Retry {
             delay,
             reason: "gateway unavailable",
         };
-        let (outcome, label) = outcome_for(&item(2), retry(Duration::from_secs(14)));
-        assert_eq!(
-            outcome,
-            Outcome::Retry {
-                error: "gateway unavailable".into(),
-                after: Some(Duration::from_secs(14)),
-            }
-        );
-        assert_eq!(label, "retry");
-        let (_, label) = outcome_for(&item(8), retry(Duration::from_secs(14)));
-        assert_eq!(label, "exhausted");
+        for attempt in [2, 7] {
+            let (outcome, label) = outcome_for(&item(attempt), retry(Duration::from_secs(14)));
+            assert_eq!(
+                outcome,
+                Outcome::Retry {
+                    error: "gateway unavailable".into(),
+                    after: Some(Duration::from_secs(14)),
+                },
+                "{attempt}"
+            );
+            assert_eq!(label, "retry");
+        }
+        for attempt in [8, 9] {
+            let (outcome, label) = outcome_for(&item(attempt), retry(Duration::from_secs(14)));
+            assert_eq!(
+                outcome,
+                Outcome::Fail {
+                    error: "gateway unavailable".into()
+                },
+                "{attempt}"
+            );
+            assert_eq!(label, "exhausted");
+        }
     }
 
+    /// Mutation: retry an attempt that stopped before the send, so a database
+    /// error can fail a wake on attempt 8 without a gateway call -> RED.
     #[test]
-    fn an_unfinished_attempt_retries_on_the_policy_backoff() {
+    fn an_attempt_stopped_before_the_send_defers_without_spending_it() {
+        for attempt in [1, 8] {
+            let (outcome, label) = outcome_for(
+                &item(attempt),
+                Disposition::Unfinished {
+                    label: "worker_error",
+                    error: "boom".into(),
+                },
+            );
+            assert_eq!(
+                outcome,
+                Outcome::Defer {
+                    after: Duration::from_secs(2)
+                },
+                "{attempt}"
+            );
+            assert_eq!(label, "worker_error");
+        }
+    }
+
+    /// Mutation: defer a wake whose gateway request may have been sent -> RED.
+    #[test]
+    fn a_lease_lost_during_the_send_retries_as_an_attempt() {
         let (outcome, label) = outcome_for(
             &item(1),
-            Disposition::Unfinished {
-                label: "worker_error",
-                error: "boom".into(),
+            Disposition::Interrupted {
+                error: "lost".into(),
             },
         );
         assert_eq!(
             outcome,
             Outcome::Retry {
-                error: "boom".into(),
+                error: "lost".into(),
                 after: None
             }
         );
-        assert_eq!(label, "worker_error");
+        assert_eq!(label, "suppressed");
+    }
+
+    /// Mutation: suppress or retry an archived community's wake -> RED.
+    #[test]
+    fn an_archived_community_defers_its_wake() {
+        let disposition = super::super::archived_wake();
+        assert!(
+            matches!(disposition, Disposition::Defer { delay } if delay == Duration::from_secs(60)),
+            "an archived community defers its wakes for a minute"
+        );
+        let (outcome, _) = outcome_for(&item(8), disposition);
+        assert_eq!(
+            outcome,
+            Outcome::Defer {
+                after: Duration::from_secs(60)
+            }
+        );
     }
 
     #[test]

@@ -413,6 +413,17 @@ impl Fixture {
             .expect("make due");
     }
 
+    /// `(event_id, generation)` of every parked legacy row, oldest first.
+    async fn parked(&self) -> Vec<(Vec<u8>, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT event_id, generation FROM search_outbox \
+             WHERE parked_at IS NOT NULL ORDER BY created_at, generation",
+        )
+        .fetch_all(self.db.pool())
+        .await
+        .expect("parked rows")
+    }
+
     async fn pending_followups(&self) -> Vec<IndexRequest> {
         let payloads: Vec<serde_json::Value> = sqlx::query_scalar(
             "SELECT payload FROM outbox WHERE kind = $1 AND state = 'pending' ORDER BY created_at",
@@ -562,7 +573,8 @@ async fn a_refused_request_defers() {
     a_transient_answer_defers(Behavior::RequestRefused).await;
 }
 
-/// A document the engine refuses for good fails its item, and only that item.
+/// A document the engine refuses for good fails its item, and only that item,
+/// and parks a legacy row tagged with the generation that refused it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_refused_document_fails_its_item() {
@@ -574,6 +586,10 @@ async fn a_refused_document_fails_its_item() {
     f.tick().await;
 
     assert_eq!(f.state(id).await.as_deref(), Some("failed"));
+    assert_eq!(
+        f.parked().await,
+        vec![(event.id.to_bytes().to_vec(), Some(2))]
+    );
 }
 
 /// A failing `building` generation does not hold up `active`: the item is
@@ -696,8 +712,12 @@ async fn a_malformed_payload_fails() {
 }
 
 /// The `active` index holds the event and `building` refuses it for good: the
-/// refusal is not hidden behind the success, the item fails. Nothing is queued
-/// for it, since retrying cannot help.
+/// refusal is not hidden behind the success, the item fails. No follow-up is
+/// queued, since retrying at once cannot help; a parked legacy row tagged with
+/// `building` records the refusal, so `promote` refuses to promote it.
+///
+/// Mutation: park nothing for a refusal, or tag the row with `active` or no
+/// generation -> RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_refusal_by_building_fails_the_item_though_active_holds() {
@@ -713,6 +733,16 @@ async fn a_refusal_by_building_fails_the_item_though_active_holds() {
     let mut generations: Vec<i64> = f.engine.requests().iter().map(|r| r.generation).collect();
     generations.sort_unstable();
     assert_eq!(generations, vec![2, 3]);
+    assert_eq!(
+        f.parked().await,
+        vec![(event.id.to_bytes().to_vec(), Some(3))]
+    );
+    let readiness =
+        f.db.search_outbox_store()
+            .promote_readiness(3)
+            .await
+            .expect("promote readiness");
+    assert_eq!(readiness.building_parked, 1);
 }
 
 /// `active` refuses the document for good while `building` is down: the item
