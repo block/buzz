@@ -5950,7 +5950,8 @@ async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() 
     assert!(!f.listed(&quiet_root).await);
     assert_eq!(f.list().await.totals.expect("totals").thread, 1);
 
-    // 4. Backfill reproduces the same rule when thread frontiers are missing.
+    // 4. DM, agents-only reply on an existing thread with an earlier reply for
+    // everyone: still stays silent and does not re-engage `me`.
     sqlx::query(
         "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
     )
@@ -5959,30 +5960,10 @@ async fn activity_dm_reply_on_senders_own_message_is_unread_for_other_members() 
     .await
     .expect("clear thread frontiers");
     assert!(!f.listed(&dm_root).await);
-    // An agents-only reply in a thread with an earlier reply for everyone.
     let agents_tag = Tag::parse(["audience", "agents"]).expect("audience tag");
     let quiet = f.event(&f.other, 9, "agents only again", 70, vec![agents_tag]);
     f.store(&quiet, dm, Some((&dm_root, false))).await;
     assert!(!f.listed(&dm_root).await);
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/maintenance/backfill-activity.sql");
-    let output = tokio::process::Command::new("psql")
-        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
-        .arg(&script)
-        .arg("--dbname")
-        .arg(crate::test_support::database_url())
-        .output()
-        .await
-        .expect("run backfill");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "0|0");
-    assert!(f.row(&dm_root.id.to_hex()).await.unread);
-    assert!(!f.listed(&ch_root).await);
-    assert!(!f.listed(&quiet_root).await);
 }
 
 /// Live DM member expansion caps `(member, thread)` pairs at `MAX_STAGED_PEOPLE`
@@ -6137,99 +6118,4 @@ async fn activity_dm_live_member_expansion_caps_pairs_and_reports_truncation() {
     .await
     .expect("check 1025th member");
     assert_eq!((count_a, count_b, has_1025), (1024, 1, false));
-}
-
-/// The backfill groups DM replies by `(channel_id, root_id)` before expanding
-/// members, and fails with a clear error when a window's DM `(member, thread)`
-/// pairs exceed its bound.
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn activity_dm_backfill_groups_by_root_and_errors_on_pair_overflow() {
-    let f = fixture().await.in_a_dm().await;
-    let dm = f.channel;
-    let third = Keys::generate();
-    sqlx::query(
-        "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
-    )
-    .bind(f.community.as_uuid())
-    .bind(dm)
-    .bind(third.public_key().to_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("add third dm member");
-    let _ = f.list().await;
-
-    // 4 replies on one DM root across 3 members = 3 (member, thread) pairs
-    // once grouped by root (12 if expanded per reply).
-    let root_1 = f.post(&f.other, "dm root 1", 10).await;
-    for offset in [20, 30, 40, 50] {
-        f.reply(&f.other, &root_1, &format!("reply {offset}"), offset)
-            .await;
-    }
-    sqlx::query(
-        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
-    )
-    .bind(f.community.as_uuid())
-    .execute(&f.pool)
-    .await
-    .expect("clear thread frontiers");
-
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../scripts/maintenance/backfill-activity.sql");
-    let run_backfill = |max_pairs: &str| {
-        let mut cmd = tokio::process::Command::new("psql");
-        cmd.env(
-            "PGOPTIONS",
-            format!("-c buzz.backfill_max_dm_pairs={max_pairs}"),
-        )
-        .args(["-X", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1", "-f"])
-        .arg(&script)
-        .arg("--dbname")
-        .arg(crate::test_support::database_url());
-        cmd.output()
-    };
-
-    // Fits within a 3-pair limit because replies are grouped by root first.
-    let ok = run_backfill("3").await.expect("run backfill");
-    assert!(
-        ok.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "0|0");
-    assert!(f.row(&root_1.id.to_hex()).await.unread);
-
-    // Adding a second DM root in the same window yields 6 pairs > 3: must
-    // fail fast with a clear overflow error.
-    let root_2 = f.post(&f.other, "dm root 2", 60).await;
-    f.reply(&f.other, &root_2, "reply on root 2", 70).await;
-    sqlx::query(
-        "DELETE FROM personal_read_frontiers WHERE community_id = $1 AND root_id <> ''::bytea",
-    )
-    .bind(f.community.as_uuid())
-    .execute(&f.pool)
-    .await
-    .expect("clear thread frontiers");
-    let overflow = run_backfill("3").await.expect("run overflowing backfill");
-    assert!(!overflow.status.success(), "expected overflow error");
-    let stderr = String::from_utf8_lossy(&overflow.stderr);
-    assert!(
-        stderr.contains("exceeds 3 DM (member, thread) pairs"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("buzz.backfill_max_dm_pairs"),
-        "expected hint naming buzz.backfill_max_dm_pairs in stderr: {stderr}"
-    );
-
-    // Raising the bound to 6 lets the rerun complete cleanly.
-    let ok_six = run_backfill("6").await.expect("run backfill at limit 6");
-    assert!(
-        ok_six.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ok_six.stderr)
-    );
-    assert_eq!(String::from_utf8_lossy(&ok_six.stdout).trim(), "0|0");
-    assert!(f.row(&root_1.id.to_hex()).await.unread);
-    assert!(f.row(&root_2.id.to_hex()).await.unread);
 }

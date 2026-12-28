@@ -1066,8 +1066,7 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - A DM thread whose replies that earn attention arrived before DM members
   were added on write, and that you never posted in, were replied to in, or
   were tagged in, stays off your list until its next reply that earns
-  attention (or until the operator backfill runs on a deployment turning
-  `/buzz/v1` on).
+  attention.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only 512 threads for a stale one: those the person
   follows, then the most recently engaged. For a person on more, a thread
@@ -1166,11 +1165,8 @@ skips the rest.
 1. `psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill-activity.sql`.
    For messages of the last 30 days it fills the arrival time and thread root
    of mention rows, and makes people part of the threads they replied in, were
-   replied to in, were tagged in, or whose DM they are a member of. It works in windows of at most one hour
-   and 5,000 messages that each commit (grouping DM replies by thread root and
-   bounding DM `(member, thread)` pairs per window at 50,000 by default,
-   failing with an error on overflow; raise `buzz.backfill_max_dm_pairs` and
-   rerun if a legitimate window needs more), respects community deletion, never
+   replied to in or were tagged in. It works in windows of at most one hour
+   and 5,000 messages that each commit, respects community deletion, never
    moves a read position or an engagement time backward, and ends with a
    validation query that returns `0|0`. Stop and rerun it freely until
    clients use the API, and never after: a rerun would undo a person's move
