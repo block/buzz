@@ -312,7 +312,6 @@ async fn unfollows_a_dm(
 /// counts as a change.
 macro_rules! frontier_upsert {
     ($upsert:literal) => {
-        // scope-lint: manual: `prev` filters community_id = $1 and each upsert writes it
         concat!(
             "WITH prev AS (
                 SELECT through_timestamp, through_message_id, marked_unread, state
@@ -371,7 +370,6 @@ async fn write(
         Change::State(state) => (None, None, Some(state)),
         Change::Touch => (None, None, None),
     };
-    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,
@@ -417,7 +415,6 @@ async fn carry_state(
     context: Context<'_>,
     state: &'static str,
 ) -> Result<bool> {
-    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, state, seq)
@@ -454,7 +451,6 @@ async fn follow_at(
     follow: Follow,
     at: DateTime<Utc>,
 ) -> Result<bool> {
-    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, state, state_set_at, seq, engaged_at)
@@ -504,7 +500,6 @@ async fn before(
     msg: &Message,
 ) -> Result<bool> {
     let position = msg.received_at - chrono::Duration::microseconds(1);
-    // scope-lint: manual: frontier_upsert's `prev` and the upsert both bind community_id = $1
     let row_changed: bool = sqlx::query_scalar(frontier_upsert!(
         "INSERT INTO personal_read_frontiers AS f
          (community_id, actor, channel_id, root_id, through_timestamp, through_message_id,

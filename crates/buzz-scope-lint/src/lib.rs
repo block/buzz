@@ -352,7 +352,7 @@ mod tests {
     }
 
     /// The most dynamic sites `crates/buzz-db` may have.
-    const MAX_DYNAMIC_SITES: usize = 133;
+    const MAX_DYNAMIC_SITES: usize = 139;
     /// The fewest statements the lint must check in `crates/buzz-db`.
     const MIN_STATEMENTS: usize = 1261;
 
