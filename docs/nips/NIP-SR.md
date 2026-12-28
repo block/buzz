@@ -63,11 +63,19 @@ The array is empty when the relay has no answer:
 - its admin API doesn't identify callers by key, so no key has a role; or
 - it doesn't support this NIP.
 
+## Advertising support
+
+A relay that supports this NIP lists `"nip-sr"` in its NIP-11
+`supported_extensions`, whether or not it has an admin API. An empty array
+from a relay that lists it means that no role applies there. From a relay that
+doesn't, it means only that the relay doesn't know this kind.
+
 ## Client behavior
 
 - Verify the signature against the NIP-11 `self` key, and check that both tags
   name your key.
 - Treat an empty array as "unknown", not as "not staff".
+- Ignore content fields you don't know. Later versions may add some.
 - Treat the role as a hint about what to show. It grants nothing: the admin
   API checks every request itself.
 - Ask again when it matters, such as when the user opens settings. The event
