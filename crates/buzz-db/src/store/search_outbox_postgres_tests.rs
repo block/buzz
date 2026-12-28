@@ -1599,3 +1599,72 @@ async fn changing_whether_a_channel_is_open_requeues_its_messages() {
     let queued = take_queued(pool, community).await;
     assert_eq!(queued, messages);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn relisting_before_the_previous_job_finishes_requeues_every_message() {
+    use crate::channel::{self, ChannelUpdate};
+
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    let community = create_community(pool).await;
+    let owner = Keys::generate();
+    let channel = create_channel(pool, community, &owner, "stream", "open", false).await;
+    let scope = Scope::Channel(community, channel);
+    for i in 0..4 {
+        let message = signed(&owner, 9, &format!("message {i}"), vec![]);
+        db.insert_event(scope.clone(), &message)
+            .await
+            .expect("insert message");
+    }
+
+    let messages = take_queued(pool, community).await;
+    assert_eq!(messages.len(), 4);
+    let sender = owner.public_key().to_bytes();
+    let set_unlisted = |v| {
+        channel::update_channel(
+            pool,
+            community,
+            channel,
+            ChannelUpdate {
+                unlisted: Some(v),
+                ..Default::default()
+            },
+            sender.as_slice(),
+        )
+    };
+    let store = db.outbox_store();
+    let requeuer = db.search_channel_requeuer().with_chunk(2);
+    let jobs = [search_outbox::CHANNEL_REQUEUE_KIND];
+    let lease = std::time::Duration::from_secs(60);
+    let done = || crate::outbox::Finish::Done { keep: false };
+    set_unlisted(true).await.unwrap();
+    let first = store
+        .claim_due(&scope, &jobs, 1, lease)
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    requeuer.apply(&first).await.unwrap();
+    store.finish(&first, done()).await.unwrap();
+    // The indexer drains the old writes before the worker acknowledges page two.
+    let older = store
+        .claim_due(&scope, &jobs, 1, lease)
+        .await
+        .unwrap()
+        .items
+        .remove(0);
+    requeuer.apply(&older).await.unwrap();
+    assert_eq!(take_queued(pool, community).await, messages);
+    // A second worker sees the same cursor while the old job is still leased.
+    set_unlisted(false).await.unwrap();
+    run_requeue_jobs(&db, community, channel, 2).await;
+    store.finish(&older, done()).await.unwrap();
+    run_requeue_jobs(&db, community, channel, 2).await;
+    let after = take_queued(pool, community).await;
+    assert_eq!(
+        after, messages,
+        "all four messages must be requeued after relisting"
+    );
+}

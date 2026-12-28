@@ -329,13 +329,14 @@ struct RequeuePayload {
 async fn enqueue_channel_requeue(
     tx: &mut CommunityTx,
     channel: Uuid,
-    after: Option<RequeueCursor>,
+    continuation: Option<(Uuid, RequeueCursor)>,
 ) -> Result<()> {
-    // A follow-up's key is its cursor: a run that is retried after it
-    // committed queues no second follow-up while the first is pending.
-    let dedup_key = after
+    // Retries of the same job share a follow-up. A later visibility change
+    // must continue even if an older job at the same cursor is still leased.
+    let dedup_key = continuation
         .as_ref()
-        .map(|cursor| format!("{}:{}", cursor.created_at, cursor.id));
+        .map(|(parent, cursor)| format!("{parent}:{}:{}", cursor.created_at, cursor.id));
+    let after = continuation.map(|(_, cursor)| cursor);
     let payload = serde_json::to_value(RequeuePayload { after })
         .map_err(|error| crate::DbError::InvalidData(format!("requeue payload: {error}")))?;
     crate::outbox::enqueue_in_transaction(
@@ -468,7 +469,7 @@ impl ChannelRequeuer {
                 created_at: created_at.timestamp_micros(),
                 id: hex::encode(id),
             };
-            enqueue_channel_requeue(&mut tx, channel, Some(cursor)).await?;
+            enqueue_channel_requeue(&mut tx, channel, Some((item.id, cursor))).await?;
         }
         tx.commit().await?;
         Ok(())
