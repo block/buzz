@@ -3,7 +3,9 @@
 //! database for rows in those tables whose id is not a version 7 UUID: a
 //! writer that goes back to the `gen_random_uuid()` default leaves a version 4
 //! id and fails here. The tests also require at least one row per table, so
-//! they cannot pass by writing nothing.
+//! they cannot pass by writing nothing. Control-plane writers that are not
+//! scoped to a community are checked by the id the database stored for the row
+//! the writer created.
 
 use crate::channel::create_channel;
 use crate::moderation::{self, NewAction, NewReport, ReportTarget};
@@ -14,6 +16,7 @@ use crate::{api_token, dm, Db, Scope};
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
 use sqlx::PgPool;
+use std::time::Duration;
 use uuid::Uuid;
 
 struct Fixture {
@@ -512,4 +515,211 @@ async fn tenant_writers_bind_uuid_v7_ids() {
     f.assert_all_v7("api_tokens", "community_id").await;
     f.assert_all_v7("workflows", "community_id").await;
     f.assert_all_v7("workflow_runs", "community_id").await;
+}
+
+/// The version digit of the id the database stored for one row, so a writer
+/// that fell back to the `gen_random_uuid()` default (version 4) fails even
+/// when the writer's return value came from its own bound id.
+async fn assert_stored_v7(f: &Fixture, table: &str, id: Uuid) {
+    let sql = format!("SELECT substr(id::text, 15, 1) FROM {table} WHERE id = $1");
+    let version: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap_or_else(|error| panic!("{table}: no stored row for {id}: {error}"));
+    assert_eq!(version, "7", "{table}: stored id {id} is not UUIDv7");
+}
+
+/// Community directory, community deletion, lease and sweep writers.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn community_control_plane_writers_bind_uuid_v7_ids() {
+    let f = Fixture::new().await;
+    let suffix = Uuid::new_v4().simple();
+
+    let ensured =
+        f.db.ensure_configured_community(Scope::Fleet, &format!("cp-ensure-{suffix}.example"))
+            .await
+            .expect("ensure community");
+    assert!(ensured.created);
+    assert_stored_v7(&f, "communities", *ensured.id.as_uuid()).await;
+    // A repeated ensure returns the existing row's id and writes nothing new.
+    let again =
+        f.db.ensure_configured_community(Scope::Fleet, &format!("cp-ensure-{suffix}.example"))
+            .await
+            .expect("ensure community again");
+    assert_eq!(again.id, ensured.id);
+
+    let owner_keys = nostr::Keys::generate();
+    let owner_hex = hex::encode(random_32());
+    let crate::community::CreateCommunityWithOwnerResult::Created(created) =
+        f.db.create_community_with_owner(
+            Scope::Fleet,
+            &format!("cp-owned-{suffix}.example"),
+            &owner_hex,
+            &owner_keys,
+        )
+        .await
+        .map(|write| write.outcome)
+        .expect("create community with owner")
+    else {
+        panic!("expected a fresh community");
+    };
+    assert_stored_v7(&f, "communities", *created.id.as_uuid()).await;
+
+    let deletions = f.db.deletion_store();
+    let request = deletions
+        .submit(
+            Some(&format!("cp-ensure-{suffix}.example")),
+            "operator",
+            Some("row id test"),
+            None,
+        )
+        .await
+        .expect("submit community deletion");
+    assert_stored_v7(&f, "community_deletion_requests", request.id).await;
+
+    let lease = deletions
+        .acquire_serving_write_lease(created.id, "row-id-test", "owner", Duration::from_secs(60))
+        .await
+        .expect("acquire serving write lease");
+    assert_stored_v7(&f, "community_serving_write_leases", lease.id).await;
+
+    let sweep = deletions
+        .record_taxonomy_sweep(chrono::Utc::now(), 1, 0, &[], 100)
+        .await
+        .expect("record taxonomy sweep");
+    assert_stored_v7(&f, "storage_taxonomy_sweeps", sweep.id).await;
+}
+
+/// User-deletion requests, previews, approvals, media backfill requests and
+/// product feedback.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deletion_and_operator_writers_bind_uuid_v7_ids() {
+    let f = Fixture::new().await;
+
+    let users = f.db.user_deletion_store();
+    let request = users
+        .submit(
+            &nostr::Keys::generate().public_key().to_hex(),
+            "operator",
+            None,
+        )
+        .await
+        .expect("submit user deletion");
+    assert_stored_v7(&f, "entity_deletion_requests", request.id).await;
+    let preview = users.create_preview(request.id).await.expect("preview");
+    assert_stored_v7(&f, "entity_deletion_requests", preview.id).await;
+    f.db.entity_deletion_store()
+        .approve(
+            request.id,
+            "approver",
+            request.inventory_digest.as_deref().expect("digest"),
+        )
+        .await
+        .expect("approve");
+    let approval: Uuid =
+        sqlx::query_scalar("SELECT id FROM entity_deletion_approvals WHERE request_id = $1")
+            .bind(request.id)
+            .fetch_one(&f.pool)
+            .await
+            .expect("approval row");
+    assert_stored_v7(&f, "entity_deletion_approvals", approval).await;
+
+    let backfill =
+        f.db.submit_media_backfill(Scope::Fleet, "bucket", Some(1), None, None)
+            .await
+            .expect("submit media backfill");
+    assert_stored_v7(&f, "media_backfill_requests", backfill).await;
+
+    let tags = serde_json::json!([]);
+    let feedback = crate::product_feedback::insert(
+        &f.pool,
+        f.community,
+        crate::product_feedback::NewProductFeedback {
+            event_id: &random_32(),
+            submitter_pubkey: &random_32(),
+            category: None,
+            body: "row id",
+            tags: &tags,
+            event_created_at: chrono::Utc::now(),
+        },
+    )
+    .await
+    .expect("insert feedback");
+    assert_stored_v7(&f, "product_feedback", feedback).await;
+}
+
+/// One mention fans out to two registered listeners: each outbox row gets its
+/// own UUIDv7.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn operator_listener_outbox_binds_a_distinct_uuid_v7_per_row() {
+    let f = Fixture::new().await;
+    let target = nostr::Keys::generate();
+    let target_pubkey = target.public_key().to_bytes().to_vec();
+    for _ in 0..2 {
+        crate::operator_listener::register_pubkeys(
+            &f.pool,
+            nostr::Keys::generate().public_key().as_bytes(),
+            std::slice::from_ref(&target_pubkey),
+        )
+        .await
+        .expect("register listener target");
+    }
+    let event = nostr::EventBuilder::new(nostr::Kind::Custom(9), "mention")
+        .tag(nostr::Tag::public_key(target.public_key()))
+        .sign_with_keys(&nostr::Keys::generate())
+        .expect("sign event");
+    let (_, inserted) = crate::event::insert_event(&f.pool, f.community, &event, None)
+        .await
+        .expect("insert event");
+    assert!(inserted);
+
+    // Listener registrations are deployment-global and other tests add their
+    // own, so count only the rows this event produced.
+    let (rows, distinct, not_v7): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(DISTINCT id), count(*) FILTER (WHERE substr(id::text, 15, 1) <> '7') \
+         FROM operator_listener_outbox WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("read outbox ids");
+    assert!(
+        rows >= 2,
+        "the test target has two registrations, got {rows}"
+    );
+    assert_eq!(distinct, rows, "every outbox row needs its own id");
+    assert_eq!(not_v7, 0, "outbox ids must be UUIDv7");
+}
+
+/// Roster audit rows bind a UUIDv7 id.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn relay_operator_audit_binds_uuid_v7_ids() {
+    let f = Fixture::new().await;
+    let target = random_32();
+    let actor = random_32();
+    let plane = f.db.control_plane();
+    plane
+        .upsert_relay_operator(&target, "moderator", &actor, true)
+        .await
+        .expect("grant");
+    assert!(plane
+        .remove_relay_operator(&target, &actor, true)
+        .await
+        .expect("revoke"));
+    let (rows, not_v7): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE substr(id::text, 15, 1) <> '7') \
+         FROM relay_operator_audit WHERE target_pubkey = $1",
+    )
+    .bind(&target)
+    .fetch_one(&f.pool)
+    .await
+    .expect("read audit ids");
+    assert_eq!(rows, 2);
+    assert_eq!(not_v7, 0);
 }

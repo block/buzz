@@ -113,15 +113,18 @@ impl Db {
                 "st_date must be on or before end_date".into(),
             ));
         }
-        Ok(sqlx::query_scalar(
-            "INSERT INTO media_backfill_requests (source, last_days, st_date, end_date) VALUES ($1, $2, $3, $4) RETURNING id",
+        let id = buzz_core::new_row_id();
+        sqlx::query(
+            "INSERT INTO media_backfill_requests (id, source, last_days, st_date, end_date) VALUES ($1, $2, $3, $4, $5)",
         )
+        .bind(id)
         .bind(source)
         .bind(last_days)
         .bind(st_date)
         .bind(end_date)
-        .fetch_one(&self.pool)
-        .await?)
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
     }
 
     /// Read progress from the writer, including the last committed community group.

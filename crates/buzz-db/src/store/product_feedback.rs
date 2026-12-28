@@ -76,14 +76,15 @@ pub async fn insert(
     let row = sqlx::query(
         r#"
         INSERT INTO product_feedback (
-            community_id, event_id, submitter_pubkey, category, body, tags,
+            id, community_id, event_id, submitter_pubkey, category, body, tags,
             event_created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         ON CONFLICT (event_id) DO UPDATE SET
             event_id = EXCLUDED.event_id
         RETURNING id
         "#,
     )
+    .bind(buzz_core::new_row_id())
     .bind(community.as_uuid())
     .bind(feedback.event_id)
     .bind(feedback.submitter_pubkey)

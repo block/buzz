@@ -175,7 +175,16 @@ impl UserDeletionStore {
                     }
                     ownership::recheck(&mut tx, options, true).await?;
                     if op.table == "relay_operators" {
-                        crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
+                        // Roster then target, before the row is selected and
+                        // locked: a grant holds the target lock while it waits
+                        // for the row, so taking the target lock after the row
+                        // would deadlock with it.
+                        let target =
+                            hex::decode(&options.pubkey).map_err(|_| invalid("invalid target"))?;
+                        crate::store::relay_operators::acquire_mutation_locks(
+                            &mut tx, &target, true,
+                        )
+                        .await?;
                     }
                     let keys = select(&mut tx, options, op, None, true, &summary).await?;
                     if keys.is_empty() {
