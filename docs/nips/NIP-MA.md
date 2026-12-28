@@ -238,25 +238,35 @@ The authority doesn't need to be a channel member, or a member of the
 channel's community. It still authenticates with NIP-42. The relay MUST let
 the key named in a channel's `membership_authority` publish that channel's
 kind:39002 lists and kind:9023 decisions. It MUST also let it read that
-channel's pending requests (kinds 9000, 9001, 9021 and 9022), the
-kind:9023 decisions it signed there, its kind:39000 and its kind:39002
-(unless its own current list names it a `writer`), in open and private
-channels alike, whether or not the key is in the community. When the
-channel's current authority reads those request kinds in that channel, the
-relay returns only pending requests, even if the authority is also a member
-and including when it fetches a request by id. A decided or withdrawn
-request is not returned to it unless the authority wrote that request
-itself. A request already delivered on a live subscription is not retracted
-when it is later decided. The authority needs the kind:39000 for the `t`,
-`P` and `community` it signs into a list, and it can read back the list it
-published. The grant follows the channel's current authority: a handoff or
-upgrade moves it to the next key and ends it for the outgoing one. It covers
-only that channel and those kinds. It gives no other community access, and
-the authority reads more of the channel only if its own list makes it a
-member. A community ban wins: if the community has banned the authority's
-key, the relay gives it none of this access. Its list, already published,
-stays in force, but it can't publish or read through the relay until it is
-unbanned.
+channel's pending requests (kinds 9000, 9001, 9021 and 9022), the kind:9023
+decisions it signed there, its kind:39000 and its kind:39002 (unless its
+own current list names it a `writer`), in open and private channels alike,
+whether or not the key is in the community. When the channel's current
+authority reads those request kinds in that channel, the relay returns only
+pending requests, even if the authority is also a member and including when
+it fetches a request by id. Unless the authority wrote it, the relay
+doesn't return it a decided request, or a kind 9000, 9001, 9021 or 9022
+event applied before an [upgrade](#upgrade). A withdrawn request is
+deleted, so nobody gets it. A request already delivered on a live
+subscription is not retracted when it is later decided or withdrawn. The
+authority needs the kind:39000 for the `t`, `P` and `community` it signs
+into a list, and it can read back the list it published. The grant follows
+the channel's current authority: a handoff or upgrade moves it to the next
+key and ends it for the outgoing one. It covers only that channel and those
+kinds. It gives no other community access, and the authority reads more of
+the channel only if its own list makes it a member. A community ban wins:
+if the community has banned the authority's key, the relay gives it none of
+this access. Its list, already published, stays in force, but it can't
+publish or read through the relay until it is unbanned.
+
+The authority can't fetch the request behind a decision it already made
+unless it wrote that request, so one that needs to know later what a
+request asked for keeps its own copy. Before it signs a list that carries
+out a request, it SHOULD fetch the request again by id, and drop it if the
+relay no longer returns it: the requester may have withdrawn it. A
+withdrawal can still arrive after that check. The relay then rejects the
+decision but keeps the list, and the authority publishes another list if
+the change shouldn't stand.
 
 ### Who can read the list
 
@@ -351,7 +361,9 @@ Leaving is a request too. The list might mirror an outside source, such as
 a company directory, and a self-leave the authority never saw would make
 the two disagree.
 
-Requests are readable like any other event in the channel. The requester
+Requests are readable like any other event in the channel, except by the
+channel's authority, which gets only the pending ones and its own (see
+[What the relay does with it](#what-the-relay-does-with-it)). The requester
 can always read their own.
 
 A request stays pending until the authority decides it (kind:9023) or the
@@ -571,22 +583,33 @@ A reader that grants something outside the relay follows these rules:
    Freshness covers the rest.
 
 The relay serves one current list per channel. Any query for a channel's
-kind:39002 that has no `authors` filter, `#p` queries included, returns only
-the current list: the current authority's newest, the relay's own while the
-channel has no authority, or the handoff or upgrade list until the new
-authority publishes. A `#p` query returns it only if it names a key in the
-`#p` filter. If an operator took the current list down (see
-[Archive and deletion](#archive-and-deletion)), such a query returns
-nothing until a newer list exists; it never falls back to an older one. A
-query that names `authors` returns those signers' lists, so a pinned reader
-can still follow upgrades and handoffs. A client that trusts the relay,
-and so doesn't check lists against a pin, takes that one list as the
-channel's membership and ignores `valid_until`. It gets none of the
-protections below: it's exactly as good as the relay.
+kind:39002 that has no `authors` filter, `#p` queries included, returns
+only the current list: the current authority's newest, the relay's own
+while the channel has no authority, or the handoff or upgrade list until
+the new authority publishes. A `#p` query returns it only if it names a key
+in the `#p` filter. If an operator took the current list down (see
+[Requests](#requests)), such a query returns nothing until a newer list
+exists; it never falls back to an older one. An empty answer doesn't by
+itself mean the channel has no members: a client that can still read the
+channel, asks for its list by `#d` without `#p`, and gets none treats the
+membership as unknown and keeps the last list it had. A removal notice, a
+deleted channel or lost access still ends its use of that list. A query
+that names `authors` returns those signers' lists, so a pinned reader can
+still follow upgrades and handoffs. A client that trusts the relay, and so
+doesn't check lists against a pin, takes that one list as the channel's
+membership and ignores `valid_until`. A live subscription or a cache can
+hold lists from several signers for one channel, because kind:39002 is
+replaceable per signer. Of those, the newest by NIP-01's ordering is the
+current one, whoever signed it. Such a client gets none of the protections
+below: it's exactly as good as the relay.
 
-A relay that notifies people about a membership change sends the
-notification only after it serves the kind:39002 that reflects the change,
-so a client that rereads the list on a notification sees it.
+A relay that notifies people about a membership change (kind:44100 when
+someone is added or their role changes, kind:44101 when someone is removed)
+sends the notification only after it serves the kind:39002 that reflects
+the change. A client treats the notification as a hint to read the list
+again, not as a promise of what it will get: a deleted channel has no list,
+and a read can still return the one from before the change. A `writer`
+can't read the list, so it has only the notification.
 
 A signature proves the authority wrote a list. It doesn't prove the list is
 current, and it doesn't change who controls access on the relay.
