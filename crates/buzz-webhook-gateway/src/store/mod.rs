@@ -35,6 +35,7 @@ pub enum Provider {
     Github,
     Pagerduty,
     Internal,
+    Signed,
 }
 
 impl Provider {
@@ -45,6 +46,7 @@ impl Provider {
             Provider::Github => "github",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
+            Provider::Signed => "signed",
         }
     }
 
@@ -55,6 +57,7 @@ impl Provider {
             "github" => Some(Provider::Github),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
+            "signed" => Some(Provider::Signed),
             _ => None,
         }
     }

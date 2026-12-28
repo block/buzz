@@ -1001,7 +1001,7 @@ async fn registration_rejects_combined_group_action() {
 
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    for provider in ["github", "buildkite"] {
+    for provider in ["github", "buildkite", "signed"] {
         let h = Harness::new().await;
         let mut config = h.configure(provider, 1);
         let (status, body) = h.save("POST", "/v1/integrations", &config).await;

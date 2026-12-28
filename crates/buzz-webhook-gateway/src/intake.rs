@@ -514,6 +514,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signed_sender_signature_freshness_and_replay_are_enforced_by_router() {
+        let fx = fixture(Provider::Signed, 100).await;
+        set_secret(&fx, 2, b"secret", 0).await;
+        let body = br#"{"event_id":"case-42-1","event_type":"case.updated","case":{"status":"Escalated"}}"#;
+        let post = |body: &[u8], timestamp: i64, signing_timestamp: i64, secret: &[u8]| {
+            let signed = [signing_timestamp.to_string().as_bytes(), b".", body].concat();
+            let signature = hmac_hex(secret, &signed);
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header("x-buzz-signature", format!("t={timestamp},v1={signature}"))
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let status =
+            |r: Result<axum::response::Response, std::convert::Infallible>| r.unwrap().status();
+        let now = Utc::now().timestamp();
+        assert_eq!(
+            status(post(body, now, now, b"wrong").await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(post(body, now, now - 1, b"secret").await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(post(body, now - 600, now - 600, b"secret").await),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(post(body, now + 600, now + 600, b"secret").await),
+            StatusCode::UNAUTHORIZED
+        );
+        let untyped = br#"{"event_id":"case-42-2"}"#;
+        assert_eq!(
+            status(post(untyped, now, now, b"secret").await),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            status(post(body, now, now, b"secret").await),
+            StatusCode::ACCEPTED
+        );
+        // A retry signs again with a fresh timestamp and keeps its event_id.
+        assert_eq!(
+            status(post(body, now + 1, now + 1, b"secret").await),
+            StatusCode::OK
+        );
+        let stored = fx.store.delivery(fx.id, "case-42-1").unwrap();
+        assert_eq!(stored.delivery.event_type, "case.updated");
+        assert_eq!(stored.delivery.body, body);
+        assert!(fx.store.delivery(fx.id, "case-42-2").is_none());
+    }
+
+    #[tokio::test]
     async fn host_binding_disablement_and_signatures_gate_intake() {
         let fx = fixture(Provider::Github, 100).await;
         set_secret(&fx, 2, b"whsec", 0).await;
