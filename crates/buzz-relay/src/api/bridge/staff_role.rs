@@ -23,7 +23,8 @@ pub(super) fn requested(filters: &[Value]) -> bool {
 }
 
 /// Answers with one relay-signed event that holds the key's `role`, null for a
-/// key that is not staff. Without an admin API that checks keys, nobody is.
+/// key that is not staff. Without an admin API that checks keys, nobody is;
+/// `open_reads` says that the admin API then serves reads to anyone.
 pub(super) async fn query(
     state: &AppState,
     viewer: &nostr::PublicKey,
@@ -46,23 +47,22 @@ pub(super) async fn query(
             "staff role requires one filter with its kind, your own #p and at most limit 1",
         ));
     }
-    let checks_keys = state
-        .config
-        .admin
-        .as_ref()
-        .is_some_and(|admin| matches!(admin.auth, AdminAuth::Nip98));
-    let principal = if checks_keys {
-        // A failed lookup is an error, never "not staff".
-        lookup_admin_principal(state, viewer.to_bytes())
-            .await
-            .map_err(|_| api_error(StatusCode::SERVICE_UNAVAILABLE, "staff role unavailable"))?
-    } else {
-        None
+    let content = match state.config.admin.as_ref().map(|admin| &admin.auth) {
+        None => json!({"role": null}),
+        Some(AdminAuth::Disabled) => json!({"role": null, "open_reads": true}),
+        Some(AdminAuth::Nip98) => {
+            // A failed lookup is an error, never "not staff".
+            let principal = lookup_admin_principal(state, viewer.to_bytes())
+                .await
+                .map_err(|_| {
+                    api_error(StatusCode::SERVICE_UNAVAILABLE, "staff role unavailable")
+                })?;
+            json!({"role": principal.map(|principal| admin_role_str(principal.role))})
+        }
     };
-    let role = principal.map(|principal| admin_role_str(principal.role));
     let event = nostr::EventBuilder::new(
         nostr::Kind::Custom(KIND_STAFF_ROLE as u16),
-        json!({"role": role}).to_string(),
+        content.to_string(),
     )
     .tags([
         nostr::Tag::identifier(viewer_hex),

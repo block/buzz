@@ -64,6 +64,17 @@ the roster, it MUST answer with an error, not with `null`.
 A relay with no admin API, or whose admin API doesn't check keys, has no staff.
 It answers `null` to everyone.
 
+If the admin API serves reads without checking keys, the content also holds
+`"open_reads": true`:
+
+```json
+{"role": null, "open_reads": true}
+```
+
+Anyone who can reach the admin host may then read, and nobody may act. A relay
+MUST leave the field out in every other case. Clients treat any value except
+`true` as if it were missing.
+
 An empty array means that the relay doesn't support this NIP.
 
 ## Advertising support
@@ -80,7 +91,8 @@ although a newer node listed `nip-sr`.
   name your key.
 - Treat an empty array, an error, or content without a `role` as "unknown", not
   as "not staff".
-- A role doesn't say that you can reach the admin host, which may be on a
+- With `open_reads`, you can show staff screens read-only to anyone.
+- Neither field says that you can reach the admin host, which may be on a
   private network. Check with a read there before showing staff screens.
 - Ignore content fields you don't know. Later versions may add some.
 - Treat the role as a hint about what to show. It grants nothing: the admin

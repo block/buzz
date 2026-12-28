@@ -33,10 +33,7 @@ from the replacement, such as after a timeout or a 503.
 - **Why:** with `BUZZ_ADMIN_AUTH=nip98`, a client that asks it whether to show
   staff screens gets a 403 for everyone who isn't staff.
 - **Remove when:** a released desktop app uses NIP-SR, and few requests remain.
-- **Effect on old clients:** it depends on `BUZZ_ADMIN_AUTH`.
-  - `nip98`: staff on an older app lose the staff screens until they update.
-    Nobody else sees a change.
-  - `disabled`: an older app shows everyone Reports, Feedback and Communities,
-    read-only. Those screens go away, and updating doesn't bring them back,
-    because NIP-SR reports nobody as staff in this mode. Use the web dashboard
-    instead. It doesn't call `/probe`, and stays read-only.
+- **Effect on old clients:** an older app loses the staff screens until it is
+  updated. With `BUZZ_ADMIN_AUTH=nip98`, only staff notice. With `disabled`, the
+  app shows those screens read-only to everyone who can reach the admin host, so
+  all of them notice.

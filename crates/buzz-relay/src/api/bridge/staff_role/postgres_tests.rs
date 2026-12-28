@@ -135,10 +135,16 @@ async fn staff_role_needs_a_signature_even_where_other_reads_do_not() {
 #[ignore = "requires Postgres"]
 async fn staff_role_is_null_for_everyone_unless_the_admin_api_checks_keys() {
     let moderator = Keys::generate();
-    for auth in [None, Some(AdminAuth::Disabled)] {
+    for (auth, answer) in [
+        (None, json!({"role": null})),
+        (
+            Some(AdminAuth::Disabled),
+            json!({"role": null, "open_reads": true}),
+        ),
+    ] {
         let relay = Relay::new(auth).await;
         relay.grant(&moderator, "moderator").await;
-        assert_eq!(relay.role(&moderator).await, json!({"role": null}));
+        assert_eq!(relay.role(&moderator).await, answer);
     }
 }
 
