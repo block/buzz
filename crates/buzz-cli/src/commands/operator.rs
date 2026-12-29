@@ -584,9 +584,19 @@ async fn backfill(
             Some(id) => unconfirmed(e, &format!("--request-id {id}")),
             None => e,
         })?;
-    let value = value.ok_or_else(|| {
-        CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))
-    })?;
+    // A non-JSON control answer carries no request ID, so it concludes as
+    // delivery unknown; a non-JSON read error keeps its status.
+    let value = match (value, request_id) {
+        (Some(value), _) => value,
+        (None, Some(_)) => Value::Null,
+        (None, None) if !status.is_success() => return Err(command_error(status, None)),
+        (None, None) => {
+            return Err(CliError::Protocol(format!(
+                "invalid JSON response (HTTP {})",
+                status.as_u16()
+            )))
+        }
+    };
     let (shown, concluded) = backfill_report(status, value, request_id);
     if let Some(value) = shown {
         print(value)?;
@@ -782,6 +792,13 @@ impl Origin {
                 e
             }
         })?;
+        // A gateway may answer for a write the relay already ran.
+        if mutation && value.is_none() && (status.is_success() || status.is_server_error()) {
+            return Err(CliError::DeliveryUnknown(format!(
+                "non-JSON response (HTTP {}); retry with the same command id {id}",
+                status.as_u16()
+            )));
+        }
         if status.is_success() {
             return value.ok_or_else(|| {
                 CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))
