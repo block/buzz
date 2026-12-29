@@ -74,8 +74,8 @@ pub(super) struct Word {
     ///
     /// Nor is a word that Postgres can't find because of the characters
     /// around it, as in `/deploy`, `<rollback>`, `-3rd` or `_deploy._`. A test
-    /// on Postgres tries every pair of ASCII punctuation characters, and every
-    /// other character that can follow a word.
+    /// on Postgres tries pairs of ASCII punctuation characters, and every
+    /// other character up to U+FFFF that isn't a letter or digit.
     pub candidate: bool,
 }
 
@@ -125,11 +125,13 @@ pub(super) fn words(text: &str) -> Vec<Word> {
 /// Whether Postgres stores `token`, whose only word is `word`, as something a
 /// search for `word` doesn't match: a path (`/deploy`, `~deploy`), an entity
 /// (`&deploy;`), a signed number and the rest (`-3rd`), or the word with what
-/// follows it (`deploy._`, or `deploy` and a zero-width space). Rejects a few
-/// harmless tokens too, such as `deploy/`.
+/// follows it (`deploy._`, or `deploy` and a zero-width space). So is a word
+/// with `İ` or `Σ`, which Postgres and Rust make lowercase differently.
+/// Rejects a few harmless tokens too, such as `deploy/`.
 fn hidden_from_postgres(token: &str, word: &str) -> bool {
     token.contains(['/', '~', '&'])
         || token.contains("._")
+        || word.contains(['İ', 'Σ'])
         || token
             .contains(|c: char| !c.is_ascii() && !c.is_alphanumeric() && !TYPOGRAPHIC.contains(c))
         || word.starts_with(|c: char| c.is_ascii_digit()) && token.contains(['+', '-'])
@@ -269,6 +271,8 @@ mod tests {
             "__deploy.__",
             "deploy\u{200b}",
             "resume\u{301}",
+            "İstanbul",
+            "ΟΔΟΣ",
         ] {
             assert_eq!(candidate_words(text), [""; 0], "{text}");
         }
@@ -347,7 +351,8 @@ mod postgres_tests {
             .chain([String::new()])
             .collect();
         let mut messages = Vec::new();
-        for word in ["deploy", "v2x", "3rd", "1e5", "café"] {
+        let around_words = ["deploy", "v2x", "3rd", "1e5", "café"];
+        for word in around_words {
             for before in &around {
                 for after in &around {
                     messages.push(format!("osprey {before}{word}{after} tonight"));
@@ -372,6 +377,7 @@ mod postgres_tests {
             "add a `<script>` tag to the header",
             "see <Style osprey tonight",
             "note <script>osprey</script> tonight",
+            "fly to İstanbul or ΟΔΟΣ tonight",
         ] {
             messages.push(message.into());
         }
@@ -382,8 +388,10 @@ mod postgres_tests {
                 candidates.push(word.text);
             }
         }
-        // The words next to every pair, and the word inside most of them.
-        assert!(texts.len() > 2 * messages.len(), "{}", texts.len());
+        // Most punctuation around a word leaves it a candidate.
+        let inside = |word: &&String| around_words.contains(&word.as_str());
+        let kept = candidates.iter().filter(inside).count();
+        assert!(kept > 10_000, "{kept}");
 
         // As the `events.search_tsv` column and a full-text search read them.
         let missed: Vec<(String, String)> = sqlx::query_as(
