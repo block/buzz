@@ -393,7 +393,7 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
         let mut lease = claim(&store, request.id, "worker").await;
         let mut stages = Vec::new();
         let mut previous = None;
-        for _ in 0..15 {
+        for _ in 0..20 {
             let row = match store.get_next_stage(&lease, previous).await.unwrap() {
                 NextStage::Finished => break,
                 NextStage::Stage(row) => row,
@@ -428,7 +428,8 @@ async fn routing_rebuilds_variable_community_progress_and_obeys_saved_branch_res
             previous = None;
         }
         assert_eq!(store.get(request.id).await.unwrap().status, "completed");
-        assert_eq!(stages.len(), 5 + count as usize * 3);
+        // gate, drain, media, purge_global, delete_account, wait_for_completion.
+        assert_eq!(stages.len(), 6 + count as usize * 3);
         assert_eq!(
             stages.iter().filter(|(s, _)| s == "purge_profile").count(),
             count as usize
