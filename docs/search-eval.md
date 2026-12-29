@@ -69,8 +69,11 @@ nearer to the top that message ranks.
 | `partial1` | The rarest word, half typed | OpenSearch can't find it |
 
 Words joined to others, such as `search/index.rs` or `a.b.c`, are never used
-as query words. Postgres stores them as one word, so it would always miss. No
-probe shows how well either engine finds file paths and identifiers.
+as query words. Postgres stores them as one word, so it would always miss. Nor
+are words that Postgres can't find because of the punctuation around them, such
+as `/deploy`, `~deploy`, `<rollback>`, `&deploy;` or `-3rd`, or any word between
+a `<` and a later `>`. No probe shows how well either engine finds file paths and
+identifiers.
 
 For each shape and engine, the report gives:
 

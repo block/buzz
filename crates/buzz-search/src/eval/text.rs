@@ -71,18 +71,33 @@ pub(super) struct Word {
     /// a candidate. Postgres indexes such text as one path or host, so it
     /// could never find the part, and a query built from one would measure
     /// token splitting instead of ranking. Links are joined text too.
+    ///
+    /// Nor is a word that Postgres can't find because of the punctuation
+    /// around it, as in `/deploy`, `<rollback>` or `-3rd`. A test on Postgres
+    /// tries every punctuation character.
     pub candidate: bool,
 }
 
 /// Every run of letters and digits in `text`, in order.
 pub(super) fn words(text: &str) -> Vec<Word> {
     let mut words = Vec::new();
+    // Postgres drops a tag such as `<deploy>` or `<img hidden wide>` with every
+    // word in it, so nothing from the first `<` to the last `>` is a candidate.
+    // Not all of that is a tag, but only Postgres's parser can tell.
+    let mut tag_ends = text.matches('>').count();
+    let mut tag_started = false;
     for token in text.split_whitespace() {
+        tag_started |= token.contains('<');
+        let in_tag = tag_started && tag_ends > 0;
+        tag_ends -= token.matches('>').count();
         let runs: Vec<&str> = token
             .split(|c: char| !c.is_alphanumeric())
             .filter(|run| !run.is_empty())
             .collect();
-        let alone = runs.len() == 1 && !token.contains('@');
+        let alone = runs.len() == 1
+            && !in_tag
+            && !token.contains('@')
+            && !hidden_from_postgres(token, runs[0]);
         for run in runs {
             let text = run.to_lowercase();
             let candidate = alone && searchable(&text);
@@ -94,6 +109,15 @@ pub(super) fn words(text: &str) -> Vec<Word> {
         }
     }
     words
+}
+
+/// Whether Postgres stores `token`, whose only word is `word`, as something a
+/// search for `word` doesn't match: a path (`/deploy`, `~deploy`), an entity
+/// (`&deploy;`), or a signed number and the rest (`-3rd`). Rejects a few
+/// harmless tokens too, such as `deploy/`.
+fn hidden_from_postgres(token: &str, word: &str) -> bool {
+    token.contains(['/', '~', '&'])
+        || word.starts_with(|c: char| c.is_ascii_digit()) && token.contains(['+', '-'])
 }
 
 fn searchable(word: &str) -> bool {
@@ -211,6 +235,31 @@ mod tests {
     }
 
     #[test]
+    fn words_postgres_would_miss_are_no_candidates() {
+        for text in [
+            "/deploy",
+            "./build",
+            "build/",
+            "~deploy",
+            "~/deploy",
+            "<rollback>",
+            "</deploy>",
+            "&deploy;",
+            "-3rd",
+            "(+2x)",
+            "<img hidden wide>",
+        ] {
+            assert_eq!(candidate_words(text), [""; 0], "{text}");
+        }
+        assert_eq!(
+            candidate_words("(deploy) **build** `cargo` #osprey -tamsin .env $path wait: 3rd"),
+            ["deploy", "build", "cargo", "osprey", "tamsin", "env", "path", "wait", "3rd"]
+        );
+        // Without a `>` after it, a `<` starts no tag.
+        assert_eq!(candidate_words("ship it <3 osprey"), ["ship", "osprey"]);
+    }
+
+    #[test]
     fn positions_count_every_run() {
         let words = words("see foo/bar then Deploy");
         let deploy = words.last().unwrap();
@@ -252,5 +301,66 @@ mod tests {
     fn same_text_ignores_case_and_spacing_only() {
         assert_eq!(normalized(" Ship  it\nNOW "), normalized("ship it now"));
         assert_ne!(normalized("ship it now"), normalized("ship it now!"));
+    }
+}
+
+#[cfg(test)]
+mod postgres_tests {
+    use super::*;
+
+    /// A candidate Postgres can't find makes a probe it always loses.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn postgres_finds_every_candidate_whatever_punctuation_is_around_it() {
+        let url = std::env::var("BUZZ_TEST_DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://buzz:buzz_dev@localhost:5432/buzz".into() // sadscan:disable np.postgres.1 -- local test-only credentials
+        });
+        let pool = sqlx::PgPool::connect(&url).await.expect("connect");
+        let around: Vec<String> = ('!'..='~')
+            .filter(char::is_ascii_punctuation)
+            .map(String::from)
+            .chain([String::new()])
+            .collect();
+        let mut messages = Vec::new();
+        for word in ["deploy", "v2x", "3rd", "1e5", "café"] {
+            for before in &around {
+                for after in &around {
+                    messages.push(format!("osprey {before}{word}{after} tonight"));
+                    // `~deploy` is a path only where a message starts.
+                    messages.push(format!("{before}{word}{after} tonight"));
+                }
+            }
+        }
+        // Tags can hold several words.
+        for message in [
+            "ship <img hidden wide> today",
+            "map Vec<Key osprey> tonight",
+            "see <!-- draft > osprey --> tonight",
+            "note <b title=\"one > two\" hidden> osprey",
+            "less < more osprey and more > less",
+        ] {
+            messages.push(message.into());
+        }
+        let (mut texts, mut candidates) = (Vec::new(), Vec::new());
+        for message in &messages {
+            for word in words(message).into_iter().filter(|word| word.candidate) {
+                texts.push(message.clone());
+                candidates.push(word.text);
+            }
+        }
+        // The words next to every pair, and the word inside most of them.
+        assert!(texts.len() > 2 * messages.len(), "{}", texts.len());
+
+        // As the `events.search_tsv` column and a full-text search read them.
+        let missed: Vec<(String, String)> = sqlx::query_as(
+            "SELECT text, word FROM unnest($1::text[], $2::text[]) AS t(text, word) \
+             WHERE NOT to_tsvector('simple', text) @@ websearch_to_tsquery('simple', word)",
+        )
+        .bind(&texts)
+        .bind(&candidates)
+        .fetch_all(&pool)
+        .await
+        .expect("search every message");
+        assert!(missed.is_empty(), "{}: {missed:?}", missed.len());
     }
 }
