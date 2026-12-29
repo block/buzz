@@ -1267,7 +1267,9 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
 /// That is safe because a channel's type never changes and
 /// `agent_owner_pubkey` is immutable once set — [`crate::user::set_agent_owner`]
 /// only updates it when it `IS NULL` (first-mint-wins), so the answer cannot
-/// change under us in a way that needs serialization.
+/// change under us in a way that needs serialization. The target's owner role
+/// read alongside it is only a hint that chooses the locks; it is re-read
+/// under them.
 pub async fn remove_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1277,8 +1279,8 @@ pub async fn remove_member(
 ) -> Result<()> {
     let is_self_remove = pubkey == actor_pubkey;
 
-    // Immutable, and must not be queried while holding the lock (second pool
-    // connection). Resolved up front so every *mutable* authorization read can
+    // Ownership is immutable and the target-role hint is re-read under the
+    // lock; neither may be queried while holding it (second pool connection). Resolved up front so every *mutable* authorization read can
     // sit behind the serialization point below.
     let authority = if is_self_remove {
         RemovalAuthority::default()
@@ -1384,7 +1386,7 @@ async fn signer_holds_required_seat(tx: &mut CommunityTx, signer: &[u8]) -> Resu
     Ok(sqlx::query_scalar(
         "SELECT NOT (co.require_relay_membership \
                      OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
-           OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = co.id \
+           OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = $1 \
              AND rm.pubkey = encode($2, 'hex')) \
          FROM communities co WHERE co.id = $1",
     )
@@ -1472,9 +1474,7 @@ async fn remove_member_on(
                 return Err(DbError::SignerRestricted(restriction));
             }
             if !signer_holds_required_seat(tx, actor_pubkey).await? {
-                return Err(DbError::AccessDenied(
-                    "restricted: relay membership required".to_string(),
-                ));
+                return Err(DbError::SignerSeatRequired);
             }
         }
         if !actor_role.is_elevated() && !authority.may_remove {
@@ -3315,7 +3315,8 @@ impl Db {
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let (community_id, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
-        // Immutable authorization lookups, before taking a pooled transaction.
+        // Ownership is immutable and the target-role hint is re-read under the
+        // lock; look both up before taking a pooled transaction.
         let mut authority = if pubkey == actor.as_slice() {
             RemovalAuthority::default()
         } else {

@@ -4555,6 +4555,10 @@ async fn ingest_event_in_mode(
                         IngestError::AuthFailed("restricted: you may not remove this owner".into())
                     })
                 }
+                Some(buzz_db::DbError::SignerSeatRequired) => IngestError::AuthFailed(
+                    "relay_membership_required: You must be a relay member to access this relay"
+                        .into(),
+                ),
                 Some(missing @ buzz_db::DbError::MemberNotFound(_)) => {
                     IngestError::Rejected(format!("invalid: {missing}"))
                 }

@@ -111,6 +111,8 @@ pub enum DbError {
     /// The signer is banned or timed out in the community.
     #[error("access denied: the signer is banned or timed out")]
     SignerRestricted(crate::moderation::RestrictionState),
+    #[error("access denied: the signer must be a relay member")]
+    SignerSeatRequired,
 
     /// Required initial policy cannot be created without issuer bindings.
     #[error("required community creation needs NIP-FI issuer bindings")]
@@ -487,6 +489,7 @@ impl DatastoreSpanError for DbError {
             E::NotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::SignerRestricted(_) => "signer_restricted",
+            E::SignerSeatRequired => "signer_seat_required",
             E::NipFiBindingRequired => "nip_fi_binding_required",
             E::LiveHistoryUnavailable(_) => "live_history_unavailable",
             E::InviteRestricted => "invite_restricted",

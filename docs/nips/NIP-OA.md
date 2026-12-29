@@ -98,10 +98,10 @@ The relay makes no one an owner in a channel whose membership a membership autho
 The agent itself still cannot leave as the last owner.
 A banned or revoked signer is refused; the agent being banned does not prevent its removal.
 
-When an agent with a recorded owner creates a stream or forum channel with kind `9007`, the relay adds that owner as a co-owner in the same write, so the owner can always remove the agent.
-If the relay cannot place the owner, it MUST refuse the creation and store nothing.
-Once the owner has joined the channel, the agent MUST NOT be able to read the channel's private history through the owner's membership, even after the owner leaves.
-It does not do so for DMs, groups or channels with a membership authority.
+When an agent with a recorded owner creates a stream or forum with kind `9007`, the relay adds that owner as a co-owner in the same write.
+This rule does not apply to DMs, groups or channels with a membership authority.
+If the relay cannot add the required co-owner, it MUST refuse creation and store nothing.
+Once the person who owns the agent has been a member of a private channel, the relay MUST refuse a kind `9002` signed by the agent to make that channel open, even after the person leaves.
 
 ## Delegation
 

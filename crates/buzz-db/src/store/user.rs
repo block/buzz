@@ -624,7 +624,13 @@ pub(crate) async fn agent_ownership_and_owner_role(
     )
     .await?;
     let row = sqlx::query_as::<_, (bool, bool)>(
-        "SELECT u.agent_owner_pubkey = $3, EXISTS (SELECT 1 FROM channel_members cm            WHERE cm.community_id = u.community_id AND cm.channel_id = $4              AND cm.pubkey = u.pubkey AND cm.role = 'owner' AND cm.removed_at IS NULL)          FROM users u WHERE u.community_id = $1 AND u.pubkey = $2 AND u.agent_owner_pubkey IS NOT NULL",
+        "SELECT u.agent_owner_pubkey = $3, \
+                EXISTS (SELECT 1 FROM channel_members cm \
+                         WHERE cm.community_id = u.community_id AND cm.channel_id = $4 \
+                           AND cm.pubkey = u.pubkey AND cm.role = 'owner' \
+                           AND cm.removed_at IS NULL) \
+           FROM users u \
+          WHERE u.community_id = $1 AND u.pubkey = $2 AND u.agent_owner_pubkey IS NOT NULL",
     )
     .bind(community_id.as_uuid())
     .bind(target_pubkey)
