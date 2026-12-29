@@ -21,6 +21,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _, Result};
@@ -187,6 +189,46 @@ pub fn list(root: &Path) -> Result<Vec<Manifest>> {
 /// `Err` means the folder couldn't be read at all; problems with the backup
 /// itself are findings.
 pub async fn verify(dir: &Path) -> Result<Findings> {
+    // Hashing and repository walks run on a blocking thread so the caller's
+    // task stays free (the relay renews its claim there). Dropping this
+    // future stops them at the next file or chunk, and kills pg_restore.
+    let stop = Arc::new(AtomicBool::new(false));
+    let _stop_on_drop = StopOnDrop(stop.clone());
+    let findings = blocking(dir, &stop, check_files).await?;
+    if !findings.passed() {
+        // A damaged file makes everything after it unreliable.
+        return Ok(findings);
+    }
+    let mut findings = Findings::default();
+    if let Err(detail) = read_whole_dump(&dir.join(DUMP)).await {
+        findings.push("dump", detail);
+    }
+    let git = blocking(dir, &stop, check_repositories).await?;
+    for finding in git.findings {
+        findings.push(&finding.kind, finding.detail);
+    }
+    findings.truncated |= git.truncated;
+    Ok(findings)
+}
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+async fn blocking(
+    dir: &Path,
+    stop: &Arc<AtomicBool>,
+    work: fn(&Path, &AtomicBool) -> Result<Findings>,
+) -> Result<Findings> {
+    let (dir, stop) = (dir.to_path_buf(), stop.clone());
+    tokio::task::spawn_blocking(move || work(&dir, &stop)).await?
+}
+
+fn check_files(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
     let mut findings = Findings::default();
     if !std::fs::symlink_metadata(dir)?.is_dir() {
         bail!("the backup is not a folder");
@@ -199,18 +241,19 @@ pub async fn verify(dir: &Path) -> Result<Findings> {
         Ok(_) => {}
         Err(error) => findings.push("manifest", format!("{error:#}")),
     }
-    check_sums(dir, &mut findings)?;
-    if !findings.passed() {
-        // A damaged file makes everything after it unreliable.
-        return Ok(findings);
-    }
-    if let Err(detail) = read_whole_dump(&dir.join(DUMP)).await {
-        findings.push("dump", detail);
-    }
+    check_sums(dir, &mut findings, stop)?;
+    Ok(findings)
+}
+
+fn check_repositories(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
+    let mut findings = Findings::default();
     match serde_json::from_slice::<Vec<Repository>>(&std::fs::read(dir.join(REPOSITORIES))?) {
         Ok(repositories) => {
             let objects = dir.join(OBJECTS);
             for r in &repositories {
+                if stop.load(Ordering::Relaxed) {
+                    bail!("verify stopped");
+                }
                 if let Err(error) = check_repository(&objects, r) {
                     findings.push(
                         "git",
@@ -380,10 +423,18 @@ pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// The hex SHA-256 of a file's contents.
 pub fn sha256_file(path: &Path) -> Result<String> {
+    sha256_until(path, &AtomicBool::new(false))
+}
+
+/// [`sha256_file`], giving up between chunks once `stop` is set.
+fn sha256_until(path: &Path, stop: &AtomicBool) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("verify stopped");
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
@@ -405,7 +456,14 @@ pub fn write_sums(dir: &Path) -> Result<()> {
 }
 
 /// Check every file against `SHA256SUMS`, and that none is missing or extra.
-fn check_sums(dir: &Path, findings: &mut Findings) -> Result<()> {
+fn check_sums(dir: &Path, findings: &mut Findings, stop: &AtomicBool) -> Result<()> {
+    match std::fs::symlink_metadata(dir.join(SUMS)) {
+        Ok(meta) if !meta.is_file() => {
+            findings.push("checksum", format!("{SUMS} is not a regular file"));
+            return Ok(());
+        }
+        _ => {}
+    }
     let Ok(sums) = std::fs::read_to_string(dir.join(SUMS)) else {
         findings.push("missing", format!("{SUMS}: the backup did not finish"));
         return Ok(());
@@ -432,7 +490,7 @@ fn check_sums(dir: &Path, findings: &mut Findings) -> Result<()> {
     for name in present.iter().filter(|n| n.as_str() != SUMS) {
         match expected.get(name) {
             None => findings.push("unlisted", format!("{name} is not in {SUMS}")),
-            Some(sum) if *sum != sha256_file(&dir.join(name))? => {
+            Some(sum) if *sum != sha256_until(&dir.join(name), stop)? => {
                 findings.push("checksum", format!("{name} does not match its checksum"))
             }
             Some(_) => {}

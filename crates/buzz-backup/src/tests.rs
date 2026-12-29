@@ -74,7 +74,7 @@ fn dir(root: &tempfile::TempDir) -> PathBuf {
 
 fn sums_findings(dir: &Path) -> Findings {
     let mut findings = Findings::default();
-    check_sums(dir, &mut findings).unwrap();
+    check_sums(dir, &mut findings, &AtomicBool::new(false)).unwrap();
     findings
 }
 
@@ -129,6 +129,46 @@ fn a_backup_without_sums_did_not_finish() {
     let root = folder(&[]);
     std::fs::remove_file(dir(&root).join(SUMS)).unwrap();
     assert_eq!(sums_findings(&dir(&root)).findings[0].kind, "missing");
+}
+
+#[cfg(unix)]
+#[test]
+fn sums_must_be_a_regular_file() {
+    let root = folder(&[]);
+    let d = dir(&root);
+    std::fs::remove_file(d.join(SUMS)).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", d.join(SUMS)).unwrap();
+    let findings = sums_findings(&d);
+    assert_eq!(
+        findings.findings[0].detail,
+        "SHA256SUMS is not a regular file"
+    );
+}
+
+/// Hashing runs off the caller's task: on a one-thread runtime another task
+/// keeps running while a large file is checked. The checksum fails, so
+/// verify returns before pg_restore.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_leaves_the_task_free_while_hashing() {
+    let big = vec![7u8; 64 << 20];
+    let root = folder(&[("big.bin", &big)]);
+    let d = dir(&root);
+    std::fs::write(d.join(DUMP), b"changed").unwrap();
+    let ticks = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counter = ticks.clone();
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let findings = verify(&d).await.unwrap();
+    ticker.abort();
+    assert_eq!(findings.findings[0].kind, "checksum");
+    assert!(
+        ticks.load(Ordering::Relaxed) > 0,
+        "the task was blocked while hashing"
+    );
 }
 
 #[test]
