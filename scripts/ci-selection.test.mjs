@@ -221,6 +221,8 @@ const scenarios = [
   ["toolchain", ["rust-toolchain.toml"], ["git-gate", "rust"]],
   ["Rust workflow", [".github/workflows/_ci-rust.yml"], ["git-gate", "rust"]],
   ["SQLx boundary guard", ["scripts/check-sqlx-boundary.py"], ["rust"]],
+  ["Community-ban inventory guard", ["scripts/check-community-ban-route-inventory.py"], ["rust"]],
+  ["Community-ban inventory fixtures", ["scripts/check-community-ban-route-inventory.test.py"], ["rust"]],
   ["migration", ["migrations/123.sql"], ["rust"]],
   [
     "shared workflow",

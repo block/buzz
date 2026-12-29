@@ -99,6 +99,7 @@ jobs:
               - 'bin/hermit.hcl'
               - 'scripts/verify-git-gate.sh'
               - 'scripts/check-postgres-test-discovery.py'
+              - 'scripts/check-community-ban-route-inventory*.py'
               - 'scripts/test-postgres-test-discovery.sh'
               - 'scripts/test-postgres-test-wrapper.sh'
               - 'deny.toml'
