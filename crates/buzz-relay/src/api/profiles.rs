@@ -101,6 +101,15 @@ async fn search_inner(
     let (tenant, pubkey) =
         bridge::authenticate_member_post(&state, &slot, &headers, SEARCH_PATH, &body).await?;
     let (query, limit, page) = parse_request(&body).map_err(IntoResponse::into_response)?;
+    let members_only = crate::members_only::for_tenant(&state, &tenant)
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "membership policy unavailable",
+            )
+            .into_response()
+        })?;
 
     // Verified profiles count only where this community advertises them.
     let verified_by = crate::verified_profiles::discovery(&state, &tenant)
@@ -108,7 +117,14 @@ async fn search_inner(
         .map(|_| state.relay_keypair.public_key().to_bytes());
     let hits = state
         .search
-        .search_profile_names(tenant.community(), &query, verified_by, page, limit)
+        .search_profile_names(
+            tenant.community(),
+            &query,
+            verified_by,
+            page,
+            limit,
+            members_only,
+        )
         .await
         .map_err(|e| search_read_error("profile search error", &e).into_response())?
         .hits;

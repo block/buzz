@@ -478,9 +478,10 @@ async fn tenant_writers_bind_uuid_v7_ids() {
     assert_push_lease_h("channel", channel.id);
 
     let allow: crate::dm::AgentAddPolicy<'static> = &|_: &str, _: &[u8]| Ok(());
-    let (dm_channel, created) = dm::open_dm(&f.pool, f.community, &[&peer], &owner, false, allow)
-        .await
-        .expect("open dm");
+    let (dm_channel, created) =
+        dm::open_dm(&f.pool, f.community, &[&peer], &owner, false, allow, false)
+            .await
+            .expect("open dm");
     assert!(created);
     assert_push_lease_h("dm channel", dm_channel.id);
 

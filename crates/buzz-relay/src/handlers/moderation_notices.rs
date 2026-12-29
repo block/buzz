@@ -119,6 +119,8 @@ pub async fn send_moderation_notice(
             false,
             // Two-party: no agent needs permission.
             &|_: &str, _: &[u8]| Ok(()),
+            // Moderation notices remain deliverable even when members-only is active.
+            false,
         )
         .await?;
     let dm_channel_id = dm_channel.id;

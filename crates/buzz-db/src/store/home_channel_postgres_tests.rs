@@ -346,9 +346,14 @@ async fn search_matches_home_rows() {
         ChannelScope::ChannelsOrChannelLess(vec![f.channel]),
     ] {
         let label = format!("{scope:?}");
-        let result = search::search(f.pool(), &search_query(&f, "zephyrhomeword", scope), None)
-            .await
-            .expect("search");
+        let result = search::search(
+            f.pool(),
+            &search_query(&f, "zephyrhomeword", scope),
+            None,
+            false,
+        )
+        .await
+        .expect("search");
         let hits: Vec<_> = result.hits.iter().map(|h| h.event_id).collect();
         assert_eq!(hits, vec![note.id.to_bytes()], "{label}");
         assert_eq!(result.hits[0].channel_id, None, "{label}");
@@ -366,9 +371,10 @@ async fn profile_name_search_matches_home_profiles() {
         .expect("write profile");
     f.set_home(&profile).await;
 
-    let result = search::search_profile_names(f.pool(), f.community, "zephyrprofile", None, 1, 20)
-        .await
-        .expect("people search");
+    let result =
+        search::search_profile_names(f.pool(), f.community, "zephyrprofile", None, 1, 20, false)
+            .await
+            .expect("people search");
     let hits: Vec<_> = result.hits.iter().map(|h| h.event_id).collect();
     assert_eq!(hits, vec![profile.id.to_bytes()]);
     assert_eq!(result.hits[0].channel_id, None);
@@ -413,6 +419,7 @@ async fn verified_profile_search_matches_home_rows() {
         Some(author.public_key().to_bytes()),
         1,
         20,
+        false,
     )
     .await
     .expect("people search");

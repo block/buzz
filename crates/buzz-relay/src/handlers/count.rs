@@ -153,6 +153,16 @@ pub async fn handle_count(
         }
     };
 
+    let members_only = match crate::members_only::for_tenant(&state, &conn.tenant).await {
+        Ok(members_only) => members_only,
+        Err(e) => {
+            warn!(sub_id = %sub_id, error = %e, "Failed to resolve membership policy for COUNT");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+
     // For each filter, count matching events with channel access enforcement.
     let mut total: u64 = 0;
     for (filter, requested_channels) in filters.iter().zip(requested_channel_sets) {
@@ -259,6 +269,8 @@ pub async fn handle_count(
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            query.relay_member_authors_only =
+                members_only && super::req::is_people_directory(filter);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -344,6 +356,8 @@ pub async fn handle_count(
             super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            query.relay_member_authors_only =
+                members_only && super::req::is_people_directory(filter);
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
