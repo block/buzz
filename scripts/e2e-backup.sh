@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-tag="bk$$"
+tag="bk$(openssl rand -hex 4)"
 src_db="${tag}_src" dst_db="${tag}_dst" src_bucket="${tag}-src" dst_bucket="${tag}-dst"
 work="$(mktemp -d)"
 export BUZZ_BACKUP_DIR="$work/backups" BUZZ_E2E_BACKUP_STATE="$work/state"
@@ -21,13 +21,13 @@ psql_admin() { docker exec buzz-postgres psql -U buzz -d postgres -qtAc "$1"; }
 sql() { docker exec buzz-postgres psql -U buzz -d "$1" -qtAc "$2"; }
 mc() { docker run --rm --network host -e MC_HOST_l="http://buzz_dev:buzz_dev_secret@localhost:9000" pgsty/mc:RELEASE.2026-09-16T00-00-00Z "$@"; }
 relay_pid=""
+created_dbs=() created_buckets=()
 stop_relay() { [[ -n "$relay_pid" ]] && kill "$relay_pid" 2>/dev/null && wait "$relay_pid" 2>/dev/null; relay_pid=""; return 0; }
 cleanup() {
   stop_relay
-  psql_admin "DROP DATABASE IF EXISTS $src_db WITH (FORCE)" || true
-  psql_admin "DROP DATABASE IF EXISTS $dst_db WITH (FORCE)" || true
-  mc rb --force "l/$src_bucket" >/dev/null 2>&1 || true
-  mc rb --force "l/$dst_bucket" >/dev/null 2>&1 || true
+  # Only what this run created.
+  for db in "${created_dbs[@]}"; do psql_admin "DROP DATABASE IF EXISTS $db WITH (FORCE)" || true; done
+  for b in "${created_buckets[@]}"; do mc rb --force "l/$b" >/dev/null 2>&1 || true; done
   rm -rf "$work"
   return 0
 }
@@ -60,10 +60,8 @@ e2e() { # <test> <db> <bucket>
     cargo test -q -p buzz-test-client --test e2e_git "$1" -- --ignored --exact --nocapture
 }
 
-psql_admin "CREATE DATABASE $src_db"
-psql_admin "CREATE DATABASE $dst_db"
-mc mb "l/$src_bucket" >/dev/null
-mc mb "l/$dst_bucket" >/dev/null
+for db in "$src_db" "$dst_db"; do psql_admin "CREATE DATABASE $db"; created_dbs+=("$db"); done
+for b in "$src_bucket" "$dst_bucket"; do mc mb "l/$b" >/dev/null; created_buckets+=("$b"); done
 DATABASE_URL="$pg/$src_db" admin migrate >/dev/null
 sql "$src_db" "INSERT INTO communities (id, host) VALUES ('00000000-0000-4000-8000-00000000c0de', 'localhost:3000')"
 
@@ -99,24 +97,47 @@ mv "$work/held-object" "$missing"
 [[ $code == 2 ]] || { echo "FAIL restore --check with a missing object: exit $code, wanted 2"; exit 1; }
 pass "restore --check refused a missing object ($(tail -1 "$work/check.log"))"
 
-# A damaged and a cut-short copy are refused before anything changes.
+# Damaged copies keep the id under their own root, so each fails for the
+# damage itself. The cut-short dump gets fresh checksums, so pg_restore is
+# what catches it. A copy whose repository lost a pack at the source (its
+# checksums and object count match) restores with a warning, but not once its
+# dump is damaged too.
 export DATABASE_URL="$pg/$dst_db" BUZZ_S3_BUCKET="$dst_bucket"
-for damage in flip truncate; do
-  bad="20000101T00000$([[ $damage == flip ]] && echo 1 || echo 2)Z"
-  cp -R "$BUZZ_BACKUP_DIR/$id" "$BUZZ_BACKUP_DIR/$bad"
-  python3 - "$BUZZ_BACKUP_DIR/$bad" "$bad" "$damage" <<'PY'
-import json, os, sys
-d, bad, damage = sys.argv[1:]
-m = json.load(open(f"{d}/manifest.json")); m["id"] = bad
+damage() { # <name> <damage...>: a copy of the backup under $work/<name>
+  mkdir -p "$work/$1" && cp -R "$BUZZ_BACKUP_DIR/$id" "$work/$1/$id"
+  python3 - "$work/$1/$id" "${@:2}" <<'PY'
+import hashlib, json, os, sys
+d, damages = sys.argv[1], sys.argv[2:]
 dump = f"{d}/database.dump"
-if damage == "flip":
-    with open(dump, "r+b") as f: f.seek(os.path.getsize(dump) // 2); b = f.read(1); f.seek(-1, 1); f.write(bytes([b[0] ^ 0xFF]))
-else:
-    os.truncate(dump, os.path.getsize(dump) // 2)
-json.dump(m, open(f"{d}/manifest.json", "w"))
+for damage in damages:
+    if damage == "flip":
+        with open(dump, "r+b") as f: f.seek(os.path.getsize(dump) // 2); b = f.read(1); f.seek(-1, 1); f.write(bytes([b[0] ^ 0xFF]))
+    elif damage == "truncate":
+        os.truncate(dump, os.path.getsize(dump) // 2)
+    elif damage == "pack":
+        repo = json.load(open(f"{d}/git-repositories.json"))[0]
+        head = json.load(open(f"{d}/objects/manifests/{repo['manifest']}"))
+        os.remove(f"{d}/objects/{head['packs'][0]}")
+        m = json.load(open(f"{d}/manifest.json")); m["objectCount"] -= 1
+        json.dump(m, open(f"{d}/manifest.json", "w"))
+if damages != ["flip"]:
+    lines = []
+    for root, _, files in os.walk(d):
+        for name in files:
+            rel = os.path.relpath(os.path.join(root, name), d)
+            if rel != "SHA256SUMS":
+                lines.append(f"{hashlib.sha256(open(os.path.join(root, name), 'rb').read()).hexdigest()}  {rel}\n")
+    open(f"{d}/SHA256SUMS", "w").write("".join(sorted(lines, key=lambda l: l.split("  ", 1)[1])))
 PY
-  expect_refusal "restore of a $damage-damaged backup" admin backup restore "$bad"
+}
+for case in flip truncate "pack truncate"; do
+  name="${case// /-}"; damage "$name" $case
+  expect_refusal "restore of a $case-damaged backup" env BUZZ_BACKUP_DIR="$work/$name" ./target/debug/buzz-admin backup restore "$id"
 done
+damage pack pack
+env BUZZ_BACKUP_DIR="$work/pack" ./target/debug/buzz-admin backup restore "$id" --check >/dev/null 2>"$work/check.log"
+grep -q "^warning: git repository .*pack" "$work/check.log" || { cat "$work/check.log"; echo "FAIL broken repository: no warning"; exit 1; }
+pass "restore --check passes a backup with an already-broken repository, warning: $(grep -m1 ^warning "$work/check.log")"
 [[ "$(sql "$dst_db" "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'")" == 0 ]]
 [[ -z "$(mc ls "l/$dst_bucket")" ]]
 pass "the empty database and bucket are unchanged"

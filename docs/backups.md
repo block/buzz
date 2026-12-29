@@ -50,7 +50,24 @@ Verify checks every checksum, refuses symlinks, files outside the folder and
 anything that isn't a regular file, reads the whole dump with
 `pg_restore --file=/dev/null` (no database connection, a clean environment
 and a timeout), and checks that every repository's pointer, manifest and packs
-are present and agree.
+are present, match their digests and agree.
+
+### Broken repositories
+
+A git repository is broken when the relay's own stored files for it were
+already missing or wrong when the backup was taken: a manifest or pack it needs
+is absent or doesn't match its digest, its pointer and the committed manifest
+are too far apart in its history, or it has neither. Cloning or pushing it
+already failed on the original relay; the backup copies that state faithfully.
+
+`verify` fails on a broken repository. `create` and `restore` (and
+`restore --check`) instead print a `warning: git repository …` line for each
+one and carry on; `create` also lists them in its output's
+`brokenRepositories`. A restore brings a broken repository back in the same
+state, and every other repository, message and upload works. Damage to the
+backup itself — a checksum, a missing or extra file, the manifest, the object
+count, the dump, or a `git-repositories.json` that can't be read — still
+refuses.
 
 ## Deletion lock
 

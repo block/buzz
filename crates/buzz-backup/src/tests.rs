@@ -225,6 +225,18 @@ fn a_repository_needs_its_manifest_and_packs() {
         check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap_err();
     assert!(error.to_string().contains("is missing"), "{error}");
 
+    let wrong_pack: Vec<(&str, &[u8])> = vec![(&key, &bytes), (&pack, b"pack")];
+    let root = folder(&wrong_pack);
+    let error =
+        check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap_err();
+    assert!(
+        error.to_string().contains("does not match its digest"),
+        "{error}"
+    );
+
+    let pack = format!("packs/{}", hex::encode(Sha256::digest(b"pack")));
+    let (digest, bytes) = manifest(None, &[&pack]);
+    let key = format!("manifests/{digest}");
     let with_pack: Vec<(&str, &[u8])> = vec![(&key, &bytes), (&pack, b"pack")];
     let root = folder(&with_pack);
     check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap();
@@ -266,4 +278,23 @@ fn findings_are_capped() {
     }
     assert_eq!(findings.findings.len(), MAX_FINDINGS);
     assert!(findings.truncated);
+    assert!(
+        findings.restorable(),
+        "broken repositories alone don't block a restore"
+    );
+    // A damaged backup refuses even when its finding is past the cap.
+    findings.push("checksum", "dropped");
+    assert!(!findings.restorable());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_backup_folder_is_not_a_backup() {
+    let real = folder(&[]);
+    read_manifest(&dir(&real)).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let link = root.path().join("20261229T224500Z");
+    std::os::unix::fs::symlink(dir(&real), &link).unwrap();
+    let error = read_manifest(&link).unwrap_err();
+    assert!(error.to_string().contains("not a folder"), "{error}");
 }

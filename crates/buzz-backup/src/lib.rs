@@ -48,6 +48,8 @@ pub const SKIPPED_PREFIXES: [&str; 2] = ["probe/", "pointers/"];
 const MAX_POINTER_DISTANCE: usize = 32;
 /// At most this many findings are kept; the rest only set `truncated`.
 pub const MAX_FINDINGS: usize = 100;
+/// The finding kind for one broken git repository.
+pub const GIT: &str = "git";
 const ID_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 const PG_RESTORE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -94,7 +96,8 @@ pub struct Repository {
 /// and no tool output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
-    /// `checksum`, `missing`, `unlisted`, `manifest`, `dump` or `git`.
+    /// `checksum`, `missing`, `unlisted`, `manifest`, `dump`, `inventory`
+    /// (the repository list can't be read) or `git` (one repository).
     pub kind: String,
     /// What is wrong, naming files relative to the backup folder.
     pub detail: String,
@@ -107,10 +110,15 @@ pub struct Findings {
     pub findings: Vec<Finding>,
     /// Whether more problems were found than are listed.
     pub truncated: bool,
+    /// Whether any finding, kept or not, is about the backup itself rather
+    /// than one git repository.
+    #[serde(skip)]
+    damaged: bool,
 }
 
 impl Findings {
     fn push(&mut self, kind: &str, detail: impl Into<String>) {
+        self.damaged |= kind != GIT;
         if self.findings.len() < MAX_FINDINGS {
             self.findings.push(Finding {
                 kind: kind.to_string(),
@@ -124,6 +132,12 @@ impl Findings {
     /// Whether the backup passed.
     pub fn passed(&self) -> bool {
         self.findings.is_empty()
+    }
+
+    /// Whether the backup can be restored: every finding is about a git
+    /// repository that comes back exactly as it was.
+    pub fn restorable(&self) -> bool {
+        !self.damaged
     }
 }
 
@@ -145,8 +159,12 @@ pub fn backup_dir(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(root.join(id))
 }
 
-/// Read a backup's manifest, requiring its id to match the folder's name.
+/// Read a backup's manifest, requiring a real folder (not a symlink) whose
+/// name is the manifest's id.
 pub fn read_manifest(dir: &Path) -> Result<Manifest> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        bail!("the backup is not a folder");
+    }
     let path = dir.join(MANIFEST);
     if !std::fs::symlink_metadata(&path)?.is_file() {
         bail!("{MANIFEST} is not a regular file");
@@ -208,6 +226,7 @@ pub async fn verify(dir: &Path) -> Result<Findings> {
         findings.push(&finding.kind, finding.detail);
     }
     findings.truncated |= git.truncated;
+    findings.damaged |= git.damaged;
     Ok(findings)
 }
 
@@ -245,6 +264,12 @@ fn check_files(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
     Ok(findings)
 }
 
+/// Check only the git repositories a backup lists, as create does on its
+/// finished copy.
+pub fn repository_findings(dir: &Path) -> Result<Findings> {
+    check_repositories(dir, &AtomicBool::new(false))
+}
+
 fn check_repositories(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
     let mut findings = Findings::default();
     match serde_json::from_slice::<Vec<Repository>>(&std::fs::read(dir.join(REPOSITORIES))?) {
@@ -256,13 +281,13 @@ fn check_repositories(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
                 }
                 if let Err(error) = check_repository(&objects, r) {
                     findings.push(
-                        "git",
+                        GIT,
                         format!("{}/{}/{}: {error:#}", r.community, r.owner, r.repo),
                     );
                 }
             }
         }
-        Err(error) => findings.push("git", format!("{REPOSITORIES}: {error}")),
+        Err(error) => findings.push("inventory", format!("{REPOSITORIES}: {error}")),
     }
     Ok(findings)
 }
@@ -358,8 +383,12 @@ fn check_manifest(objects: &Path, digest: &str) -> Result<Option<String>> {
         if !pack.strip_prefix("packs/").is_some_and(is_digest) {
             bail!("manifest {digest} names malformed pack {pack:?}");
         }
-        if !object_path(objects, pack)?.is_file() {
+        let path = object_path(objects, pack)?;
+        if !path.is_file() {
             bail!("pack {pack} named by manifest {digest} is missing");
+        }
+        if sha256_file(&path)? != pack["packs/".len()..] {
+            bail!("pack {pack} does not match its digest");
         }
     }
     Ok(links.parent)

@@ -105,7 +105,7 @@ pub async fn run(command: BackupCommand) -> Result<i32> {
 
 fn backup_dir(root: &Path, id: &str) -> Result<PathBuf> {
     let dir = buzz_backup::backup_dir(root, id).or_else(|e| refuse(e.to_string()))?;
-    if !dir.is_dir() {
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
         return refuse(format!("there is no backup {id}"));
     }
     Ok(dir)
@@ -200,12 +200,15 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
             serde_json::to_vec_pretty(&manifest)?,
         )?;
         buzz_backup::write_sums(&partial)?;
+        // Heard about now, while the original relay still exists.
+        let broken = buzz_backup::repository_findings(&partial)?;
+        warn_repositories(&broken);
         std::fs::rename(&partial, &dir)?;
-        Ok(manifest)
+        Ok((manifest, broken))
     }
     .await;
     drop(lock);
-    let manifest = result.inspect_err(|_| {
+    let (manifest, broken) = result.inspect_err(|_| {
         let _ = std::fs::remove_dir_all(&partial);
     })?;
     println!(
@@ -215,6 +218,7 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
             "objects": manifest.object_count,
             "sizeBytes": manifest.size_bytes,
             "keepSeparately": manifest.keep_separately,
+            "brokenRepositories": broken.findings.iter().map(|f| &f.detail).collect::<Vec<_>>(),
         })
     );
     Ok(())
@@ -293,12 +297,28 @@ async fn verify(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Print each broken git repository to stderr as a warning.
+fn warn_repositories(findings: &buzz_backup::Findings) {
+    for finding in &findings.findings {
+        eprintln!("warning: git repository {}", finding.detail);
+    }
+    if findings.truncated {
+        eprintln!("warning: more git repositories are broken than are listed");
+    }
+}
+
 // ── restore ─────────────────────────────────────────────────────────────────
 
 /// Every restore check that needs no database or bucket, returning the
 /// manifest and the object files to upload. Writes nothing.
 async fn restore_check(dir: &Path) -> Result<(Manifest, Vec<PathBuf>)> {
-    verify(dir).await?;
+    let findings = buzz_backup::verify(dir).await?;
+    if !findings.restorable() {
+        println!("{}", serde_json::to_string(&findings)?);
+        return refuse("the backup failed verification");
+    }
+    // A repository that was already broken comes back exactly as it was.
+    warn_repositories(&findings);
     let manifest = buzz_backup::read_manifest(dir)?;
     let build_schema = buzz_db::migration::latest_migration_version();
     if manifest.schema_version != build_schema {
