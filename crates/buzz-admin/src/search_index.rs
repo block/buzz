@@ -113,7 +113,7 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                 json!({
                     "building": describe(&building),
                     "next": format!(
-                        "the indexer lease holder creates, settles, and backfills generation {}; \
+                        "the indexer lease holder creates and backfills generation {}; \
                          run `buzz-admin search-index list` until it shows created true and \
                          backfill_remaining 0, then run `buzz-admin search-index promote --generation {}`",
                         building.generation, building.generation

@@ -20,8 +20,7 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{
-    supports_mapping_version, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
-    TEST_MAPPING_VERSION,
+    supports_mapping_version, SearchIndex, MAPPING_VERSION, TEST_MAPPING_VERSION,
 };
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
@@ -75,7 +74,7 @@ async fn bootstrap_bluegreen_active_at(
     };
     let gen1 = db
         .search_index_store()
-        .register_first(names1, version, false)
+        .register_first(names1, version)
         .await
         .expect("register gen 1");
     let idx1 = base.at(&gen1);
@@ -85,7 +84,7 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("mark gen 1 created");
 
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     // Complete backfill & drain for gen 1 across all active communities.
     while db
         .search_outbox_store()
@@ -618,11 +617,10 @@ async fn record_foreign_generation(
 async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_written() {
     let db = sync_db().await;
     let (base, gen1, _indexer) = bootstrap_bluegreen_active(&db).await;
-    let prefix = base
-        .index_name()
-        .strip_suffix(&format!("messages-v{PRE_GENERATIONS_MAPPING_VERSION}"))
-        .expect("configured index name")
-        .to_string();
+    let (prefix, _) = gen1
+        .index_name
+        .split_once("messages-v")
+        .expect("generation index name");
     let community = search_suite::mk_community(
         db.pool(),
         &format!("unsupported-{}.example", Uuid::new_v4().simple()),
@@ -631,7 +629,7 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     let version = i32::try_from(unsupported_version()).expect("version");
     let event = message(&Keys::generate(), "unsupportedword");
     let building =
-        record_foreign_generation(&db, &prefix, 2, "building", version, community, &event).await;
+        record_foreign_generation(&db, prefix, 2, "building", version, community, &event).await;
     let foreign = base.at(&building);
 
     let service = service(&db, &foreign);
@@ -680,7 +678,7 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     assert!(!raw_exists(&building.index_name).await);
 
     let retiring =
-        record_foreign_generation(&db, &prefix, 3, "retiring", version, community, &event).await;
+        record_foreign_generation(&db, prefix, 3, "retiring", version, community, &event).await;
     assert_eq!(
         generations::retire(&db, &base, 3, false)
             .await
@@ -1003,11 +1001,7 @@ async fn bluegreen_prepare_generation_deletes_orphan_index_when_aborted_mid_crea
         })
         .await;
 
-    let task = tokio::spawn(
-        Indexer::new(db.clone(), proxy.index(prefix))
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let task = tokio::spawn(Indexer::new(db.clone(), proxy.index(prefix)).run());
 
     // Wait until the indexer's PUT created gen 2 in OpenSearch, while the
     // proxy holds the response before `prepare_generation` calls `mark_created`.
@@ -1108,7 +1102,6 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     // Run the real lease-holding indexer loop with a small backfill bound.
     let task = tokio::spawn(
         Indexer::new(db.clone(), base.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_backfill_bound(2)
             .run(),
     );
