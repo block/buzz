@@ -39,9 +39,11 @@ pub struct Owner {
     pub key: PublicKey,
     /// The NIP-OA conditions string, possibly empty.
     pub conditions: String,
+    /// Whether the attestation verifies and its time conditions hold.
     pub status: OwnerStatus,
 }
 
+/// Result of checking the owner attestation independently of the commit signature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OwnerStatus {
     /// The owner signed this signer's key and the time conditions hold.

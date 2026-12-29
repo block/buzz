@@ -1295,7 +1295,9 @@ fn signature_decision(
         .iter()
         .map(|(oid, outcome)| {
             let verification = match outcome {
-                super::signers::Outcome::Unreadable => trace::CommitVerification::Unreadable,
+                super::signers::Outcome::Unreadable | super::signers::Outcome::TooLarge => {
+                    trace::CommitVerification::Unreadable
+                }
                 super::signers::Outcome::Unverified => trace::CommitVerification::Unverified,
                 super::signers::Outcome::Verified(key) => trace::CommitVerification::Verified {
                     signer: ActorLabel(key.clone()),
@@ -1460,6 +1462,57 @@ mod tests {
             2,
             "nothing before the COMMIT claims an unknown outcome"
         );
+    }
+
+    // Debug builds assert the observer contract. With assertions off, missing
+    // trace facts must neither panic nor look like a verified empty history.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn missing_signature_trace_is_unavailable() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<LandAction>>);
+        impl LandTracer for Recorder {
+            fn record(&self, step: LandStep) {
+                self.0.lock().unwrap().push(step.action);
+            }
+        }
+        let recorder = std::sync::Arc::new(Recorder::default());
+        let tracer: std::sync::Arc<dyn LandTracer> = recorder.clone();
+        let name = "refs/heads/main".to_owned();
+        let trace = Trace {
+            tracer: &tracer,
+            push: buzz_conformance::OpaqueId("push".into()),
+            operation: "push",
+            refs: vec![(name.clone(), "base".into(), "tip".into())],
+            community: "community".into(),
+            repo: "repo".into(),
+            actor: "actor".into(),
+            refs_are_head: false,
+            decided: Default::default(),
+        };
+        let counted = Counted {
+            signatures: Some(super::super::gate::SignatureFacts {
+                status: buzz_git_gate::Signatures::AllSigned,
+                signers: Default::default(),
+                trace: None,
+            }),
+            ..Default::default()
+        };
+        trace.decide(
+            &[],
+            1,
+            None,
+            &BTreeMap::from([(name, counted)]),
+            None,
+            trace::Authority::Unavailable,
+        );
+        assert!(matches!(
+            recorder.0.lock().unwrap().as_slice(),
+            [LandAction::Decide {
+                signatures: trace::SignatureDecision::Unavailable,
+                ..
+            }]
+        ));
     }
 
     #[tokio::test]

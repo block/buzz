@@ -918,7 +918,7 @@ async fn introducers_read_only_this_repositorys_receipts() {
     let mut tx = f.tx().await;
     let commits = vec!["c".to_owned()];
     assert_eq!(
-        introducers(&mut tx, &f.repo, Some(&commits))
+        introducers(&mut tx, &f.repo, &commits)
             .await
             .expect("introducers"),
         vec![alice.clone()]
@@ -928,7 +928,7 @@ async fn introducers_read_only_this_repositorys_receipts() {
     let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
         .bind(f.community.as_uuid())
         .bind(f.repo.to_string())
-        .bind(Some(&commits))
+        .bind(&commits)
         .fetch_one(tx.conn())
         .await
         .expect("explain");
@@ -1178,7 +1178,7 @@ async fn historical_git_attribution_resolves_the_controlling_person() {
         .await
         .unwrap();
         let mut tx = f.tx().await;
-        assert!(introducers(&mut tx, &f.repo, None)
+        assert!(introducers(&mut tx, &f.repo, &["a".repeat(40)])
             .await
             .unwrap()
             .contains(&hex::encode(person)));
@@ -1251,7 +1251,9 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
         .execute(tx.conn())
         .await
         .unwrap();
-    let excluded = introducers(&mut tx, &f.repo, None).await.unwrap();
+    let excluded = introducers(&mut tx, &f.repo, &["a".repeat(40)])
+        .await
+        .unwrap();
     assert!(excluded.contains(&root));
     assert!(!excluded.contains(&independent));
     sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")

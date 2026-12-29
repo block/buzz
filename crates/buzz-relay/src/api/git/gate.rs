@@ -383,7 +383,7 @@ pub(super) async fn decide(
     for commits in brought {
         authors.push(match commits {
             Some(commits) if !commits.is_empty() && !approvers.is_empty() => {
-                git_land::introducers(tx, repo, Some(commits)).await?
+                git_land::introducers(tx, repo, commits).await?
             }
             _ => Vec::new(),
         });
@@ -452,6 +452,22 @@ fn latest_approvals(rows: &[EvidenceRow]) -> Vec<&EvidenceRow> {
         .into_values()
         .filter(|r| matches!(r.evidence.body, EvidenceBody::Approval { approved: true }))
         .collect()
+}
+
+/// Explain a refused ref without suggesting a retry for a permanent limit.
+fn incomplete_reason(over_budget: bool, read: &RefSignatures) -> String {
+    use super::introducers::{MAX_BROUGHT, MAX_WALKED};
+    if over_budget {
+        format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). Land in smaller steps")
+    } else if read
+        .commits
+        .iter()
+        .any(|(_, o)| matches!(o, signers::Outcome::TooLarge))
+    {
+        "cannot verify all commit signers: a commit object exceeds 1 MiB. Reduce the commit object size".into()
+    } else {
+        "cannot verify all commit signers: failed to read a commit. Try again".into()
+    }
 }
 
 /// The gate's input from what the land read, and its verdict. Pure.
@@ -696,13 +712,22 @@ fn assemble(
         let denied: Vec<Denial> = updates
             .iter()
             .zip(&input.cmds)
-            .filter_map(|(u, c)| {
-                let reason = scan.or(
-                    (!gate::ref_ok(&input, c)).then_some("governance requirements are not met")
-                )?;
+            .zip(brought.iter().zip(signed))
+            .filter_map(|((u, c), (walked, read))| {
+                let reason = match scan {
+                    Some(reason) => reason.into(),
+                    None if gate::ref_ok(&input, c) => return None,
+                    None if c.signatures == gate::Signatures::Incomplete
+                        && (gate::has_rule(&input, c, gate::Req::Review)
+                            || gate::has_rule(&input, c, gate::Req::SignedCommits)) =>
+                    {
+                        incomplete_reason(walked.is_none(), read)
+                    }
+                    None => "governance requirements are not met".into(),
+                };
                 Some(Denial {
                     ref_name: u.ref_name.clone(),
-                    reason: reason.into(),
+                    reason,
                 })
             })
             .collect();

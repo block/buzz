@@ -1260,3 +1260,48 @@ fn a_writer_neither_approves_nor_escapes_its_own_signature() {
         BTreeSet::from([BOB.to_string()])
     );
 }
+
+#[test]
+fn incomplete_signatures_explain_only_rules_that_need_signers() {
+    use signers::Outcome::{TooLarge, Unreadable};
+    let reason = |c: &Case| c.decide().verdict.unwrap_err().remove(0).reason;
+    let mut c = Case::new(policy(
+        vec![rule(&[MAIN], vec![Requirement::SignedCommits])],
+        vec![],
+    ));
+    c.signed = vec![signed_by(&[Unreadable])];
+    assert_eq!(
+        reason(&c),
+        "cannot verify all commit signers: failed to read a commit. Try again"
+    );
+    c.signed = vec![signed_by(&[Unreadable, TooLarge])];
+    assert_eq!(reason(&c), "cannot verify all commit signers: a commit object exceeds 1 MiB. Reduce the commit object size");
+    c.scan = gate::Scan::Unknown;
+    assert_eq!(reason(&c), SCAN_INCOMPLETE);
+    c.scan = gate::Scan::Clean;
+    c.policy = policy(vec![], vec![rule(&[MAIN], vec![Requirement::AdminPush])]);
+    assert_eq!(reason(&c), "governance requirements are not met");
+}
+
+#[test]
+fn enforce_excludes_even_a_privileged_person_who_signed() {
+    use buzz_db::git_evidence::Issuer;
+    let mut c = Case::new(policy(vec![], vec![rule(&[MAIN], vec![review(1)])]));
+    c.attested = true;
+    c.signed = vec![signed_by(&[verified(ALICE)])];
+    c.rows = vec![EvidenceRow {
+        issuer: Some(Issuer::Person),
+        ..approve(1, ALICE)
+    }];
+    for role in ["admin", "owner"] {
+        c.approvers.insert(ALICE.into(), person(role));
+        assert!(!c.lands(), "{role} cannot approve their own signature");
+    }
+    c.rows.push(EvidenceRow {
+        issuer: Some(Issuer::Person),
+        ..approve(2, BOB)
+    });
+    let d = c.decide();
+    assert!(d.verdict.is_ok());
+    assert_eq!(d.counted[MAIN].evidence, BTreeSet::from(["2".to_string()]));
+}

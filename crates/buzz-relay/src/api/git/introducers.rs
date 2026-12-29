@@ -13,12 +13,12 @@ const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// The most commits one walk lists: the repository-new set, or one ref's
 /// gained set. Past it the walk stops and that set is unknown.
 #[cfg(test)]
-const MAX_BROUGHT: usize = 4;
+pub(super) const MAX_BROUGHT: usize = 4;
 #[cfg(not(test))]
-const MAX_BROUGHT: usize = 10_000;
+pub(super) const MAX_BROUGHT: usize = 10_000;
 /// The most commits a push's per-ref walks list together. A ref whose walk
 /// would pass it is unknown, like one over its own budget.
-const MAX_WALKED: usize = 5 * MAX_BROUGHT;
+pub(super) const MAX_WALKED: usize = 5 * MAX_BROUGHT;
 
 #[derive(Debug)]
 pub(super) struct Attribution {

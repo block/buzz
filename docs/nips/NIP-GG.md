@@ -171,7 +171,8 @@ cannot evaluate them MUST reject a new command naming them. A stored document
 that names one denies the refs it covers.
 
 For `signed_commits`, the commits an update brings are `new ^old`: when a ref
-is created, every commit reachable from its new tip. Only a NIP-GS commit
+is created, every commit reachable from its new tip. A tag that resolves to a
+blob or tree brings no commits and satisfies this requirement. Only a NIP-GS commit
 signature satisfies it; an OpenPGP, SSH or X.509 signature does not, and a
 NIP-GS owner attestation neither satisfies nor alters it. It proves each
 commit is intact under some key, not that the key belongs to a member. A relay

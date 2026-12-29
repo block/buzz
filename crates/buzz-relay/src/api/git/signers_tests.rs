@@ -85,7 +85,7 @@ async fn stand_in(
     let mut sh = Command::new("sh");
     sh.current_dir(dir.path()).args(["-c", script]);
     let mut found = HashMap::new();
-    let ran = batch(sh, oids, timeout, signer, &mut found).await;
+    let ran = batch(sh, oids, timeout, signer, &mut found, &mut BTreeSet::new()).await;
     let pid = std::fs::read_to_string(dir.path().join("pid")).ok();
     (found, ran, pid)
 }
@@ -300,10 +300,40 @@ async fn a_timeout_during_verification_keeps_the_batch_in_flight() {
     });
     let wanted = oids.iter().map(String::as_str).collect();
     let mut found = HashMap::new();
-    let ran = batch(sh, &wanted, Duration::from_millis(500), held, &mut found).await;
+    let ran = batch(
+        sh,
+        &wanted,
+        Duration::from_millis(500),
+        held,
+        &mut found,
+        &mut BTreeSet::new(),
+    )
+    .await;
     assert!(release.join().unwrap(), "released only after the kill");
     assert_eq!(ran.unwrap_err().kind(), io::ErrorKind::TimedOut);
     let all: HashMap<_, _> = oids.iter().map(|o| (o.clone(), Some("k".into()))).collect();
     assert_eq!(found, all, "both batches kept");
     assert_eq!(CALLS.load(SeqCst), 10, "each object verified once");
+}
+
+#[tokio::test]
+async fn oversized_commit_is_incomplete_and_not_cached() {
+    let (repo, commits) = signed_commits(&Keys::generate(), 1);
+    let mut bytes = commits[0].1.clone();
+    bytes.resize(MAX_COMMIT_BYTES as usize + 1, b'x');
+    let oid = git(
+        repo.path(),
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        Some(&bytes),
+    );
+    let cache = Cache::new();
+    let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
+    let per_ref = [Some(vec![oid.clone()])];
+    let facts = read(&cache, community, repo.path(), &per_ref).await;
+    assert_eq!(facts[0].commits, [(oid.clone(), Outcome::TooLarge)]);
+    assert_eq!(
+        facts[0].status(per_ref[0].as_deref()),
+        gate::Signatures::Incomplete
+    );
+    assert_eq!(cache.0.get(&(community, oid)), None);
 }

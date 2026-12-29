@@ -183,8 +183,8 @@ JSON object per line: `{"schema_version": 4, "action": {...}}`.
 | `pointer_observed` | fixtures only | the stored refs |
 | `impl_bug` | `LandGuard` drop with no step | seam name |
 
-v2 (PR 3) adds `authority`, `command`, `read` and `cap_set`; v3 (PR 5)
-adds `evidence_admitted` and the check inputs below; v4 (PR 6) adds
+v2 ([#10316](https://github.com/block/buzz/pull/10316)) adds `authority`, `command`, `read` and `cap_set`; v3 ([#10326](https://github.com/block/buzz/pull/10326))
+adds `evidence_admitted` and the check inputs below; v4 ([#10319](https://github.com/block/buzz/pull/10319)) adds
 `commits_verified`, `decide.signatures` and the receipt's `signers` and
 `signatures_complete`, described under commit signatures. Every field
 is required on the wire, including the nullable ones: an emitter that
@@ -249,7 +249,7 @@ A floor write, which sets the `max_grant` ceilings, bumps no repository's
 
 Fixtures: `tests/fixtures/git_land_*.jsonl`, built in
 `tests/git_land_fixtures.rs` and compared byte for byte
-(`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). PR 3 adds
+(`BUZZ_CONFORMANCE_UPDATE=1` to regenerate). [#10316](https://github.com/block/buzz/pull/10316) adds
 `git_land_cap_lowered.jsonl` (good) and `git_land_bad_{stale_cap,
 over_cap_allow,member_capped_delete}.jsonl`.
 

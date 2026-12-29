@@ -5002,10 +5002,9 @@ mod external_infra {
                     ))
                     .await
                     .unwrap();
-                let excluded =
-                    buzz_db::git_land::introducers(&mut tx, &repo, Some(&["f".repeat(40)]))
-                        .await
-                        .unwrap();
+                let excluded = buzz_db::git_land::introducers(&mut tx, &repo, &["f".repeat(40)])
+                    .await
+                    .unwrap();
                 assert!(excluded.contains(&f.owner.public_key().to_hex()));
             }
             if !lands {
@@ -5607,7 +5606,10 @@ mod external_infra {
     #[tokio::test]
     #[ignore = "requires isolated Postgres, Redis and MinIO"]
     async fn prior_introducers_cannot_approve_a_promotion() {
-        use super::super::super::land::{coordinate, Verdict};
+        use super::super::super::{
+            introducers::{MAX_BROUGHT, MAX_WALKED},
+            land::{coordinate, Verdict},
+        };
         use buzz_core::governance::{Evidence, EvidenceBody};
         let f = Fixture::new().await;
         let owner = f.owner.public_key().to_hex();
@@ -5619,7 +5621,7 @@ mod external_infra {
             auth_method: crate::handlers::ingest::HttpAuthMethod::Nip98,
             issuer: None,
         };
-        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
+        let rules = r#"{"version":1,"body":{"type":"rules","rules":[{"id":"review","refs":["refs/heads/main","refs/heads/release"],"labels":{},"require":[{"type":"review","count":1,"group":null}]}]}}"#;
         f.govern(
             &f.owner,
             &format!("rules:{repo}"),
@@ -5668,11 +5670,11 @@ mod external_infra {
         let tip = |path: std::path::PathBuf, r: &'static str| async move {
             git(&path, &["rev-parse", r]).await.trim().to_string()
         };
-        let approve = |keys: &Keys, head: &str, base: &str| {
+        let approve_ref = |keys: &Keys, git_ref: &str, head: &str, base: &str| {
             let event = Evidence {
                 community: *community.as_uuid(),
                 repo: repo.to_string(),
-                git_ref: "refs/heads/main".into(),
+                git_ref: git_ref.into(),
                 head: head.into(),
                 base: base.into(),
                 context: Default::default(),
@@ -5690,6 +5692,8 @@ mod external_infra {
                     .unwrap();
             }
         };
+        let approve =
+            |keys: &Keys, head: &str, base: &str| approve_ref(keys, "refs/heads/main", head, base);
         let (push, parent) = hydrate().await;
         let base = tip(push.path().into(), "refs/heads/main").await;
         let x = commit(push.path().into(), base.clone(), "x").await;
@@ -5812,10 +5816,10 @@ mod external_infra {
         assert_eq!(restored["updates"][0]["ref"], "refs/heads/restored");
         assert_eq!(restored["brought"], serde_json::json!([y]));
 
-        // Build a history larger than the production limit in a single Git process.
+        // Stage one more commit than a promotion can verify.
         let (push, parent) = hydrate().await;
         let mut history = String::new();
-        for n in 0..10_001 {
+        for n in 0..=MAX_BROUGHT {
             use std::fmt::Write;
             writeln!(
                 history,
@@ -5869,7 +5873,7 @@ mod external_infra {
         assert_eq!(
             attribution.per_ref,
             vec![None],
-            "a new ref also uses the conservative reviewer fallback"
+            "creation counts the entire reachable history"
         );
         assert_eq!(
             f.land_push_as(&f.owner, &alias, &parent).await,
@@ -5892,11 +5896,48 @@ mod external_infra {
                 Verdict::Refused(_)
             ));
         }
-        approve(&add_reviewer().await, &tip, &x).await;
-        assert_eq!(
-            f.land_push_as(&f.owner, &push, &parent).await,
-            Verdict::Landed
-        );
+        // A fresh reviewer cannot establish independence beyond the walk budget.
+        // Try the longer history first so refusal leaves each base unchanged.
+        let fresh = add_reviewer().await;
+        let history = git(push.path(), &["rev-list", "--reverse", &tip]).await;
+        let commits: Vec<_> = history.lines().collect();
+        for (name, base, at, over) in [
+            (
+                "refs/heads/main",
+                x.as_str(),
+                commits[commits.len() - 2],
+                tip.as_str(),
+            ),
+            (
+                "refs/heads/release",
+                "0000000000000000000000000000000000000000",
+                commits[MAX_BROUGHT - 1],
+                commits[MAX_BROUGHT],
+            ),
+        ] {
+            for head in [over, at] {
+                let (push, parent) = hydrate().await;
+                git(push.path(), &["update-ref", name, head]).await;
+                approve_ref(&fresh, name, head, base).await;
+                let verdict = f.land_push_as(&f.owner, &push, &parent).await;
+                if head == at {
+                    assert_eq!(verdict, Verdict::Landed, "{name} at the limit");
+                    continue;
+                }
+                let Verdict::Refused(denials) = verdict else {
+                    panic!("{name} over the limit: {verdict:?}");
+                };
+                assert_eq!(denials[0].ref_name, name);
+                assert_eq!(denials[0].reason, format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). Land in smaller steps"));
+                let refused: serde_json::Value = sqlx::query_scalar(
+                    "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_refused' ORDER BY seq DESC LIMIT 1",
+                ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
+                assert_eq!(
+                    refused["counted"][name]["signatures_complete"],
+                    serde_json::json!(false)
+                );
+            }
+        }
     }
 
     /// Sign the commit `oid` in `path` as NIP-GS does, from the spec rather

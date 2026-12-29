@@ -701,7 +701,7 @@ const INTRODUCERS_SQL: &str = "WITH RECURSIVE attribution(key) AS (
         unnest(ARRAY[a.actor_pubkey,decode(a.detail->>'for','hex')]) AS seed
     WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push'
       AND seed IS NOT NULL
-      AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])
+      AND (NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])
     UNION
     SELECT u.agent_owner_pubkey FROM attribution a JOIN users u
         ON u.community_id=$1 AND u.pubkey=a.key WHERE u.agent_owner_pubkey IS NOT NULL
@@ -709,12 +709,11 @@ const INTRODUCERS_SQL: &str = "WITH RECURSIVE attribution(key) AS (
 
 /// All principals who brought any of these commits on any ref. For legacy
 /// push receipts without commit lists, conservatively exclude that pusher.
-/// Without a complete commit list, exclude every prior pusher.
 /// Resolve later ownership registrations under the land's admission fence.
 pub async fn introducers(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
-    commits: Option<&[String]>,
+    commits: &[String],
 ) -> Result<Vec<String>> {
     // UNION over keys visits a shared ancestor or a historical cycle just once.
     Ok(sqlx::query_scalar(INTRODUCERS_SQL)

@@ -32,8 +32,10 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 /// What one commit's signature proves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Git could not produce the commit, or it is too large to read.
+    /// Git could not produce the commit.
     Unreadable,
+    /// Git reported a commit object above the verification limit.
+    TooLarge,
     /// No signature, another format, or a NIP-GS signature that fails.
     Unverified,
     /// The NIP-GS signature verifies for this key (lowercase hex).
@@ -65,7 +67,12 @@ impl RefSignatures {
     /// each read, so no signer can be missing.
     pub(crate) fn status(&self, walked: Option<&[String]>) -> gate::Signatures {
         let listed = walked.is_some_and(|w| self.commits.iter().map(|(oid, _)| oid).eq(w));
-        if !listed || self.commits.iter().any(|(_, o)| *o == Outcome::Unreadable) {
+        if !listed
+            || self
+                .commits
+                .iter()
+                .any(|(_, o)| matches!(o, Outcome::Unreadable | Outcome::TooLarge))
+        {
             gate::Signatures::Incomplete
         } else if self
             .commits
@@ -130,12 +137,13 @@ pub(super) async fn read(
             }
         }
     }
+    let mut oversized = BTreeSet::new();
     if !wanted.is_empty() {
         let mut git = Command::new("git");
         git.current_dir(repo).args(["cat-file", "--batch"]);
         super::transport::harden_git_env(&mut git);
         let mut read = HashMap::new();
-        if let Err(e) = batch(git, &wanted, TIMEOUT, signer, &mut read).await {
+        if let Err(e) = batch(git, &wanted, TIMEOUT, signer, &mut read, &mut oversized).await {
             tracing::warn!(error = %e, "git push: some commit signatures unreadable");
         }
         for (oid, signer) in read {
@@ -151,6 +159,7 @@ pub(super) async fn read(
                 .flatten()
                 .map(|oid| {
                     let outcome = match known.get(oid) {
+                        None if oversized.contains(oid) => Outcome::TooLarge,
                         None => Outcome::Unreadable,
                         Some(None) => Outcome::Unverified,
                         Some(Some(key)) => Outcome::Verified(key.clone()),
@@ -173,6 +182,7 @@ async fn batch(
     timeout: Duration,
     signer: fn(&[u8]) -> Option<String>,
     found: &mut HashMap<String, Option<String>>,
+    oversized: &mut BTreeSet<String>,
 ) -> io::Result<()> {
     git.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -211,6 +221,9 @@ async fn batch(
                 continue;
             };
             let size: u64 = size.parse().map_err(io::Error::other)?;
+            if kind == "commit" && size > MAX_COMMIT_BYTES {
+                oversized.insert(oid.to_owned());
+            }
             if kind != "commit" || size > MAX_COMMIT_BYTES {
                 tokio::io::copy(&mut (&mut out).take(size + 1), &mut tokio::io::sink()).await?;
                 continue;
