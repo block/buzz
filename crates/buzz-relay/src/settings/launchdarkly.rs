@@ -9,7 +9,7 @@
 use axum::http::{uri::Authority, Uri};
 use launchdarkly_server_sdk::{
     BuildError, Client, ConfigBuildError, ConfigBuilder, Context, ContextBuilder,
-    MultiContextBuilder,
+    EventProcessorBuilder, MultiContextBuilder,
 };
 use std::time::Duration;
 use thiserror::Error;
@@ -132,7 +132,12 @@ impl LaunchDarklyEvaluator {
             let relay_proxy_endpoint = validate_relay_proxy_endpoint(&relay_proxy_endpoint)?;
             let mut service_endpoints = launchdarkly_server_sdk::ServiceEndpointsBuilder::new();
             service_endpoints.relay_proxy(&relay_proxy_endpoint);
-            builder = builder.service_endpoints(&service_endpoints);
+            // The SDK advises disabling event compression behind a relay proxy,
+            // which would otherwise decompress and recompress every payload.
+            let mut events: EventProcessorBuilder = EventProcessorBuilder::new();
+            builder = builder
+                .service_endpoints(&service_endpoints)
+                .event_processor(events.compress_events(false));
         }
 
         let config = builder.build()?;

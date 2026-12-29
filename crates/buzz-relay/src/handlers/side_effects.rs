@@ -983,7 +983,9 @@ pub async fn validate_admin_event(
             }
 
             // Validate label (`t`) values before storage.
-            if let Some(labels) = channel_labels_from_tags(event) {
+            if let Some(labels) =
+                channel_labels_from_tags(event, super::groups::is_group(&channel.channel_type))
+            {
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
@@ -2332,8 +2334,7 @@ pub(crate) async fn persist_put_user(
         None
     };
 
-    // A group gets no "joined" notices. An unknown type skips them too.
-    let group = channel_type.as_deref().is_none_or(super::groups::is_group);
+    let mut accepted = Vec::with_capacity(allowed.len());
     for (target, result) in allowed.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
@@ -2361,57 +2362,60 @@ pub(crate) async fn persist_put_user(
         {
             disable_departed_member_workflows(tenant, state, channel_id, &target.pubkey).await;
         }
-        let target_hex = hex::encode(&target.pubkey);
-        match put.prior_role {
-            // A no-op re-add posts no second "joined" notice, but still sends
-            // the member-added notification, which re-signals an agent that
-            // missed the first one.
-            Some(prior) if prior == put.member.role => report.already_member.push(target_hex),
-            prior => {
-                if let Err(e) = emit_member_notice(
+        // Even an unchanged member gets a reconnect notice.
+        let (bucket, joined) = match put.prior_role {
+            Some(prior) if prior == put.member.role => (&mut report.already_member, false),
+            Some(_) => (&mut report.updated, true),
+            None => (&mut report.added, true),
+        };
+        bucket.push(hex::encode(&target.pubkey));
+        accepted.push((target.pubkey.as_slice(), joined));
+    }
+
+    if !accepted.is_empty() {
+        // Publish discovery (including kind:39002) once for the batch before
+        // sending any kind:44100 notice, so a client that re-reads its channel
+        // list on receipt already sees the updated roster.
+        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+        }
+        if let Some(channel_type) = &channel_type {
+            let group = super::groups::is_group(channel_type);
+            // Let each client retry as soon as its own joined message is done.
+            for (target_pubkey, joined) in accepted {
+                if joined {
+                    if let Err(e) = emit_member_notice(
+                        tenant,
+                        state,
+                        channel_id,
+                        group,
+                        serde_json::json!({
+                            "type": "member_joined",
+                            "actor": actor_hex,
+                            "target": hex::encode(target_pubkey),
+                        }),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(channel = %channel_id, error = %e, "member_joined system message failed");
+                    }
+                }
+                if let Err(e) = emit_typed_membership_notification(
                     tenant,
                     state,
                     channel_id,
-                    group,
-                    serde_json::json!({
-                        "type": "member_joined",
-                        "actor": actor_hex,
-                        "target": target_hex,
-                    }),
-                    chrono::Utc::now(),
+                    channel_type,
+                    target_pubkey,
+                    &actor_bytes,
+                    KIND_MEMBER_ADDED_NOTIFICATION,
+                    &[],
                 )
                 .await
                 {
-                    warn!(channel = %channel_id, error = %e, "member_joined system message failed");
-                }
-                match prior {
-                    Some(_) => report.updated.push(target_hex),
-                    None => report.added.push(target_hex),
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
                 }
             }
-        }
-
-        if let Some(channel_type) = &channel_type {
-            if let Err(e) = emit_typed_membership_notification(
-                tenant,
-                state,
-                channel_id,
-                channel_type,
-                &target.pubkey,
-                &actor_bytes,
-                KIND_MEMBER_ADDED_NOTIFICATION,
-                &[],
-            )
-            .await
-            {
-                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
-            }
-        }
-    }
-
-    if !report.added.is_empty() || !report.updated.is_empty() || !report.already_member.is_empty() {
-        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
-            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
         }
     }
 
@@ -2542,6 +2546,7 @@ pub(crate) async fn persist_edit_metadata(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    group: bool,
 ) -> anyhow::Result<(buzz_core::StoredEvent, bool)> {
     let channel_id =
         extract_h_tag_channel(event).ok_or_else(|| anyhow::anyhow!("missing h tag"))?;
@@ -2629,7 +2634,9 @@ pub(crate) async fn persist_edit_metadata(
         }
     }
     // All `t` tags together form the new label set. `["t", ""]` alone clears it.
-    if let Some(labels) = channel_labels_from_tags(event) {
+    // `group` is the channel's type as ingest already read it; a type never
+    // changes, so it decides a group's echoed discovery tag without a read.
+    if let Some(labels) = channel_labels_from_tags(event, group) {
         edit.columns.labels = Some(labels.map_err(|e| anyhow::anyhow!("{e}"))?);
     }
     // A relay operator may rename a listed channel, archived ones included,
@@ -2807,13 +2814,24 @@ async fn resubscribe_members_after_unarchive(
 /// `None` when the event has no `t` tag. kind:9007 uses it for the initial
 /// labels and kind:9002 for a replacement set. A `t` tag without a value is
 /// refused.
+///
+/// For a group (`group`), a `mentionable` value is its discovery tag echoed
+/// back by a client that reads every `t` after the type as a label, not a
+/// label: it is dropped before the labels are counted, so a group at the
+/// label limit can still be edited. A group never publishes such a label
+/// anyway. Echoed alone, it clears the labels, like `["t", ""]`. Other
+/// channel types keep it as a label.
 pub(crate) fn channel_labels_from_tags(
     event: &Event,
+    group: bool,
 ) -> Option<Result<Vec<String>, buzz_core::channel::ChannelLabelError>> {
     let mut values = Vec::new();
+    let mut has_t = false;
     for tag in event.tags.iter() {
         if tag.kind() == nostr::TagKind::t() {
+            has_t = true;
             match tag.content() {
+                Some(buzz_core::channel::MENTIONABLE_GROUP_TAG) if group => {}
                 Some(value) => values.push(value),
                 None => {
                     return Some(Err(buzz_core::channel::ChannelLabelError::Invalid(
@@ -2823,8 +2841,10 @@ pub(crate) fn channel_labels_from_tags(
             }
         }
     }
-    if values.is_empty() {
+    if !has_t {
         None
+    } else if values.is_empty() {
+        Some(Ok(Vec::new()))
     } else {
         Some(buzz_core::channel::parse_channel_labels(values))
     }
@@ -2982,10 +3002,11 @@ async fn handle_create_group(
     let actor_bytes = event.pubkey.to_bytes().to_vec();
     let description = extract_tag_value(event, "about");
     let ttl_seconds = super::resolve_ttl(event, state.config.ephemeral_ttl_override);
-    let labels = channel_labels_from_tags(event)
-        .transpose()
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .unwrap_or_default();
+    let labels =
+        channel_labels_from_tags(event, channel_type == buzz_db::channel::ChannelType::Group)
+            .transpose()
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .unwrap_or_default();
     let unlisted = create_flag_from_tags(event, "unlisted")?;
     let admin_adds = super::groups::create_admin_adds(
         channel_type,

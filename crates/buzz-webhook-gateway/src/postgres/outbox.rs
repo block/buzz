@@ -421,6 +421,7 @@ mod postgres_tests {
             store.insert_delivery(delivery).await.unwrap();
         }
         let fanout = Fanout {
+            channel_names: None,
             store: store.clone(),
             subscriptions: subscriptions.clone(),
             concurrency: 64,
