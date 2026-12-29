@@ -423,3 +423,16 @@ fn a_trailing_pointer_needs_no_older_history() {
     )
     .unwrap();
 }
+
+#[test]
+fn a_manifest_without_the_relays_fields_is_not_an_empty_repository() {
+    let bytes = br#"{"head":"refs/heads/main"}"#;
+    let digest = hex::encode(Sha256::digest(bytes));
+    let key = format!("manifests/{digest}");
+    let pointer = pointer_key();
+    let error = check(&[(&key, bytes), (&pointer, digest.as_bytes())], None).unwrap_err();
+    assert!(
+        error.to_string().contains("is not a git manifest"),
+        "{error}"
+    );
+}

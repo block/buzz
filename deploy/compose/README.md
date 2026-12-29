@@ -91,6 +91,8 @@ provider that overrides it. Restore refuses while the relay's environment
 selects OpenSearch, because the restored relay starts before its search index
 is rebuilt.
 
+If the relay uses a read replica, remove `READ_DATABASE_URL` from `.env` before you restore, because a replica of the old database can serve messages that aren't in the backup. Set it again only when it points to a replica of the restored database that has caught up.
+
 Set `BUZZ_COMPOSE_BACKUPS=true` to let the relay list and verify these backups
 from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
 writes there. Backups are written as your host user, so run both commands as

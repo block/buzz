@@ -411,10 +411,9 @@ struct GitManifest {
 fn read_git_manifest(objects: &Path, digest: &str) -> Result<GitManifest> {
     #[derive(Deserialize)]
     struct Fields {
+        version: u32,
         head: String,
-        #[serde(default)]
         refs: BTreeMap<String, String>,
-        #[serde(default)]
         packs: Vec<String>,
         parent: Option<String>,
         published_at: Option<u64>,
@@ -428,7 +427,9 @@ fn read_git_manifest(objects: &Path, digest: &str) -> Result<GitManifest> {
         bail!("manifest {digest} does not match its digest");
     }
     let f: Fields = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow!("manifest {digest} is not a git manifest"))?;
+        .ok()
+        .filter(|f: &Fields| f.version == 1)
+        .ok_or_else(|| anyhow!("manifest {digest} is not a git manifest"))?;
     // The relay's announce-time seed: an empty repository.
     let seed = f.head == "refs/heads/main"
         && f.refs.is_empty()

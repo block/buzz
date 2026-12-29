@@ -92,7 +92,6 @@ impl BackupLock {
             .map_err(|_| crate::DbError::InvalidData(format!("server_version_num {version:?}")))
     }
 
-    /// The newest successfully applied migration, `None` before any.
     /// Every recorded migration with whether it succeeded; empty when the
     /// database has never been migrated.
     pub async fn migrations(&mut self) -> Result<Vec<(i64, bool)>> {

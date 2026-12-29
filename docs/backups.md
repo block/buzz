@@ -28,7 +28,7 @@ the backup is complete, and never replaces an existing id.
 build's, no
 other session is connected, the database has no tables and the bucket has no
 objects. The database is restored in one transaction. If copying objects then
-fails, empty both and run restore again. Afterwards, set the secrets listed in
+fails, empty both and run restore again. If the relay uses a read replica, remove `READ_DATABASE_URL` before you restore, because a replica of the old database can serve messages that aren't in the backup. Set it again only when it points to a replica of the restored database that has caught up. Afterwards, set the secrets listed in
 the manifest's `keepSeparately` (they are never in a backup) and start the
 relay. With OpenSearch, a restored relay must not serve search from the old
 index: set search to Postgres (`BUZZ_SEARCH_BACKEND=postgres`, and any live
