@@ -142,7 +142,7 @@ pub(super) async fn execute_owned_batch(
     // A blocked or failed output must never hold a community write lock.
     line(writer, batch)?;
     let mut tx = admitted(session, options, start, stage).await?;
-    grouped::execute(&mut tx, batch).await?;
+    grouped::execute(&mut tx, batch, start["trusted_relay_pubkey"].as_str()).await?;
     if let Some((lease, _)) = stage {
         crate::store::entity_deletion::lock_owned(tx.conn(), lease).await?;
     }

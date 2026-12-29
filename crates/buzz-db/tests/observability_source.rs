@@ -4514,7 +4514,7 @@ fn every_production_event_change_queues_the_search_outbox() {
     assert_eq!(
         queued,
         [
-            "store/user_deletion/content_batches/grouped.rs: async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {"
+            "store/user_deletion/content_batches/grouped.rs: async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) -> Result<()> {"
         ],
         "the scan stopped seeing a queuing writer"
     );

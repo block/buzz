@@ -364,10 +364,6 @@ pub enum BatchPreflightOutcome {
     Ready {
         /// Current session snapshot.
         session: ChannelImportSession,
-        /// Events already imported into the channel from this source channel,
-        /// keyed by source message ID: the batch skips these messages and
-        /// resolves replies to them.
-        imported: HashMap<String, MappedImportEvent>,
     },
     /// Exact retry of `last_batch_seq` with matching digest; return idempotently
     /// without touching media storage or signing.
@@ -430,10 +426,10 @@ pub enum BatchCommitOutcome {
         /// Terminal session status.
         status: ImportSessionStatus,
     },
-    /// Between preflight and the locked commit transaction, a reply parent or
-    /// thread root was deleted, or a message in the batch was imported. The
-    /// caller should re-preflight and re-sign once, so orphaned replies degrade
-    /// cleanly to roots and already-imported messages are skipped.
+    /// A reply parent or thread root was deleted after the caller looked it up
+    /// with [`Db::lookup_imported_channel_messages`]. The caller should run
+    /// preflight and the lookup again and re-sign once, so orphaned replies
+    /// degrade cleanly to roots.
     ParentStale,
 }
 
@@ -756,9 +752,12 @@ async fn lookup_imported_events(
 /// set-based `UNNEST` statements.
 ///
 /// Returns `Ok(Err(()))` (the caller's [`BatchCommitOutcome::ParentStale`])
-/// when a message in the batch is already imported into the channel, which
-/// preflight filtered out unless it raced in since, or when a referenced
-/// parent is deleted or missing.
+/// when a referenced parent is deleted or missing.
+///
+/// Does not look for messages already imported into the channel, because that
+/// search would run under the channel lock. The caller did it before the lock
+/// ([`Db::lookup_imported_channel_messages`]), and the session and sequence
+/// checks made under the lock prove that its answer still holds.
 ///
 /// Enforces [`crate::replica_fence::guard_event_created_at_floor_for_channel_import`],
 /// batch-locks cross-batch reply parents `FOR SHARE` against concurrent
@@ -795,7 +794,6 @@ async fn insert_imported_events_batch_tx(
     let max_created_at_ts = db_now - chrono::Duration::seconds(IMPORT_MIN_AGE_SECS);
     let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(items.len());
     let mut in_batch_ids: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
-    let mut source_ids: Vec<String> = Vec::with_capacity(items.len());
 
     let mut event_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut pubkeys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
@@ -844,7 +842,6 @@ async fn insert_imported_events_batch_tx(
         let id_arr = event.id.to_bytes();
         let id_vec = id_arr.to_vec();
         in_batch_ids.insert(id_arr);
-        source_ids.push(item.source_message_id.clone());
 
         event_ids.push(id_vec);
         pubkeys.push(event.pubkey.to_bytes().to_vec());
@@ -855,23 +852,6 @@ async fn insert_imported_events_batch_tx(
         sigs.push(event.sig.serialize().to_vec());
         d_tags.push(extract_d_tag(event));
         not_befores.push(extract_not_before(event));
-    }
-
-    // Preflight skipped every message already imported into the channel. One
-    // found now was imported since, by a batch that committed after preflight;
-    // the channel row lock held since `lock_and_authorize_import_channel`
-    // keeps any more from landing before this transaction commits.
-    if !lookup_imported_events(
-        tx.conn(),
-        community_id,
-        channel_id,
-        discriminator,
-        &source_ids,
-    )
-    .await?
-    .is_empty()
-    {
-        return Ok(Err(()));
     }
 
     // Collect distinct reply parents and roots referenced by this batch.
@@ -1556,11 +1536,8 @@ impl Db {
     /// lock, BEFORE media authorization I/O or Schnorr signing.
     ///
     /// Verifies channel access/role, session ownership, status, duplicate-ack
-    /// idempotency, sequence order, expiry, warm-up, and loads the events
-    /// already imported into the channel for `source_message_ids` (the batch's
-    /// messages and the parents they reply to, with live status) so the relay
-    /// can skip duplicates and sign events off the lock in `spawn_blocking`.
-    #[allow(clippy::too_many_arguments)]
+    /// idempotency, sequence order, expiry and warm-up. Follow a `Ready` outcome
+    /// with [`Self::lookup_imported_channel_messages`].
     pub async fn preflight_channel_import_batch(
         &self,
         scope: Scope,
@@ -1568,7 +1545,6 @@ impl Db {
         auth: &ChannelImportAuth<'_>,
         batch_seq: i64,
         batch_digest: [u8; 32],
-        source_message_ids: &[String],
     ) -> Result<BatchPreflightOutcome> {
         if batch_seq <= 0 {
             return Err(DbError::InvalidData("batch_seq must be positive".into()));
@@ -1701,19 +1677,47 @@ impl Db {
             });
         }
 
-        // A read transaction scopes the lookup's `SET LOCAL jit = off`.
-        let mut read = sqlx::Connection::begin(&mut *conn).await?;
+        Ok(BatchPreflightOutcome::Ready { session })
+    }
+
+    /// Find which of `source_message_ids` (a batch's messages and the parents
+    /// they reply to) are already in the channel from `session`'s source
+    /// channel, live or deleted, keyed by source message ID. The batch skips
+    /// these messages and resolves replies to them.
+    ///
+    /// Reads the writer in its own transaction and takes no channel or session
+    /// lock, so joins, removals and edits never wait for the search. Call it
+    /// after [`Self::preflight_channel_import_batch`] returned `Ready` with this
+    /// `session`, and commit the batch under the same session and sequence.
+    ///
+    /// The commit does not search again, because its locked checks already rule
+    /// out an import this read missed. A channel has at most one open session,
+    /// and a closed one never reopens, so earlier sessions committed all they
+    /// ever will before this one started. Within the session, each batch that
+    /// commits advances `last_batch_seq` under the channel lock. If the session
+    /// is open and still expects this sequence number at commit, nothing was
+    /// imported since preflight; otherwise the commit returns `SessionClosed` or
+    /// `SequenceConflict` and writes nothing. A parent deleted after this read is
+    /// caught by the commit's own parent check.
+    pub async fn lookup_imported_channel_messages(
+        &self,
+        scope: Scope,
+        session: &ChannelImportSession,
+        source_message_ids: &[String],
+    ) -> Result<HashMap<String, MappedImportEvent>> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        // A transaction scopes the lookup's `SET LOCAL jit = off`.
+        let mut tx = self.pool.begin().await?;
         let imported = lookup_imported_events(
-            &mut read,
+            &mut tx,
             community_id,
             channel_id,
             &session.source_channel_discriminator(),
             source_message_ids,
         )
         .await?;
-        read.commit().await?;
-
-        Ok(BatchPreflightOutcome::Ready { session, imported })
+        tx.commit().await?;
+        Ok(imported)
     }
 
     /// Commit one sequential pre-signed historical import batch atomically

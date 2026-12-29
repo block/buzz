@@ -83,25 +83,26 @@ pub fn validate_canonical_attachment_url(
     Ok(hash)
 }
 
-/// Collect and validate every canonical local Blossom SHA-256 hash referenced
-/// by `messages[].attachments[].url` so the HTTP handler can authorize them
-/// against the authenticated importer before signing or persisting. Messages in
-/// `imported` are left out: [`prepare_import_batch`] skips them, so their
-/// attachments are not published again.
+/// Validate every `messages[].attachments[].url` and collect the canonical
+/// local Blossom SHA-256 hashes the batch can publish, so the HTTP handler can
+/// authorize them against the authenticated importer before signing or
+/// persisting. A malformed URL is an error in any message, but the hashes of
+/// messages in `imported` are left out: [`prepare_import_batch`] skips those
+/// messages, so their attachments are not published again.
 pub fn extract_batch_attachment_hashes(
     messages: &[ImportMessage],
     imported: &HashMap<String, MappedImportEvent>,
     media_base_url: &str,
 ) -> buzz_db::Result<BTreeSet<String>> {
     let mut hashes = BTreeSet::new();
-    let new_messages = messages
-        .iter()
-        .filter(|msg| !imported.contains_key(&msg.source_message_id));
-    for msg in new_messages {
+    for msg in messages {
+        let skipped = imported.contains_key(&msg.source_message_id);
         for att in &msg.attachments {
             if let Some(ref url) = att.url {
                 let hash = validate_canonical_attachment_url(att, url, media_base_url)?;
-                hashes.insert(hash);
+                if !skipped {
+                    hashes.insert(hash);
+                }
             }
         }
     }
@@ -711,6 +712,12 @@ mod tests {
         let prepared = prepare_import_batch(&keys, &session, &batch, &already, &policy)
             .expect("a skipped message needs no media access");
         assert_eq!(prepared.items.len(), 1);
+
+        // A malformed attachment is still an error in a skipped message.
+        let mut malformed = batch.clone();
+        malformed[0].attachments[0].url = Some("https://elsewhere.example/a.pdf".to_string());
+        extract_batch_attachment_hashes(&malformed, &already, &media_base)
+            .expect_err("skipped messages are still validated");
 
         // Recent messages within the 30-day unread catch-up window and any
         // future-dated message must be rejected with `InvalidTimestamp`.

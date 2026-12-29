@@ -305,9 +305,9 @@ fn build_operator_import_audit_hook(
     }))
 }
 
-/// Authorize every local Blossom media attachment referenced by the `messages`
-/// not already `imported` against the authenticated importer (`actor_bytes`) — independently of the
-/// relay signing key and any `trusted_actor_pubkey` — matching
+/// Validate every attachment URL in `messages`, then authorize the local
+/// Blossom media of those not already `imported` against the authenticated
+/// importer (`actor_bytes`) — independently of the relay signing key and any `trusted_actor_pubkey` — matching
 /// `handlers/media_access.rs`.
 async fn authorize_batch_media(
     state: &AppState,
@@ -702,8 +702,8 @@ pub(super) async fn commit_batch(
         return Ok(resp);
     };
 
-    // The batch's messages and the parents they reply to: preflight finds the
-    // ones already imported into the channel.
+    // The batch's messages and the parents they reply to: the lookup finds
+    // the ones already imported into the channel.
     let source_ids: Vec<String> = req
         .messages
         .iter()
@@ -719,28 +719,18 @@ pub(super) async fn commit_batch(
         principal.tenant.host(),
     );
 
-    let mut authorized_media_hashes: Option<HashSet<String>> = None;
-
-    // Up to 2 attempts: attempt 2 only runs if, between preflight and the
-    // locked commit transaction, a parent was deleted or a message in the
-    // batch was imported (`ParentStale`).
+    // Up to 2 attempts: attempt 2 only runs if a parent was deleted between
+    // the lookup and the locked commit transaction (`ParentStale`).
     for attempt in 0..2 {
-        // Step 1: Run read-only authorization + session + duplicate-ack +
-        // already-imported preflight BEFORE any media I/O or Schnorr signing.
-        let (session, imported) = match state
+        // Step 1: Run read-only authorization + session + duplicate-ack
+        // preflight BEFORE any search, media I/O or Schnorr signing.
+        let session = match state
             .db
-            .preflight_channel_import_batch(
-                scope.clone(),
-                job_id,
-                &import_auth,
-                req.seq,
-                digest,
-                &source_ids,
-            )
+            .preflight_channel_import_batch(scope.clone(), job_id, &import_auth, req.seq, digest)
             .await
             .map_err(|err| map_db_error(err, has_token_owner))?
         {
-            BatchPreflightOutcome::Ready { session, imported } => (session, imported),
+            BatchPreflightOutcome::Ready { session } => session,
             BatchPreflightOutcome::DuplicateAck { session } => {
                 return Ok(no_store_json(
                     StatusCode::OK,
@@ -768,7 +758,8 @@ pub(super) async fn commit_batch(
 
         // Step 1.5: Apply the search indexer's live backfill queue bound before
         // admitting more work (after duplicate-ack preflight so idempotent
-        // retries still succeed), returning 429 + Retry-After when the outbox
+        // retries still succeed, and before the source ID lookup so a
+        // client that keeps retrying does not repeat it), returning 429 + Retry-After when the outbox
         // is already at or above the bound (e.g. while the indexer is paused or
         // its live worker cap is lowered). Note: this is a preflight threshold
         // rather than a queue reservation, so batches already admitted
@@ -788,26 +779,32 @@ pub(super) async fn commit_batch(
             return Ok(search_outbox_busy_response());
         }
 
-        // Step 2: Authorize referenced local Blossom media once (only after
+        // Step 1.75: Find the batch's messages and parents already in the
+        // channel, outside the commit's locks.
+        let imported = state
+            .db
+            .lookup_imported_channel_messages(scope.clone(), &session, &source_ids)
+            .await
+            .map_err(|err| map_db_error(err, has_token_owner))?;
+
+        // Step 2: Validate every attachment reference, and authorize the local
+        // Blossom media of the messages this batch can publish (only after
         // session/role/duplicate-ack checks have passed).
-        if authorized_media_hashes.is_none() {
-            let hashes = authorize_batch_media(
-                &state,
-                &principal,
-                &actor_bytes,
-                &media_base_url,
-                &req.messages,
-                &imported,
-            )
-            .await?;
-            authorized_media_hashes = Some(hashes);
-        }
+        let authorized_media_hashes = authorize_batch_media(
+            &state,
+            &principal,
+            &actor_bytes,
+            &media_base_url,
+            &req.messages,
+            &imported,
+        )
+        .await?;
 
         let policy = SigningPolicy {
             allow_trusted_actor_attribution: import_auth.allow_operator_override,
             media_base_url: media_base_url.clone(),
             enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
-            authorized_media_hashes: authorized_media_hashes.clone().unwrap_or_default(),
+            authorized_media_hashes,
             now_secs: current_unix_secs(),
         };
 

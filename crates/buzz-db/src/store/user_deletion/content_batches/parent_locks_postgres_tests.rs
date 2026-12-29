@@ -136,7 +136,7 @@ async fn run_batch(session: &PgPool, c: CommunityId, batch: &Value) -> Result<Co
         crate::WriteScope::Community(c),
     )
     .await?;
-    super::grouped::execute(&mut tx, batch).await?;
+    super::grouped::execute(&mut tx, batch, None).await?;
     Ok(tx)
 }
 

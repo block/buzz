@@ -222,7 +222,7 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
 
     // Batch 1 before warm_until elapsed returns WarmingUp (425 Too Early).
     let early =
-        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32], &[])
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32])
             .await
             .expect("preflight warmup check");
     assert!(matches!(early, BatchPreflightOutcome::WarmingUp { .. }));
@@ -303,13 +303,13 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
 
     // Exact retry returns DuplicateAck; mismatched sequence returns SequenceConflict.
     let dup =
-        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32], &[])
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [1u8; 32])
             .await
             .expect("duplicate ack");
     assert!(matches!(dup, BatchPreflightOutcome::DuplicateAck { .. }));
 
     let conflict =
-        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 3, [3u8; 32], &[])
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 3, [3u8; 32])
             .await
             .expect("conflict");
     assert!(matches!(
@@ -319,19 +319,14 @@ async fn session_lifecycle_warmup_nested_threads_retry_and_route_read_pin() {
 
     // Batch 2 replies to m2 (which is itself a reply to m1) -> verifies preflight ancestry resolution.
     let pre2 =
-        f.db.preflight_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            2,
-            [2u8; 32],
-            &["m2".into()],
-        )
-        .await
-        .expect("preflight batch 2");
-    let BatchPreflightOutcome::Ready { imported, .. } = pre2 else {
-        panic!("expected Ready, got {pre2:?}");
-    };
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 2, [2u8; 32])
+            .await
+            .expect("preflight batch 2");
+    assert!(matches!(pre2, BatchPreflightOutcome::Ready { .. }));
+    let imported =
+        f.db.lookup_imported_channel_messages(scope.clone(), &session, &["m2".into()])
+            .await
+            .expect("look up m2");
     let p = imported.get("m2").expect("m2 mapped");
     assert!(p.is_live);
     assert_eq!(p.event_id.as_slice(), reply1_id.as_slice());
@@ -624,7 +619,7 @@ async fn renewal_unanchored_rewarm_and_source_binding() {
     .expect("move near expiry");
 
     let expired =
-        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [9u8; 32], &[])
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 1, [9u8; 32])
             .await
             .expect("preflight near expiry");
     assert!(matches!(expired, BatchPreflightOutcome::SessionExpired));
@@ -671,7 +666,7 @@ async fn renewal_unanchored_rewarm_and_source_binding() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn imported_source_id_and_deleted_parent_return_stale() {
+async fn deleted_parent_returns_stale() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);
     let scope = Scope::Channel(f.community, f.channel_id);
@@ -724,30 +719,7 @@ async fn imported_source_id_and_deleted_parent_return_stale() {
     .await
     .expect("batch 1");
 
-    // Preflight skips a source ID already in the channel. A batch that still
-    // carries one, because it was imported after preflight, writes nothing.
-    let dup_ev = signed_imported_msg(&f, &session, "dup-id", root_ts + 1, "changed");
-    let dup =
-        f.db.commit_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            2,
-            [2u8; 32],
-            PreparedImportBatch {
-                items: vec![PreparedImportItem {
-                    source_message_id: "dup-id".into(),
-                    event: dup_ev,
-                    thread_meta: None,
-                }],
-                media_publication_hashes: Vec::new(),
-            },
-        )
-        .await
-        .expect("already-imported source ID returns an outcome");
-    assert!(matches!(dup, BatchCommitOutcome::ParentStale));
-
-    // Soft-delete root event: preflight reports `is_live == false`;
+    // Soft-delete root event: the lookup reports `is_live == false`;
     // attempting to commit thread_meta targeting the tombstone returns ParentStale.
     sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
         .bind(f.community.as_uuid())
@@ -757,19 +729,14 @@ async fn imported_source_id_and_deleted_parent_return_stale() {
         .expect("soft-delete root");
 
     let pre =
-        f.db.preflight_channel_import_batch(
-            scope.clone(),
-            session.id,
-            &auth,
-            2,
-            [3u8; 32],
-            &["dup-id".into()],
-        )
-        .await
-        .expect("preflight after delete");
-    let BatchPreflightOutcome::Ready { imported, .. } = pre else {
-        panic!("expected Ready");
-    };
+        f.db.preflight_channel_import_batch(scope.clone(), session.id, &auth, 2, [3u8; 32])
+            .await
+            .expect("preflight after delete");
+    assert!(matches!(pre, BatchPreflightOutcome::Ready { .. }));
+    let imported =
+        f.db.lookup_imported_channel_messages(scope.clone(), &session, &["dup-id".into()])
+            .await
+            .expect("look up after delete");
     let p = imported.get("dup-id").expect("mapped");
     assert!(
         !p.is_live,
@@ -1564,7 +1531,7 @@ async fn commit(
     .expect("commit batch")
 }
 
-/// What preflight finds already imported for `ids`.
+/// What a batch at `seq` finds already imported for `ids`.
 async fn already_imported(
     f: &Fixture,
     session: &ChannelImportSession,
@@ -1579,14 +1546,19 @@ async fn already_imported(
             &auth_for(&f.owner_key),
             seq,
             [0xEE; 32],
-            &ids,
         )
         .await
         .expect("preflight");
-    let BatchPreflightOutcome::Ready { imported, .. } = outcome else {
+    let BatchPreflightOutcome::Ready { session } = outcome else {
         panic!("expected Ready, got {outcome:?}");
     };
-    imported
+    f.db.lookup_imported_channel_messages(
+        Scope::Channel(f.community, session.channel_id),
+        &session,
+        &ids,
+    )
+    .await
+    .expect("lookup")
 }
 
 async fn finish(f: &Fixture, session: &ChannelImportSession) {
@@ -1667,16 +1639,6 @@ async fn a_later_session_finds_changed_and_deleted_messages_by_source_id() {
     assert_eq!(found["gone"].event_id, gone_id);
     assert!(!found["gone"].is_live);
 
-    // The changed and the deleted message each write nothing, even when the
-    // caller ignores what preflight found.
-    for (id, content) in [("root", "root, edited"), ("gone", "deleted, back again")] {
-        let event = signed_imported_msg(&f, &second, id, ts + 5, content);
-        assert!(matches!(
-            commit(&f, &second, 1, vec![plain(id, event)]).await,
-            BatchCommitOutcome::ParentStale
-        ));
-    }
-
     // A new reply attaches to the parent the earlier session imported.
     let reply = signed_imported_msg(&f, &second, "new", ts + 10, "new reply");
     let reply_id = reply.id.to_bytes();
@@ -1746,4 +1708,274 @@ async fn a_later_session_finds_changed_and_deleted_messages_by_source_id() {
     assert!(already_imported(&f, &elsewhere, 1, &["root", "gone"])
         .await
         .is_empty());
+}
+
+/// A plain top-level item for `source_message_id`.
+fn top_level(source_message_id: &str, event: Event) -> PreparedImportItem {
+    PreparedImportItem {
+        source_message_id: source_message_id.into(),
+        event,
+        thread_meta: None,
+    }
+}
+
+/// The commit does not search for messages imported since the caller looked,
+/// because its session and sequence checks refuse every batch whose lookup
+/// could have missed one: another batch of the same session took the sequence
+/// number, or the session closed and a later one imported the message.
+///
+/// Mutation: drop the sequence check from the commit, or its closed-session
+/// check → the message is written twice → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_batch_whose_lookup_is_out_of_date_cannot_commit() {
+    let f = fixture().await;
+    let ts = 1_700_000_000i64;
+    let first = warmed_session(&f, f.channel_id, "C1").await;
+    assert!(already_imported(&f, &first, 1, &["m"]).await.is_empty());
+
+    // Another writer in the session imports "m" as the same batch number.
+    let event = signed_imported_msg(&f, &first, "m", ts, "first");
+    let outcome = commit(&f, &first, 1, vec![top_level("m", event)]).await;
+    assert!(matches!(outcome, BatchCommitOutcome::Committed { .. }));
+    let edited = signed_imported_msg(&f, &first, "m", ts + 1, "edited");
+    let outcome =
+        f.db.commit_channel_import_batch(
+            Scope::Channel(f.community, f.channel_id),
+            first.id,
+            &auth_for(&f.owner_key),
+            1,
+            [0xAB; 32],
+            PreparedImportBatch {
+                items: vec![top_level("m", edited)],
+                media_publication_hashes: Vec::new(),
+            },
+        )
+        .await
+        .expect("commit with a stale lookup");
+    assert!(matches!(
+        outcome,
+        BatchCommitOutcome::SequenceConflict { expected_seq: 2 }
+    ));
+
+    // The session closes, and a later one imports "n".
+    assert!(already_imported(&f, &first, 2, &["n"]).await.is_empty());
+    finish(&f, &first).await;
+    let second = warmed_session(&f, f.channel_id, "C1").await;
+    let event = signed_imported_msg(&f, &second, "n", ts + 2, "first");
+    let outcome = commit(&f, &second, 1, vec![top_level("n", event)]).await;
+    assert!(matches!(outcome, BatchCommitOutcome::Committed { .. }));
+    let edited = signed_imported_msg(&f, &first, "n", ts + 3, "edited");
+    let outcome = commit(&f, &first, 2, vec![top_level("n", edited)]).await;
+    assert!(matches!(outcome, BatchCommitOutcome::SessionClosed { .. }));
+
+    let written: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND kind = 9")
+            .bind(f.community.as_uuid())
+            .fetch_one(f.db.pool())
+            .await
+            .expect("count");
+    assert_eq!(written, 2);
+}
+
+/// The lookup waits for no lock a join, removal or topic edit holds, and
+/// holds none they need.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_lookup_does_not_wait_for_the_channel_lock() {
+    let f = fixture().await;
+    let session = warmed_session(&f, f.channel_id, "C1").await;
+    let mut held = f.db.pool().begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM channels WHERE community_id = $1 AND id = $2 FOR UPDATE")
+        .bind(f.community.as_uuid())
+        .bind(f.channel_id)
+        .execute(&mut *held)
+        .await
+        .expect("lock channel");
+    let found = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        already_imported(&f, &session, 1, &["m"]),
+    )
+    .await
+    .expect("lookup must not wait for the channel row");
+    assert!(found.is_empty());
+    held.rollback().await.expect("rollback");
+}
+
+/// `signed_imported_msg`, attributed to `actor` as an operator's user mapping
+/// does.
+fn attributed_msg(
+    f: &Fixture,
+    session: &ChannelImportSession,
+    source_message_id: &str,
+    created_at: i64,
+    actor: &Keys,
+) -> Event {
+    let plain = signed_imported_msg(f, session, source_message_id, created_at, "private words");
+    let author = actor.public_key().to_hex();
+    EventBuilder::new(plain.kind, plain.content.clone())
+        .tags(plain.tags.iter().cloned())
+        .tags([
+            Tag::parse(["actor", author.as_str()]).expect("actor tag"),
+            Tag::parse(["buzz:import-author", "Alice"]).expect("author tag"),
+        ])
+        .custom_created_at(plain.created_at)
+        .sign_with_keys(&f.relay_keys)
+        .expect("sign attributed message")
+}
+
+fn reply_to(source_message_id: &str, event: Event, parent: &Event) -> PreparedImportItem {
+    let at = DateTime::from_timestamp(parent.created_at.as_secs() as i64, 0);
+    PreparedImportItem {
+        source_message_id: source_message_id.into(),
+        event,
+        thread_meta: Some(ImportedThreadMeta {
+            parent_event_id: Some(parent.id.to_bytes().to_vec()),
+            parent_event_created_at: at,
+            root_event_id: Some(parent.id.to_bytes().to_vec()),
+            root_event_created_at: at,
+            depth: 1,
+            broadcast: false,
+        }),
+    }
+}
+
+/// Account cleanup erases imported messages without forgetting that they were
+/// imported. A leaf reply nobody refers to, which cleanup would otherwise
+/// delete, and a root that keeps a surviving reply both stay as empty rows
+/// that a later import finds, so neither comes back. A new reply under either
+/// has no live parent. Import tags on an event the relay did not sign are not
+/// kept.
+///
+/// Mutation: drop the imported IDs from `retention::needed`, or the import
+/// tags from the erasing update → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_cleanup_keeps_erased_imports_from_coming_back() {
+    let f = fixture().await;
+    let ts = 1_700_000_000i64;
+    let alice = Keys::generate();
+    f.db.ensure_user(Scope::Home(f.community), alice.public_key().as_bytes())
+        .await
+        .expect("alice");
+    let first = warmed_session(&f, f.channel_id, "C1").await;
+    let root = attributed_msg(&f, &first, "root", ts, &alice);
+    let kept_reply = signed_imported_msg(&f, &first, "kept-reply", ts + 1, "someone else");
+    let parent = signed_imported_msg(&f, &first, "parent", ts + 2, "someone else's root");
+    let leaf = attributed_msg(&f, &first, "leaf", ts + 3, &alice);
+    let outcome = commit(
+        &f,
+        &first,
+        1,
+        vec![
+            top_level("root", root.clone()),
+            reply_to("kept-reply", kept_reply.clone(), &root),
+            top_level("parent", parent.clone()),
+            reply_to("leaf", leaf.clone(), &parent),
+        ],
+    )
+    .await;
+    assert!(matches!(
+        outcome,
+        BatchCommitOutcome::Committed {
+            newly_inserted: 4,
+            ..
+        }
+    ));
+    finish(&f, &first).await;
+    // The case that used to resurrect the leaf as a top-level post.
+    sqlx::query("UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(parent.id.as_bytes().as_slice())
+        .execute(f.db.pool())
+        .await
+        .expect("soft-delete parent");
+    // Alice's own message with copied import tags is an ordinary message.
+    let forged = EventBuilder::new(Kind::Custom(9), "mine")
+        .tags(signed_imported_msg(&f, &first, "forged", ts, "").tags)
+        .custom_created_at(Timestamp::now())
+        .sign_with_keys(&alice)
+        .expect("sign");
+    f.db.insert_event(Scope::Channel(f.community, f.channel_id), &forged)
+        .await
+        .expect("insert");
+
+    let options = crate::user_deletion::content_batches::ContentBatchOptions {
+        community: *f.community.as_uuid(),
+        pubkey: alice.public_key().to_hex(),
+        relay_pubkey: Some(f.relay_keys.public_key().to_hex()),
+        batch_size: 1,
+        max_items: 1000,
+    };
+    let clean = || async {
+        f.db.user_deletion_store()
+            .run_message_batches(
+                &options,
+                crate::user_deletion::ExecutionMode::Delete,
+                None,
+                &mut Vec::new(),
+            )
+            .await
+            .expect("account cleanup")
+    };
+    let summary = clean().await;
+    assert_eq!((summary.items, summary.scrubbed_events), (3, 2));
+    assert_eq!(clean().await.items, 0, "a rerun finds nothing left");
+
+    let forged_left: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id = $1")
+        .bind(forged.id.as_bytes().as_slice())
+        .fetch_one(f.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(forged_left, 0);
+    for (id, event) in [("root", &root), ("leaf", &leaf)] {
+        let (pubkey, content, sig, tags, deleted): (
+            Vec<u8>,
+            String,
+            Vec<u8>,
+            serde_json::Value,
+            bool,
+        ) = sqlx::query_as(
+            "SELECT pubkey, content, sig, tags, deleted_at IS NOT NULL FROM events \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .fetch_one(f.db.pool())
+        .await
+        .expect("tombstone");
+        assert!(pubkey.is_empty() && content.is_empty() && sig.is_empty() && deleted);
+        assert_eq!(
+            tags,
+            serde_json::json!([
+                [IMPORT_CHANNEL_TAG, first.source_channel_discriminator()],
+                [IMPORT_ID_TAG, id],
+            ])
+        );
+    }
+
+    let second = warmed_session(&f, f.channel_id, "C1").await;
+    let ids = ["root", "kept-reply", "parent", "leaf", "new"];
+    let found = already_imported(&f, &second, 1, &ids).await;
+    assert_eq!(found.len(), 4, "{found:?}");
+    assert!(found.values().all(|event| !event.is_live), "{found:?}");
+
+    // A reply imported later still finds its erased parent, and cannot join it.
+    let reply = signed_imported_msg(&f, &second, "new", ts + 9, "new reply");
+    let under_erased = reply_to("new", reply.clone(), &root);
+    assert!(matches!(
+        commit(&f, &second, 1, vec![under_erased]).await,
+        BatchCommitOutcome::ParentStale
+    ));
+    let outcome = commit(&f, &second, 1, vec![top_level("new", reply)]).await;
+    assert!(matches!(
+        outcome,
+        BatchCommitOutcome::Committed {
+            newly_inserted: 1,
+            ..
+        }
+    ));
+    let found = already_imported(&f, &second, 2, &["root", "leaf", "new"]).await;
+    assert_eq!(found["new"].depth, 0);
+    assert!(found["new"].is_live && !found["root"].is_live && !found["leaf"].is_live);
 }

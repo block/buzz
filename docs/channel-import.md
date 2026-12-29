@@ -98,7 +98,7 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
 4. **Stream sequential batches:** `POST /buzz/v1/imports/channels/{channel_id}/jobs/{id}/batches` (2 MiB body limit)
    - Enforces a per-pod concurrency semaphore (`429 Too Many Requests` with
      `Retry-After` when busy), runs authorization, session-state, and
-     idempotent duplicate-ack preflight before any media I/O or signing, and
+     idempotent duplicate-ack preflight before any media I/O or signing, and then
      checks the search outbox backfill queue bound using the live effective
      worker count (`BUZZ_SEARCH_INDEXER_WORKERS` capped by
      `buzz.relay.search.indexer-workers`, or the conservative 1-worker bound
@@ -123,9 +123,9 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - Retrying `seq == last_batch_seq` with the identical payload returns
      `200 OK` with `duplicate: true` without duplicating rows or re-checking
      media storage.
-   - Status codes: `400 Bad Request` (invalid request or `invalid_timestamp`
-     for recent/future messages), `409 Conflict` (sequence conflict, a
-     source ID repeated within the batch, or closed session), `410 Gone` (idle expiry past 5 minutes —
+   - Status codes: `400 Bad Request` (invalid request, a source ID repeated
+     within the batch, or `invalid_timestamp` for recent/future messages),
+     `409 Conflict` (sequence conflict, deleted reply parent, or closed session), `410 Gone` (idle expiry past 5 minutes —
      call `POST /jobs` with `resume_job_id` to re-arm warm-up),
      `413 Payload Too Large` (body limit exceeded), `425 Too Early` (warming
      up), `429 Too Many Requests` (pod batch permits saturated or search outbox
@@ -144,19 +144,27 @@ An imported message is identified by its source namespace, source channel and
 source message ID, which its `buzz:import-source`, `buzz:import-channel` and
 `buzz:import-id` tags carry. No separate mapping table exists: each batch finds
 earlier messages by `buzz:import-id` through the GIN index on `events.tags`, so
-a later session sees everything an earlier one imported into the channel.
+a later session sees everything an earlier one imported into the channel. The
+search runs once per attempt, after the queue bound check and before the commit
+takes any lock. The commit does not repeat it: a channel has one open session at
+a time, so the session and sequence checks made under the lock prove that nothing
+was imported in between.
 
 - **The first version is kept.** A message that is already in the channel is
   skipped, even when its content changed at the source. Importing again does not
   update it.
 - **Deleted messages stay deleted.** A message that was imported and then deleted
   in Buzz is skipped too.
-- **Skipped messages need no media access.** Only the attachments of new messages
-  are authorized against the importer.
+- **Erased messages stay erased.** [Account cleanup](operator-user-deletion-executor.md#content-batches)
+  of someone an operator mapped imported messages to keeps an empty tombstone with
+  the source channel and message ID, so importing again skips those messages too.
+- **Skipped messages need no media access.** Their attachment URLs must still be
+  valid, but only the attachments of new messages are authorized against the
+  importer.
 - **Replies find earlier parents.** A new reply attaches to a parent that an
   earlier batch or an earlier session imported. If that parent was deleted, the
   reply is imported as a top-level message.
-- **A source ID repeated within one batch is an error** (`409 Conflict`). Reused
+- **A source ID repeated within one batch is an error** (`400 Bad Request`). Reused
   in a later batch, it is skipped.
 
 ## Trust Boundaries & Replica Safety
@@ -173,10 +181,11 @@ a later session sees everything an earlier one imported into the channel.
 - **Attachments:** When `attachments[].url` is set, the relay requires a
   canonical local Blossom URL under the tenant's media base
   (`media_base_url_for_tenant`), verifies `sha256` parity, authorizes every
-  referenced blob against the authenticated importer via
+  blob the batch can publish against the authenticated importer via
   `media_storage.get_sidecar` + `db.media_access` under `BUZZ_MEDIA_READ_MODE`,
   emits NIP-94 `imeta` tags, and records `media_publications` transactionally
-  with the batch. Plain links in message prose are not treated as Blossom
+  with the batch. Attachments of messages the batch skips are validated but cause
+  no storage or access lookup. Plain links in message prose are not treated as Blossom
   attachment claims.
 - **Replica freshness fence:** Each pod's writer probe collects active and
   recently-ended `channel_import_jobs` pins on the writer clock and publishes

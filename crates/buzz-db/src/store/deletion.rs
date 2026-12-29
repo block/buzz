@@ -2517,6 +2517,7 @@ impl DeletionStore {
                 predicate: format!("{column} = $1"),
                 // Feedback is written without the fence.
                 lock_rows: true,
+                optional: false,
                 checkpoint: format!("clear_provenance:{table}"),
             };
             self.purge_in_batches(token, generation, &skipped, &unit, batch_rows)
@@ -2556,6 +2557,7 @@ impl DeletionStore {
                 table,
                 predicate: predicate.to_owned(),
                 lock_rows,
+                optional: optional.contains(&table),
                 checkpoint: format!("purge:{table}"),
             };
             self.purge_in_batches(token, generation, &skipped, &unit, batch_rows)
@@ -2664,7 +2666,8 @@ impl DeletionStore {
     /// batch adds its rows to the unit's checkpoint. A batch that changed
     /// rows clears the request's retry streak and marks the attempt as one
     /// that made progress (see `record_retry`). The unit is done, and its
-    /// checkpoint completed, when the sweep finishes.
+    /// checkpoint completed, when the sweep finishes, or when an `optional`
+    /// table turns out to have been dropped.
     async fn purge_in_batches(
         &self,
         token: &LeaseToken,
@@ -2679,6 +2682,7 @@ impl DeletionStore {
             table,
             predicate,
             lock_rows,
+            optional,
             checkpoint,
         } = unit;
         let keys = purge_key_columns(&self.pool, table).await?;
@@ -2695,6 +2699,20 @@ impl DeletionStore {
         loop {
             let started = std::time::Instant::now();
             let mut tx = self.begin_purge_batch(token, generation, skipped).await?;
+            // The batch's shared schema lock keeps the table until it commits.
+            if *optional && !table_exists_on(&mut tx, table).await? {
+                checkpoint_purge_progress_tx(
+                    &mut tx,
+                    token,
+                    DeletionStage::BindingsRemoved,
+                    checkpoint,
+                    0,
+                    true,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(());
+            }
             let mut changed = 0_u64;
             let mut last_key = None;
             let (sql, cursor) = match (&walking, &walk) {
@@ -4118,6 +4136,14 @@ async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result
     }
 }
 
+/// Whether `public.table` exists now.
+async fn table_exists_on(conn: &mut PgConnection, table: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(format!("public.{table}"))
+        .fetch_one(conn)
+        .await?)
+}
+
 /// The [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
 /// Call under the shared schema/destruction lock so the answer holds until the
 /// transaction ends.
@@ -4579,6 +4605,9 @@ struct PurgeUnit<'a> {
     predicate: String,
     /// Lock picked rows, for a table that someone writes without the fence.
     lock_rows: bool,
+    /// A migration can drop the table during the purge. Each batch checks for
+    /// it first, and the unit is done once it is gone.
+    optional: bool,
     checkpoint: String,
 }
 
@@ -11213,6 +11242,38 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(kept, 1, "the bystander keeps its row");
     }
 
+    /// A retiring table can be dropped after the purge listed the tables that
+    /// exist, or between two of its batches. Its unit ends instead of failing.
+    /// Mutation oracle: skip the presence check in `purge_in_batches` → the
+    /// batch reads a missing table → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_retiring_table_dropped_during_the_purge_ends_its_unit() {
+        let (db, store, _scratch) = scratch_store("deletion_retiring_mid_purge").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let generation = token.fence_generation.expect("fenced");
+        for table in RETIRING_SCOPED_TABLES {
+            sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+                .execute(&db.pool)
+                .await
+                .expect("drop retiring table");
+            let unit = PurgeUnit {
+                action: PurgeAction::Delete,
+                table,
+                predicate: "community_id = $1".to_owned(),
+                lock_rows: false,
+                optional: true,
+                checkpoint: format!("purge:{table}"),
+            };
+            store
+                .purge_in_batches(&token, generation, &[], &unit, 2)
+                .await
+                .expect("a dropped table has nothing left to purge");
+        }
+        store.purge_postgres(&token).await.expect("purge finishes");
+    }
+
     /// A deletion inventoried while a retiring table existed still completes
     /// after a later migration drops it.
     #[tokio::test]
@@ -11870,6 +11931,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             table: "events",
             predicate: "community_id = $1".to_owned(),
             lock_rows: false,
+            optional: false,
             checkpoint: "purge:events".to_owned(),
         };
         store
@@ -11982,6 +12044,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             table: "search_backfill",
             predicate: "community_id = $1".to_owned(),
             lock_rows: true,
+            optional: false,
             checkpoint: "purge:search_backfill".to_owned(),
         };
         store

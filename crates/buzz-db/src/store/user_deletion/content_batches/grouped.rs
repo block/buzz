@@ -3,6 +3,13 @@ use super::*;
 use crate::CommunityTx;
 use execute::{items, selection};
 
+/// Tags an erased imported message keeps: its source message ID and source
+/// channel, by which a later import finds that it was here and skips it.
+pub(super) const IMPORT_TAGS: [&str; 2] = [
+    crate::channel_import::IMPORT_ID_TAG,
+    crate::channel_import::IMPORT_CHANNEL_TAG,
+];
+
 fn tables(batch: &Value) -> Result<Vec<&str>> {
     let mut tables = Vec::new();
     for item in items(batch)? {
@@ -88,7 +95,13 @@ pub(super) async fn prepare(conn: &mut PgConnection, community: Uuid, plan: &Pla
     Ok(())
 }
 
-pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
+/// Delete or erase one planned batch. `relay` is the plan's trusted relay
+/// public key, the only signer whose [`IMPORT_TAGS`] survive erasing.
+pub(super) async fn execute(
+    tx: &mut CommunityTx,
+    batch: &Value,
+    relay: Option<&str>,
+) -> Result<()> {
     // scope-lint: manual: {table} from fixed selection() list; all have t.community_id=$1
     let community = *tx.community().as_uuid();
     let number = batch["number"]
@@ -122,7 +135,7 @@ pub(super) async fn execute(tx: &mut CommunityTx, batch: &Value) -> Result<()> {
         }
         children(tx.conn(), community, number, table).await?;
         if table == "events" {
-            erase_events(tx, number).await?;
+            erase_events(tx, number, relay).await?;
         } else if matches!(table, "workflow_runs" | "workflow_approvals") {
             workflows::scrub(tx, number, table, expected).await?;
         } else {
@@ -211,7 +224,7 @@ async fn children(
     Ok(())
 }
 
-async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
+async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) -> Result<()> {
     let community = *tx.community().as_uuid();
     // Only a currently unreferenced row may be physically removed. Also check
     // selected rows in later batches; a concurrent reply must never lose a link.
@@ -259,7 +272,10 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         tags=COALESCE((SELECT jsonb_agg(jsonb_build_array('e',lower(tag->>1),'',tag->>3))
             FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='e'
               AND tag->>3 IN ('root','reply') AND tag->>1 ~ '^[0-9a-fA-F]{64}$'
-              AND NOT(e.kind=ANY($3))),'[]'::jsonb),
+              AND NOT(e.kind=ANY($3))),'[]'::jsonb)
+          || COALESCE((SELECT jsonb_agg(jsonb_build_array(tag->>0,tag->>1))
+            FROM jsonb_array_elements(e.tags) tag WHERE e.kind=9
+              AND e.pubkey=decode($5,'hex') AND tag->>0=ANY($4)),'[]'::jsonb),
         d_tag=NULL,not_before=NULL,delivered_at=NULL,
         deleted_at=COALESCE(deleted_at,clock_timestamp())
         FROM content_batch_work w WHERE w.table_name='events' AND w.batch=$2
@@ -267,6 +283,7 @@ async fn erase_events(tx: &mut CommunityTx, number: i64) -> Result<()> {
         AND e.id=decode(w.row_key->>'id','hex') AND e.created_at=(w.row_key->>'created_at')::timestamptz")
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
+        .bind(IMPORT_TAGS.as_slice()).bind(relay)
         .execute(tx.conn()).await?;
     erase_event_metadata(tx, number).await?;
     sqlx::query(
