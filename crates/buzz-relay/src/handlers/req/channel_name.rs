@@ -3,6 +3,7 @@
 
 use buzz_core::channel_lookup::{parse, AMBIGUOUS, NOT_FOUND};
 use nostr::Filter;
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{claim_admitted_one_shot, history_read_closed_reason, unless_cancelled};
@@ -58,6 +59,14 @@ pub(super) async fn handle(
         {
             Ok(events) => events,
             Err(error) => {
+                // `invalid_data` means the channel's signed metadata is missing,
+                // stale or malformed. Other kinds are failed reads.
+                warn!(
+                    conn_id = %conn.conn_id,
+                    sub_id = %sub,
+                    error_kind = %error.kind(),
+                    "Channel name lookup failed"
+                );
                 access.db_failed(&error);
                 return Some(history_read_closed_reason(&error, false));
             }
