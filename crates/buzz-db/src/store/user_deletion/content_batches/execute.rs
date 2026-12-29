@@ -113,6 +113,8 @@ pub(super) const SELECTIONS: &[(&str, &str)] = &[
     ("event_mentions", "event_id=decode($2->>'event_id','hex') AND pubkey_hex=$2->>'pubkey_hex'"),
     ("push_match_queue", "event_id=decode($2->>'event_id','hex')"),
     ("push_wake_outbox", "id=($2->>'id')::uuid"),
+    // Generic outbox items of kind `push.wake`, found by the payload's author and event id.
+    ("outbox", "channel_id=($2->>'channel_id')::uuid AND id=($2->>'id')::uuid"),
     ("operator_listener_outbox", "id=($2->>'id')::uuid"),
     ("workflows", "id=($2->>'id')::uuid"),
     ("workflow_runs", "id=($2->>'id')::uuid"),

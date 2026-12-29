@@ -734,15 +734,34 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             let pool =
                 buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
                     .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            // Every relay with an index address handles `search.index` outbox
+            // items; the lease holder alone runs the legacy indexer. The handler
+            // writes through a pool of its own, so it never waits for the
+            // legacy workers' connections, and it obeys the same flags: paused
+            // indexing and an uninitialized provider stop it, and
+            // `buzz.relay.search.indexer-workers` lowers its concurrency.
+            let item_pool =
+                buzz_db::SearchIndexerPool::connect(&db_config, config.search_indexer_workers)
+                    .map_err(|e| anyhow::anyhow!("Search indexer DB URL is invalid: {e}"))?;
+            let item_handler = buzz_search::index_items::SearchItemHandler::spawn(
+                index.clone(),
+                item_pool.search_outbox_store(),
+                item_pool.search_index_store(),
+                buzz_search::index_items::Config::new(item_pool.workers())
+                    .with_flags(search_indexer_flags_getter(&feature_flags)),
+            );
             let indexer = buzz_search::indexer::Indexer::new(db.clone(), index)
                 .with_pool(&pool)
                 .with_batch_size(config.search_indexer_batch_size)
                 .with_flags(search_indexer_flags_getter(&feature_flags));
-            Some((indexer, pool))
+            Some((indexer, pool, item_handler, item_pool))
         }
         None => None,
     };
-    let search_indexer_metrics_pool = search_indexer.as_ref().map(|(_, pool)| pool.clone());
+    // Both indexer pools report under the `search_indexer` pool role.
+    let search_indexer_metrics_pools = search_indexer
+        .as_ref()
+        .map(|(_, pool, _, item_pool)| (pool.clone(), item_pool.clone()));
 
     let workflow_config = buzz_workflow::WorkflowConfig {
         agent_mentions: config.workflow_agent_mentions,
@@ -1300,11 +1319,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         info!("storage-usage delivery worker started");
     }
 
-    if let Some((indexer, pool)) = search_indexer {
+    let mut search_item_handler = None;
+    if let Some((indexer, pool, item_handler, _)) = search_indexer {
         let gauges = indexer.queue_gauges();
         tokio::spawn(indexer.run());
         info!("search indexer started");
         tokio::spawn(sample_search_outbox(pool.search_outbox_store(), gauges));
+        search_item_handler = Some(item_handler);
     }
 
     // Outbox workers share one stop signal and one drain deadline: shutdown
@@ -1330,17 +1351,43 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     ));
     info!("Admin outbox delivery worker started");
 
-    // Relays that predate the generic outbox queued deliveries in
-    // `relay_admin_outbox`, and may still do so during a rolling deploy. Drain
-    // what is left there until a later release drops the table.
+    // Legacy admin outbox requeue: moves pending rows of the retired
+    // `relay_admin_outbox` into the generic outbox, every minute, so a row an
+    // older pod wrote during a rolling deploy (or left leased when it died) is
+    // delivered by the worker above. It stops by itself once the table is
+    // dropped. Remove it with the table.
     outbox_workers.push((
-        "legacy admin outbox drain",
-        tokio::spawn(buzz_relay::handlers::admin_outbox_worker::run_legacy_drain(
-            Arc::clone(&state),
-            outbox_shutdown.clone(),
-        )),
+        "legacy admin outbox requeue",
+        tokio::spawn({
+            let db = state.db.clone();
+            let shutdown = outbox_shutdown.clone();
+            async move {
+                db.run_legacy_admin_outbox_requeue(std::time::Duration::from_secs(60), shutdown)
+                    .await
+            }
+        }),
     ));
-    info!("Legacy admin outbox drain started");
+
+    // Search index worker: writes the events of `search.index` items to the
+    // search index. Items are leased in the database, so any number of pods
+    // may run it, and it shares the indexer's partition locks and version
+    // sequence with the legacy indexer, so the two never overlap on an event.
+    // Nothing queues these items yet; the legacy `search_outbox` is still
+    // drained by the indexer.
+    if let Some(handler) = search_item_handler {
+        outbox_workers.push((
+            "search index worker",
+            tokio::spawn(
+                buzz_outbox::Worker::new(
+                    state.db.outbox_store(),
+                    handler,
+                    buzz_search::index_items::policy(),
+                )
+                .run(outbox_shutdown.clone()),
+            ),
+        ));
+        info!("Search index outbox worker started");
+    }
 
     // Action recovery worker: re-drives stranded relay_admin_actions rows whose
     // action lease expired before the enforcement state machine completed.
@@ -1353,6 +1400,20 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             async move { buzz_relay::handlers::admin_action_worker::run(action_state).await },
         );
         info!("Admin action recovery worker started");
+    }
+
+    // NIP-PL wake delivery from the generic outbox (`push.wake` items). Every pod
+    // drains these items before any pod queues them; writers still queue wakes
+    // in the legacy table, which the delivery worker above drains. Items are
+    // leased in the database, so any number of pods may run this worker.
+    if state.config.push_enabled {
+        if let Some(worker) = buzz_relay::push_runtime::wake_handler::worker(&state) {
+            outbox_workers.push((
+                "push wake worker",
+                tokio::spawn(worker.run(outbox_shutdown.clone())),
+            ));
+            info!("NIP-PL push wake outbox worker started");
+        }
     }
 
     // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
@@ -1607,9 +1668,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                         .map(buzz_db::AuditLog::pool_stats),
                     search: search_metrics_store.pool_stats(),
                     search_primary: search_metrics_store.primary_pool_stats(),
-                    search_indexer: search_indexer_metrics_pool
-                        .as_ref()
-                        .map(buzz_db::SearchIndexerPool::pool_stats),
+                    search_indexer: search_indexer_metrics_pools.as_ref().map(
+                        |(pool, item_pool)| pool.pool_stats().combined(item_pool.pool_stats()),
+                    ),
                 });
                 pool_state.db.refresh_pool_waiter_metrics();
 

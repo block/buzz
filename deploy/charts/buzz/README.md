@@ -388,7 +388,10 @@ When audit logging is enabled, the `buzz_db_connection_*` metric totals combine
 the main writer pool and the separate audit writer pool under
 `pool_role="writer"`. The search indexer's writer pool reports its own
 connection setup under `pool_role="search_indexer"`. It connects on first use,
-so it has no `writer_pool` step.
+so it has no `writer_pool` step. The `search.index` outbox handler's writer
+pool reports under the same role, and the utilization families below
+(`buzz_db_pool_connections`, `buzz_db_pool_max_connections`) sum both
+pools.
 
 ### Physical database pool utilization and configuration contract
 

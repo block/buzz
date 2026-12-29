@@ -9,11 +9,12 @@
 -- `finished_at` and no `next_attempt_at`. A claim sets `claim_id` and moves
 -- `next_attempt_at` to the end of its lease, so a worker that dies leaves the
 -- row due again once the lease ends. `dedup_key`, when set, is unique per
--- channel and kind for as long as the row exists. `payload` is stored for the
--- worker and never queried. Claims and prunes read one (community, channel)
--- scope through `outbox_scope_due`; only the discovery scans read across
--- scopes, through `outbox_due` and `outbox_finished`. No triggers, functions
--- or foreign keys.
+-- channel and kind for as long as the row exists. `payload` is the worker's
+-- data; a few readers also filter on its fields, always with `kind`: user
+-- deletion, and the search `promote` check. Claims and prunes read one
+-- (community, channel) scope through `outbox_scope_due`; only the discovery
+-- scans and the search `promote` check read across scopes, through
+-- `outbox_due` and `outbox_finished`. No triggers, functions or foreign keys.
 
 CREATE TABLE outbox (
     community_id    UUID NOT NULL,

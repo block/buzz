@@ -174,9 +174,11 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
         "Each stage deletes queued listener deliveries for the events it deletes."),
     t("operator_listener_pubkeys", Partial, &[GlobalCommand],
         "Only the standalone global command deletes these; the workflow never runs it."),
-    t("outbox", Keep, &[],
-        "Short-lived job queue: rows are deleted when done or swept after they finish. \
-         Until then, moderation deliveries name the moderator and target."),
+    t("outbox", Handled, &[PurgeContent, PurgeAccount, PurgeProfile],
+        "Each stage deletes the push wake items (kind push.wake) of the events it deletes, \
+         and content deletes those addressed to the user. Other kinds are short-lived job \
+         queue rows, deleted when done or swept after they finish; until then, moderation \
+         deliveries name the moderator and target."),
     t("parameterized_event_watermarks", Keep, &[],
         "Replay protection and deletion evidence."),
     t("personal_read_accounts", Handled, &[PurgeAccount],
@@ -216,7 +218,7 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("relay_admin_actions", Keep, &[],
         "Moderation and enforcement history."),
     t("relay_admin_outbox", Keep, &[],
-        "Legacy moderation delivery queue, no longer written and dropped with the table. \
+        "Legacy moderation delivery queue, no longer written; a requeue moves its pending rows to the generic outbox and a later release drops it. \
          Payloads name the moderator and target, as the kept relay_admin_actions do."),
     t("relay_invites", Handled, &[PurgeAccount],
         "Delete invites the user created."),

@@ -3,6 +3,9 @@ use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 
+#[path = "wake_items_postgres_tests.rs"]
+mod wake_items_postgres_tests;
+
 struct Fixture {
     pool: PgPool,
     store: UserDeletionStore,

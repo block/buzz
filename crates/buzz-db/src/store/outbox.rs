@@ -85,7 +85,9 @@ pub struct NewOutboxItem<'a> {
     /// a producer that needs one key across the community queues its items
     /// with no channel. 1 to [`MAX_DEDUP_KEY_LEN`] characters.
     pub dedup_key: Option<&'a str>,
-    /// Data the worker needs. Stored as given and never queried. At most
+    /// Data the worker needs, stored as given. A few readers also filter on
+    /// its fields, always with `kind` (user deletion, the search `promote`
+    /// check), so keep a field's name and type once a reader uses it. At most
     /// [`MAX_PAYLOAD_BYTES`] of JSON text, with no NUL character in any
     /// string, which Postgres cannot store.
     pub payload: &'a serde_json::Value,
@@ -459,6 +461,29 @@ pub async fn enqueue_in_transaction(
     tx: &mut CommunityTx,
     item: &NewOutboxItem<'_>,
 ) -> Result<bool> {
+    enqueue_carrying(tx, item, Carryover::default()).await
+}
+
+/// State a requeued item keeps from the queue it moved out of.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Carryover {
+    /// Claims already spent. At most `max_attempts - 1` is kept, so the item
+    /// can still be claimed once.
+    pub attempts: i32,
+    /// When the item was first queued, which delivery signs its events with.
+    /// `None` is now.
+    pub created_at: Option<DateTime<Utc>>,
+    /// When the item is next due, exactly. `None` is `run_after` from now.
+    pub next_attempt_at: Option<DateTime<Utc>>,
+}
+
+/// [`enqueue_in_transaction`] for an item that moves in from another queue
+/// and keeps its `carryover`.
+pub(crate) async fn enqueue_carrying(
+    tx: &mut CommunityTx,
+    item: &NewOutboxItem<'_>,
+    carryover: Carryover,
+) -> Result<bool> {
     validate(item)?;
     let community = tx.community();
     if !covers(tx.scope(), item.channel_id) {
@@ -472,7 +497,8 @@ pub async fn enqueue_in_transaction(
         "INSERT INTO outbox \
          (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
           max_attempts, next_attempt_at, expires_at, created_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', 0, $7, now() + $8, now() + $9, now()) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $10, $7, COALESCE($12, now() + $8), now() + $9, \
+                 COALESCE($11, now())) \
          ON CONFLICT DO NOTHING",
     )
     .bind(community.as_uuid())
@@ -484,10 +510,98 @@ pub async fn enqueue_in_transaction(
     .bind(item.max_attempts)
     .bind(interval(item.run_after))
     .bind(item.expires_after.map(interval))
+    .bind(carryover.attempts.clamp(0, item.max_attempts - 1))
+    .bind(carryover.created_at)
+    .bind(carryover.next_attempt_at)
     .execute(tx.conn())
     .await?
     .rows_affected();
     Ok(inserted == 1)
+}
+
+/// Queue `items` in `tx`'s community with one statement. Returns how many it
+/// queued: an item whose channel and kind already hold its dedup key is
+/// skipped, as [`enqueue_in_transaction`] skips it, and two items of the batch
+/// with one key queue once.
+///
+/// Every item is checked as [`enqueue_in_transaction`] checks it, and `tx`'s
+/// [`WriteScope`] must cover every item's channel; nothing is queued when any
+/// item fails the check. At most [`MAX_BATCH`] items. The statement inserts
+/// in (channel, kind, dedup key) order, so two transactions that queue
+/// overlapping keys wait for each other instead of deadlocking.
+pub async fn enqueue_batch_in_transaction(
+    tx: &mut CommunityTx,
+    items: &[NewOutboxItem<'_>],
+) -> Result<u64> {
+    if items.is_empty() {
+        return Ok(0);
+    }
+    if i64::try_from(items.len()).unwrap_or(i64::MAX) > MAX_BATCH {
+        return Err(invalid(format!(
+            "an outbox batch queues at most {MAX_BATCH} items"
+        )));
+    }
+    for item in items {
+        validate(item)?;
+        if !covers(tx.scope(), item.channel_id) {
+            return Err(invalid(format!(
+                "outbox item for channel {:?} is outside the transaction's scope {:?}",
+                item.channel_id,
+                tx.scope()
+            )));
+        }
+    }
+    let mut ordered: Vec<&NewOutboxItem<'_>> = items.iter().collect();
+    ordered.sort_by_key(|item| {
+        (
+            item.channel_id.unwrap_or(HOME_CHANNEL_ID),
+            item.kind,
+            item.dedup_key,
+        )
+    });
+    let micros =
+        |duration: Duration| i64::try_from(interval(duration).as_micros()).unwrap_or(i64::MAX);
+    let channels: Vec<Uuid> = ordered
+        .iter()
+        .map(|item| item.channel_id.unwrap_or(HOME_CHANNEL_ID))
+        .collect();
+    let ids: Vec<Uuid> = ordered.iter().map(|_| Uuid::now_v7()).collect();
+    let kinds: Vec<&str> = ordered.iter().map(|item| item.kind).collect();
+    let keys: Vec<Option<&str>> = ordered.iter().map(|item| item.dedup_key).collect();
+    let payloads: Vec<&serde_json::Value> = ordered.iter().map(|item| item.payload).collect();
+    let attempts: Vec<i32> = ordered.iter().map(|item| item.max_attempts).collect();
+    let run_after: Vec<i64> = ordered.iter().map(|item| micros(item.run_after)).collect();
+    let expires: Vec<Option<i64>> = ordered
+        .iter()
+        .map(|item| item.expires_after.map(micros))
+        .collect();
+    let inserted = sqlx::query(
+        "INSERT INTO outbox \
+         (community_id, channel_id, id, kind, dedup_key, payload, state, attempts, \
+          max_attempts, next_attempt_at, expires_at, created_at) \
+         SELECT $1, t.channel_id, t.id, t.kind, t.dedup_key, t.payload, 'pending', 0, \
+                t.max_attempts, \
+                now() + t.run_after::float8 * interval '1 microsecond', \
+                now() + t.expires_after::float8 * interval '1 microsecond', now() \
+         FROM unnest($2::uuid[], $3::uuid[], $4::text[], $5::text[], $6::jsonb[], \
+                     $7::int[], $8::bigint[], $9::bigint[]) \
+              AS t(channel_id, id, kind, dedup_key, payload, max_attempts, run_after, \
+                   expires_after) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(&channels)
+    .bind(&ids)
+    .bind(&kinds)
+    .bind(&keys)
+    .bind(&payloads)
+    .bind(&attempts)
+    .bind(&run_after)
+    .bind(&expires)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
+    Ok(inserted)
 }
 
 /// Whether a write in `scope` may queue an item in `channel_id`.

@@ -740,6 +740,16 @@ impl DbPoolStats {
     pub const fn active(self) -> u32 {
         self.size.saturating_sub(self.idle)
     }
+
+    /// The utilization of `self` and `other` together, for two pools that
+    /// report under one role.
+    pub const fn combined(self, other: Self) -> Self {
+        Self {
+            size: self.size.saturating_add(other.size),
+            idle: self.idle.saturating_add(other.idle),
+            max: self.max.saturating_add(other.max),
+        }
+    }
 }
 
 /// Physical role of a Postgres connection pool owned by the relay.
@@ -2693,6 +2703,30 @@ mod pool_role_tests {
             .active(),
             0
         );
+    }
+
+    #[test]
+    fn combined_pool_stats_add_each_field_and_saturate() {
+        let legacy = DbPoolStats {
+            size: 3,
+            idle: 1,
+            max: 4,
+        };
+        let items = DbPoolStats {
+            size: 2,
+            idle: 2,
+            max: 4,
+        };
+        let both = legacy.combined(items);
+        assert_eq!((both.size, both.idle, both.max), (5, 3, 8));
+        assert_eq!(both.active(), 2);
+        let full = DbPoolStats {
+            size: u32::MAX,
+            idle: 0,
+            max: u32::MAX,
+        };
+        let saturated = full.combined(items);
+        assert_eq!((saturated.size, saturated.max), (u32::MAX, u32::MAX));
     }
 
     /// `from_pool` must read the live SQLx handle rather than a cached copy.

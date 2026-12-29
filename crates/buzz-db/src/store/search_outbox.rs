@@ -28,6 +28,12 @@ use uuid::Uuid;
 
 use crate::{CommunityTx, Result};
 
+mod index_write;
+
+pub use index_write::{
+    generation_states, FollowUp, IndexRequest, IndexWrite, INDEX_ITEM_KIND, INDEX_ITEM_MAX_ATTEMPTS,
+};
+
 /// Event kinds the search index holds; no other kind is ever indexed. They
 /// are the message kinds an edit can replace, so the list has one owner.
 pub const SEARCHABLE_KINDS: [i32; EDIT_GOVERNED_KINDS.len()] = {
@@ -1414,15 +1420,16 @@ pub struct OutboxStats {
 /// [`SearchOutboxStore::promote_readiness`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PromoteOutboxStatus {
-    /// Unparked outbox rows tagged with the `building` generation, across
-    /// active communities.
+    /// Unparked outbox rows and pending generic items tagged with the
+    /// `building` generation, across active communities.
     pub building_queued: i64,
     /// Parked outbox rows tagged with the `building` generation, across
     /// active communities. Parked `NULL` rows from before `start` are excluded
     /// (the parked retry narrows them per generation).
     pub building_parked: i64,
-    /// Age of the oldest unparked `NULL`-generation row across active
-    /// communities, on the Postgres clock, or `None` if there are none.
+    /// Age of the oldest unparked `NULL`-generation row or untagged pending
+    /// generic item across active communities, on the Postgres clock, or
+    /// `None` if there are none.
     pub oldest_null_lag: Option<std::time::Duration>,
 }
 
@@ -1608,7 +1615,10 @@ impl SearchOutboxStore {
     /// `building_generation`: unparked and parked rows tagged with that
     /// generation (via the partial `search_outbox_generation` index), plus the
     /// age of the oldest unparked `NULL`-generation row, across active
-    /// communities.
+    /// communities. Pending generic [`INDEX_ITEM_KIND`] items count the same
+    /// way: one tagged with the generation is queued work for it, and an
+    /// untagged one is live work, so a missed edit waiting in either queue
+    /// holds the promotion.
     pub async fn promote_readiness(&self, building_generation: i64) -> Result<PromoteOutboxStatus> {
         // scope-lint: fleet: promote checks outbox readiness across all active communities
         let (building_queued, building_parked, oldest_null_lag_ms): (i64, i64, Option<i64>) =
@@ -1617,18 +1627,30 @@ impl SearchOutboxStore {
                      (SELECT count(*) FROM search_outbox o \
                       JOIN communities c ON c.id = o.community_id \
                       WHERE o.generation = $1 AND o.parked_at IS NULL \
+                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL) \
+                   + (SELECT count(*) FROM outbox x \
+                      JOIN communities c ON c.id = x.community_id \
+                      WHERE x.kind = $2 AND x.next_attempt_at IS NOT NULL AND x.state = 'pending' \
+                        AND x.payload -> 'generation' = to_jsonb($1::bigint) \
                         AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
                      (SELECT count(*) FROM search_outbox o \
                       JOIN communities c ON c.id = o.community_id \
                       WHERE o.generation = $1 AND o.parked_at IS NOT NULL \
                         AND c.deletion_state = 'active' AND c.deleted_at IS NULL), \
-                     (SELECT (EXTRACT(EPOCH FROM now() - min(o.created_at)) * 1000)::bigint \
-                      FROM search_outbox o \
-                      JOIN communities c ON c.id = o.community_id \
-                      WHERE o.generation IS NULL AND o.parked_at IS NULL \
-                        AND c.deletion_state = 'active' AND c.deleted_at IS NULL)",
+                     (SELECT (EXTRACT(EPOCH FROM now() - min(q.created_at)) * 1000)::bigint FROM ( \
+                        SELECT o.created_at FROM search_outbox o \
+                        JOIN communities c ON c.id = o.community_id \
+                        WHERE o.generation IS NULL AND o.parked_at IS NULL \
+                          AND c.deletion_state = 'active' AND c.deleted_at IS NULL \
+                        UNION ALL \
+                        SELECT x.created_at FROM outbox x \
+                        JOIN communities c ON c.id = x.community_id \
+                        WHERE x.kind = $2 AND x.next_attempt_at IS NOT NULL AND x.state = 'pending' \
+                          AND COALESCE(x.payload -> 'generation', 'null'::jsonb) = 'null'::jsonb \
+                          AND c.deletion_state = 'active' AND c.deleted_at IS NULL) q)",
             )
             .bind(building_generation)
+            .bind(INDEX_ITEM_KIND)
             .fetch_one(&self.pool)
             .await?;
         Ok(PromoteOutboxStatus {
