@@ -501,16 +501,17 @@ operatorJobs:
 # those separately.
 backup:
   enabled: false
-  # Cron schedule for the backup CronJob. Empty → the CronJob is suspended and
-  # only runs when created by hand:
-  #   kubectl create job --from=cronjob/<release>-buzz-backup backup-<suffix>
-  # Backup refuses to run while a relay is connected to the database.
-  schedule: ""
   # Mount the claim read-only on the relay and set BUZZ_BACKUP_DIR so operators
   # can list and verify backups from the app. With more than one relay replica
   # (or relay pods on other nodes than the backup Job), use ReadWriteMany.
   relayAccess: false
   mountPath: /var/lib/buzz/backups
+  # Set to a short name (lowercase letters, digits, dashes) to take a backup:
+  # the relay renders with replicas 0, the CronJobs and autoscaler are left
+  # out, and a one-off backup-<name> Job runs. Clear it with
+  # `--set backup.create.run=` once the Job finishes to start the relay.
+  create:
+    run: ""
   # Bounds one backup or restore run. backoffLimit is 0 for both.
   activeDeadlineSeconds: 21600
   successfulJobsHistoryLimit: 3

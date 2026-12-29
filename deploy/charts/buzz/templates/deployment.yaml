@@ -6,8 +6,8 @@ metadata:
   labels:
     {{- include "buzz.labels" . | nindent 4 }}
 spec:
-  {{- if include "buzz.restoring" . }}
-  # A restore runs against a stopped relay; see backup.restore.id.
+  {{- if include "buzz.relayStopped" . }}
+  # Backup and restore run against a stopped relay; see values.yaml backup.
   replicas: 0
   {{- else if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}

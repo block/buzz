@@ -24,7 +24,7 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - kind: added
-      description: Optional whole-relay backups (backup.enabled) on a retained volume claim, with a backup CronJob and a restore mode (backup.restore.id).
+      description: Optional whole-relay backups (backup.enabled) on a retained volume claim, with a backup mode (backup.create.run) and a restore mode (backup.restore.id) that stop the relay while they run.
   artifacthub.io/license: Apache-2.0
 
 # Optional eval-only subcharts. Production deploys disable both and point

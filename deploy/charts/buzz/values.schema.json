@@ -276,7 +276,6 @@
       "additionalProperties": false,
       "properties": {
         "enabled": { "type": "boolean" },
-        "schedule": { "type": "string" },
         "relayAccess": { "type": "boolean" },
         "mountPath": { "type": "string", "pattern": "^/" },
         "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
@@ -292,6 +291,13 @@
             "size": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(E|P|T|G|M|K|Ei|Pi|Ti|Gi|Mi|Ki)?$" },
             "annotations": { "type": "object" },
             "existingClaim": { "type": "string" }
+          }
+        },
+        "create": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "run": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9]{0,18}[a-z0-9])?)?$" }
           }
         },
         "restore": {

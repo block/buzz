@@ -1,6 +1,6 @@
 suite: backup and restore
 templates:
-  - templates/backup-cronjob.yaml
+  - templates/backup-job.yaml
   - templates/restore-job.yaml
   - templates/pvc-backups.yaml
   - templates/deployment.yaml
@@ -21,7 +21,7 @@ tests:
   - it: renders nothing for backups by default
     asserts:
       - hasDocuments: { count: 0 }
-        template: templates/backup-cronjob.yaml
+        template: templates/backup-job.yaml
       - hasDocuments: { count: 0 }
         template: templates/restore-job.yaml
       - hasDocuments: { count: 0 }
@@ -31,65 +31,85 @@ tests:
           content: { name: BUZZ_BACKUP_DIR, value: /var/lib/buzz/backups }
         template: templates/deployment.yaml
 
-  - it: renders a suspended backup CronJob on a retained claim without a schedule
+  - it: renders the retained claim and no Job when backups are only enabled
     set:
       backup.enabled: true
     asserts:
-      - equal: { path: metadata.name, value: RELEASE-NAME-buzz-backup }
-        template: templates/backup-cronjob.yaml
-      - equal: { path: spec.suspend, value: true }
-        template: templates/backup-cronjob.yaml
-      - equal: { path: spec.concurrencyPolicy, value: Forbid }
-        template: templates/backup-cronjob.yaml
-      - equal:
-          path: spec.jobTemplate.spec.template.spec.containers[0].args
-          value: ["backup", "create"]
-        template: templates/backup-cronjob.yaml
-      - contains:
-          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
-          content: { name: backups, mountPath: /var/lib/buzz/backups, readOnly: false }
-        template: templates/backup-cronjob.yaml
-      - contains:
-          path: spec.jobTemplate.spec.template.spec.containers[0].env
-          content: { name: BUZZ_BACKUP_DIR, value: /var/lib/buzz/backups }
-        template: templates/backup-cronjob.yaml
-      - equal:
-          path: spec.jobTemplate.spec.template.spec.volumes[0].persistentVolumeClaim.claimName
-          value: RELEASE-NAME-buzz-backups
-        template: templates/backup-cronjob.yaml
-      # The chart's pods run as 65532, not the image's 1000; fsGroup makes
-      # the claim writable for that group.
-      - equal: { path: spec.jobTemplate.spec.template.spec.securityContext.fsGroup, value: 65532 }
-        template: templates/backup-cronjob.yaml
-      - equal: { path: spec.jobTemplate.spec.template.spec.securityContext.runAsUser, value: 65532 }
-        template: templates/backup-cronjob.yaml
-      - notContains:
-          path: spec.jobTemplate.spec.template.spec.containers[0].env
-          content: { name: BUZZ_RELAY_PRIVATE_KEY }
-        template: templates/backup-cronjob.yaml
       - equal:
           path: metadata.annotations["helm.sh/resource-policy"]
           value: keep
         template: templates/pvc-backups.yaml
       - equal: { path: spec.resources.requests.storage, value: 50Gi }
         template: templates/pvc-backups.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/backup-job.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/restore-job.yaml
+      - equal: { path: spec.replicas, value: 1 }
+        template: templates/deployment.yaml
       # The relay gets the backups only when the operator opts in.
       - notContains:
           path: spec.template.spec.containers[0].env
           content: { name: BUZZ_BACKUP_DIR, value: /var/lib/buzz/backups }
         template: templates/deployment.yaml
-      - hasDocuments: { count: 0 }
-        template: templates/restore-job.yaml
 
-  - it: runs the backup CronJob on backup.schedule
+  - it: stops the relay and runs only the backup Job while backup.create.run is set
     set:
       backup.enabled: true
-      backup.schedule: "0 3 * * *"
+      backup.relayAccess: true
+      backup.create.run: nightly-1
+      replicaCount: 3
+      autoscaling.enabled: true
+      storageAccounting.enabled: true
+      operatorJobs.deletionDrain.enabled: true
+      acceptance.enabled: true
+      acceptance.privateKeySecret.name: probe-key
+      image.tag: 1.2.3
     asserts:
-      - equal: { path: spec.schedule, value: "0 3 * * *" }
-        template: templates/backup-cronjob.yaml
-      - equal: { path: spec.suspend, value: false }
-        template: templates/backup-cronjob.yaml
+      - equal: { path: spec.replicas, value: 0 }
+        template: templates/deployment.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/hpa.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/storage-accounting-cronjob.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/deletion-drain-cronjob.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/acceptance-cronjob.yaml
+      - hasDocuments: { count: 0 }
+        template: templates/restore-job.yaml
+      - equal: { path: kind, value: Job }
+        template: templates/backup-job.yaml
+      - equal: { path: metadata.name, value: RELEASE-NAME-buzz-backup-nightly-1 }
+        template: templates/backup-job.yaml
+      - equal: { path: spec.backoffLimit, value: 0 }
+        template: templates/backup-job.yaml
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: ["backup", "create"]
+        template: templates/backup-job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: { name: backups, mountPath: /var/lib/buzz/backups, readOnly: false }
+        template: templates/backup-job.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: BUZZ_BACKUP_DIR, value: /var/lib/buzz/backups }
+        template: templates/backup-job.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
+          value: RELEASE-NAME-buzz-backups
+        template: templates/backup-job.yaml
+      # The chart's pods run as 65532, not the image's 1000; fsGroup makes
+      # the claim writable for that group.
+      - equal: { path: spec.template.spec.securityContext.fsGroup, value: 65532 }
+        template: templates/backup-job.yaml
+      - equal: { path: spec.template.spec.securityContext.runAsUser, value: 65532 }
+        template: templates/backup-job.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: { name: BUZZ_RELAY_PRIVATE_KEY }
+        template: templates/backup-job.yaml
 
   - it: mounts the backups read-only on the relay when relayAccess is set
     set:
@@ -115,18 +135,18 @@ tests:
     set:
       backup.enabled: true
       backup.persistence.existingClaim: my-backups
+      backup.create.run: once
     asserts:
       - hasDocuments: { count: 0 }
         template: templates/pvc-backups.yaml
       - equal:
-          path: spec.jobTemplate.spec.template.spec.volumes[0].persistentVolumeClaim.claimName
+          path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
           value: my-backups
-        template: templates/backup-cronjob.yaml
+        template: templates/backup-job.yaml
 
   - it: stops the relay and runs only the restore Job while backup.restore.id is set
     set:
       backup.enabled: true
-      backup.schedule: "0 3 * * *"
       backup.relayAccess: true
       backup.restore.id: 20261229T140000Z
       replicaCount: 3
@@ -142,7 +162,7 @@ tests:
       - hasDocuments: { count: 0 }
         template: templates/hpa.yaml
       - hasDocuments: { count: 0 }
-        template: templates/backup-cronjob.yaml
+        template: templates/backup-job.yaml
       - hasDocuments: { count: 0 }
         template: templates/storage-accounting-cronjob.yaml
       - hasDocuments: { count: 0 }
@@ -176,7 +196,7 @@ tests:
       backup.restore.id: 20261229T140000Z
     asserts:
       - failedTemplate:
-          errorMessage: "backup.restore.id requires backup.enabled=true: the restore Job reads the backup volume claim."
+          errorMessage: "backup.create.run and backup.restore.id require backup.enabled=true: their Jobs use the backup volume claim."
         # helm reports the guard on the first template it renders.
         template: templates/secret-chart.yaml
 
@@ -187,3 +207,21 @@ tests:
     asserts:
       - failedTemplate: {}
         template: templates/restore-job.yaml
+
+  - it: refuses a backup and a restore at once
+    set:
+      backup.enabled: true
+      backup.create.run: once
+      backup.restore.id: 20261229T140000Z
+    asserts:
+      - failedTemplate:
+          errorMessage: "set backup.create.run or backup.restore.id, not both: a backup and a restore cannot run together."
+        template: templates/secret-chart.yaml
+
+  - it: refuses a backup name that is not a Job name suffix
+    set:
+      backup.enabled: true
+      backup.create.run: Nightly_1
+    asserts:
+      - failedTemplate: {}
+        template: templates/backup-job.yaml

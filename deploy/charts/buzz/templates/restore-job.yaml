@@ -1,5 +1,5 @@
 {{- include "buzz.validate" . -}}
-{{- if include "buzz.restoring" . }}
+{{- if .Values.backup.restore.id }}
 apiVersion: batch/v1
 kind: Job
 metadata:

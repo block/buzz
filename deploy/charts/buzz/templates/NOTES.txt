@@ -50,7 +50,8 @@
   3. S3 bucket "{{ .Values.s3.bucket }}" — media blobs and git objects
 {{- if .Values.backup.enabled }}
   `buzz-admin backup` writes 2 and 3 to the {{ include "buzz.backupClaimName" . }} PVC:
-     kubectl create job --from=cronjob/{{ include "buzz.cronJobName" (dict "root" . "suffix" "backup") }} backup-<suffix>
+     helm upgrade {{ .Release.Name }} <chart> --reuse-values --set backup.create.run=<suffix>
+     then, once the Job finishes: --set backup.create.run=
 {{- end }}
   4. Owner private key (held by the operator, NOT the chart) — restore by
      re-installing with the same ownerPubkey.

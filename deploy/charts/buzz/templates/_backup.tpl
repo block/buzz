@@ -1,10 +1,10 @@
-{{/* Backup and restore: a dedicated volume claim, the backup CronJob and the
-     one-off restore Job. See README "Backups". */}}
+{{/* Backup and restore: a dedicated volume claim and the one-off backup and
+     restore Jobs. See README "Backups". */}}
 
-{{/* "true" while backup.restore.id is set: the relay is scaled to zero and
-     only the restore Job runs. */}}
-{{- define "buzz.restoring" -}}
-{{- if .Values.backup.restore.id -}}true{{- end -}}
+{{/* "true" while backup.create.run or backup.restore.id is set: the relay is
+     scaled to zero and only the backup or restore Job runs. */}}
+{{- define "buzz.relayStopped" -}}
+{{- if or .Values.backup.create.run .Values.backup.restore.id -}}true{{- end -}}
 {{- end -}}
 
 {{- define "buzz.backupClaimName" -}}

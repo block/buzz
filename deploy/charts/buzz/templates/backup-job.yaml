@@ -1,0 +1,21 @@
+{{- include "buzz.validate" . -}}
+{{- if .Values.backup.create.run }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "buzz.cronJobName" (dict "root" . "suffix" (printf "backup-%s" .Values.backup.create.run)) }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  activeDeadlineSeconds: {{ .Values.backup.activeDeadlineSeconds }}
+  # Create refuses a half-written backup, so a retry adds nothing.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "buzz.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: backup
+    spec:
+      {{- include "buzz.backupPodSpec" (dict "root" . "name" "backup" "args" (list "backup" "create") "readOnly" false) | nindent 6 }}
+{{- end }}
