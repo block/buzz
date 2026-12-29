@@ -1308,18 +1308,30 @@ struct RemovalAuthority {
     /// agent, hold an admin delegation for it, or are a person removing an
     /// agent from a DM.
     may_remove: bool,
+    /// The target held the owner role when authority was read: only then
+    /// does the removal take the community fence and admission.
+    target_owner: bool,
 }
 
-/// An agent's owner may remove it even as a channel owner, so a ban on the
-/// owner must not commit while that removal decides. Take invitation
-/// admission shared, which bans take exclusively, before the membership lock
-/// (the order a moderation kick takes them in).
+impl RemovalAuthority {
+    /// An owner's removal of their owner-role agent, which takes the extra
+    /// locks and checks the signer's standing under them.
+    fn owner_target(self) -> bool {
+        self.owns_agent && self.target_owner
+    }
+}
+
+/// An agent's owner may remove it even as a channel owner, so neither a ban
+/// nor a relay-seat revocation of the owner may commit while that removal
+/// decides. Take the community fence, then invitation admission (which bans
+/// take exclusively), both shared, before the membership lock.
 async fn lock_owner_removal_admission(
     tx: &mut CommunityTx,
     authority: RemovalAuthority,
 ) -> Result<()> {
-    if authority.owns_agent {
+    if authority.owner_target() {
         let community = tx.community();
+        crate::governance::fence_community_shared(tx, community).await?;
         crate::relay_invite::lock_admission_shared(tx.conn(), community).await?;
     }
     Ok(())
@@ -1335,7 +1347,14 @@ async fn removal_authority(
     pubkey: &[u8],
     actor_pubkey: &[u8],
 ) -> Result<RemovalAuthority> {
-    let owns_agent = crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?;
+    let (owns_agent, target_owner) = crate::user::agent_ownership_and_owner_role(
+        pool,
+        community_id,
+        channel_id,
+        pubkey,
+        actor_pubkey,
+    )
+    .await?;
     let may_remove = owns_agent
         || crate::user::may_remove_agent_from_dm(
             pool,
@@ -1348,7 +1367,25 @@ async fn removal_authority(
     Ok(RemovalAuthority {
         owns_agent,
         may_remove,
+        target_owner,
     })
+}
+
+/// The signer holds a relay seat, or neither the deployment nor the
+/// community requires one.
+async fn signer_holds_required_seat(tx: &mut CommunityTx, signer: &[u8]) -> Result<bool> {
+    let community = tx.community();
+    Ok(sqlx::query_scalar(
+        "SELECT NOT (co.require_relay_membership \
+                     OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
+           OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = co.id \
+             AND rm.pubkey = encode($2, 'hex')) \
+         FROM communities co WHERE co.id = $1",
+    )
+    .bind(community.as_uuid())
+    .bind(signer)
+    .fetch_one(tx.conn())
+    .await?)
 }
 
 async fn delegated_channel_removal(
@@ -1407,17 +1444,32 @@ async fn remove_member_on(
                 "only owners may remove another owner".to_string(),
             ));
         }
-        // The owner exception: admission is held shared (see
-        // `lock_owner_removal_admission`), so this ban read is current.
-        if target_role.as_deref() == Some("owner")
-            && actor_role != MemberRole::Owner
-            && crate::moderation::restriction_state_on(tx.conn(), community_id, actor_pubkey)
-                .await?
-                .banned
-        {
-            return Err(DbError::AccessDenied(
-                "blocked: you are banned from this community".to_string(),
-            ));
+        if target_role.as_deref() == Some("owner") && authority.owns_agent {
+            // The agent became an owner after authority was read, so this
+            // removal holds none of the locks below; refuse rather than take
+            // them out of order.
+            if !authority.target_owner {
+                return Err(DbError::AccessDenied(
+                    "the agent's role changed; retry the removal".to_string(),
+                ));
+            }
+            // The fence and admission are held shared (see
+            // `lock_owner_removal_admission`), so these reads are current.
+            let restriction =
+                crate::moderation::restriction_state_on(tx.conn(), community_id, actor_pubkey)
+                    .await?;
+            if restriction.banned
+                || restriction
+                    .muted_until
+                    .is_some_and(|until| until > chrono::Utc::now())
+            {
+                return Err(DbError::SignerRestricted(restriction));
+            }
+            if !signer_holds_required_seat(tx, actor_pubkey).await? {
+                return Err(DbError::AccessDenied(
+                    "restricted: relay membership required".to_string(),
+                ));
+            }
         }
         if !actor_role.is_elevated() && !authority.may_remove {
             return Err(DbError::AccessDenied(

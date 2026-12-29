@@ -380,99 +380,182 @@ async fn an_agents_channel_has_its_owner_as_co_owner() {
     }
 }
 
-/// A ban that commits after ingest's ban check but before the removal's
-/// write still refuses it: the owner never becomes the channel's owner.
+/// How a restriction on the owner commits while its removal waits.
+#[derive(Clone, Copy, Debug)]
+enum Restriction {
+    /// A ban, which takes invitation admission exclusively.
+    Ban,
+    /// A timeout, written under invitation admission.
+    Timeout,
+    /// A relay-seat revocation, which takes the community fence exclusively.
+    SeatRevoked,
+}
+
+/// A ban, timeout or relay-seat revocation that commits after ingest's
+/// checks but before the removal's write still refuses it, for a co-owner
+/// and a member alike: no role changes, no event is stored and nothing is
+/// published.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_ban_committed_while_the_owner_removal_waits_refuses_it() {
+async fn a_restriction_committed_while_the_owner_removal_waits_refuses_it() {
     let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .expect("local Postgres and Redis");
-    let (agent, human) = (Keys::generate(), Keys::generate());
-    let (tenant, channel, removal) =
-        last_owner_agent_channel(&state, "remove-ban-race", &agent, &human).await;
-    let community = tenant.community();
-    let published = event_publish_counter::register(community);
-    // A ban takes invitation admission exclusively; hold it as one would.
-    let lock_key = format!("invite-admission:{}", community.as_uuid());
-    let pool = state.db.pool();
-    let mut ban = pool.begin().await.expect("begin ban");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(&lock_key)
-        .execute(&mut *ban)
+    for (label, restriction, human_role) in [
+        ("remove-ban-race", Restriction::Ban, "member"),
+        ("remove-ban-coowner-race", Restriction::Ban, "owner"),
+        ("remove-timeout-race", Restriction::Timeout, "member"),
+        ("remove-revoked-race", Restriction::SeatRevoked, "member"),
+    ] {
+        let (agent, human) = (Keys::generate(), Keys::generate());
+        let (tenant, channel, removal) =
+            last_owner_agent_channel(&state, label, &agent, &human).await;
+        let community = tenant.community();
+        let pool = state.db.pool();
+        let human_key = human.public_key().to_bytes();
+        sqlx::query(
+            "UPDATE channel_members SET role = $4::member_role \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(community.as_uuid())
+        .bind(channel)
+        .bind(human_key.as_slice())
+        .bind(human_role)
+        .execute(pool)
         .await
-        .expect("hold admission");
-    let task = tokio::spawn({
-        let state = Arc::clone(&state);
-        let tenant = tenant.clone();
-        let event = removal.clone();
-        let auth = http_auth(&human);
-        async move { ingest_event(&state, &tenant, event, auth).await }
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
-                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                 AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+        .expect("seat the owner");
+        if let Restriction::SeatRevoked = restriction {
+            sqlx::query("UPDATE communities SET require_relay_membership = true WHERE id = $1")
+                .bind(community.as_uuid())
+                .execute(pool)
+                .await
+                .expect("require relay membership");
+            sqlx::query(
+                "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
             )
-            .bind(&lock_key)
-            .fetch_one(pool)
+            .bind(community.as_uuid())
+            .bind(human.public_key().to_hex())
+            .execute(pool)
             .await
-            .expect("observe removal waiting after admission");
-            if waiting {
-                break;
-            }
-            assert!(!task.is_finished(), "removal never waited on admission");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            .expect("seat the owner on the relay");
         }
-    })
-    .await
-    .expect("removal reaches the admission lock");
-    sqlx::query(
-        "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
-         VALUES ($1, $2, true, $3)",
-    )
-    .bind(community.as_uuid())
-    .bind(human.public_key().to_bytes().as_slice())
-    .bind(agent.public_key().to_bytes().as_slice())
-    .execute(&mut *ban)
-    .await
-    .expect("ban the owner");
-    ban.commit().await.expect("commit ban");
-    let result = tokio::time::timeout(Duration::from_secs(10), task)
+        let published = event_publish_counter::register(community);
+        let lock_key = match restriction {
+            Restriction::SeatRevoked => format!("buzz_git_authority:{}", community.as_uuid()),
+            Restriction::Ban | Restriction::Timeout => {
+                format!("invite-admission:{}", community.as_uuid())
+            }
+        };
+        let mut holder = pool.begin().await.expect("begin restriction");
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *holder)
+            .await
+            .expect("hold the lock");
+        let task = tokio::spawn({
+            let state = Arc::clone(&state);
+            let tenant = tenant.clone();
+            let event = removal.clone();
+            let auth = http_auth(&human);
+            async move { ingest_event(&state, &tenant, event, auth).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+                     AND ((classid::bigint << 32) | objid::bigint) = hashtextextended($1, 0))",
+                )
+                .bind(&lock_key)
+                .fetch_one(pool)
+                .await
+                .expect("observe the removal waiting");
+                if waiting {
+                    break;
+                }
+                assert!(!task.is_finished(), "{label}: removal never waited on {lock_key}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("removal returns")
-        .expect("removal task");
-    assert!(
-        matches!(result, Err(IngestError::Rejected(_))),
-        "the banned owner's removal must be refused"
-    );
-    let scope = Scope::Channel(community, channel);
-    assert_eq!(
-        state
+        .expect("removal reaches the lock");
+        let restrict = match restriction {
+            Restriction::Ban => sqlx::query(
+                "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+                 VALUES ($1, $2, true, $3)",
+            ),
+            Restriction::Timeout => sqlx::query(
+                "INSERT INTO community_bans (community_id, pubkey, banned, muted_until, actor_pubkey) \
+                 VALUES ($1, $2, false, now() + interval '1 hour', $3)",
+            ),
+            Restriction::SeatRevoked => sqlx::query(
+                "DELETE FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex') \
+                 AND $3::bytea IS NOT NULL",
+            ),
+        };
+        restrict
+            .bind(community.as_uuid())
+            .bind(human_key.as_slice())
+            .bind(agent.public_key().to_bytes().as_slice())
+            .execute(&mut *holder)
+            .await
+            .expect("restrict the owner");
+        holder.commit().await.expect("commit the restriction");
+        let result = tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("removal returns")
+            .expect("removal task");
+        let refusal = match &result {
+            Ok(_) => "accepted".to_string(),
+            Err(IngestError::AuthFailed(m)) => format!("auth failed: {m}"),
+            Err(IngestError::Rejected(m)) => format!("rejected: {m}"),
+            Err(IngestError::Ban { .. }) => "ban".to_string(),
+            Err(_) => "another error".to_string(),
+        };
+        match restriction {
+            Restriction::Ban | Restriction::Timeout => assert!(
+                matches!(
+                    result,
+                    Err(IngestError::AuthFailed(_) | IngestError::Ban { .. })
+                ),
+                "{label}: a restricted owner's removal is a 403: {refusal:?}"
+            ),
+            Restriction::SeatRevoked => assert!(
+                matches!(
+                    result,
+                    Err(IngestError::Rejected(_) | IngestError::AuthFailed(_))
+                ),
+                "{label}: a revoked owner's removal is refused: {refusal:?}"
+            ),
+        }
+        let scope = Scope::Channel(community, channel);
+        assert_eq!(
+            state
+                .db
+                .get_member_role(scope.clone(), &agent.public_key().to_bytes())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("owner"),
+            "{label}"
+        );
+        assert_eq!(
+            state
+                .db
+                .get_member_role(scope, &human_key)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(human_role),
+            "{label}"
+        );
+        assert!(state
             .db
-            .get_member_role(scope.clone(), &agent.public_key().to_bytes())
+            .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
             .await
             .unwrap()
-            .as_deref(),
-        Some("owner")
-    );
-    assert_ne!(
-        state
-            .db
-            .get_member_role(scope, &human.public_key().to_bytes())
-            .await
-            .unwrap()
-            .as_deref(),
-        Some("owner")
-    );
-    assert!(state
-        .db
-        .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
-        .await
-        .unwrap()
-        .is_none());
-    assert_eq!(published.load(Ordering::Relaxed), 0);
-    event_publish_counter::deregister(community);
+            .is_none());
+        assert_eq!(published.load(Ordering::Relaxed), 0, "{label}");
+        event_publish_counter::deregister(community);
+    }
 }

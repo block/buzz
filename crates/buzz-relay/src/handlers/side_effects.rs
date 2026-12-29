@@ -2499,10 +2499,6 @@ pub(crate) async fn persist_remove_user(
         return Ok((stored, false));
     }
     state.invalidate_membership(tenant, channel_id, &target_pubkey);
-    if target_pubkey != actor_bytes {
-        // Removing a last-owner agent promotes its owner in the same write.
-        state.invalidate_membership(tenant, channel_id, &actor_bytes);
-    }
     evict_live_channel_subscriptions(tenant, state, channel_id, &target_pubkey).await;
     disable_departed_member_workflows(tenant, state, channel_id, &target_pubkey).await;
 

@@ -99,6 +99,8 @@ The agent itself still cannot leave as the last owner.
 A banned or revoked signer is refused; the agent being banned does not prevent its removal.
 
 When an agent with a recorded owner creates a stream or forum channel with kind `9007`, the relay adds that owner as a co-owner in the same write, so the owner can always remove the agent.
+If the relay cannot place the owner, it MUST refuse the creation and store nothing.
+Once the owner has joined the channel, the agent MUST NOT be able to read the channel's private history through the owner's membership, even after the owner leaves.
 It does not do so for DMs, groups or channels with a membership authority.
 
 ## Delegation

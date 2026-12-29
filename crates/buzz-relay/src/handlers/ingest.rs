@@ -4501,6 +4501,11 @@ async fn ingest_event_in_mode(
                 Some(buzz_db::DbError::AccessDenied(reason)) => {
                     IngestError::Rejected(format!("invalid: {reason}"))
                 }
+                Some(buzz_db::DbError::SignerRestricted(restriction)) => {
+                    write_restriction_denial(false, restriction, Utc::now()).unwrap_or_else(|| {
+                        IngestError::AuthFailed("restricted: you may not remove this owner".into())
+                    })
+                }
                 Some(missing @ buzz_db::DbError::MemberNotFound(_)) => {
                     IngestError::Rejected(format!("invalid: {missing}"))
                 }
