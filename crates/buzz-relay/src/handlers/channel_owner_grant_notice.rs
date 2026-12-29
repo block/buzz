@@ -7,9 +7,11 @@
 //! client that was not subscribed to the channel learns of its new seat. Both
 //! events are signed at delivery, so a late first delivery stays within the
 //! old-event limit on new channel events, and are stored with their ids on
-//! the grant's action in one transaction. A redelivery after a crash finds
-//! them there and republishes them instead of signing new ones. The grant
-//! itself is never repeated.
+//! the grant's action in one transaction, with a bit for each publish not
+//! yet made. A failed publish leaves its bit set; a redelivery sends only the
+//! pending publishes (the channel's current discovery heads and the original
+//! notices) and clears the bits that succeed. The grant itself is never
+//! repeated.
 
 use std::sync::Arc;
 
@@ -18,9 +20,10 @@ use buzz_core::kind::{
     KIND_NIP29_GROUP_METADATA,
 };
 use buzz_core::TenantContext;
-use buzz_db::channel_owner_grant::{GrantNotices, GRANT_NOTICE_KIND};
+use buzz_db::channel_owner_grant::{pending, GrantNotices, GRANT_NOTICE_KIND};
 use buzz_db::Scope;
 use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
+use buzz_pubsub::EventTopic;
 use tokio_util::sync::CancellationToken;
 
 use super::event::deliver_relay_event;
@@ -29,12 +32,14 @@ use super::side_effects::{
 };
 use crate::state::AppState;
 
-/// The relay-signed discovery events a grant refreshes.
-const DISCOVERY_KINDS: [u32; 3] = [
-    KIND_NIP29_GROUP_METADATA,
-    KIND_NIP29_GROUP_ADMINS,
-    KIND_NIP29_GROUP_MEMBERS,
+/// The relay-signed discovery events a grant refreshes, in publish order,
+/// with their [`pending`] bits.
+const DISCOVERY: [(u32, i16); 3] = [
+    (KIND_NIP29_GROUP_METADATA, pending::METADATA),
+    (KIND_NIP29_GROUP_ADMINS, pending::ADMINS),
+    (KIND_NIP29_GROUP_MEMBERS, pending::MEMBERS),
 ];
+const DISCOVERY_BITS: i16 = pending::METADATA | pending::ADMINS | pending::MEMBERS;
 
 /// Delivers [`GRANT_NOTICE_KIND`] items.
 pub struct GrantNoticeHandler {
@@ -99,82 +104,114 @@ impl Handler for GrantNoticeHandler {
         let scope = Scope::Channel(item.community, channel_id);
 
         state.invalidate_membership(&tenant, channel_id, &receiver);
-        // A redelivery republishes the stored notices and the channel's
-        // current discovery heads: rebuilding discovery would hand
-        // subscribers a new roster event on every retry.
-        let (stored, discovery_published) = match state
+        let recorded = match state
             .db
             .channel_owner_grant_notices(scope.clone(), payload.action_id)
             .await
         {
-            Ok(Some(stored)) => match self.republish_discovery(&tenant, scope, channel_id).await {
-                Ok(published) => (stored, published),
-                Err(e) => return retry(e),
-            },
-            Ok(None) => match self
-                .store(&tenant, scope, channel_id, &payload, &actor, &receiver)
-                .await
-            {
-                Ok(stored) => stored,
-                Err(outcome) => return outcome,
-            },
+            Ok(recorded) => recorded,
             Err(e) => return gone_or_retry(e),
         };
-        // Both go to this relay's subscribers even when Redis fails; a
-        // failed publish retries so other pods get them too.
-        let channel_published = deliver_relay_event(state, &tenant, &stored.channel).await;
-        let receiver_published = deliver_relay_event(state, &tenant, &stored.receiver).await;
-        if discovery_published && channel_published && receiver_published {
-            Outcome::Done
-        } else {
-            retry("a channel owner grant event was not published to Redis")
+        let (notices, published) = match recorded {
+            Some(notices) => match self.resend(&tenant, &scope, channel_id, &notices).await {
+                Ok(published) => (notices, published),
+                Err(e) => return retry(e),
+            },
+            None => match self
+                .first_delivery(&tenant, &scope, channel_id, &payload, &actor, &receiver)
+                .await
+            {
+                Ok(delivered) => delivered,
+                Err(outcome) => return outcome,
+            },
+        };
+        if published == notices.pending {
+            return Outcome::Done;
         }
+        if published != 0 {
+            if let Err(e) = state
+                .db
+                .clear_channel_owner_grant_published(scope, payload.action_id, published)
+                .await
+            {
+                return retry(e);
+            }
+        }
+        retry("a channel owner grant event was not published to Redis")
     }
 }
 
 impl GrantNoticeHandler {
-    /// Republish the channel's live discovery heads, one per kind, as
-    /// stored: no new signature, audit or workflow run.
-    async fn republish_discovery(
+    /// Send a redelivery's pending publishes: the channel's current
+    /// discovery head for each pending kind and the original notices, to
+    /// Redis only (this relay's subscribers read them back from it). The
+    /// bits that published.
+    async fn resend(
         &self,
         tenant: &TenantContext,
-        scope: Scope,
+        scope: &Scope,
         channel_id: uuid::Uuid,
-    ) -> buzz_db::Result<bool> {
+        notices: &GrantNotices,
+    ) -> buzz_db::Result<i16> {
         let state = &self.state;
-        let mut query = buzz_db::EventQuery::for_community(tenant.community());
-        query.channel_id = Some(channel_id);
-        query.kinds = Some(DISCOVERY_KINDS.iter().map(|&k| k as i32).collect());
-        query.d_tag = Some(channel_id.to_string());
-        let mut events = state.db.query_events(scope, &query).await?;
-        events.sort_by_key(|s| std::cmp::Reverse(s.event.created_at));
-        let mut published = true;
-        for kind in DISCOVERY_KINDS {
-            if let Some(head) = events
-                .iter()
-                .find(|s| u32::from(s.event.kind.as_u16()) == kind)
-            {
-                published &= deliver_relay_event(state, tenant, head).await;
+        let mut published = 0;
+        if notices.pending & DISCOVERY_BITS != 0 {
+            let mut query = buzz_db::EventQuery::for_community(tenant.community());
+            query.channel_id = Some(channel_id);
+            query.kinds = Some(DISCOVERY.iter().map(|&(k, _)| k as i32).collect());
+            query.d_tag = Some(channel_id.to_string());
+            let mut events = state.db.query_events(scope.clone(), &query).await?;
+            // A kind's head is its newest event, then its lowest id.
+            events.sort_by_key(|s| (std::cmp::Reverse(s.event.created_at), s.event.id));
+            for (kind, bit) in DISCOVERY {
+                if notices.pending & bit == 0 {
+                    continue;
+                }
+                let head = events
+                    .iter()
+                    .find(|s| u32::from(s.event.kind.as_u16()) == kind);
+                // No head to send means nothing is owed for the kind.
+                let sent = match head {
+                    Some(head) => publish(state, tenant, head).await,
+                    None => true,
+                };
+                if sent {
+                    published |= bit;
+                }
+            }
+        }
+        for (stored, bit) in [
+            (&notices.channel, pending::CHANNEL),
+            (&notices.receiver, pending::RECEIVER),
+        ] {
+            if notices.pending & bit != 0 && publish(state, tenant, stored).await {
+                published |= bit;
             }
         }
         Ok(published)
     }
 
-    /// Refresh the channel's discovery events, then sign and store the
-    /// grant's notices. The flag says whether Redis took all discovery.
-    async fn store(
+    /// Refresh the channel's discovery events, sign and store the grant's
+    /// notices with every publish not yet made as pending, then deliver the
+    /// notices. The notices and the bits that published.
+    async fn first_delivery(
         &self,
         tenant: &TenantContext,
-        scope: Scope,
+        scope: &Scope,
         channel_id: uuid::Uuid,
         payload: &Payload,
         actor: &[u8],
         receiver: &[u8],
-    ) -> Result<(GrantNotices, bool), Outcome> {
+    ) -> Result<(GrantNotices, i16), Outcome> {
         let state = &self.state;
-        let discovery_published = emit_group_discovery_events_awaited(tenant, state, channel_id)
+        let discovery = emit_group_discovery_events_awaited(tenant, state, channel_id)
             .await
             .map_err(gone_or_retry)?;
+        let failed_discovery = DISCOVERY
+            .iter()
+            .zip(discovery)
+            .filter(|(_, published)| !published)
+            .fold(0, |bits, ((_, bit), _)| bits | bit);
         let notice = serde_json::json!({
             "type": "owner_granted",
             "actor": payload.actor,
@@ -205,17 +242,58 @@ impl GrantNoticeHandler {
         )
         .await
         .map_err(fail)?;
-        state
+        let (notices, stored) = state
             .db
             .store_channel_owner_grant_notices(
-                scope,
+                scope.clone(),
                 payload.action_id,
                 &channel_notice,
                 &receiver_notice,
+                failed_discovery | pending::CHANNEL | pending::RECEIVER,
             )
             .await
-            .map(|notices| (notices, discovery_published))
-            .map_err(retry)
+            .map_err(retry)?;
+        if !stored {
+            // Another delivery stored first: send what it recorded.
+            let published = self
+                .resend(tenant, scope, channel_id, &notices)
+                .await
+                .map_err(retry)?;
+            return Ok((notices, published));
+        }
+        // Both go to this relay's subscribers even when Redis fails.
+        let mut published = 0;
+        if deliver_relay_event(state, tenant, &notices.channel).await {
+            published |= pending::CHANNEL;
+        }
+        if deliver_relay_event(state, tenant, &notices.receiver).await {
+            published |= pending::RECEIVER;
+        }
+        Ok((notices, published))
+    }
+}
+
+/// Publish `stored` to its Redis topic only: no local fan-out and no
+/// local-echo mark, so this relay's subscribers get it back from Redis.
+async fn publish(
+    state: &AppState,
+    tenant: &TenantContext,
+    stored: &buzz_core::StoredEvent,
+) -> bool {
+    let topic = match stored.channel_id {
+        Some(channel) => EventTopic::Channel(channel),
+        None => EventTopic::Global,
+    };
+    match state
+        .pubsub
+        .publish_event(tenant, topic, &stored.event)
+        .await
+    {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::warn!(event_id = %stored.event.id.to_hex(), "Redis publish failed: {e}");
+            false
+        }
     }
 }
 

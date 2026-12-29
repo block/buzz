@@ -1814,13 +1814,15 @@ async fn dispatch_discovery_event(
     awaited: bool,
 ) -> bool {
     if awaited {
-        super::event::dispatch_persistent_event_awaited(
+        // Boxed: inlining the awaited dispatch into the ingest future
+        // overflows the stack.
+        Box::pin(super::event::dispatch_persistent_event_awaited(
             tenant,
             state,
             stored,
             kind_u32,
             relay_pubkey_hex,
-        )
+        ))
         .await
     } else {
         dispatch_persistent_event(tenant, state, stored, kind_u32, relay_pubkey_hex, None).await;
@@ -1907,12 +1909,13 @@ pub async fn emit_group_discovery_events(
 }
 
 /// [`emit_group_discovery_events`] with each publish awaited, for a caller
-/// that retries delivery. Whether Redis accepted every new event.
+/// that retries delivery. Whether Redis accepted each new event, as
+/// `[metadata, admins, members]`.
 pub(crate) async fn emit_group_discovery_events_awaited(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<[bool; 3]> {
     emit_discovery(tenant, state, channel_id, true).await
 }
 
@@ -1921,7 +1924,7 @@ async fn emit_discovery(
     state: &Arc<AppState>,
     channel_id: Uuid,
     awaited: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<[bool; 3]> {
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
@@ -1978,7 +1981,7 @@ async fn emit_discovery(
     let members =
         dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex, awaited)
             .await;
-    Ok(metadata && admins && members)
+    Ok([metadata, admins, members])
 }
 
 async fn handle_agent_profile(

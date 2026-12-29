@@ -57,6 +57,10 @@ CREATE TABLE relay_admin_actions (
     -- NULL until then.
     grant_notice_event_id BYTEA,
     grant_receiver_event_id BYTEA,
+    -- Publishes still owed to Redis, as bits: 1 metadata, 2 admins,
+    -- 4 members, 8 channel notice, 16 receiver notice. Written with the
+    -- notice ids; NULL until then.
+    grant_pending_publishes SMALLINT,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- Report-scoped idempotency: one action per (report, request_id).

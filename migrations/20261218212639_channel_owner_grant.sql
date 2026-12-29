@@ -13,6 +13,10 @@ SET LOCAL lock_timeout = '5s';
 -- grant_notice_event_id, grant_receiver_event_id: the kind:40099 and
 --   kind:44100 the first delivery stored, so a redelivery republishes them
 --   instead of signing new ones; NULL until then.
+-- grant_pending_publishes: written with those ids, the publishes still owed
+--   to Redis as bits (1 metadata 39000, 2 admins 39001, 4 members 39002,
+--   8 channel notice, 16 receiver 44100); a retry sends only these and
+--   clears the ones that succeed. NULL until then.
 --
 -- The checks are added NOT VALID, so no table is scanned under these
 -- write-blocking locks; the next migration validates them.
@@ -22,6 +26,7 @@ ALTER TABLE relay_admin_actions
     ADD COLUMN grant_channel_name TEXT,
     ADD COLUMN grant_notice_event_id BYTEA,
     ADD COLUMN grant_receiver_event_id BYTEA,
+    ADD COLUMN grant_pending_publishes SMALLINT,
     ADD CONSTRAINT relay_admin_actions_grant_prior_role_check
         CHECK (grant_prior_role IS NULL OR grant_prior_role IN ('admin', 'member', 'guest', 'bot', 'writer'))
         NOT VALID,

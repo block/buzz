@@ -293,8 +293,8 @@ async fn event_ids(state: &Arc<AppState>, tenant: &TenantContext, channel: Uuid)
 }
 
 /// The channel notice reaches Redis but the receiver's notification does
-/// not: the item retries, and the retry republishes both original notices
-/// without rebuilding the channel's discovery events.
+/// not: the item retries, and the retry sends only the original receiver
+/// notice, without rebuilding the channel's discovery events.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_failed_receiver_publish_retries_with_the_original_events() {
@@ -359,16 +359,11 @@ async fn a_failed_receiver_publish_retries_with_the_original_events() {
         handler_on(&state, redis_url()).await.handle(&item).await,
         Outcome::Done
     ));
-    let replay = drain().await;
-    for expected in [
-        (channel_topic, notices.channel.event.id),
-        (global_topic, notices.receiver.event.id),
-    ] {
-        assert!(
-            replay.contains(&expected),
-            "the replay republished {expected:?}: {replay:?}"
-        );
-    }
+    assert_eq!(
+        drain().await,
+        [(global_topic, notices.receiver.event.id)],
+        "the retry sends only the failed receiver notice"
+    );
     assert_eq!(
         event_ids(&state, &tenant, channel).await,
         stored,
@@ -420,9 +415,31 @@ impl PublishOnlyLogin {
     }
 }
 
+impl PublishOnlyLogin {
+    /// Also let the login publish to `channels`.
+    async fn allow(&self, channels: &str) {
+        let mut conn = self
+            .client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("redis connection");
+        let () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&self.user)
+            .arg(channels)
+            .query_async(&mut conn)
+            .await
+            .expect("widen the publish-only Redis user");
+    }
+}
+
 impl Drop for PublishOnlyLogin {
     fn drop(&mut self) {
-        if let Ok(mut conn) = self.client.get_connection() {
+        // Bounded, so a stalled Redis cannot hang the test's unwinding.
+        let timeout = Duration::from_secs(2);
+        if let Ok(mut conn) = self.client.get_connection_with_timeout(timeout) {
+            let _ = conn.set_read_timeout(Some(timeout));
+            let _ = conn.set_write_timeout(Some(timeout));
             let _ = redis::cmd("ACL")
                 .arg("DELUSER")
                 .arg(&self.user)
@@ -469,7 +486,7 @@ async fn a_notice_for_a_deleted_channel_finishes() {
     assert!(matches!(dead_redis.handle(&item).await, Outcome::Done));
 }
 
-/// The channel's live relay-signed discovery head ids, by kind.
+/// The channel's relay-signed discovery head ids, by kind.
 async fn discovery_heads(
     state: &Arc<AppState>,
     tenant: &TenantContext,
@@ -484,7 +501,15 @@ async fn discovery_heads(
         .query_events(Scope::Channel(tenant.community(), channel), &query)
         .await
         .expect("read discovery heads");
-    heads.sort_by_key(|s| s.event.kind.as_u16());
+    // The head of each kind is its newest event, then its lowest id.
+    heads.sort_by_key(|s| {
+        (
+            s.event.kind.as_u16(),
+            std::cmp::Reverse(s.event.created_at),
+            s.event.id,
+        )
+    });
+    heads.dedup_by_key(|s| s.event.kind);
     heads.iter().map(|s| s.event.id).collect()
 }
 
@@ -603,4 +628,93 @@ async fn a_notice_for_a_purged_channel_is_not_live() {
             .await,
         Err(buzz_db::DbError::ChannelNotFound(..))
     ));
+}
+
+/// Only the kind:39000 publish fails: both notices and the other discovery
+/// events reach Redis on the first attempt, the item retries, and the retry
+/// sends only the channel's current metadata head.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_failed_metadata_publish_retries_only_the_metadata() {
+    use crate::nip_fi_test_hooks::group_state_lock_hook;
+    use futures_util::StreamExt as _;
+
+    let state = state().await;
+    let (tenant, channel, _, action_id) = granted(&state, "owner-grant-metadata").await;
+    let community = tenant.community();
+    let channel_topic = format!("buzz:{community}:channel:{channel}");
+    let global_topic = format!("buzz:{community}:global");
+    let mut subscriber = redis::Client::open(redis_url())
+        .expect("redis client")
+        .get_async_pubsub()
+        .await
+        .expect("redis subscriber");
+    subscriber
+        .subscribe(&[&channel_topic, &global_topic])
+        .await
+        .expect("subscribe");
+    let mut heard = subscriber.into_on_message();
+    let mut drain = async || {
+        let mut ids = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(500), heard.next()).await
+        {
+            let payload: String = message.get_payload().expect("payload");
+            let event = nostr::Event::from_json(payload).expect("event");
+            ids.push((message.get_channel_name().to_owned(), event.id));
+        }
+        ids
+    };
+
+    // The login may publish only globally until the admins event is built,
+    // so only the metadata publish, made before it, is refused.
+    let login = PublishOnlyLogin::create(&redis_url(), &format!("&{global_topic}")).await;
+    let (metadata_arrived, metadata_release) = group_state_lock_hook::arm(community);
+    let item = claim(&state, &tenant, channel).await;
+    let handler = handler_on(&state, login.url.clone()).await;
+    let gate = async {
+        metadata_arrived
+            .await
+            .expect("the metadata publisher arrives");
+        let (admins_arrived, admins_release) = group_state_lock_hook::arm(community);
+        metadata_release.notify_one();
+        admins_arrived.await.expect("the admins publisher arrives");
+        login.allow(&format!("&{channel_topic}")).await;
+        admins_release.notify_one();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(handler.handle(&item), gate)
+    })
+    .await
+    .expect("the first delivery finishes");
+    assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+    let notices = state
+        .db
+        .channel_owner_grant_notices(Scope::Channel(community, channel), action_id)
+        .await
+        .expect("notice lookup")
+        .expect("both notices stored");
+    let heads = discovery_heads(&state, &tenant, channel).await;
+    assert_eq!(
+        drain().await,
+        [
+            (channel_topic.clone(), heads[1]),
+            (channel_topic.clone(), heads[2]),
+            (channel_topic.clone(), notices.channel.event.id),
+            (global_topic, notices.receiver.event.id),
+        ],
+        "everything but the metadata reached Redis"
+    );
+
+    let item = claim(&state, &tenant, channel).await;
+    assert!(matches!(
+        handler_on(&state, redis_url()).await.handle(&item).await,
+        Outcome::Done
+    ));
+    assert_eq!(
+        drain().await,
+        [(channel_topic, heads[0])],
+        "the retry sends only the current metadata"
+    );
+    assert_eq!(discovery_heads(&state, &tenant, channel).await, heads);
 }

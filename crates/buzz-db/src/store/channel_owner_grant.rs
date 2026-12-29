@@ -346,6 +346,21 @@ async fn grant(
     }))
 }
 
+/// The Redis publishes a grant's delivery owes, as bits of
+/// `grant_pending_publishes`.
+pub mod pending {
+    /// The kind:39000 group metadata.
+    pub const METADATA: i16 = 1;
+    /// The kind:39001 group admins.
+    pub const ADMINS: i16 = 2;
+    /// The kind:39002 group members.
+    pub const MEMBERS: i16 = 4;
+    /// The kind:40099 channel notice.
+    pub const CHANNEL: i16 = 8;
+    /// The kind:44100 receiver notification.
+    pub const RECEIVER: i16 = 16;
+}
+
 /// A grant's two notices: the kind:40099 in its channel and the kind:44100
 /// to its receiver.
 #[derive(Debug, Clone)]
@@ -354,6 +369,8 @@ pub struct GrantNotices {
     pub channel: StoredEvent,
     /// The kind:44100 receiver notification.
     pub receiver: StoredEvent,
+    /// The [`pending`] publishes recorded with the notices.
+    pub pending: i16,
 }
 
 async fn load_notices(
@@ -361,6 +378,7 @@ async fn load_notices(
     community: CommunityId,
     channel: Vec<u8>,
     receiver: Vec<u8>,
+    pending: Option<i16>,
 ) -> Result<GrantNotices> {
     let load = |id: Vec<u8>| async move {
         crate::event::get_event_by_id_including_deleted(pool, community, &id)
@@ -370,6 +388,7 @@ async fn load_notices(
     Ok(GrantNotices {
         channel: load(channel).await?,
         receiver: load(receiver).await?,
+        pending: pending.unwrap_or(0),
     })
 }
 
@@ -380,7 +399,7 @@ async fn recorded_notices(
     action_id: Uuid,
 ) -> Result<Option<GrantNotices>> {
     let row = sqlx::query(
-        "SELECT a.grant_notice_event_id, a.grant_receiver_event_id, \
+        "SELECT a.grant_notice_event_id, a.grant_receiver_event_id, a.grant_pending_publishes, \
                 c.id IS NOT NULL AND c.deleted_at IS NULL AS live \
          FROM relay_admin_actions a \
          LEFT JOIN channels c ON c.community_id = $1 AND c.id = $3 \
@@ -400,7 +419,14 @@ async fn recorded_notices(
         row.try_get::<Option<Vec<u8>>, _>("grant_receiver_event_id")?,
     ) {
         (Some(channel), Some(receiver)) => Ok(Some(
-            load_notices(pool, community, channel, receiver).await?,
+            load_notices(
+                pool,
+                community,
+                channel,
+                receiver,
+                row.try_get("grant_pending_publishes")?,
+            )
+            .await?,
         )),
         _ => Ok(None),
     }
@@ -413,7 +439,8 @@ async fn store_notices(
     action_id: Uuid,
     channel_notice: &nostr::Event,
     receiver_notice: &nostr::Event,
-) -> Result<GrantNotices> {
+    pending: i16,
+) -> Result<(GrantNotices, bool)> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
         crate::WriteScope::Community(community),
@@ -421,7 +448,8 @@ async fn store_notices(
     )
     .await?;
     let row = sqlx::query(
-        "SELECT grant_notice_event_id, grant_receiver_event_id FROM relay_admin_actions \
+        "SELECT grant_notice_event_id, grant_receiver_event_id, grant_pending_publishes \
+         FROM relay_admin_actions \
          WHERE report_community_id = $1 AND id = $2 AND action = $3 FOR UPDATE",
     )
     .bind(community.as_uuid())
@@ -434,8 +462,12 @@ async fn store_notices(
         row.try_get("grant_receiver_event_id")?,
     );
     if let (Some(channel), Some(receiver)) = stored {
+        let recorded = row.try_get("grant_pending_publishes")?;
         drop(tx);
-        return load_notices(pool, community, channel, receiver).await;
+        return Ok((
+            load_notices(pool, community, channel, receiver, recorded).await?,
+            false,
+        ));
     }
     let (channel, channel_inserted) =
         crate::event::insert_event_in_transaction(&mut tx, channel_notice, Some(channel_id))
@@ -452,17 +484,26 @@ async fn store_notices(
     }
     sqlx::query(
         "UPDATE relay_admin_actions \
-         SET grant_notice_event_id = $3, grant_receiver_event_id = $4, updated_at = now() \
+         SET grant_notice_event_id = $3, grant_receiver_event_id = $4, \
+             grant_pending_publishes = $5, updated_at = now() \
          WHERE report_community_id = $1 AND id = $2",
     )
     .bind(community.as_uuid())
     .bind(action_id)
     .bind(channel.event.id.as_bytes().as_slice())
     .bind(receiver.event.id.as_bytes().as_slice())
+    .bind(pending)
     .execute(tx.conn())
     .await?;
     tx.commit().await?;
-    Ok(GrantNotices { channel, receiver })
+    Ok((
+        GrantNotices {
+            channel,
+            receiver,
+            pending,
+        },
+        true,
+    ))
 }
 
 impl Db {
@@ -557,9 +598,10 @@ impl Db {
     }
 
     /// Store grant `action_id`'s notices once. The first call inserts
-    /// `channel_notice` and `receiver_notice` and records their ids on the
-    /// action in one transaction; a later call stores nothing and returns
-    /// the recorded events, so a redelivery republishes rather than adds.
+    /// `channel_notice` and `receiver_notice` and records their ids and the
+    /// [`pending`] publishes on the action in one transaction, and returns
+    /// `true`; a later call stores nothing and returns the recorded events
+    /// and `false`, so a redelivery republishes rather than adds.
     /// Freshly signed notices clear the old-event limit on new channel events
     /// however late the first delivery is.
     ///
@@ -571,7 +613,8 @@ impl Db {
         action_id: Uuid,
         channel_notice: &nostr::Event,
         receiver_notice: &nostr::Event,
-    ) -> Result<GrantNotices> {
+        pending: i16,
+    ) -> Result<(GrantNotices, bool)> {
         let (community, channel) = scope.channel_key()?;
         store_notices(
             &self.pool,
@@ -580,7 +623,35 @@ impl Db {
             action_id,
             channel_notice,
             receiver_notice,
+            pending,
         )
         .await
+    }
+
+    /// Clear the `published` bits from grant `action_id`'s [`pending`]
+    /// publishes. Bits are only ever cleared, so a stale delivery cannot
+    /// make a publish owed again.
+    ///
+    /// Scope: [`Scope::Channel`], the grant's community and channel.
+    #[datastore_span(name = "clear_channel_owner_grant_published", system = "postgresql")]
+    pub async fn clear_channel_owner_grant_published(
+        &self,
+        scope: Scope,
+        action_id: Uuid,
+        published: i16,
+    ) -> Result<()> {
+        let (community, _) = scope.channel_key()?;
+        sqlx::query(
+            "UPDATE relay_admin_actions \
+             SET grant_pending_publishes = grant_pending_publishes & ~$3, updated_at = now() \
+             WHERE report_community_id = $1 AND id = $2 AND action = $4",
+        )
+        .bind(community.as_uuid())
+        .bind(action_id)
+        .bind(published)
+        .bind(ACTION)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 }
