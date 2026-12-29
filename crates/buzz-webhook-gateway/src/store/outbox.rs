@@ -7,7 +7,8 @@
 //!        ▼
 //!   delivery → accepted, payload dropped
 //!   one message row per matching subscription (queued, or failed when its
-//!   filter or the integration's message expression errored)
+//!   filter or the integration's message expression errored, or when it
+//!   replies under a group that does not exist)
 //!        │
 //!        ▼
 //!   sender: signed message or edit to the subscription's channel on the community relay
@@ -52,7 +53,18 @@ pub struct NewMessage {
     /// The rendered `message_data_expr` as compact JSON, when the integration
     /// sets one and the message did not fail.
     pub data: Option<Arc<str>>,
+    /// The people the message notifies, resolved once when the delivery fans
+    /// out so that every attempt signs the same event.
+    pub mentions: Vec<nostr::PublicKey>,
+    /// Set when the message replies in thread under the first message of this
+    /// group, whatever that group's own action is. The message joins no group.
+    pub thread_group: Option<String>,
 }
+
+/// Why a thread reply was not queued: its group does not exist, or never
+/// produced a first message. The `skipped:` prefix tells it from a delivery
+/// failure.
+pub const NO_THREAD_GROUP: &str = "skipped: no live message group for thread_key";
 
 /// Result of fanning out one claimed delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +106,11 @@ pub struct ClaimedMessage {
     pub caller_selected: bool,
     /// A managed registration must publish as its bound agent in either routing mode.
     pub required_author: Option<nostr::PublicKey>,
-    /// Set once the message's group has an accepted first message.
+    /// Set once the message's group, or the group it replies under, has an
+    /// accepted first message.
     pub follow_up: Option<FollowUp>,
+    /// Pubkeys the delivery mentions, in the order they were stored.
+    pub mentions: Vec<nostr::PublicKey>,
     pub key: MessageKey,
     pub community_host: String,
     pub channel_id: Uuid,
@@ -114,6 +129,20 @@ pub struct ClaimedMessage {
     pub signed_event: Option<nostr::Event>,
     /// The event an earlier attempt sent, if one reported back.
     pub event_id: Option<String>,
+}
+
+impl ClaimedMessage {
+    /// The pubkeys the signed event tags with `p`. An edit tags none: clients
+    /// read an edited message's mentions from the message it edits.
+    pub fn tagged_mentions(&self) -> &[nostr::PublicKey] {
+        match &self.follow_up {
+            Some(FollowUp {
+                action: super::GroupKeyAction::UpdateMessage,
+                ..
+            }) => &[],
+            _ => &self.mentions,
+        }
+    }
 }
 
 /// Durable delivery settlement and the per-channel message outbox.
