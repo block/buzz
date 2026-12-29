@@ -377,7 +377,7 @@ The `payload` string is this JSON object:
 ```jsonc
 {
   "app": "xyz.block.buzz.remote-agents",
-  "version": 1,
+  "version": 2,
   "agents": [
     {
       "pubkey": "<agent pubkey, 64-char lowercase hex>",
@@ -393,13 +393,13 @@ The `payload` string is this JSON object:
 | Field | Rule |
 |-------|------|
 | `app` | MUST be `xyz.block.buzz.remote-agents`. |
-| `version` | MUST be `1`. |
+| `version` | MUST be `2`. |
 | `agents` | MUST be an array of 1 to 10 entries. |
 | `pubkey` | The agent's public key, 64-char lowercase hex. Entries MUST NOT repeat one. |
 | `nsec` | The agent's private key, `nsec1...` bech32. It MUST derive `pubkey`. |
 | `auth` | A NIP-OA `auth` tag for `pubkey`, as a JSON array that passes every check in **Owner attestation** below. Every entry's tag MUST be signed by the same owner. |
 | `name` | MUST be 1 to 64 bytes of UTF-8, MUST contain a character that is not whitespace, and MUST NOT contain a control (`Cc`) or format (`Cf`) character. |
-| `tool` | MUST be one of `buzz.goose/goose`, `buzz.codex/codex` or `buzz.claude-code/claude-code`. |
+| `tool` | MUST be one of `buzz.goose/goose`, `buzz.codex/codex`, `buzz.claude-code/claude-code` or `buzz.pi/pi`. |
 
 Every field is required, and _target_ MUST reject an object with a field this section does not define, at either level, or with a key repeated within one object. _target_ MUST reject a payload that breaks any rule in this table. Any change to the fields or the `tool` list increments `version`.
 
