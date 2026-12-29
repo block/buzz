@@ -52,10 +52,10 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// the historical fence objects. These fixtures never migrate further.
 #[cfg(test)]
 pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> Result<()> {
-    // Tenant tables (0106, 0107, 0117, 20261209170202), operator-global NIP-FI
-    // disconnect tables indexed by 0117 (0114), upload lease attribution (0111),
-    // the outbox (20261209165600), and the delivery table drop (20261209173346;
-    // the tables' fence triggers go with them).
+    // Tenant tables (0106, 0107, 0117, 20261209170202, 20261209200057),
+    // operator-global NIP-FI disconnect tables indexed by 0117 (0114), upload
+    // lease attribution (0111), the outbox (20261209165600), and the delivery
+    // table drop (20261209173346; the tables' fence triggers go with them).
     for version in [
         106,
         107,
@@ -65,6 +65,7 @@ pub(crate) async fn add_catalog_schema_after_fence_retirement(pool: &PgPool) -> 
         20261209165600,
         20261209170202,
         20261209173346,
+        20261209200057,
     ] {
         let migration = MIGRATOR
             .iter()
@@ -1641,6 +1642,7 @@ mod postgres_tests {
             "backfill_audit",
             "channel_import_jobs",
             "channel_import_event_map",
+            "thread_agent_reply_counts",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -2733,7 +2735,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_agent_reply_counts,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2795,7 +2797,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,channel_import_event_map,channel_import_jobs,git_grants,nip_fi_virtual_grants,nip_fi_virtual_replays,outbox,scheduled_sends,search_backfill,search_outbox,thread_agent_reply_counts,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );
