@@ -269,6 +269,13 @@ make_hook!(audio_participant_commit_hook, before_participant_commit);
 // either window to prove the shadow session already retired.
 make_hook!(audio_refusal_frames_hook, before_audio_refusal_frames);
 make_hook!(join_refusal_rollback_hook, before_join_refusal_rollback);
+// `before_participant_fanout`: fires in `commit_participant_join` after the
+// room commit and before the first await of the fan-out.
+make_hook!(audio_before_fanout_hook, before_participant_fanout);
+// `before_remote_reservation`: fires in `audio/join.rs` between a remote
+// registration's first owner check and its slot. Losing the lease here proves
+// that the second check gives the slot back.
+make_hook!(audio_remote_reservation_hook, before_remote_reservation);
 make_hook!(audio_participant_fanout_hook, after_participant_fanout);
 make_hook!(audio_add_peer_hook, after_add_peer);
 // `before_audio_teardown_cleanup`: fires in `run_active_audio_connection` once
@@ -276,6 +283,10 @@ make_hook!(audio_add_peer_hook, after_add_peer);
 // teardown that writes to Postgres and Redis. Holding it stands in for a
 // stalled cleanup that must not hold the socket open.
 make_hook!(audio_teardown_cleanup_hook, before_audio_teardown_cleanup);
+// `before_leave_published`: fires in the same teardown after the peer has left
+// the room and before its leave is published. The room is removed only after
+// that, so holding it here gives another join or owner time to use the room.
+make_hook!(audio_leave_hook, before_leave_published);
 // `before_room_archive_recheck`: fires in `run_active_audio_connection` after the
 // membership check, just before the archive re-check, so a test can archive
 // the channel between the two and drive the archived-channel exit.

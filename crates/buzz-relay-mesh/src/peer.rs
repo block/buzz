@@ -83,7 +83,7 @@ impl MeshPeer {
         self.counters.streams_opened.fetch_add(1, Ordering::Relaxed);
         Ok(MeshStream::new(
             Box::new(IrohSendHalf(send)),
-            Box::new(IrohRecvHalf(recv)),
+            Box::new(IrohRecvHalf::new(recv)),
         ))
     }
 
@@ -98,7 +98,7 @@ impl MeshPeer {
             .fetch_add(1, Ordering::Relaxed);
         Ok(MeshStream::new(
             Box::new(IrohSendHalf(send)),
-            Box::new(IrohRecvHalf(recv)),
+            Box::new(IrohRecvHalf::new(recv)),
         ))
     }
 
@@ -135,8 +135,42 @@ impl MeshPeer {
     }
 }
 
+/// Bytes of the length in front of each stream frame.
+const FRAME_PREFIX: usize = size_of::<u32>();
+
 struct IrohSendHalf(iroh::endpoint::SendStream);
-struct IrohRecvHalf(iroh::endpoint::RecvStream);
+
+/// Reads whole frames. [`StreamRecvHalf::recv_frame`] is cancel-safe: callers
+/// race it in `select!`, so a frame that has arrived in part stays in `partial`
+/// for the next call.
+struct IrohRecvHalf {
+    recv: iroh::endpoint::RecvStream,
+    partial: Vec<u8>,
+}
+
+impl IrohRecvHalf {
+    fn new(recv: iroh::endpoint::RecvStream) -> Self {
+        Self {
+            recv,
+            partial: Vec::new(),
+        }
+    }
+
+    /// How many bytes the current frame, with its length prefix, still needs.
+    fn missing(&self) -> Result<usize, MeshError> {
+        let Some(prefix) = self.partial.first_chunk() else {
+            return Ok(FRAME_PREFIX - self.partial.len());
+        };
+        let len = u32::from_le_bytes(*prefix);
+        if len > wire::MAX_STREAM_FRAME {
+            return Err(MeshError::FrameTooLarge {
+                size: len as usize,
+                max: wire::MAX_STREAM_FRAME as usize,
+            });
+        }
+        Ok(FRAME_PREFIX + len as usize - self.partial.len())
+    }
+}
 
 impl StreamSendHalf for IrohSendHalf {
     fn send_frame(
@@ -173,27 +207,22 @@ impl StreamSendHalf for IrohSendHalf {
 impl StreamRecvHalf for IrohRecvHalf {
     fn recv_frame(&mut self) -> crate::BoxFuture<'_, Result<Option<MeshStreamFrame>, MeshError>> {
         Box::pin(async move {
-            let mut len = [0u8; 4];
-            match self.0.read_exact(&mut len).await {
-                Ok(_) => {}
-                Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
-                Err(err) => return Err(MeshError::Transport(err.to_string())),
+            loop {
+                let missing = self.missing()?;
+                if missing == 0 {
+                    let frame = wire::decode(&self.partial[FRAME_PREFIX..]);
+                    self.partial.clear();
+                    return frame.map(Some);
+                }
+                match self.recv.read_chunk(missing).await {
+                    Ok(Some(bytes)) => self.partial.extend_from_slice(&bytes),
+                    Ok(None) if self.partial.is_empty() => return Ok(None),
+                    Ok(None) => {
+                        return Err(MeshError::Transport("stream ended inside a frame".into()))
+                    }
+                    Err(err) => return Err(MeshError::Transport(err.to_string())),
+                }
             }
-
-            let len = u32::from_le_bytes(len);
-            if len > wire::MAX_STREAM_FRAME {
-                return Err(MeshError::FrameTooLarge {
-                    size: len as usize,
-                    max: wire::MAX_STREAM_FRAME as usize,
-                });
-            }
-
-            let mut bytes = vec![0u8; len as usize];
-            self.0
-                .read_exact(&mut bytes)
-                .await
-                .map_err(|err| MeshError::Transport(err.to_string()))?;
-            wire::decode::<MeshStreamFrame>(&bytes).map(Some)
         })
     }
 }
@@ -204,5 +233,64 @@ impl MeshStream {
     /// only come from the transport (`MeshPeer::open_bi` / accept loop).
     pub fn new(send: Box<dyn StreamSendHalf>, recv: Box<dyn StreamRecvHalf>) -> Self {
         Self { send, recv }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::time::Duration;
+
+    use iroh::SecretKey;
+    use tokio::time::timeout;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::endpoint::MeshEndpoint;
+    use crate::{FencedHeader, GoodbyeReason};
+
+    async fn bind(key: u8) -> MeshEndpoint {
+        let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        MeshEndpoint::bind_with_secret_key(SecretKey::from_bytes(&[key; 32]), any)
+            .await
+            .unwrap()
+    }
+
+    /// The relay reads each stream in a `select!` with other events, so a read is
+    /// often dropped before its frame is complete.
+    #[tokio::test]
+    async fn dropped_read_keeps_the_part_of_a_frame_that_has_arrived() {
+        let (a, b) = (bind(1).await, bind(2).await);
+        let (to_b, accepted) = tokio::join!(a.connect(b.addr()), b.accept());
+        let (to_b, to_a) = (to_b.unwrap(), accepted.unwrap().unwrap());
+        let frame = MeshStreamFrame::Goodbye {
+            fenced: FencedHeader {
+                session_id: Uuid::from_u128(7),
+                generation: 1,
+                owner_runtime_id: b.runtime_id(),
+            },
+            reason: GoodbyeReason::SessionEnded,
+        };
+        let body = wire::encode(&frame).unwrap();
+        let bytes = [&(body.len() as u32).to_le_bytes()[..], &body].concat();
+
+        let (mut raw, _recv) = to_b.conn.open_bi().await.unwrap();
+        raw.write_all(&bytes).await.unwrap();
+        let mut stream = to_a.accept_bi().await.unwrap();
+        assert_eq!(stream.recv_frame().await.unwrap(), Some(frame.clone()));
+
+        for part in [2, FRAME_PREFIX, FRAME_PREFIX + 3] {
+            raw.write_all(&bytes[..part]).await.unwrap();
+            let read = timeout(Duration::from_millis(200), stream.recv_frame()).await;
+            assert!(read.is_err(), "part={part}: got {read:?}");
+            raw.write_all(&bytes[part..]).await.unwrap();
+            let read = timeout(Duration::from_secs(5), stream.recv_frame()).await;
+            assert_eq!(read.unwrap().unwrap(), Some(frame.clone()), "part={part}");
+        }
+
+        raw.write_all(&bytes[..FRAME_PREFIX + 3]).await.unwrap();
+        raw.finish().unwrap();
+        let read = timeout(Duration::from_secs(5), stream.recv_frame()).await;
+        assert!(read.unwrap().is_err(), "the stream ends inside a frame");
     }
 }
