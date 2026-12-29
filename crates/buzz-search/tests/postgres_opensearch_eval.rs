@@ -1637,8 +1637,12 @@ async fn the_monitor_counts_an_enabled_communitys_scores_from_zero() {
     let (sum, count) = (format!("{rank}_sum"), format!("{rank}_count"));
     for (backend, shape, band, mrr) in [
         ("opensearch", "rare2", "1", 1.0),
+        ("opensearch", "prefix2", "1", 1.0),
+        ("opensearch", "prefix3", "1", 1.0),
         ("opensearch", "accent", "1", 1.0),
         ("postgres", "rare2", "1", 1.0),
+        ("postgres", "prefix2", "1", 1.0),
+        ("postgres", "prefix3", "1", 1.0),
         ("postgres", "accent", "missed", 0.0),
     ] {
         let of = [("backend", backend), ("shape", shape)];

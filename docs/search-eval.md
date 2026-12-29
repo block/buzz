@@ -336,7 +336,7 @@ The relay needs OpenSearch configured.
 | `buzz_search_invariant_checks_total` | Checks, by `backend`, `invariant` and `outcome`: `pass`, `fail` or `inconclusive` |
 | `buzz_search_probe_runs_total` | Runs, by `outcome`: `ok`, `failed` or `timed_out` |
 
-Each has a `community` label, the community's host: about 230 series for each
+Each has a `community` label, the community's host: about 280 series for each
 community, so turn it on for a few. They are counters and histograms, so sum
 them over all relays and read ratios over a day or more. A shorter window can
 hold one run or none:
