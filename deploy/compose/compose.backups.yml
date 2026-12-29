@@ -1,0 +1,8 @@
+# Opt-in (BUZZ_COMPOSE_BACKUPS=true): lets the relay list and verify the
+# backups `./run.sh backup` writes. The relay only reads them.
+services:
+  relay:
+    environment:
+      BUZZ_BACKUP_DIR: /backups
+    volumes:
+      - ./backups:/backups:ro

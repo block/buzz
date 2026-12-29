@@ -62,6 +62,24 @@ image tag, then run `./run.sh upgrade`. For rolling test builds, set
 
 Run `./run.sh backup-hint` for the backup checklist.
 
+### Backups
+
+`./run.sh backup` stops the relay, writes the database and bucket to
+`deploy/compose/backups/<id>` from a one-off container, then starts the relay
+again, even when the backup fails. The backup does not include the secrets in
+`.env`; keep those separately.
+
+`./run.sh restore <id>` stops the relay, brings up the bundled database and
+bucket, restores `backups/<id>` into them and starts the relay only when every
+step succeeded. Restore refuses a database or bucket that already holds data.
+To restore over a used install, first run `./run.sh stop` and remove the
+`buzz-prod_buzz-postgres-data` and `buzz-prod_buzz-minio-data` volumes.
+
+Set `BUZZ_COMPOSE_BACKUPS=true` to let the relay list and verify these backups
+from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
+writes there. Backups are written as your host user, so run both commands as
+the same user.
+
 Bundled object storage uses [Silo](https://silo.pgsty.com/download/), a maintained
 MinIO fork, with matching `pgsty/silo` and `pgsty/mc` release images pinned by
 multi-platform digest. Both images allow anonymous pulls and support Linux

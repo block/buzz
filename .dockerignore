@@ -50,3 +50,6 @@ docs/
 docker-compose.yml
 docker-compose.*.yml
 prometheus.yml
+
+# Compose backups hold the relay's data; keep them out of git and images.
+deploy/compose/backups/
