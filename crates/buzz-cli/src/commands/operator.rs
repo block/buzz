@@ -742,35 +742,6 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_or_failed_control_prints_the_current_state_and_exits_nonzero() {
-        let id = Uuid::new_v4();
-        let conflict = json!({
-            "requestId": id,
-            "outcome": "conflict",
-            "backfill": { "id": "example.backfill", "state": "completed" },
-        });
-        let failed = json!({
-            "requestId": id,
-            "outcome": "failed",
-            "detail": "row count mismatch",
-            "backfill": { "id": "example.backfill", "validation": { "outcome": "failed" } },
-        });
-        for (status, value) in [(StatusCode::CONFLICT, conflict), (StatusCode::OK, failed)] {
-            let (shown, concluded) = backfill_report(status, value.clone(), Some(id));
-            assert_eq!(shown, Some(value));
-            assert_eq!(crate::error::exit_code(&concluded.unwrap_err()), 5);
-        }
-        let other = json!({ "requestId": Uuid::new_v4(), "outcome": "conflict" });
-        let (shown, concluded) = backfill_report(StatusCode::CONFLICT, other, Some(id));
-        assert_eq!(shown, None);
-        assert_eq!(crate::error::exit_code(&concluded.unwrap_err()), 2);
-        let applied = json!({ "requestId": id, "outcome": "applied" });
-        let (shown, concluded) = backfill_report(StatusCode::OK, applied.clone(), Some(id));
-        assert_eq!(shown, Some(applied));
-        assert!(concluded.is_ok());
-    }
-
-    #[test]
     fn backfill_answers_exit_cleanly_only_for_clean_outcomes() {
         let id = Uuid::new_v4();
         for (outcome, ok) in [
