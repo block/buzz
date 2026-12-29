@@ -43,7 +43,7 @@ use buzz_relay_mesh::{
     FencedHeader, GoodbyeReason, MeshError, MeshStream, MeshStreamFrame, Profile,
     RelayPeerTransport, RuntimeId, StreamHello, StreamRole,
 };
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -847,40 +847,43 @@ impl HuddleOwnerRegistry {
         }
         let generation = lease.generation();
         let key = lease.huddle_key();
-        if let Some(existing) = self.entries.get(&key) {
-            // A live entry already owns this room; release our extra lease
-            // cleanly rather than leaving two renewers on one session.
-            let cancel = CancellationToken::new();
-            cancel.cancel();
-            spawn_observable_huddle_renewer(directory, lease, cancel);
-            return existing.signals();
-        }
         let cancel = CancellationToken::new();
-        let renewer = spawn_observable_huddle_renewer(directory, lease, cancel.clone());
         let draining = CancellationToken::new();
-        let lost = renewer.lost.clone();
-        self.entries.insert(
-            key,
-            HuddleOwnerEntry {
-                lost: lost.clone(),
-                draining: draining.clone(),
-                cancel: cancel.clone(),
-                generation,
-            },
-        );
+        let slot = match self.entries.entry(key) {
+            Entry::Occupied(existing) if existing.get().generation >= generation => {
+                // A live entry already owns this room; release our extra lease
+                // cleanly rather than leaving two renewers on one session.
+                cancel.cancel();
+                spawn_observable_huddle_renewer(directory, lease, cancel);
+                return existing.get().signals();
+            }
+            slot => slot,
+        };
+        let lost = spawn_observable_huddle_renewer(directory, lease, cancel.clone()).lost;
+        let entry = HuddleOwnerEntry {
+            lost: lost.clone(),
+            draining: draining.clone(),
+            cancel: cancel.clone(),
+            generation,
+        };
+        match slot {
+            // This pod lost the older lease, or it could not have acquired a
+            // newer one. The older renewer may not have noticed yet, so close
+            // the connections of that generation here.
+            Entry::Occupied(mut slot) => {
+                let older = slot.insert(entry);
+                older.lost.cancel();
+                older.cancel.cancel();
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+        }
         // Close the check→insert race with drain_all(): if shutdown began after
         // the first check but before publication, retract this exact epoch and
         // release its lease. A newer epoch, if any, is generation-fenced.
         if self.is_draining() {
-            self.entries.remove_if(&key, |_, entry| {
-                if entry.generation == generation {
-                    entry.draining.cancel();
-                    entry.cancel.cancel();
-                    true
-                } else {
-                    false
-                }
-            });
+            self.drain(key.0, key.1, generation);
             draining.cancel();
             cancel.cancel();
         }
@@ -1460,6 +1463,8 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
         // leaves this empty and the close stays silent, as before.
         let mut teardown_reason: Option<GoodbyeReason> = None;
 
+        // Leave this loop only with `break`: a `return` or `?` skips the teardown
+        // below, and the peers of this stream would keep the room and its lease.
         let result = loop {
             // Never resolves before the first admission: there is no peer to
             // tell yet.
@@ -1500,10 +1505,9 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break Ok(()),
                     };
-                    stream.send_frame(MeshStreamFrame::Data {
-                        fenced,
-                        payload: encode_control(&msg)?,
-                    }).await?;
+                    if let Err(e) = send_roster(&mut stream, fenced, &msg).await {
+                        break Err(e);
+                    }
                     continue;
                 }
                 frame = stream.recv_frame() => frame,
@@ -1656,13 +1660,7 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                             None => break Err(e),
                         },
                     };
-                    if let Err(e) = stream
-                        .send_frame(MeshStreamFrame::Data {
-                            fenced,
-                            payload: encode_control(&reply)?,
-                        })
-                        .await
-                    {
+                    if let Err(e) = send_control(&mut stream, fenced, &reply).await {
                         break Err(e);
                     }
                 }
@@ -1721,12 +1719,10 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
                     }) else {
                         break Ok(());
                     };
-                    stream
-                        .send_frame(MeshStreamFrame::Data {
-                            fenced,
-                            payload: encode_control(&roster_snapshot_msg(&room))?,
-                        })
-                        .await?;
+                    let msg = roster_snapshot_msg(&room);
+                    if let Err(e) = send_roster(&mut stream, fenced, &msg).await {
+                        break Err(e);
+                    }
                 }
                 // Owner→non-owner replies never arrive on the owner's accept
                 // side; a peer sending one is a protocol violation.
@@ -1858,6 +1854,35 @@ impl<D: HuddleDirectory + ?Sized> HuddleControlAcceptor<D> {
             },
         };
         Some(reply)
+    }
+}
+
+/// Send one control message to the pod at the other end of `stream`.
+async fn send_control(
+    stream: &mut MeshStream,
+    fenced: FencedHeader,
+    msg: &HuddleControlMsg,
+) -> Result<(), MeshError> {
+    let payload = encode_control(msg)?;
+    stream
+        .send_frame(MeshStreamFrame::Data { fenced, payload })
+        .await
+}
+
+/// Send a roster message to a registering pod. A pod whose client has left stops
+/// reading at once, while the client's `UnregisterPeer` may still wait here. So
+/// a failed write is not an error: the next read finds that leave, or fails too.
+async fn send_roster(
+    stream: &mut MeshStream,
+    fenced: FencedHeader,
+    msg: &HuddleControlMsg,
+) -> Result<(), MeshError> {
+    match send_control(stream, fenced, msg).await {
+        Err(MeshError::Transport(reason)) => {
+            debug!(session_id = %fenced.session_id, reason, "huddle roster message not sent");
+            Ok(())
+        }
+        sent => sent,
     }
 }
 
@@ -3220,6 +3245,80 @@ mod tests {
     /// way, but only a clean leave (`UnregisterPeer`) ends the Huddle. A bare
     /// stream close is transport loss: the ingress tells its clients to rejoin,
     /// so ending the Huddle there would refuse the rejoin.
+    /// A pod whose client has left stops reading its stream. The owner then
+    /// cannot send it roster messages, but must still read the leave that waits
+    /// on the stream, or see the stream end. Otherwise the client stays in the
+    /// room and keeps the lease.
+    #[tokio::test]
+    async fn failed_roster_message_does_not_hide_the_leave_behind_it() {
+        for (resync, clean_leave) in [(false, true), (true, true), (false, false)] {
+            let (owner_rt, from, session_id) = (rt(1), rt(2), Uuid::new_v4());
+            let fenced = fenced_owned_by(owner_rt, session_id);
+            let rooms = Arc::new(AudioRoomManager::new());
+            let owners = owners_with_live_entry(&rooms, fenced);
+            let room = rooms.get(community(), session_id).unwrap();
+            let endings = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let end_handler = Arc::new(RecordedRoomEnd(Arc::clone(&endings)));
+            assert!(room.end_handler.set(end_handler).is_ok());
+            let acceptor = HuddleControlAcceptor::new(
+                Arc::clone(&rooms),
+                Arc::new(NullTransport) as Arc<dyn RelayPeerTransport>,
+                Arc::new(FakeDir::default().with_live_fence(fenced)),
+                owner_rt,
+                Arc::clone(&owners),
+            );
+            let (to_client, mut from_owner) = tmpsc::unbounded_channel();
+            let (to_owner, from_client) = tmpsc::unbounded_channel();
+            let owner_stream = MeshStream::new(
+                Box::new(ChanSend(to_client)),
+                Box::new(ChanRecv(from_client)),
+            );
+            let (_, never) = tmpsc::unbounded_channel();
+            let mut client =
+                MeshStream::new(Box::new(ChanSend(to_owner)), Box::new(ChanRecv(never)));
+            let hello = huddle_hello(from, fenced);
+            let served =
+                tokio::spawn(
+                    async move { acceptor.accept_inbound(from, hello, owner_stream).await },
+                );
+            let register = HuddleControlMsg::RegisterPeer {
+                community_id: *community().as_uuid(),
+                pubkey: "remote".into(),
+                protocol_version: 2,
+            };
+            send_control(&mut client, fenced, &register).await.unwrap();
+            assert!(from_owner.recv().await.is_some(), "registered");
+
+            drop(from_owner);
+            if resync {
+                let resync = HuddleControlMsg::RosterResync;
+                send_control(&mut client, fenced, &resync).await.unwrap();
+            } else {
+                let (other, ..) = room.add_peer("other".into(), 2).unwrap();
+                room.remove_peer(other).unwrap();
+            }
+            // One thread runs both tasks: let the owner try to send first.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!served.is_finished(), "resync={resync}: it still reads");
+            if clean_leave {
+                send_clean_close(&mut client, fenced, "remote").await;
+            }
+            drop(client);
+            served.await.unwrap().unwrap();
+
+            assert!(rooms.get(community(), session_id).is_none());
+            assert!(!owners.has_entry(community(), session_id));
+            let expected = clean_leave.then(|| Some("remote".to_owned()));
+            assert_eq!(
+                *endings.lock().unwrap(),
+                Vec::from_iter(expected),
+                "resync={resync} clean_leave={clean_leave}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn remote_only_stream_close_releases_owner_room_and_lease() {
         for clean_leave in [false, true] {
@@ -3467,6 +3566,33 @@ mod tests {
     /// A second `attach` on a live room reuses the installed renewer and hands
     /// back its `lost` — and releases the extra lease so no second renewer
     /// leaks. The reused signal is the same token the first attach returned.
+    /// The pod lost its lease and got the huddle back before the old entry was
+    /// gone. The new lease must not be thrown away with the old entry, and an
+    /// older lease must not replace a newer entry.
+    #[tokio::test]
+    async fn registry_attach_replaces_an_older_generation_only() {
+        let [older_dir, newer_dir, late_dir] =
+            std::array::from_fn(|_| Arc::new(FakeDir::default()));
+        let registry = HuddleOwnerRegistry::new();
+        let session = Uuid::new_v4();
+        let older = registry.attach_signals(Arc::clone(&older_dir), lease_for(session, 7));
+        let newer = registry.attach_signals(Arc::clone(&newer_dir), lease_for(session, 8));
+
+        assert!(older.lost.is_cancelled(), "its connections must rejoin");
+        assert!(!newer.lost.is_cancelled());
+        await_release_calls(&older_dir, 1).await;
+
+        let late = registry.attach_signals(Arc::clone(&late_dir), lease_for(session, 7));
+        await_release_calls(&late_dir, 1).await;
+        assert!(!late.lost.is_cancelled(), "it gets the live signals");
+
+        registry.release(community(), session, 7);
+        assert!(registry.owns_generation(community(), session, 8));
+        assert_eq!(*newer_dir.release_calls.lock().unwrap(), 0);
+        registry.release(community(), session, 8);
+        await_release_calls(&newer_dir, 1).await;
+    }
+
     #[tokio::test]
     async fn registry_double_attach_reuses_renewer_and_releases_extra_lease() {
         let dir = Arc::new(FakeDir::default()); // renew holds, release => Released

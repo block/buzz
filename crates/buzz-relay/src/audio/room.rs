@@ -341,14 +341,33 @@ impl Room {
         true
     }
 
-    /// End a room that a forwarding client has just left empty, if a local join
-    /// has committed here: this pod may own the huddle by now, and nobody else
-    /// is left to end it. Returns `true` if the caller must run the end handler.
-    fn end_if_last(&self) -> bool {
-        let Ok(mut g) = self.guard.lock() else {
-            return false;
+    /// Take a peer out and free its index for a later allocator rotation.
+    fn take_peer(&self, g: &mut AdmissionGuard, peer_id: Uuid) -> Option<AudioPeer> {
+        let (_, peer) = self.peers.remove(&peer_id)?;
+        g.active_indices.remove(&peer.peer_index);
+        Some(peer)
+    }
+
+    /// Announce that a published peer has left.
+    fn publish_left(&self, g: &mut AdmissionGuard, peer: AudioPeer) -> RosterDelta {
+        g.roster_revision = g.roster_revision.wrapping_add(1);
+        let delta = RosterDelta {
+            revision: g.roster_revision,
+            joined: None,
+            left: Some(RosterPeer {
+                pubkey: peer.pubkey,
+                peer_index: peer.peer_index,
+                epoch: peer.epoch,
+            }),
         };
-        let ends = !g.ended && self.peers.is_empty() && self.end_handler.get().is_some();
+        let _ = self.roster_tx.send(delta.clone());
+        delta
+    }
+
+    /// Close the room to new peers if it is empty. Only the first caller to see
+    /// it empty gets `true`, so two peers that leave together end it once.
+    fn end_if_empty(&self, g: &mut AdmissionGuard) -> bool {
+        let ends = !g.ended && self.peers.is_empty();
         g.ended |= ends;
         ends
     }
@@ -547,21 +566,8 @@ impl Room {
         let Ok(mut g) = self.guard.lock() else {
             return None;
         };
-        let (_, peer) = self.peers.remove(&peer_id)?;
-        g.active_indices.remove(&peer.peer_index);
-        g.roster_revision = g.roster_revision.wrapping_add(1);
-        let delta = RosterDelta {
-            revision: g.roster_revision,
-            joined: None,
-            left: Some(RosterPeer {
-                pubkey: peer.pubkey,
-                peer_index: peer.peer_index,
-                epoch: peer.epoch,
-            }),
-        };
-        let _ = self.roster_tx.send(delta.clone());
-        drop(g);
-        Some(delta)
+        let peer = self.take_peer(&mut g, peer_id)?;
+        Some(self.publish_left(&mut g, peer))
     }
 
     /// Remove a pending (uncommitted) peer slot without emitting any roster
@@ -579,13 +585,8 @@ impl Room {
         let Ok(mut g) = self.guard.lock() else {
             return false;
         };
-        let Some((_, peer)) = self.peers.remove(&peer_id) else {
-            return false;
-        };
-        // Free the index so it can be reallocated (rotated, as usual).
-        g.active_indices.remove(&peer.peer_index);
         // No roster_revision bump, no roster_tx send — the peer was pending.
-        true
+        self.take_peer(&mut g, peer_id).is_some()
     }
 
     /// Add a peer without publishing the admission. Returns
@@ -770,31 +771,9 @@ impl Room {
     /// [`Self::remove_peer_silent_and_check_ended`].
     pub fn remove_peer_and_check_ended(&self, peer_id: Uuid) -> Option<(RosterDelta, bool)> {
         let mut g = self.guard.lock().ok()?;
-        let (_, peer) = self.peers.remove(&peer_id)?;
-        let peer_index = peer.peer_index;
-        g.active_indices.remove(&peer_index);
-        g.roster_revision = g.roster_revision.wrapping_add(1);
-        let delta = RosterDelta {
-            revision: g.roster_revision,
-            joined: None,
-            left: Some(RosterPeer {
-                pubkey: peer.pubkey,
-                peer_index,
-                epoch: peer.epoch,
-            }),
-        };
-        // Only the first task to see empty + !ended wins the auto-end.
-        // This prevents duplicate archive/48103 when two peers disconnect
-        // simultaneously and both see is_empty() == true.
-        let should_end = if !g.ended && self.peers.is_empty() {
-            g.ended = true;
-            true
-        } else {
-            false
-        };
-        let _ = self.roster_tx.send(delta.clone());
-        drop(g);
-        Some((delta, should_end))
+        let peer = self.take_peer(&mut g, peer_id)?;
+        let should_end = self.end_if_empty(&mut g);
+        Some((self.publish_left(&mut g, peer), should_end))
     }
 
     /// Like [`Self::remove_peer_silent`] but also atomically checks if the
@@ -809,18 +788,35 @@ impl Room {
         let Ok(mut g) = self.guard.lock() else {
             return (false, false);
         };
-        let Some((_, peer)) = self.peers.remove(&peer_id) else {
-            return (false, false);
-        };
-        g.active_indices.remove(&peer.peer_index);
         // No revision bump, no delta.
-        let should_end = if !g.ended && self.peers.is_empty() {
-            g.ended = true;
-            true
-        } else {
-            false
+        if self.take_peer(&mut g, peer_id).is_none() {
+            return (false, false);
+        }
+        (true, self.end_if_empty(&mut g))
+    }
+
+    /// Remove the local slot of a client that this pod forwards to another
+    /// owner. The other owner decides when the huddle ends, unless a local join
+    /// has committed here: then this pod has taken the huddle over.
+    ///
+    /// Returns `true` if the caller must end the huddle: this was the last
+    /// client, and it left by itself. A client that was told to rejoin
+    /// (`left_by_itself` is false) never ends it. The answer belongs to this
+    /// removal, so keep it: the room can be empty later because of a client that
+    /// must rejoin.
+    pub(crate) fn remove_forwarded_peer(&self, peer_id: Uuid, left_by_itself: bool) -> bool {
+        let Ok(mut g) = self.guard.lock() else {
+            return false;
         };
-        (true, should_end)
+        let Some(peer) = self.take_peer(&mut g, peer_id) else {
+            return false;
+        };
+        let owned_here = self.end_handler.get().is_some();
+        let should_end = left_by_itself && owned_here && self.end_if_empty(&mut g);
+        if peer.committed {
+            self.publish_left(&mut g, peer);
+        }
+        should_end
     }
 
     /// Fan-out a binary frame to all peers except the sender. Protocol v3
@@ -1058,12 +1054,14 @@ impl AudioRoomManager {
         self.cleanup_ended_room(room);
     }
 
-    /// Clean up after a forwarding client that left by itself. It ends the
-    /// huddle if this pod has taken it over and this client was the last one.
-    /// Do not call it for a client that was told to rejoin: use
-    /// [`Self::cleanup_if_empty`].
-    pub(crate) async fn forwarding_client_left(&self, room: &Arc<Room>, participant: Option<&str>) {
-        if room.end_if_last() {
+    /// Clean up after [`Room::remove_forwarded_peer`], with its answer.
+    pub(crate) async fn finish_forwarded_leave(
+        &self,
+        room: &Arc<Room>,
+        should_end: bool,
+        participant: Option<&str>,
+    ) {
+        if should_end {
             self.end_huddle(room, participant).await;
         } else {
             self.cleanup_if_empty(room);
@@ -1386,7 +1384,7 @@ mod tests {
             let (_, owner_peer) = f.join();
             f.own(&room, 7);
             if owner_ending {
-                room.remove_peer(forwarded).unwrap();
+                assert!(!room.remove_forwarded_peer(forwarded, true));
                 let (_, ended) = room.remove_peer_and_check_ended(owner_peer).unwrap();
                 assert!(ended);
                 assert!(!f.manager.cleanup_if_empty(&room));
@@ -1395,7 +1393,7 @@ mod tests {
             } else {
                 let (_, ended) = room.remove_peer_and_check_ended(owner_peer).unwrap();
                 assert!(!ended, "the forwarded peer is still here");
-                room.remove_peer(forwarded).unwrap();
+                assert!(!room.remove_forwarded_peer(forwarded, false));
                 assert!(f.manager.cleanup_if_empty(&room));
             }
             assert!(!f.is_owner(), "owner_ending={owner_ending}");
@@ -1405,6 +1403,31 @@ mod tests {
                 room.add_peer_pending("remote".into(), 2).unwrap_err(),
                 AdmissionError::Ended
             );
+        }
+    }
+
+    /// The answer whether a forwarded client ends the huddle belongs to its own
+    /// removal. Both clients are gone before either one cleans up.
+    #[test]
+    fn forwarded_client_ends_the_huddle_only_if_it_goes_last_and_by_itself() {
+        for (owned_here, last_left_by_itself) in [(true, true), (true, false), (false, true)] {
+            let f = Fixture::new();
+            let (room, first) = f.join();
+            let (_, last) = f.join();
+            if owned_here {
+                f.own(&room, 7);
+            }
+            room.commit_peer(first);
+            let mut roster = room.subscribe_roster();
+
+            assert!(!room.remove_forwarded_peer(first, true), "one is left");
+            let ends = room.remove_forwarded_peer(last, last_left_by_itself);
+            // The caller that ends the huddle removes the room, nobody else.
+            let removed = f.manager.cleanup_if_empty(&room);
+            // Only the first one was committed. A pending slot leaves silently.
+            let announced = std::iter::from_fn(|| roster.try_recv().ok()).count();
+            let expected = owned_here && last_left_by_itself;
+            assert_eq!((ends, removed, announced), (expected, !expected, 1));
         }
     }
 

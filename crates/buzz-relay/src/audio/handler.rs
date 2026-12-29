@@ -1879,9 +1879,9 @@ async fn run_active_audio_connection(
             // the publication trigger on the owner side; without it, the owner's
             // `pending_registered` slot stays and nobody sees the peer. The join
             // is committed but has no owner visibility, so tear it down here:
-            // remove peer from the local room (loud, since committed), send
-            // clean close to the owner, emit 48102, return. The client's WS
-            // will be closed so it can rejoin against a fresh owner dial.
+            // remove peer from the local room (loud, since committed), close the
+            // owner stream, emit 48102, return. The client's WS will be closed
+            // so it can rejoin against a fresh owner dial.
             //
             // Hung stream (CommitConfirmed never sent, stream stays open): with
             // COMMIT_CONFIRM_SEND_TIMEOUT, the confirm attempt is bounded. If the
@@ -1958,10 +1958,10 @@ async fn run_active_audio_connection(
                      join (committed ⇒ exactly one leave)"
                 );
                 guard.peer = None;
-                room.remove_peer(peer_id);
                 // Nothing else can have cancelled it yet: the owner's control
                 // stream is not read before the confirm.
                 let client_left = cancel.is_cancelled();
+                let should_end = room.remove_forwarded_peer(peer_id, client_left);
                 // Client termination first, bounded by one shared deadline: the
                 // queued FI denial (present when expiry won the race above) must
                 // precede Close, and neither may wait on the owner stream below.
@@ -1983,10 +1983,14 @@ async fn run_active_audio_connection(
                     let _ = tokio::time::timeout_at(deadline, ws_send.send(close)).await;
                 }
                 hand_off_socket(ws_recv, Some(ws_send));
-                if let (Some(session), Some(ref mut stream)) = (
-                    guard.take_remote_session().as_ref(),
-                    guard.take_remote_stream().as_mut(),
-                ) {
+                // A clean close says that the client left, and the owner ends the
+                // huddle after the last one. A client that must rejoin only
+                // drops the stream.
+                let remote = guard
+                    .take_remote_session()
+                    .zip(guard.take_remote_stream())
+                    .filter(|_| client_left);
+                if let Some((session, mut stream)) = remote {
                     // Bounded: a stalled owner stream must not hold the teardown
                     // path. Best-effort delivery within CLEAN_CLOSE_SEND_TIMEOUT;
                     // compensating committed-peer cleanup (remove_peer + 48102)
@@ -1994,7 +1998,7 @@ async fn run_active_audio_connection(
                     let _ = tokio::time::timeout(
                         CLEAN_CLOSE_SEND_TIMEOUT,
                         crate::audio::join::send_clean_close(
-                            stream,
+                            &mut stream,
                             session.fenced(),
                             session.pubkey(),
                         ),
@@ -2016,14 +2020,10 @@ async fn run_active_audio_connection(
                     },
                 )
                 .await;
-                if client_left {
-                    state
-                        .audio_rooms
-                        .forwarding_client_left(&room, Some(&pubkey_hex))
-                        .await;
-                } else {
-                    state.audio_rooms.cleanup_if_empty(&room);
-                }
+                state
+                    .audio_rooms
+                    .finish_forwarded_leave(&room, should_end, Some(&pubkey_hex))
+                    .await;
                 guard.release_before_commit().await;
                 return;
             }
@@ -2351,43 +2351,36 @@ async fn run_active_audio_connection(
     if let Some(expiry_task) = nip_fi_audio_expiry_task {
         let _ = expiry_task.await;
     }
-    // Atomic owner remove + end check: remove_peer_and_check_ended holds the
-    // AdmissionGuard lock across index recycling AND the is_empty + ended=true
-    // check. Ingress mirrors never archive authoritative huddle state; they
-    // remove locally and let the owner decide room lifetime.
-    let removal = if remote_session.is_some() {
-        room.remove_peer(peer_id).map(|delta| (delta, false))
+    // Remove the peer and decide whether the huddle ends in one step, under the
+    // AdmissionGuard lock: by the time the leave is published, the room can be
+    // empty for another reason. A forwarding pod does not own the roster, so it
+    // omits its local delta: that revision would be plausible but wrong.
+    let (removal, should_end) = if remote_session.is_some() {
+        let should_end = room.remove_forwarded_peer(peer_id, forwarding_client_left);
+        (None, should_end)
     } else {
         room.remove_peer_and_check_ended(peer_id)
+            .map_or((None, false), |(delta, ends)| (Some(delta), ends))
     };
-    let removal_revision = if remote_session.is_none() {
-        removal.as_ref().map(|(delta, _)| delta.revision)
-    } else {
-        // The ingress mirror's local revision is not the owner's authoritative
-        // ordering. Omit it rather than publishing a plausible-but-wrong value.
-        None
-    };
-    let should_auto_end = removal.as_ref().map(|(_, ended)| *ended).unwrap_or(false);
+    let removal_revision = removal.as_ref().map(|delta| delta.revision);
 
-    if remote_session.is_none() {
-        if let Some((delta, _)) = removal {
-            if let Some(left) = delta.left {
-                let left_msg = serde_json::json!({
-                    "type": "left",
-                    "revision": delta.revision,
-                    "pubkey": left.pubkey,
-                    "peer_index": left.peer_index,
-                    "epoch": left.epoch,
-                })
-                .to_string();
-                room.broadcast_control(left_msg);
-            } else {
-                warn!(
-                    channel_id = %channel_id,
-                    revision = delta.revision,
-                    "audio peer removal delta did not include the removed peer"
-                );
-            }
+    if let Some(delta) = removal {
+        if let Some(left) = delta.left {
+            let left_msg = serde_json::json!({
+                "type": "left",
+                "revision": delta.revision,
+                "pubkey": left.pubkey,
+                "peer_index": left.peer_index,
+                "epoch": left.epoch,
+            })
+            .to_string();
+            room.broadcast_control(left_msg);
+        } else {
+            warn!(
+                channel_id = %channel_id,
+                revision = delta.revision,
+                "audio peer removal delta did not include the removed peer"
+            );
         }
     }
 
@@ -2412,14 +2405,12 @@ async fn run_active_audio_connection(
     // the renewer stops cleanly (silent, not owner-loss). When another leaver
     // owns finalization, that leaver removes the room: its ended admission gate
     // stays installed while archival is in flight.
-    if forwarding_client_left {
+    if remote_session.is_some() {
         state
             .audio_rooms
-            .forwarding_client_left(&room, Some(&pubkey_hex))
+            .finish_forwarded_leave(&room, should_end, Some(&pubkey_hex))
             .await;
-    } else if remote_session.is_some() {
-        state.audio_rooms.cleanup_if_empty(&room);
-    } else if should_auto_end {
+    } else if should_end {
         state.audio_rooms.end_huddle(&room, Some(&pubkey_hex)).await;
     }
 
@@ -3098,8 +3089,10 @@ impl HuddleAdmissionGuard {
             return;
         };
         if was_remote {
-            room.remove_peer_silent(pid);
-            self.audio_rooms.forwarding_client_left(&room, None).await;
+            let should_end = room.remove_forwarded_peer(pid, true);
+            self.audio_rooms
+                .finish_forwarded_leave(&room, should_end, None)
+                .await;
             return;
         }
         let (_, should_end) = room.remove_peer_silent_and_check_ended(pid);
@@ -12897,6 +12890,16 @@ mod tests {
                 assert_eq!(self.event_count(48103).await, 0, "the huddle goes on");
             }
 
+            async fn wait_for_leaves(&self, count: i64) {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while self.event_count(48102).await < count {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the leave is published");
+            }
+
             async fn wait_until_room_is_gone(&self, room: &Arc<crate::audio::room::Room>) {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     while self.room().is_some_and(|now| Arc::ptr_eq(&now, room)) {
@@ -13091,8 +13094,9 @@ mod tests {
         /// forwarded client leaves last, so it has to end the huddle, also when
         /// the room outlived an earlier ownership of this pod.
         ///
-        /// Mutation: use `cleanup_if_empty` for that leave → no ending. Keep the
-        /// generation in `CommittedRoomEnd` → no ending after a second takeover.
+        /// Mutation: always answer `false` in `remove_forwarded_peer` → no ending.
+        /// Keep the generation in `CommittedRoomEnd` → no ending after a second
+        /// takeover.
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         #[tokio::test]
         async fn last_forwarded_client_ends_a_huddle_that_this_pod_took_over() {
@@ -13155,6 +13159,69 @@ mod tests {
             assert!(released, "owner entry or lease kept");
             assert!(pod.room().is_none());
             assert_eq!(pod.event_count(48103).await, 0, "the client rejoins");
+        }
+
+        /// Two forwarded clients are the last ones in a huddle that this pod took
+        /// over. The first leaves by itself. The other one goes while that leave
+        /// is being published, so it alone decides whether the huddle ends,
+        /// whichever leave is published first.
+        ///
+        /// Mutation: decide after the publication, when the room is empty for both
+        /// → the first leave archives the huddle of a client that must rejoin.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn only_the_last_of_two_forwarded_clients_decides_the_ending() {
+            for (last_rejoins, first_publishes_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let case =
+                    format!("last_rejoins={last_rejoins} first_first={first_publishes_first}");
+                let (pod, far_owners, far_owner) = ForwardingLeave::far_owned_pod().await;
+                let (community, generation) = (pod.tenant.community(), far_owner.generation());
+                let (mut first, first_server) = pod.join().await;
+                let (mut last, last_server) = pod.join().await;
+                pod.far_owner_gives_up(&far_owner).await;
+                let (mut owner, owner_server) = pod.join().await;
+                pod.leave_others(&mut owner).await;
+                pod.wait_for_leaves(1).await;
+
+                let room = pod.room().expect("shared room");
+                let (leaving, publish_first) =
+                    crate::nip_fi_test_hooks::audio_leave_hook::arm(community);
+                first.close(None).await.unwrap();
+                arrives(leaving, "the first leave reaches its publication").await;
+                let (leaving, publish_last) =
+                    crate::nip_fi_test_hooks::audio_leave_hook::arm(community);
+                if last_rejoins {
+                    assert!(far_owners.drain(community, pod.channel_id, generation));
+                } else {
+                    last.close(None).await.unwrap();
+                }
+                arrives(leaving, "the last leave reaches its publication").await;
+                assert!(room.is_empty());
+
+                let mut publish = [publish_first, publish_last];
+                if !first_publishes_first {
+                    publish.reverse();
+                }
+                publish[0].notify_one();
+                pod.wait_for_leaves(2).await;
+                // Only a first leave that must leave the ending to the last one
+                // keeps the room.
+                if last_rejoins || !first_publishes_first {
+                    pod.wait_until_room_is_gone(&room).await;
+                }
+                publish[1].notify_one();
+                pod.wait_for_leaves(3).await;
+                let released = pod.wait_until_released().await;
+                for server in [first_server, last_server, owner_server] {
+                    server.abort();
+                }
+                assert!(released, "{case}: owner entry or lease kept");
+                assert!(pod.room().is_none(), "{case}");
+                let endings = pod.event_count(48103).await;
+                assert_eq!(endings, i64::from(!last_rejoins), "{case}");
+            }
         }
 
         /// A join finds that this pod owns the huddle and holds no lease itself.
@@ -17153,7 +17220,11 @@ mod tests {
                 "P3: exactly one 48102"
             );
             assert!(!bob_in_room(&h), "P3: committed peer must be removed");
-            assert_eq!(ended.count(), 0, "P3: Bob is told to rejoin");
+            assert_eq!(
+                (ended.count(), owner_unregister_attempted(&h)),
+                (0, false),
+                "P3: Bob must rejoin, so nobody hears that Bob left"
+            );
             server.abort();
         }
 
@@ -17244,7 +17315,11 @@ mod tests {
                 1,
                 "F3: exactly one 48102"
             );
-            assert_eq!(ended.count(), 1, "F3: Bob was the last one in the room");
+            assert_eq!(
+                (ended.count(), owner_unregister_attempted(&h)),
+                (1, true),
+                "F3: Bob was the last one in the room, and the owner hears that Bob left"
+            );
             server.abort();
         }
 
@@ -17461,8 +17536,9 @@ mod tests {
         /// any byte reaches the owner, so the owner holds Bob as an uncommitted
         /// pending slot; the failure then yields the combined outcome: the
         /// co-located observer (Carol) never sees Bob, Bob's client is terminated,
-        /// exactly one 48102 is committed, the owner receives `UnregisterPeer`
-        /// for Bob before the stream ends, and the owner's slot is released.
+        /// exactly one 48102 is committed, and the owner's slot is released. Bob
+        /// has to rejoin, so the owner sees the stream end with no
+        /// `UnregisterPeer`, and does not end the huddle after its last peer.
         ///
         /// Scope: the stall happens before any write; partial-write
         /// cancellation on a real iroh send half is not exercised.
@@ -17470,8 +17546,8 @@ mod tests {
         /// Mutation oracles: P2 (unconditional pre-confirm
         /// `broadcast_control_except`) → Carol's queue holds Bob's `joined`;
         /// P6 (delete the confirm-failure arm's `remove_peer` + 48102) → zero
-        /// 48102 rows and Bob stays in the room; P7 (delete `send_clean_close`)
-        /// → the owner sees the stream end with no `UnregisterPeer`.
+        /// 48102 rows and Bob stays in the room; P7 (send the clean close for a
+        /// client that must rejoin) → the owner ends the huddle.
         #[tokio::test]
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         async fn confirm_failure_combined_outcome_no_orphan_join_exactly_one_48102() {
@@ -17500,13 +17576,13 @@ mod tests {
             owners.install_for_test(h.tenant.community(), h.channel_id, OWNER_GENERATION);
             // Owner-local Alice holds owner index 0, so Bob's owner-assigned
             // index (1) does not collide with Carol's ingress-local index 0.
-            let _alice_rx = {
+            let alice = {
                 let room = owner_rooms.get_or_create(h.tenant.community(), h.channel_id);
-                let (alice_id, _, _, audio_rx, ctrl_rx, _) = room
+                let (alice, ..) = room
                     .add_peer(nostr::Keys::generate().public_key().to_hex(), 2)
                     .expect("F2: add Alice");
-                room.mark_committed(alice_id);
-                (audio_rx, ctrl_rx)
+                room.mark_committed(alice);
+                alice
             };
             let carol_hex = nostr::Keys::generate().public_key().to_hex();
             let (_carol_audio_rx, mut carol_ctrl_rx) = {
@@ -17548,6 +17624,8 @@ mod tests {
                     .any(|p| p.pubkey == h.member_hex),
                 "F2: the owner roster must exclude pending Bob"
             );
+            owner_room.remove_peer(alice).expect("F2: Alice leaves");
+            let ended = CountedRoomEnd::install(&owner_room);
 
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -17578,30 +17656,21 @@ mod tests {
                 .expect("F2: owner stream was opened");
             tokio::time::timeout(std::time::Duration::from_secs(5), owner_task)
                 .await
-                .expect("F2: owner control loop must finish after the clean close")
+                .expect("F2: owner control loop must finish after the stream ends")
                 .expect("F2: owner task panicked")
                 .expect("F2: owner control loop error");
             let received = received.lock().expect("received lock").clone();
-            let unregister_at = received.iter().position(|f| {
-                matches!(f, Some(MeshStreamFrame::Data { payload, .. })
-                if matches!(
-                    crate::audio::join::decode_control(payload),
-                    Ok(crate::audio::join::HuddleControlMsg::UnregisterPeer { ref pubkey })
-                        if *pubkey == h.member_hex
-                ))
-            });
-            let end_at = received
-                .iter()
-                .position(|f| matches!(f, None | Some(MeshStreamFrame::Goodbye { .. })));
             assert!(
-                matches!((unregister_at, end_at), (Some(u), Some(e)) if u < e),
-                "F2: owner must receive UnregisterPeer for Bob before Goodbye/stream end; \
+                matches!(&received[..], [Some(MeshStreamFrame::Data { .. }), None]),
+                "F2: owner must see only the registration and the stream end; \
                  got {received:?}"
             );
-            assert_eq!(
-                bob_slot(&owner_room),
-                None,
-                "F2: the owner's pending slot must be released"
+            assert_eq!(ended.count(), 0, "F2: the huddle waits for Bob's rejoin");
+            assert!(
+                owner_rooms
+                    .get(h.tenant.community(), h.channel_id)
+                    .is_none(),
+                "F2: Bob's pending slot and then the empty room must be removed"
             );
             server.abort();
         }
