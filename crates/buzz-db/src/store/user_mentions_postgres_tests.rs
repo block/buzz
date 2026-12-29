@@ -21,6 +21,9 @@ const LEASE: Duration = Duration::from_secs(300);
 #[path = "user_mentions_activation_postgres_tests.rs"]
 mod activation_postgres_tests;
 
+#[path = "user_mentions_backfill_postgres_tests.rs"]
+mod backfill_postgres_tests;
+
 struct Fixture {
     db: Db,
     community: CommunityId,

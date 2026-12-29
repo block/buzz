@@ -600,3 +600,278 @@ async fn the_moderation_home_channel_backfill_is_started_by_an_operator() {
             .expect("read the repaired row");
     assert_eq!(stored, Some(uuid::Uuid::nil()));
 }
+
+/// The shipped reminder repair is registered but not automatic. An operator's
+/// start finds a reminder stored without a due item, and the production worker,
+/// not the test, queues the item the reminder worker delivers from.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_reminder_due_items_backfill_is_started_by_an_operator() {
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    let db = db().await;
+    let store = db.backfill_store();
+    let id = "reminder.due_items.v1";
+    let community = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("reminders-{}.example", community.simple()))
+        .execute(db.pool())
+        .await
+        .expect("insert community");
+    let now = chrono::Utc::now().timestamp();
+    let event = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_EVENT_REMINDER as u16),
+        "due",
+    )
+    .tags([
+        Tag::parse(["d", "legacy"]).expect("d tag"),
+        Tag::parse(["not_before", &(now + 60).to_string()]).expect("not_before tag"),
+    ])
+    .custom_created_at(nostr::Timestamp::from_secs(now as u64))
+    .sign_with_keys(&Keys::generate())
+    .expect("sign reminder");
+    db.insert_event(
+        buzz_db::Scope::Home(buzz_core::CommunityId::from_uuid(community)),
+        &event,
+    )
+    .await
+    .expect("store the reminder");
+    // Stored by a relay that predates the queue: no item.
+    sqlx::query("DELETE FROM outbox WHERE community_id = $1")
+        .bind(community)
+        .execute(db.pool())
+        .await
+        .expect("drop the item");
+
+    let registrations = super::registrations(false).expect("build the registrations");
+    let shipped = registrations
+        .iter()
+        .find(|registration| registration.definition.id().as_str() == id)
+        .expect("the definition is registered");
+    assert!(!shipped.automatic);
+    let definition = Arc::clone(&shipped.definition);
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(&db, catalog(registrations, true), Arc::clone(&gate))
+        .await
+        .expect("prepare");
+    assert!(
+        !gate.load(Ordering::Acquire),
+        "a manual-only definition adds no gate"
+    );
+    assert_eq!(state(&store, id).await, Some(BackfillState::Pending));
+
+    let control = definition
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
+        .await
+        .expect("operator start");
+    assert!(
+        matches!(
+            &control,
+            Audited::Fresh(Control::Applied(record)) if record.state == BackfillState::Running
+        ),
+        "an unqueued reminder leaves work to do: {control:?}"
+    );
+    let items = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM outbox WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(db.pool())
+            .await
+            .expect("count items")
+    };
+    assert_eq!(items().await, 0, "nothing but the worker queues it");
+
+    run_until(backfills, async || {
+        state(&store, id).await == Some(BackfillState::Completed)
+    })
+    .await;
+    assert_eq!(items().await, 1);
+    let dedup: String = sqlx::query_scalar(
+        "SELECT dedup_key FROM outbox WHERE community_id = $1 AND kind = 'reminder.due'",
+    )
+    .bind(community)
+    .fetch_one(db.pool())
+    .await
+    .expect("read the item");
+    assert_eq!(dedup, event.id.to_hex());
+}
+
+/// Insert a community and return its id.
+async fn legacy_community(db: &Db) -> uuid::Uuid {
+    let community = uuid::Uuid::new_v4();
+    sqlx::query("INSERT INTO communities (id, host) VALUES ($1, $2)")
+        .bind(community)
+        .bind(format!("legacy-{}.example", community.simple()))
+        .execute(db.pool())
+        .await
+        .expect("insert community");
+    community
+}
+
+/// Start the shipped definition `id` as an operator, check that nothing
+/// repaired the legacy row yet (`legacy_rows` counts them), and let the
+/// production worker run it to completion.
+async fn operator_runs_shipped_definition(db: &Db, id: &str, legacy_rows: &str) {
+    let store = db.backfill_store();
+    let registrations = super::registrations(false).expect("build the registrations");
+    let shipped = registrations
+        .iter()
+        .find(|registration| registration.definition.id().as_str() == id)
+        .expect("the definition is registered");
+    assert!(!shipped.automatic);
+    let definition = Arc::clone(&shipped.definition);
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(db, catalog(registrations, true), Arc::clone(&gate))
+        .await
+        .expect("prepare");
+    assert!(
+        !gate.load(Ordering::Acquire),
+        "a manual-only definition adds no gate"
+    );
+    assert_eq!(state(&store, id).await, Some(BackfillState::Pending));
+
+    let control = definition
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
+        .await
+        .expect("operator start");
+    assert!(
+        matches!(
+            &control,
+            Audited::Fresh(Control::Applied(record)) if record.state == BackfillState::Running
+        ),
+        "a legacy row leaves work to do: {control:?}"
+    );
+    let legacy: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(legacy_rows.to_owned()))
+        .fetch_one(db.pool())
+        .await
+        .expect("count legacy rows");
+    assert!(legacy > 0, "nothing but the worker repairs them");
+
+    run_until(backfills, async || {
+        state(&store, id).await == Some(BackfillState::Completed)
+    })
+    .await;
+}
+
+/// The shipped workflow repair is registered but not automatic: it ships with
+/// the writers it depends on. The production worker, not the test, rewrites a
+/// legacy workflow to the home id and its run to the workflow's channel.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_workflow_home_channel_backfill_is_started_by_an_operator() {
+    let db = db().await;
+    let community = legacy_community(&db).await;
+    let (home_workflow, channel_workflow) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let channel = uuid::Uuid::new_v4();
+    for (id, workflow_channel) in [(home_workflow, None), (channel_workflow, Some(channel))] {
+        sqlx::query(
+            "INSERT INTO workflows (community_id, id, name, owner_pubkey, channel_id, definition, \
+                                    definition_hash) \
+             VALUES ($1, $2, 'w', sha256('o'::bytea), $3, '{}'::jsonb, sha256('d'::bytea))",
+        )
+        .bind(community)
+        .bind(id)
+        .bind(workflow_channel)
+        .execute(db.pool())
+        .await
+        .expect("seed a legacy workflow");
+        sqlx::query(
+            "INSERT INTO workflow_runs (community_id, id, workflow_id) VALUES ($1, $2, $3)",
+        )
+        .bind(community)
+        .bind(id)
+        .bind(id)
+        .execute(db.pool())
+        .await
+        .expect("seed a legacy run");
+    }
+
+    operator_runs_shipped_definition(
+        &db,
+        "workflow.home_channel.v1",
+        "SELECT count(*) FROM workflow_runs WHERE channel_id IS NULL",
+    )
+    .await;
+    let stored: Vec<(uuid::Uuid, Option<uuid::Uuid>, Option<uuid::Uuid>)> = sqlx::query_as(
+        "SELECT w.id, w.channel_id, r.channel_id FROM workflows w \
+         JOIN workflow_runs r ON r.community_id = w.community_id AND r.id = w.id \
+         WHERE w.community_id = $1",
+    )
+    .bind(community)
+    .fetch_all(db.pool())
+    .await
+    .expect("read the repaired rows");
+    assert_eq!(stored.len(), 2);
+    for (id, workflow, run) in stored {
+        let want = if id == home_workflow {
+            uuid::Uuid::nil()
+        } else {
+            channel
+        };
+        assert_eq!(run, Some(want));
+        assert_eq!(
+            workflow,
+            Some(if id == home_workflow {
+                uuid::Uuid::nil()
+            } else {
+                channel
+            })
+        );
+    }
+}
+
+/// The shipped reaction repair is registered but not automatic. The
+/// production worker rewrites a legacy reaction to its target's channel.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_reaction_channel_backfill_is_started_by_an_operator() {
+    let db = db().await;
+    let community = legacy_community(&db).await;
+    let channel = uuid::Uuid::new_v4();
+    let created = chrono::DateTime::parse_from_rfc3339("2026-03-15T00:00:00Z")
+        .expect("a valid timestamp")
+        .to_utc();
+    sqlx::query(
+        "INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, \
+                             channel_id) \
+         VALUES ($1, sha256('target'::bytea), sha256('p'::bytea), $2, 9, '[]'::jsonb, 'x', \
+                 sha256('s'::bytea), $3)",
+    )
+    .bind(community)
+    .bind(created)
+    .bind(channel)
+    .execute(db.pool())
+    .await
+    .expect("seed the target event");
+    sqlx::query(
+        "INSERT INTO reactions (community_id, event_created_at, event_id, pubkey, emoji) \
+         VALUES ($1, $2, sha256('target'::bytea), sha256('u'::bytea), 'a')",
+    )
+    .bind(community)
+    .bind(created)
+    .execute(db.pool())
+    .await
+    .expect("seed a legacy reaction");
+
+    operator_runs_shipped_definition(
+        &db,
+        "reaction.channel.v1",
+        "SELECT count(*) FROM reactions WHERE channel_id IS NULL",
+    )
+    .await;
+    let stored: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT channel_id FROM reactions WHERE community_id = $1")
+            .bind(community)
+            .fetch_one(db.pool())
+            .await
+            .expect("read the repaired row");
+    assert_eq!(stored, Some(channel));
+}

@@ -937,7 +937,16 @@ fn has_any_tenant_local_chokepoint(source: &str) -> bool {
         || source.contains(COMMUNITY_CHOKEPOINT_LEGACY_MARKER)
 }
 
-const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 2] = ["&mut CommunityTx", "&mut crate::CommunityTx"];
+/// `AdmittedCommunity` is the proof `BackfillTx::admit_community_for_write`
+/// returns. It has private fields, no constructor and a lifetime tied to the
+/// batch transaction, so a writer that takes one was admitted by construction.
+/// A bare `&mut BackfillTx` is not a route: the framework builds it before any
+/// community is admitted.
+const COMMUNITY_TX_SIGNATURE_MARKERS: [&str; 3] = [
+    "&mut CommunityTx",
+    "&mut crate::CommunityTx",
+    "AdmittedCommunity<",
+];
 
 const GUARDED_TX_ADAPTER_METHOD_PINS: [(&str, &str); 1] = [(
     "pub async fn replace_member_event(",
@@ -1134,6 +1143,39 @@ pub async fn unguarded_writer(pool: &sqlx::PgPool) {
             .iter()
             .any(|name| name.starts_with("pub async fn guarded_writer(")),
         "guarded writer must remain allowed; violations: {violations:?}"
+    );
+}
+
+#[test]
+fn serving_table_policy_requires_the_admission_proof_for_backfill_writers() {
+    let proof = r#"
+async fn set_channels(mut admitted: AdmittedCommunity<'_>, rows: &[Row]) -> StepResult<()> {
+    sqlx::query("UPDATE reactions SET channel_id = $1 WHERE community_id = $2")
+        .execute(admitted.conn())
+        .await?;
+    Ok(())
+}
+"#;
+    assert!(
+        syntactic_guarded_write_route_violations(proof).is_empty(),
+        "a writer that takes the admission proof is a route"
+    );
+
+    let bare = r#"
+async fn set_channels(tx: &mut BackfillTx, rows: &[Row]) -> StepResult<()> {
+    sqlx::query("UPDATE reactions SET channel_id = $1 WHERE community_id = $2")
+        .execute(tx.conn())
+        .await?;
+    Ok(())
+}
+"#;
+    let violations = syntactic_guarded_write_route_violations(bare);
+    assert!(
+        violations
+            .iter()
+            .any(|name| name.starts_with("async fn set_channels(")),
+        "a bare `&mut BackfillTx` is built before admission and is not a route; \
+         violations: {violations:?}"
     );
 }
 

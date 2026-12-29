@@ -30,3 +30,20 @@ fn the_example_definition_is_registered_only_when_enabled() {
         "the example never holds readiness, even in automatic mode"
     );
 }
+
+/// The per-user mentions backfill ships with the worker that fills the same
+/// table, so an operator starts it: it adds no readiness gate, even in
+/// automatic mode. It waits for the activation marker by itself.
+#[test]
+fn the_user_mentions_backfill_is_registered_and_operator_started() {
+    let id = BackfillId::new(buzz_db::user_mentions_backfill::USER_MENTIONS_BACKFILL_ID)
+        .expect("valid id");
+    let shipped = registrations(false).expect("registrations");
+    let registration = shipped
+        .iter()
+        .find(|r| r.definition.id() == &id)
+        .expect("registered");
+    assert!(!registration.automatic);
+    let catalog = Catalog::new(shipped, true).expect("catalog");
+    assert!(!catalog.gates_readiness(&id));
+}

@@ -28,6 +28,10 @@ use buzz_db::backfill::{
     EventsWalk, ExecutionLimits, ValidationOutcome,
 };
 use buzz_db::moderation_home_backfill::ModerationHomeChannel;
+use buzz_db::reaction_channel_backfill::ReactionChannel;
+use buzz_db::reminder_due_backfill::ReminderDueItems;
+use buzz_db::user_mentions_backfill::UserMentionsIndex;
+use buzz_db::workflow_home_backfill::WorkflowHomeChannel;
 use buzz_db::Db;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -69,12 +73,35 @@ pub struct Registration {
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
 pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = vec![Registration {
-        definition: Arc::new(
-            ModerationHomeChannel::new().context("moderation home channel backfill")?,
-        ),
+    let mut registrations = vec![
+        Registration {
+            definition: Arc::new(
+                ModerationHomeChannel::new().context("moderation home channel backfill")?,
+            ),
+            automatic: false,
+        },
+        // Queues a due item for each pending reminder that has none, so the
+        // reminder catch-up scan can go. An operator starts it once every relay
+        // queues items for new reminders.
+        Registration {
+            definition: Arc::new(ReminderDueItems::new().context("reminder due items backfill")?),
+            automatic: false,
+        },
+        // Waits for the index activation marker, so an operator may start it
+        // before any relay activates the index.
+        Registration {
+            definition: Arc::new(UserMentionsIndex::new().context("user mentions backfill")?),
+            automatic: false,
+        },
+    ];
+    registrations.push(Registration {
+        definition: Arc::new(ReactionChannel::new().context("reaction channel backfill")?),
         automatic: false,
-    }];
+    });
+    registrations.push(Registration {
+        definition: Arc::new(WorkflowHomeChannel::new().context("workflow home channel backfill")?),
+        automatic: false,
+    });
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),

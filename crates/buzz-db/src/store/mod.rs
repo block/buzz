@@ -75,8 +75,23 @@ mod home_channel_writers_postgres_tests;
 #[cfg(test)]
 mod moderation_home_backfill_postgres_tests;
 
+#[cfg(test)]
+mod reaction_channel_backfill_postgres_tests;
+
+#[cfg(test)]
+mod workflow_home_backfill_postgres_tests;
+
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
+
+/// Backfill: the target event's channel on old reaction rows.
+pub mod reaction_channel_backfill;
+
+/// Backfill: the home channel id on old workflow rows.
+pub mod workflow_home_backfill;
+
+/// Backfill: the per-user mentions index for mentions stored before activation.
+pub mod user_mentions_backfill;
 
 /// Home feed queries.
 pub mod feed;
@@ -123,6 +138,12 @@ pub mod relay_members;
 pub mod relay_operators;
 /// Event-reminder delivery query, claim, and release persistence.
 pub mod reminder;
+
+#[cfg(test)]
+mod reminder_due_backfill_postgres_tests;
+
+/// Backfill: a due item for each pending reminder that has none.
+pub mod reminder_due_backfill;
 /// Replaceable-event persistence and coordinate locking.
 pub mod replaceable;
 /// NIP-SL schedule state and its conditional transitions.
