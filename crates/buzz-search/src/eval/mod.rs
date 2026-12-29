@@ -92,8 +92,9 @@ pub struct Evaluator<'a> {
     pub relay: [u8; 32],
 }
 
-/// One page of hits as a client receives them, with those that not everyone
-/// may read now taken out.
+/// One page of an engine's hits, with those that not everyone may read now
+/// taken out. The relay also replaces such hits with later ones; a page here
+/// stays short, so it holds only what the engine ranked on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Page {
     /// How many hits the engine returned, before any was dropped.

@@ -88,8 +88,8 @@ For each shape and engine, the report gives:
 - `mrr`: the mean of 1 / rank, counting a miss as 0
 - `top1` and `top3`: the share of messages ranked first, and in the first
   three
-- `recall60`: the share found in the first 60 hits, which is all a client
-  fetches
+- `recall60`: the share found in the engine's first 60 hits, the page size a client
+  asks for
 
 When both engines ran, `paired` gives OpenSearch minus Postgres with a 95%
 interval. Three means follow, each giving its shapes the same weight:
