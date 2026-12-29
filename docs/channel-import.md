@@ -151,6 +151,8 @@ a later session sees everything an earlier one imported into the channel.
   update it.
 - **Deleted messages stay deleted.** A message that was imported and then deleted
   in Buzz is skipped too.
+- **Skipped messages need no media access.** Only the attachments of new messages
+  are authorized against the importer.
 - **Replies find earlier parents.** A new reply attaches to a parent that an
   earlier batch or an earlier session imported. If that parent was deleted, the
   reply is imported as a top-level message.

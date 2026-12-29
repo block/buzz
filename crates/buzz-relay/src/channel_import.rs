@@ -85,13 +85,19 @@ pub fn validate_canonical_attachment_url(
 
 /// Collect and validate every canonical local Blossom SHA-256 hash referenced
 /// by `messages[].attachments[].url` so the HTTP handler can authorize them
-/// against the authenticated importer before signing or persisting.
+/// against the authenticated importer before signing or persisting. Messages in
+/// `imported` are left out: [`prepare_import_batch`] skips them, so their
+/// attachments are not published again.
 pub fn extract_batch_attachment_hashes(
     messages: &[ImportMessage],
+    imported: &HashMap<String, MappedImportEvent>,
     media_base_url: &str,
 ) -> buzz_db::Result<BTreeSet<String>> {
     let mut hashes = BTreeSet::new();
-    for msg in messages {
+    let new_messages = messages
+        .iter()
+        .filter(|msg| !imported.contains_key(&msg.source_message_id));
+    for msg in new_messages {
         for att in &msg.attachments {
             if let Some(ref url) = att.url {
                 let hash = validate_canonical_attachment_url(att, url, media_base_url)?;
@@ -618,7 +624,7 @@ mod tests {
         let batch = prepare_import_batch(
             &keys,
             &session,
-            &[root, reply1, reply2],
+            &[root.clone(), reply1, reply2],
             &HashMap::new(),
             &policy,
         )
@@ -673,9 +679,38 @@ mod tests {
             reactions: Vec::new(),
             is_synthetic_stub: false,
         };
-        let err = prepare_import_batch(&keys, &session, &[unauth_msg], &HashMap::new(), &policy)
-            .expect_err("unauthorized local media blob must be rejected");
+        let err = prepare_import_batch(
+            &keys,
+            &session,
+            std::slice::from_ref(&unauth_msg),
+            &HashMap::new(),
+            &policy,
+        )
+        .expect_err("unauthorized local media blob must be rejected");
         assert!(matches!(err, DbError::AccessDenied(_)));
+
+        // Once imported, the message is skipped, so a re-import neither asks
+        // for access to its media nor fails without it.
+        let batch = [unauth_msg, root];
+        let already = HashMap::from([(
+            "m4".to_string(),
+            MappedImportEvent {
+                event_id: [4; 32],
+                created_at: DateTime::from_timestamp(1_700_000_300, 0).unwrap(),
+                root_event_id: None,
+                root_created_at: None,
+                depth: 0,
+                is_live: false,
+            },
+        )]);
+        let hashes = |imported: &HashMap<String, MappedImportEvent>| {
+            extract_batch_attachment_hashes(&batch, imported, &media_base).expect("valid URLs")
+        };
+        assert_eq!(hashes(&HashMap::new()).len(), 2);
+        assert_eq!(hashes(&already), BTreeSet::from([blob_hash.clone()]));
+        let prepared = prepare_import_batch(&keys, &session, &batch, &already, &policy)
+            .expect("a skipped message needs no media access");
+        assert_eq!(prepared.items.len(), 1);
 
         // Recent messages within the 30-day unread catch-up window and any
         // future-dated message must be rejected with `InvalidTimestamp`.

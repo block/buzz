@@ -4,7 +4,7 @@
 //! and return `404` when `BUZZ_CHANNEL_IMPORT_ENABLED` is false. Every job
 //! lookup and mutation is channel-scoped (`Scope::Channel`) for M3 sharding.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::{
@@ -20,7 +20,7 @@ use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::CommunityId;
 use buzz_db::channel_import::{
     BatchCommitOutcome, BatchPreflightOutcome, ChannelImportAuth, ChannelImportSession,
-    ImportCommitHook, ImportSessionStatus, StartImportSessionParams,
+    ImportCommitHook, ImportSessionStatus, MappedImportEvent, StartImportSessionParams,
 };
 use buzz_db::{DbError, Scope};
 use buzz_import::{
@@ -305,8 +305,8 @@ fn build_operator_import_audit_hook(
     }))
 }
 
-/// Authorize every local Blossom media attachment referenced by `messages`
-/// against the authenticated importer (`actor_bytes`) — independently of the
+/// Authorize every local Blossom media attachment referenced by the `messages`
+/// not already `imported` against the authenticated importer (`actor_bytes`) — independently of the
 /// relay signing key and any `trusted_actor_pubkey` — matching
 /// `handlers/media_access.rs`.
 async fn authorize_batch_media(
@@ -315,9 +315,10 @@ async fn authorize_batch_media(
     actor_bytes: &[u8; 32],
     media_base_url: &str,
     messages: &[ImportMessage],
+    imported: &HashMap<String, MappedImportEvent>,
 ) -> Result<HashSet<String>, RespErr> {
     let has_token_owner = principal.token_owner.is_some();
-    let hashes = extract_batch_attachment_hashes(messages, media_base_url)
+    let hashes = extract_batch_attachment_hashes(messages, imported, media_base_url)
         .map_err(|err| map_db_error(err, has_token_owner))?;
     if hashes.is_empty() {
         return Ok(HashSet::new());
@@ -796,6 +797,7 @@ pub(super) async fn commit_batch(
                 &actor_bytes,
                 &media_base_url,
                 &req.messages,
+                &imported,
             )
             .await?;
             authorized_media_hashes = Some(hashes);
