@@ -1,0 +1,29 @@
+{{- include "buzz.validate" . -}}
+{{- if and .Values.backup.enabled (not (include "buzz.restoring" .)) }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "buzz.cronJobName" (dict "root" . "suffix" "backup") }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  # Without backup.schedule the CronJob only serves as the template for
+  # `kubectl create job --from=cronjob/...`; the placeholder never fires.
+  schedule: {{ default "0 0 1 1 *" .Values.backup.schedule | quote }}
+  suspend: {{ not .Values.backup.schedule }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: {{ .Values.backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: {{ .Values.backup.activeDeadlineSeconds }}
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            {{- include "buzz.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          {{- include "buzz.backupPodSpec" (dict "root" . "name" "backup" "args" (list "backup" "create") "readOnly" false) | nindent 10 }}
+{{- end }}

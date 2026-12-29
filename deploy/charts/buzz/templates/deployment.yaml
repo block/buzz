@@ -6,7 +6,10 @@ metadata:
   labels:
     {{- include "buzz.labels" . | nindent 4 }}
 spec:
-  {{- if not .Values.autoscaling.enabled }}
+  {{- if include "buzz.restoring" . }}
+  # A restore runs against a stopped relay; see backup.restore.id.
+  replicas: 0
+  {{- else if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   strategy:
@@ -155,6 +158,9 @@ spec:
 
             # ── Git ──────────────────────────────────────────────────
             - { name: BUZZ_GIT_REPO_PATH,         value: {{ .Values.persistence.git.mountPath | quote }} }
+            {{- if and .Values.backup.enabled .Values.backup.relayAccess }}
+            - { name: BUZZ_BACKUP_DIR,            value: {{ .Values.backup.mountPath | quote }} }
+            {{- end }}
             - { name: BUZZ_GIT_MAX_PACK_BYTES,    value: {{ .Values.git.maxPackBytes | quote }} }
             - { name: BUZZ_GIT_PACK_CACHE_PATH,   value: {{ .Values.git.packCachePath | quote }} }
             - { name: BUZZ_GIT_PACK_CACHE_MAX_BYTES, value: {{ .Values.git.packCacheMaxBytes | quote }} }
@@ -245,6 +251,10 @@ spec:
           volumeMounts:
             - { name: git-repos, mountPath: {{ .Values.persistence.git.mountPath | quote }} }
             - { name: git-pack-cache, mountPath: {{ .Values.git.packCachePath | quote }} }
+            {{- if and .Values.backup.enabled .Values.backup.relayAccess }}
+            # The relay only lists and verifies backups; it never writes them.
+            - { name: backups, mountPath: {{ .Values.backup.mountPath | quote }}, readOnly: true }
+            {{- end }}
             {{- with .Values.relay.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -261,6 +271,9 @@ spec:
         - name: git-pack-cache
           emptyDir:
             sizeLimit: {{ .Values.git.packCacheVolumeSize | quote }}
+        {{- if and .Values.backup.enabled .Values.backup.relayAccess }}
+        {{- include "buzz.backupVolume" . | nindent 8 }}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

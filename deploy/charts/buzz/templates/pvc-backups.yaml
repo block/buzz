@@ -1,0 +1,24 @@
+{{- include "buzz.validate" . -}}
+{{- if and .Values.backup.enabled (not .Values.backup.persistence.existingClaim) -}}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "buzz.backupClaimName" . }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+  annotations:
+    # Backups outlive the release: helm uninstall leaves this claim behind.
+    helm.sh/resource-policy: keep
+    {{- with .Values.backup.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  accessModes:
+    - {{ .Values.backup.persistence.accessMode }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.persistence.size }}
+  {{- if .Values.backup.persistence.storageClass }}
+  storageClassName: {{ .Values.backup.persistence.storageClass | quote }}
+  {{- end }}
+{{- end -}}

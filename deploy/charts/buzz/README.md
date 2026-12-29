@@ -841,9 +841,14 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 
 1. `BUZZ_RELAY_PRIVATE_KEY` — relay identity. Rotating it = new identity (federation peers will not recognize the relay).
 2. PostgreSQL database — the canonical event store.
-3. S3 bucket — media blobs (chart default bucket: `buzz-media`).
-4. Git PVC — repo on-disk state served by the relay's git endpoint.
-5. Owner private key — held by the operator, not by this chart. Restore by re-installing with the same `ownerPubkey`.
+3. S3 bucket — media blobs and git objects (chart default bucket: `buzz-media`). The git PVC is only a working copy.
+4. Owner private key — held by the operator, not by this chart. Restore by re-installing with the same `ownerPubkey`.
+
+With `backup.enabled=true`, `buzz-admin backup` copies 2 and 3 to a dedicated volume claim (`<release>-buzz-backups`) that `helm uninstall` keeps. It leaves out 1 and 4; keep those separately. The pods run as UID/GID 65532 and `fsGroup` makes the claim writable for them; the image's own user (1000) never touches it.
+
+- **Create:** backup refuses to run while a relay is connected, so scale the relay to zero first. Then run `kubectl create job --from=cronjob/<release>-buzz-backup backup-<suffix>`. The `<release>-buzz-backup` CronJob is suspended unless `backup.schedule` is set.
+- **List and verify from the app:** set `backup.relayAccess=true` to mount the claim read-only on the relay and set `BUZZ_BACKUP_DIR`. With relay pods on more than one node, use `backup.persistence.accessMode=ReadWriteMany`.
+- **Restore** into an empty database and bucket: `helm upgrade <release> <chart> --reuse-values --set backup.restore.id=<id>`. While the id is set, the relay renders with `replicas: 0`, the autoscaler and every CronJob are left out, and a one-off restore Job verifies the backup and restores it. Once the Job succeeds, run `helm upgrade <release> <chart> --reuse-values --set backup.restore.id=` to start the relay.
 
 ## Honest limitations (v1)
 

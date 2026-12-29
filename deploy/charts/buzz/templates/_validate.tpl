@@ -18,6 +18,11 @@ surface at template time regardless of which manifest helm renders first.
   {{- end -}}
 {{- end -}}
 
+{{/* A restore needs the backup volume claim to read from. */}}
+{{- if and .Values.backup.restore.id (not .Values.backup.enabled) -}}
+  {{- fail "backup.restore.id requires backup.enabled=true: the restore Job reads the backup volume claim." -}}
+{{- end -}}
+
 {{/* The deletion executor always uses Redis for tenant-scoped invalidation. */}}
 {{- if .Values.operatorJobs.deletionDrain.enabled -}}
   {{- if and (not .Values.redis.enabled) (not .Values.externalRedis.url) (not .Values.secrets.existingSecret) -}}

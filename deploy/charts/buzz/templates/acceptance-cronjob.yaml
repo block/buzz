@@ -1,5 +1,5 @@
 {{- include "buzz.validate" . -}}
-{{- if .Values.acceptance.enabled }}
+{{- if and .Values.acceptance.enabled (not (include "buzz.restoring" .)) }}
 {{- $a := .Values.acceptance }}
 {{- range $label := list "app.kubernetes.io/name" "app.kubernetes.io/instance" "app.kubernetes.io/component" }}
 {{- if hasKey ($a.podLabels | default dict) $label }}

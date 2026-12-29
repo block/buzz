@@ -7,7 +7,7 @@ description: |
   PostgreSQL and Redis. Configurable for single-node evaluation
   (subcharts on) and HA production (external services, existingSecret).
 type: application
-version: 0.1.13
+version: 0.1.14
 appVersion: "0.3.0"
 home: https://github.com/block/buzz
 sources:
@@ -24,7 +24,7 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - kind: added
-      description: Optional acceptance probe CronJob (acceptance.enabled) that runs buzz-acceptance from the relay image, with its key from a Secret or a file.
+      description: Optional whole-relay backups (backup.enabled) on a retained volume claim, with a backup CronJob and a restore mode (backup.restore.id).
   artifacthub.io/license: Apache-2.0
 
 # Optional eval-only subcharts. Production deploys disable both and point
