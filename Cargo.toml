@@ -7,6 +7,7 @@ members = [
     "crates/buzz-conformance",
     "crates/buzz-push-gateway",
     "crates/buzz-webhook-gateway",
+    "crates/buzz-backup",
     "crates/buzz-db",
     "crates/buzz-migration-lint",
     "crates/buzz-outbox",
@@ -136,6 +137,7 @@ buzz-core = { path = "crates/buzz-core" }
 buzz-conformance = { path = "crates/buzz-conformance" }
 buzz-db = { path = "crates/buzz-db" }
 buzz-migration-lint = { path = "crates/buzz-migration-lint" }
+buzz-backup = { path = "crates/buzz-backup" }
 buzz-deletion = { path = "crates/buzz-deletion" }
 buzz-auth = { path = "crates/buzz-auth" }
 buzz-pubsub = { path = "crates/buzz-pubsub" }

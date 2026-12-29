@@ -14,6 +14,11 @@ use crate::Result;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
+/// The newest migration this build carries: the schema it runs against.
+pub fn latest_migration_version() -> i64 {
+    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+}
+
 /// Run all pending Buzz database migrations.
 ///
 /// The entire run holds the exclusive [`SCHEMA_DESTRUCTION_LOCK_KEY`] session
@@ -1639,6 +1644,8 @@ mod postgres_tests {
             "reactions",
             "backfills",
             "backfill_audit",
+            "backup_verifications",
+            "backup_verify_requests",
             "channel_import_jobs",
             "channel_import_event_map",
         ] {
@@ -1841,6 +1848,8 @@ mod postgres_tests {
             "push_gateway_delegations",
             "backfills",
             "backfill_audit",
+            "backup_verifications",
+            "backup_verify_requests",
         ] {
             assert_eq!(
                 constraints(&desired, table).await,
