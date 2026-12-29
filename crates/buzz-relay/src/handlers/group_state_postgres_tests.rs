@@ -1993,3 +1993,64 @@ async fn a_writer_counts_its_own_entry_only_where_its_token_reaches() {
         "a token scoped to another channel must not learn the membership"
     );
 }
+
+/// When the create's channel can't be read after commit, the fallback makes
+/// another channel with only the creator: the co-owner the create added is
+/// not announced for it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_fallback_create_does_not_announce_the_co_owner() {
+    let state = state().await;
+    let tenant = community(&state, "group-state-fallback-co-owner").await;
+    let (agent, owner) = (Keys::generate(), Keys::generate());
+    let channel_id = Uuid::new_v4();
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+            Tag::parse(["name", &format!("fallback-{}", channel_id.simple())]).unwrap(),
+        ])
+        .sign_with_keys(&agent)
+        .expect("sign 9007");
+    // No channel was stored for this event, so the lookup fails.
+    crate::handlers::side_effects::handle_side_effects(
+        &tenant,
+        9007,
+        &event,
+        &state,
+        None,
+        Some(owner.public_key().to_bytes().to_vec()),
+    )
+    .await
+    .expect("fallback create");
+    let owner_hex = owner.public_key().to_hex();
+    let notifications = state
+        .db
+        .count_events(
+            buzz_db::Scope::Home(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION as i32]),
+                p_tag_hex: Some(owner_hex.clone()),
+                global_only: true,
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
+        .await
+        .expect("count 44100");
+    assert_eq!(notifications, 0);
+    let joined = state
+        .db
+        .query_events(
+            buzz_db::Scope::Community(tenant.community()),
+            &EventQuery {
+                kinds: Some(vec![40099]),
+                ..EventQuery::for_community(tenant.community())
+            },
+        )
+        .await
+        .expect("query 40099")
+        .iter()
+        .filter_map(|stored| serde_json::from_str::<serde_json::Value>(&stored.event.content).ok())
+        .filter(|content| content["type"] == "member_joined" && content["target"] == owner_hex)
+        .count();
+    assert_eq!(joined, 0);
+}

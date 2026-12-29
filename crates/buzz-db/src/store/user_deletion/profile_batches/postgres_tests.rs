@@ -600,7 +600,10 @@ async fn profile_checks_exactly_what_content_and_account_delete() {
         )
         .await
         .unwrap();
-    assert!(matches!(created, crate::channel::ChannelCreate::Created(_)));
+    assert!(matches!(
+        created,
+        crate::channel::ChannelCreate::Created(..)
+    ));
     let h = || vec![vec!["h".to_string(), channel.clone()]];
     let mut removed = vec![create.id];
     for kind in [9021, 9022, 9] {
