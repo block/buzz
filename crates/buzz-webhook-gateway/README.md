@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -44,7 +44,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -94,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -419,6 +419,68 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
 
+## Experimental channel-name fallback
+
+Upgrade all community relays first. Check that each relay advertises
+`buzz-channel-name` in NIP-11 `supported_extensions` and serves the
+[listed channel lookup](../../NOSTR.md#listed-channel-lookup).
+Run the gateway migrations before starting the new binary. To enable the
+fallback for one signed `internal` integration, set both
+`BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
+`BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY` (trusted relay public key).
+Check the key against the community relay’s NIP-11 `self` at setup and
+on key rotation. Leave both unset to disable the feature. Existing bindings
+remain in PostgreSQL when disabled.
+
+Use `caller_selects_channel` with `channel_expr` set to `payload.channel_id`.
+A present `channel_id` always takes precedence. An invalid one fails delivery.
+Only if absent does the gateway use a string `channel_name`, such as
+`"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
+match must be a unique, visible, listed, active public stream or forum.
+Channels with admin-only adds carry the NIP-29 `closed` flag and are excluded.
+Missing or ambiguous names fail during processing after intake. Check the
+delivery timeline. The intake acknowledgement alone does not prove delivery.
+
+On a cold miss the gateway requests signed metadata by name and verifies the
+relay signature, name and visibility before saving the binding. Later sends use
+that UUID for the same community, integration, agent and normalized name, even
+after a rename or reuse of the old name. The normal membership and posting
+checks still apply. To target the replacement explicitly, supply its UUID. The
+gateway never
+automatically redirects alerts to a new channel with the same name.
+
+For a name-only sender, verify the replacement UUID and posting permissions
+first. Pause the sender, drain pending deliveries and stop every gateway
+process for this deployment to clear in-memory bindings. In the gateway
+database, remove only the old binding using these parameters in order:
+community host, integration UUID, agent public key (hex), normalized name
+and old channel UUID.
+
+```sql
+DELETE FROM webhook_gateway_channel_name_bindings
+WHERE community_host = $1 AND integration_id = $2 AND agent = $3
+  AND channel_name = $4 AND channel_id = $5
+RETURNING channel_id;
+```
+
+Verify that exactly the old UUID was returned. Restart all gateway processes
+and send one test delivery. Confirm the saved UUID and the destination
+before resuming traffic.
+
+Only enable this for a trusted sender that authorizes the requested
+destination. A name is a routing hint, not an authorization check.
+The gateway keeps up to 1,024 positive bindings per process. Concurrent
+requests for the same new name share a successful lookup in that process.
+A cache miss checks PostgreSQL first. Each process remembers up to 64
+recent missing or ambiguous names for five seconds. During that window a
+newly created channel may still appear missing. The gateway retries transient
+failures, including an older relay's empty response and missing or stale signed
+metadata, without caching them.
+
+Each lookup has eight seconds, including time waiting for other lookups.
+No check makes the read and a concurrent rename atomic.
+Use a UUID for sensitive destinations or when a precise binding is required.
+
 ## Channel-owned subscriptions
 
 In `channel_subscriptions` mode, the gateway syncs the current NIP-AR
@@ -537,12 +599,32 @@ can use `event.type`, `payload.pipeline`, and `payload.build`.
 Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
 and appear as failed deliveries in Buildkite's log.
 
+LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
+signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw
+`X-LD-Signature` HMAC-SHA256 hex digest and rejects unsigned deliveries. It
+accepts only change-history entries with `kind` equal to `flag`, uses their
+authenticated `_id` for deduplication, and sets `event.type` to `flag`. Other
+entry kinds return `400 invalid_delivery`. LaunchDarkly does not sign a dispatch timestamp;
+deduplication is limited to the gateway's delivery retention window.
+
+Choose fields carefully: flag targeting rules and change descriptions may contain
+sensitive data. For a non-sensitive flag name, a subscription filter
+`event.type == "flag"` and message expression `"Flag changed: " + payload.name`
+post only the name. Confirm that field is appropriate for the destination channel.
+See [LaunchDarkly webhook documentation](https://launchdarkly.com/docs/home/integrations/webhooks)
+for the signing and payload contract.
+
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
-Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+Internal services use `"provider":"internal"`. Use the delivery URL as issued.
+The integration ID must be a lowercase, hyphenated UUID with no percent escapes
+so path-based access rules and the gateway agree on the URL. Other spellings
+of the same ID return 404.
+
+Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
 the header can carry up to eight comma-separated `v1=<hex>` signatures.
 

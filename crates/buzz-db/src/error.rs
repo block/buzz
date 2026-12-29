@@ -193,6 +193,26 @@ pub enum DbError {
     /// Operator before demoting or deleting the current one.
     #[error("operation would remove the last relay operator")]
     LastOperator,
+
+    /// A channel import request or session is fenced by a durable NIP-FI
+    /// disconnect record or withdrawn virtual grant.
+    #[error("channel import requester disconnected")]
+    ChannelImportDisconnected,
+
+    /// A channel import request was refused by community moderation (ban or active timeout).
+    #[error("channel import requester restricted")]
+    ChannelImportRestricted {
+        /// Whether the refusal is a community ban (`false` indicates a temporary timeout).
+        banned: bool,
+        /// Whether the requester's own key (rather than an agent owner) is banned.
+        own_banned: bool,
+    },
+
+    /// A channel import operation conflicted with existing session state
+    /// (e.g. an open session already exists, community session cap exceeded,
+    /// duplicate source message ID, or invalid terminal transition).
+    #[error("channel import conflict: {0}")]
+    ChannelImportConflict(String),
 }
 
 impl DbError {
@@ -480,6 +500,9 @@ impl DatastoreSpanError for DbError {
             E::InvalidTimestamp(_) => "invalid_timestamp",
             E::CreatedAtFloorRejected => "created_at_floor_rejected",
             E::LastOperator => "last_operator",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
         }
     }
 
@@ -502,6 +525,9 @@ impl DbError {
             E::NotFound(_) | E::ChannelNotFound(_) | E::MemberNotFound(_) => "not_found",
             E::AccessDenied(_) => "access_denied",
             E::NipFiBindingRequired => "nip_fi_binding_required",
+            E::ChannelImportDisconnected => "channel_import_disconnected",
+            E::ChannelImportRestricted { .. } => "channel_import_restricted",
+            E::ChannelImportConflict(_) => "channel_import_conflict",
             _ => "other",
         };
         kind.to_owned()

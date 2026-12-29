@@ -56,10 +56,41 @@ macro_rules! superseded_with_mentions_sql {
     };
 }
 
+/// When the current membership of the `channel_members` row aliased `$alias`
+/// began, as a SQL expression: the moment of its latest rejoin
+/// (`member_since`), or its first join (`joined_at`) for a row that never
+/// rejoined, or rejoined before `member_since` existed. A group mention
+/// counts for a reader only if the relay received it at or after this. Every
+/// read of that rule goes through here, so the start is defined once.
+/// `joined_at` defaults to `clock_timestamp()`, the moment the row is written,
+/// so a first join made while waiting on the membership lock is dated after a
+/// message that arrived during the wait.
+///
+/// The writing side is the `member_since = CASE WHEN channel_members.removed_at
+/// IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END`
+/// assignment in the `DO UPDATE SET` of every `channel_members` upsert that
+/// clears `removed_at`. It is spelled out in each, not built by a macro: the
+/// event-floor source scanner (`tests/observability_source.rs`) reads an
+/// opaque `concat!` argument in a `SET` list as a possible floor column.
+macro_rules! member_start_sql {
+    ($alias:literal) => {
+        concat!(
+            "COALESCE(",
+            $alias,
+            ".member_since, ",
+            $alias,
+            ".joined_at)"
+        )
+    };
+}
+
 extern crate self as buzz_db;
 
 mod runtime;
 mod store;
+pub use runtime::request_deadline::{
+    current_request_deadline, has_request_deadline, with_request_deadline,
+};
 
 /// Concurrency caps whose limit can change at runtime.
 pub mod concurrency_gate;
@@ -110,13 +141,13 @@ pub(crate) use runtime::{
 };
 pub use store::{
     activity, admin_moderation, agent_grant, allowlist, api_token, archived_identities, artifact,
-    artifact_sync, audit, audit_log, backfill, channel, channel_members, community, community_auth,
-    deletion, dm, entity_deletion, event, feed, git_evidence, git_grants, git_land, git_receipts,
-    git_repo, git_visibility, governance, group_discovery, leader_lock, media, media_backfill,
-    membership_snapshot, moderation, moderation_home_backfill, nip_fi_binding, nip_fi_disconnect,
-    operator_listener, outbox, partition, personal_read, pins, product_feedback, push, reaction,
-    read_state, relay_admin_actions, relay_invite, relay_members, relay_operators, reminder,
-    replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
+    artifact_sync, audit, audit_log, backfill, channel, channel_import, channel_members, community,
+    community_auth, deletion, dm, entity_deletion, event, feed, git_evidence, git_grants, git_land,
+    git_receipts, git_repo, git_visibility, governance, group_discovery, leader_lock, media,
+    media_backfill, membership_snapshot, moderation, moderation_home_backfill, nip_fi_binding,
+    nip_fi_disconnect, operator_listener, outbox, partition, personal_read, pins, product_feedback,
+    push, reaction, read_state, relay_admin_actions, relay_invite, relay_members, relay_operators,
+    reminder, replaceable, scheduled_send, search, search_backfill, search_index, search_outbox,
     storage_accounting, thread, thread_window, user, user_deletion, user_deletion_fences,
     user_mentions, workflow,
 };

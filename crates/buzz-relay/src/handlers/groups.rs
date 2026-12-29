@@ -222,16 +222,12 @@ pub(crate) fn mentions_groups(kind: u32) -> bool {
 pub(crate) fn mentioned_group_ids(event: &Event) -> Result<Vec<uuid::Uuid>, String> {
     let mut ids = std::collections::BTreeSet::new();
     for tag in event.tags.iter() {
-        if tag.as_slice().first().map(String::as_str) != Some("g") {
+        if !is_group_tag(tag) {
             continue;
         }
         let id = tag
             .content()
-            .and_then(|value| {
-                uuid::Uuid::parse_str(value)
-                    .ok()
-                    .filter(|id| id.to_string() == value)
-            })
+            .and_then(canonical_group_id)
             .ok_or(GROUP_MENTION_INVALID)?;
         ids.insert(id);
         if ids.len() > MAX_GROUP_MENTIONS {
@@ -241,6 +237,49 @@ pub(crate) fn mentioned_group_ids(event: &Event) -> Result<Vec<uuid::Uuid>, Stri
         }
     }
     Ok(ids.into_iter().collect())
+}
+
+/// Whether `tag` is a group mention's tag: its name is `g`. Ingest and
+/// push both read `g` tags through this and [`canonical_group_id`], so they
+/// agree on which tags count.
+fn is_group_tag(tag: &nostr::Tag) -> bool {
+    tag.as_slice().first().map(String::as_str) == Some("g")
+}
+
+/// The group a `g` value names: a UUID in canonical lowercase hyphenated
+/// form, and nothing for any other spelling.
+fn canonical_group_id(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+}
+
+/// The groups a channel event mentions, as push reads them: the first
+/// [`MAX_GROUP_MENTIONS`] distinct canonical ids among its `g` tags, and
+/// none unless it has a channel and a kind that [`mentions_groups`]. Unlike
+/// [`mentioned_group_ids`] it skips what ingest would refuse instead of
+/// failing, since an event stored by an older relay or with mentions off
+/// was never checked.
+pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    if event.channel_id.is_none() || !mentions_groups(u32::from(event.event.kind.as_u16())) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for tag in event.event.tags.iter() {
+        if !is_group_tag(tag) {
+            continue;
+        }
+        let Some(id) = tag.content().and_then(canonical_group_id) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+            if ids.len() == MAX_GROUP_MENTIONS {
+                break;
+            }
+        }
+    }
+    ids
 }
 
 /// Checks the `g` tags of a channel event of a kind that
@@ -326,21 +365,21 @@ pub(crate) async fn require_people(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Tag};
+
     /// The kinds whose `g` tags mention groups: the five that `p`-mention
     /// people, and no other.
     /// Mutation: drop any arm of `mentions_groups` → RED.
     #[test]
     fn mentions_groups_covers_the_p_mention_kinds() {
         for kind in [9, 40002, 40003, 45001, 45003] {
-            assert!(super::mentions_groups(kind), "{kind}");
+            assert!(mentions_groups(kind), "{kind}");
         }
         for kind in [1, 5, 7, 9000, 9002, 9007, 30023, 45002, 46010] {
-            assert!(!super::mentions_groups(kind), "{kind}");
+            assert!(!mentions_groups(kind), "{kind}");
         }
     }
-
-    use super::*;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
 
     fn event(tags: &[&[&str]]) -> Event {
         let tags = tags

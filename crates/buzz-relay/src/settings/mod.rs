@@ -1014,6 +1014,18 @@ pub static PUSH_ENABLED: Startup<bool> = startup(
     strict_bool!("BUZZ_PUSH_ENABLED", false),
     "Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL.",
 );
+pub static PUSH_SKIP_AGENTS_ONLY_ENABLED: Startup<bool> = startup(
+    "BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED",
+    PUSH,
+    Parse::Lenient(false, exactly_true),
+    "Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to NIP-PL v2 leases that set skip_aware.",
+);
+pub static PUSH_LEASE_V2_ADVERTISED: Startup<bool> = startup(
+    "BUZZ_PUSH_LEASE_V2_ADVERTISED",
+    PUSH,
+    Parse::Lenient(false, exactly_true),
+    "Set to exactly true to list buzz-push-lease-v2 in NIP-11. Keep off until every node behind the origin accepts NIP-PL lease v2. This token only signals lease support. Clients must check buzz-v1-push-eligible separately for signed preview lookups. Disable advertisement before rollback.",
+);
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",
     PUSH,
@@ -1873,6 +1885,8 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_HOOK_HMAC_SECRET,
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,
+    &PUSH_SKIP_AGENTS_ONLY_ENABLED,
+    &PUSH_LEASE_V2_ADVERTISED,
     &PUSH_EXECUTOR_KEY_ID,
     &PUSH_GATEWAY_DELIVERY_URL,
     &PUSH_GATEWAY_TIMEOUT_MS,
