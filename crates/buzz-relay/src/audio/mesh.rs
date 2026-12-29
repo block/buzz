@@ -136,12 +136,9 @@ impl GenerationFloor {
         }
     }
 
-    /// Drop the floor of a torn-down epoch so a rejoin starts fresh. A floor
-    /// above `generation` belongs to a newer owner and stays: teardown can run
-    /// after the new owner's media has already arrived.
-    pub fn forget(&self, community_id: CommunityId, session_id: Uuid, generation: u64) {
-        self.seen
-            .remove_if(&(community_id, session_id), |_, floor| *floor <= generation);
+    /// Drop all state for a session (room ended / owner teardown).
+    pub fn forget(&self, community_id: CommunityId, session_id: Uuid) {
+        self.seen.remove(&(community_id, session_id));
     }
 }
 
@@ -410,7 +407,7 @@ mod tests {
         fn leave(&self, rooms: &AudioRoomManager, channel: Uuid) {
             let room = self.room(rooms, channel);
             room.remove_peer(self.peer_id);
-            assert!(rooms.cleanup_if_empty(&room));
+            assert!(rooms.cleanup_if_empty(self.community_id, channel));
         }
 
         fn heard(&mut self) -> Option<Bytes> {
@@ -496,7 +493,7 @@ mod tests {
         assert_eq!(f.check(community(1), s, 50), fresh);
         assert_eq!(f.check(community(2), s, 1), fresh);
 
-        f.forget(community(2), s, 1);
+        f.forget(community(2), s);
         assert_eq!(
             f.check(community(1), s, 49),
             FenceVerdict::RejectStale { known: 50 }
@@ -508,25 +505,12 @@ mod tests {
         let f = GenerationFloor::new();
         let s = Uuid::new_v4();
         f.check(community(1), s, 20);
-        f.forget(community(1), s, 20);
+        f.forget(community(1), s);
         // After forget, a lower generation is accepted as a fresh floor —
         // used on room-end/teardown so a rejoin isn't fenced by a dead session.
         assert_eq!(
             f.check(community(1), s, 3),
             FenceVerdict::Accept { advanced: false }
-        );
-    }
-
-    /// The new owner's media can arrive before the old epoch's teardown runs.
-    #[test]
-    fn fence_forget_keeps_a_newer_floor() {
-        let f = GenerationFloor::new();
-        let s = Uuid::new_v4();
-        f.check(community(1), s, 8);
-        f.forget(community(1), s, 7);
-        assert_eq!(
-            f.check(community(1), s, 7),
-            FenceVerdict::RejectStale { known: 8 }
         );
     }
 
@@ -650,7 +634,7 @@ mod tests {
                 }
 
                 // B's owner drains: teardown, then the client rejoins.
-                router.fence().forget(community_b, channel, generation);
+                router.fence().forget(community_b, channel);
                 b.leave(&rooms, channel);
                 b = Listener::join(&rooms, community_b, channel);
             }
