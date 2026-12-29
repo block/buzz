@@ -259,7 +259,7 @@ async fn guard_request(
             .await;
         }
         Err(response) => {
-            if state.config.nip_fi.mode.restricts() {
+            if global.restricts() {
                 api::git::transport::record_early_git_auth_denial(
                     &state,
                     request.method(),

@@ -118,6 +118,15 @@ impl Fixture {
         git_legacy_root_proofs: bool,
         visibility: buzz_db::channel::ChannelVisibility,
     ) -> Self {
+        Self::with_mode(host, git_legacy_root_proofs, visibility, NipFiMode::Enforce).await
+    }
+
+    async fn with_mode(
+        host: String,
+        git_legacy_root_proofs: bool,
+        visibility: buzz_db::channel::ChannelVisibility,
+        mode: NipFiMode,
+    ) -> Self {
         let fake_s3 = start_fake_s3().await;
 
         let mut config = crate::config::Config::for_test();
@@ -128,9 +137,11 @@ impl Fixture {
         config.require_auth_token = true;
         config.require_relay_membership = false;
         config.git_legacy_root_proofs = git_legacy_root_proofs;
-        config.nip_fi.mode = NipFiMode::Enforce;
-        config.nip_fi.communities =
-            NipFiCommunities::for_test_any_host(TEST_AUDIENCE, &[TEST_ISSUER]);
+        config.nip_fi.mode = mode;
+        if mode.enforces() {
+            config.nip_fi.communities =
+                NipFiCommunities::for_test_any_host(TEST_AUDIENCE, &[TEST_ISSUER]);
+        }
 
         let pool = sqlx::PgPool::connect(&config.database_url)
             .await
@@ -226,14 +237,31 @@ impl Fixture {
 
         let state = Arc::new(state);
         let normalized_host = buzz_core::normalize_host(&host);
-        let community = state
-            .db
-            .ensure_configured_community(Scope::Fleet, &normalized_host)
-            .await
-            .expect("ensure community")
-            .id;
-
         let owner_keys = Keys::generate();
+        let community = if mode.is_off() {
+            let buzz_db::CreateCommunityWithOwnerResult::Created(row) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &normalized_host,
+                    &owner_keys.public_key().to_hex(),
+                    &Keys::generate(),
+                )
+                .await
+                .unwrap()
+                .outcome
+            else {
+                panic!("expected fresh community")
+            };
+            row.id
+        } else {
+            state
+                .db
+                .ensure_configured_community(Scope::Fleet, &normalized_host)
+                .await
+                .expect("ensure community")
+                .id
+        };
         let member_keys = Keys::generate();
         let owner_bytes = owner_keys.public_key().to_bytes().to_vec();
         let member_bytes = member_keys.public_key().to_bytes().to_vec();
@@ -375,7 +403,8 @@ impl Fixture {
             "jti": uuid::Uuid::new_v4().to_string(),
             "nostr_pubkey": pubkey_hex,
         });
-        jsonwebtoken::encode(&header, &claims, &self.enc_key).expect("encode assertion")
+        let jwt = jsonwebtoken::encode(&header, &claims, &self.enc_key).expect("encode assertion");
+        format!("Bearer {jwt}")
     }
 
     fn sign_nip98(signer: &Keys, url: &str, method: &str) -> (String, Event) {
@@ -412,7 +441,7 @@ impl Fixture {
             builder = builder.header(header::AUTHORIZATION, auth);
         }
         if let Some(fi) = assertion {
-            builder = builder.header(CLIENT_ATTACHED_HEADER, format!("Bearer {fi}"));
+            builder = builder.header(CLIENT_ATTACHED_HEADER, fi);
         }
         let req = builder.body(Body::empty()).expect("build request");
         let resp = self
@@ -476,6 +505,12 @@ async fn enforce_strict_and_compat_service_method_repo_binding() {
         StatusCode::OK,
         "exact upload-pack info/refs must succeed"
     );
+
+    let (status, body) = strict
+        .send("GET", &up_info_uri, None, Some(&up_tok), Some(&fi))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "reused exact proof");
+    assert_eq!(body, b"evidence rejected\n");
 
     let (s, _) = strict
         .send("GET", &rp_info_uri, None, Some(&rp_tok), Some(&fi))
@@ -592,6 +627,18 @@ async fn enforce_strict_and_compat_service_method_repo_binding() {
         .await;
     assert_eq!(s, StatusCode::OK, "compat Enforce accepts exact proof");
 
+    let (status, body) = compat
+        .send(
+            "GET",
+            &compat_up_uri,
+            None,
+            Some(&compat_up_tok),
+            Some(&compat_fi),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "reused exact proof");
+    assert_eq!(body, b"evidence rejected\n");
+
     let (s, _) = compat
         .send(
             "GET",
@@ -619,6 +666,21 @@ async fn enforce_strict_and_compat_service_method_repo_binding() {
         .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
     assert_eq!(body.as_slice(), b"evidence rejected\n");
+
+    let (status, _) = compat
+        .send(
+            "GET",
+            &compat_up_uri,
+            None,
+            Some(&compat_legacy_tok),
+            Some(&compat_fi),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "root proof is reusable in compatibility mode"
+    );
 
     // Plain legacy client without FI assertion is refused with exact 401 oracle bytes.
     let (s, body) = compat
@@ -1000,4 +1062,109 @@ async fn enforce_live_trace_replay_canonicalization_and_negative_controls() {
         check_git_auth(&provider, &duplicated, 2),
         Err("accepted proof reused")
     );
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn strict_virtual_allowlist_with_jwt_off_requires_exact_git_proof() {
+    let host = format!("git-virtual-{}.example", uuid::Uuid::new_v4().simple());
+    let f = Fixture::with_mode(
+        host.clone(),
+        false,
+        buzz_db::channel::ChannelVisibility::Open,
+        NipFiMode::Off,
+    )
+    .await;
+    let repo = f.seed_repo("virtual").await;
+    let now = chrono::Utc::now().timestamp() as u64;
+    let scope = Scope::Home(f.community);
+    f.state
+        .db
+        .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+        .await
+        .unwrap();
+    let (_, outcome) = f
+        .state
+        .db
+        .mutate_nip_fi_allowlist(
+            scope,
+            f.owner_keys.public_key().as_bytes(),
+            f.member_keys.public_key().as_bytes(),
+            &[1; 32],
+            now,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
+    ));
+    let origin = format!("https://{host}");
+    let assertion =
+        buzz_auth::build_self_virtual_assertion_event(&f.member_keys, &origin, now, now + 60)
+            .unwrap();
+    let evidence = buzz_auth::encode_virtual_assertion_header(&assertion).unwrap();
+    let root = format!("/git/{}/{}", repo.owner, repo.name);
+    let uri = format!("{root}/info/refs?service=git-upload-pack");
+    for (path, expected) in [(&root, StatusCode::FORBIDDEN), (&uri, StatusCode::OK)] {
+        let (token, _) = Fixture::sign_nip98(&f.member_keys, &format!("{origin}{path}"), "GET");
+        let (status, body) = f
+            .send("GET", &uri, None, Some(&token), Some(&evidence))
+            .await;
+        assert_eq!(status, expected, "{body:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn off_mode_rejects_reused_exact_git_proof() {
+    let host = format!("git-replay-{}.example", uuid::Uuid::new_v4().simple());
+    let mut f = Fixture::with_mode(
+        host.clone(),
+        true,
+        buzz_db::channel::ChannelVisibility::Open,
+        NipFiMode::Off,
+    )
+    .await;
+    let repo = f.seed_repo("replay").await;
+    let uri = format!(
+        "/git/{}/{}/info/refs?service=git-upload-pack",
+        repo.owner, repo.name
+    );
+    let url = format!("https://{host}{uri}");
+    let (token, _) = Fixture::sign_nip98(&f.member_keys, &url, "GET");
+    let (status, _) = f.send("GET", &uri, None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = f.send("GET", &uri, None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8_lossy(&body).contains("NIP-98: replay detected"));
+    let (fresh, _) = Fixture::sign_nip98(&f.member_keys, &url, "GET");
+    let (status, _) = f.send("GET", &uri, None, Some(&fresh), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Model a replay store outage without interrupting other Redis users.
+    struct Unavailable;
+    impl buzz_auth::Nip98ReplayGuard for Unavailable {
+        fn try_mark_in_scope<'a>(
+            &'a self,
+            _scope: &'a str,
+            _event_id: &'a nostr::EventId,
+            _ttl_secs: u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<bool, buzz_auth::AuthError>> + Send + 'a>,
+        > {
+            Box::pin(async { Err(buzz_auth::AuthError::Internal("store offline".into())) })
+        }
+    }
+    Arc::make_mut(&mut f.state).nip98_replay = Arc::new(Unavailable);
+    f.router = crate::router::build_router(Arc::clone(&f.state));
+    let (token, _) = Fixture::sign_nip98(&f.member_keys, &url, "GET");
+    let (status, body) = f.send("GET", &uri, None, Some(&token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(String::from_utf8_lossy(&body).contains("NIP-98: replay check unavailable"));
+    let root = format!("https://{host}/git/{}/{}", repo.owner, repo.name);
+    let (legacy, _) = Fixture::sign_nip98(&f.member_keys, &root, "GET");
+    let (status, _) = f.send("GET", &uri, None, Some(&legacy), None).await;
+    assert_eq!(status, StatusCode::OK);
 }

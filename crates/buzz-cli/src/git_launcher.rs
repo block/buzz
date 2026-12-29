@@ -504,6 +504,12 @@ impl Drop for HelperDir {
 
 /// Run `buzz git <args…>` and return Git's exit code.
 pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
+    // Git applies inherited -c settings after the carrier's GIT_CONFIG_COUNT entries.
+    if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some_and(|v| !v.is_empty()) {
+        return Err(CliError::Usage(
+            "inherited GIT_CONFIG_PARAMETERS detected. Run `buzz git` directly outside Git aliases, hooks and `git -c`".into(),
+        ));
+    }
     let dir = std::env::current_dir()
         .map_err(|e| CliError::Other(format!("no working directory: {e}")))?;
     let mut cmd = git(&dir);

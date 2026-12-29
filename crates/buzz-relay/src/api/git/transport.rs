@@ -96,7 +96,8 @@ impl axum::extract::FromRequestParts<Arc<AppState>> for GitAuth {
         parts: &mut axum::http::request::Parts,
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
-        let global = state.config.nip_fi.mode;
+        let global =
+            crate::nip_fi_policy::with_virtual_evidence(state.config.nip_fi.mode, &parts.headers);
         if !global.evaluates() {
             return Self::from_parts_with_policy(parts, state, global).await;
         }
@@ -191,6 +192,12 @@ pub(crate) struct ArmedGitAuthGuard {
 }
 
 impl ArmedGitAuthGuard {
+    #[cfg(not(any(test, feature = "git-auth-trace")))]
+    pub(crate) fn arm(_: &AppState) -> Option<Self> {
+        None
+    }
+
+    #[cfg(any(test, feature = "git-auth-trace"))]
     /// Arm a new trace guard when `state.git_auth_tracer` is installed.
     pub(crate) fn arm(state: &AppState) -> Option<Self> {
         let sink = state.git_auth_tracer.as_ref().map(Arc::clone)?;
@@ -360,7 +367,7 @@ impl GitAuth {
         //
         // In migration compatibility Enforce (`git_legacy_root_proofs = true`,
         // default for this release) and in Off/Shadow mode (`!mode.restricts()`),
-        // exact endpoint+method proofs are tried first and legacy repo-root
+        // the signed URL selects the verifier target. Legacy repo-root
         // proofs remain accepted for pre-PR-4 clients. Even when
         // `git_legacy_root_proofs` is true, Enforce still requires per-request
         // NIP-FI assertions, key pairing, and deny-map checks, and an exact
@@ -391,11 +398,6 @@ impl GitAuth {
         snap.fi_ok = admission.assertion().is_some();
 
         let pubkey = *admission.proven_pubkey();
-        // No replay step: a captured proof replays to its own endpoint and
-        // method only within the ±120s window. Buzz carriers sign a fresh
-        // proof per request; legacy root proofs are reused, so event-id
-        // dedupe is a strict-Enforce follow-up. The membership and ban gates
-        // below make the final decision.
         slot.in_community(tenant.community());
         let token_owner = admission.token_owner().map(|proof| proof.key);
         let virtual_grant = admission
@@ -404,7 +406,24 @@ impl GitAuth {
         let issuer_until = admission
             .assertion()
             .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
-        let (event, signed_auth_created_at) = admission.extra();
+        let (event, exact) = admission.extra();
+        // Legacy clients reuse a root event across discovery and RPCs.
+        if *exact {
+            use crate::api::bridge::{check_nip98_replay, ReplayRejection};
+            if let Err(error) = check_nip98_replay(state, &tenant, event.id.to_bytes()).await {
+                slot.finish(error.auth_result());
+                return Err(if mode.restricts() {
+                    crate::nip_fi_core::http_denial(match error {
+                        ReplayRejection::Replayed => buzz_auth::DenialClass::EvidenceRejected,
+                        ReplayRejection::Unavailable => {
+                            buzz_auth::DenialClass::AuthorizationUnavailable
+                        }
+                    })
+                } else {
+                    error.into_response()
+                });
+            }
+        }
 
         // Relay membership gate (NIP-43). Git cannot carry a standalone
         // x-auth-tag header through the credential-helper protocol, so agents
@@ -438,7 +457,7 @@ impl GitAuth {
             crate::api::relay_members::extract_nip_oa_owner(
                 pubkey.as_bytes(),
                 auth_tag,
-                Some(*signed_auth_created_at),
+                Some(event.created_at.as_secs()),
             )
         });
         #[cfg(test)]
@@ -448,7 +467,7 @@ impl GitAuth {
             &tenant,
             pubkey.as_bytes(),
             auth_tag,
-            Some(*signed_auth_created_at),
+            Some(event.created_at.as_secs()),
             token_owner,
         )
         .await
@@ -559,8 +578,8 @@ impl GitAuth {
 ///
 /// Git runs outside the WebSocket authentication path, so a valid NIP-98
 /// credential and channel membership are not enough — neither reflects a
-/// moderation ban. A proof stays valid for its ±120s window (see the replay
-/// note above) and the credential behind it may live longer, so no expiry
+/// moderation ban. A root proof can be reused within its ±120s window
+/// and the credential behind it may live longer, so no expiry
 /// closes the gap on its own. Re-read the durable ban per request instead.
 ///
 /// Cascades to the proven NIP-OA owner, matching the NIP-42 gate in
@@ -676,8 +695,8 @@ fn git_failed(slot: &AccessSlot, reason: &'static str) {
 /// and the actual HTTP method (`GET` / `POST`).
 ///
 /// When `require_exact` is `false` (Off, Shadow, or compatibility Enforce with
-/// `git_legacy_root_proofs` on, the default this release), the exact endpoint URL and
-/// actual HTTP method are verified first; legacy repo-root proofs (with the
+/// `git_legacy_root_proofs` on, the default this release), the signed URL selects the
+/// verification target. Legacy repo-root proofs (with the
 /// event's own `method` tag) remain accepted for pre-PR-4
 /// `git-credential-nostr` clients. Even when `require_exact` is `false`, a
 /// proof signed for one service endpoint (`git-upload-pack`) never matches
@@ -689,48 +708,52 @@ fn verify_git_proof(
     expected_urls: &GitExpectedUrls,
     require_exact: bool,
     slot: &AccessSlot,
-) -> Result<crate::nip_fi_http::Nip98Proof<(nostr::Event, u64)>, Response> {
+) -> Result<crate::nip_fi_http::Nip98Proof<(nostr::Event, bool)>, Response> {
     // In Off mode `parse_git_auth_header` already ran above and
     // succeeded, so re-parsing here is purely for the return value.
     // In Enforce mode it runs for the first time inside this closure
     // (on the auth-rejection path the NIP-FI layer maps the error).
-    let (event_json, legacy_method) = parse_git_auth_header_full(headers, method)
+    let event_json = parse_git_auth_header_full(headers, method)
         .inspect_err(|_| git_header_rejected(slot, headers))?;
-
-    let pubkey = if require_exact {
-        let Some(exact_url) = expected_urls.exact.as_deref() else {
-            git_failed(slot, "nip98_invalid");
-            return Err((StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response());
-        };
-        buzz_auth::nip98::verify_nip98_event(&event_json, exact_url, method, None)
-    } else {
-        match expected_urls.exact.as_deref().map(|exact_url| {
-            buzz_auth::nip98::verify_nip98_event(&event_json, exact_url, method, None)
-        }) {
-            Some(Ok(pubkey)) => Ok(pubkey),
-            _ => buzz_auth::nip98::verify_nip98_event(
-                &event_json,
-                &expected_urls.legacy_root,
-                &legacy_method,
-                None,
-            ),
-        }
-    }
-    .map_err(|e| {
-        // Fixed code only: a URL-mismatch error echoes the
-        // client's whole signed `u` tag.
-        git_failed(slot, auth_error_code(&e));
-        (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
-    })?;
 
     let event: nostr::Event = serde_json::from_str(&event_json).map_err(|_| {
         git_failed(slot, "nip98_invalid");
-        (StatusCode::UNAUTHORIZED, "invalid auth event").into_response()
+        (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
     })?;
-    let signed_auth_created_at = event.created_at.as_secs();
+    // Select one verifier target. The shared verifier checks tag cardinality,
+    // signature and freshness, but allows spelling variants for other routes.
+    let tag = |name: &str| {
+        event
+            .tags
+            .iter()
+            .find(|t| t.as_slice().first().is_some_and(|key| key == name))
+            .and_then(|t| t.content())
+    };
+    let exact_url = expected_urls
+        .exact
+        .as_deref()
+        .filter(|url| tag("u") == Some(*url));
+    let (url, verb) = match exact_url {
+        Some(url) if tag("method") == Some(method) => (url, method),
+        // Older clients send one GET proof for both discovery and POST.
+        None if !require_exact => (
+            expected_urls.legacy_root.as_str(),
+            tag("method").unwrap_or(method),
+        ),
+        _ => {
+            git_failed(slot, "nip98_invalid");
+            return Err((StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response());
+        }
+    };
+    let exact = exact_url.is_some();
+    let pubkey =
+        buzz_auth::nip98::verify_nip98_event(&event_json, url, verb, None).map_err(|e| {
+            git_failed(slot, auth_error_code(&e));
+            (StatusCode::UNAUTHORIZED, "NIP-98 auth failed").into_response()
+        })?;
 
     let has_tag = event_has_auth_tag(&event);
-    let mut proof = crate::nip_fi_http::Nip98Proof::new(pubkey, (event, signed_auth_created_at));
+    let mut proof = crate::nip_fi_http::Nip98Proof::new(pubkey, (event, exact));
     proof.event_has_auth_tag = has_tag;
     Ok(proof)
 }
@@ -771,12 +794,7 @@ fn parse_git_auth_header(headers: &axum::http::HeaderMap, method: &str) -> Resul
     parse_git_auth_header_full(headers, method).map(|_| ())
 }
 
-/// Full extraction: parse the Authorization header and return
-/// `(event_json, method_for_verify)`.  `method_for_verify` is taken from the
-/// NIP-98 event's `method` tag when present, falling back to the HTTP method;
-/// this is the "tautological" bypass that lets git clients reuse a GET token
-/// for the subsequent POST.
-///
+/// Decode the authorization event without interpreting its signed tags.
 /// Returns `Err(Response)` for missing/malformed-scheme → 401 + `WWW-Authenticate`;
 /// bad-base64/bad-utf-8 → 401 without `WWW-Authenticate` (use `into_response()`
 /// which does not add the challenge header).
@@ -784,7 +802,7 @@ fn parse_git_auth_header(headers: &axum::http::HeaderMap, method: &str) -> Resul
 fn parse_git_auth_header_full(
     headers: &axum::http::HeaderMap,
     method: &str,
-) -> Result<(String, String), Response> {
+) -> Result<String, Response> {
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -814,26 +832,8 @@ fn parse_git_auth_header_full(
         .decode(token)
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(token))
         .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid base64").into_response())?;
-    let event_json = String::from_utf8(event_bytes)
-        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid utf-8").into_response())?;
-
-    // Extract `method` from the NIP-98 event tag; fall back to HTTP method.
-    // SECURITY: method intentionally not verified for git routes (see GitAuth
-    // comment block).  Git's credential helper signs once with GET and reuses
-    // for POST; the tautological self-comparison is deliberate.
-    let method_for_verify = serde_json::from_str::<serde_json::Value>(&event_json)
-        .ok()
-        .and_then(|v| {
-            v["tags"]
-                .as_array()?
-                .iter()
-                .find(|t| t[0].as_str() == Some("method"))?[1]
-                .as_str()
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| method.to_owned());
-
-    Ok((event_json, method_for_verify))
+    String::from_utf8(event_bytes)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid utf-8").into_response())
 }
 
 /// Expected NIP-98 `u` URLs for a Git Smart HTTP request.
@@ -847,7 +847,7 @@ fn parse_git_auth_header_full(
 /// - `exact`: service- and endpoint-bound URL
 ///   (`…/info/refs?service=git-upload-pack`,
 ///   `…/info/refs?service=git-receive-pack`, `…/git-upload-pack`, or
-///   `…/git-receive-pack`). Required in strict Enforce; tried first in
+///   `…/git-receive-pack`). Required in strict Enforce and supported in
 ///   Off, Shadow and compatibility Enforce.
 /// - `legacy_root`: repo-root URL (`…/git/{owner}/{repo}`), accepted in Off,
 ///   Shadow and compatibility Enforce (`git_legacy_root_proofs` on) for
@@ -5391,6 +5391,31 @@ mod track_c_tests {
         assert_eq!(pubkey, keys.public_key());
     }
 
+    #[tokio::test]
+    async fn malformed_git_event_preserves_off_mode_response() {
+        let expected = git_expected_urls(
+            "wss://config.example",
+            &tenant("relay-a.example", 1),
+            "POST",
+            "/git/alice/r1/git-upload-pack",
+        )
+        .unwrap();
+        let token = base64::engine::general_purpose::STANDARD.encode("not JSON");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Nostr {token}").parse().unwrap(),
+        );
+        let response = verify_git_proof(&headers, "POST", &expected, false, &AccessSlot::default())
+            .err()
+            .expect("invalid event must be rejected");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"NIP-98 auth failed");
+    }
+
     /// Service, method, repo, and mode binding on `verify_git_proof`.
     ///
     /// - Enforce (`require_exact = true`): accepts only exact endpoint URL +
@@ -5398,7 +5423,7 @@ mod track_c_tests {
     ///   (`upload-pack` -> `receive-pack`), GET-to-POST replay, cross-repo
     ///   replay, and polluted queries.
     /// - Off/Shadow (`require_exact = false`): accepts exact endpoint+method
-    ///   first and legacy repo-root for `git-credential-nostr` compatibility,
+    ///   and legacy repo-root for `git-credential-nostr` compatibility,
     ///   while still rejecting a read-only `upload-pack` proof on
     ///   `receive-pack` and rejecting cross-repo replay.
     #[test]
@@ -5434,6 +5459,20 @@ mod track_c_tests {
         let rp_info_hdr = auth_headers(rp_info_url, "GET");
         let rp_rpc_hdr = auth_headers(rp_rpc_url, "POST");
         let legacy_r1_hdr = auth_headers(legacy_r1_url, "GET");
+
+        for strict in [true, false] {
+            for (url, verb) in [
+                (format!("{up_rpc_url}/"), "POST"),
+                (up_rpc_url.to_owned(), "post"),
+            ] {
+                assert!(!check(
+                    &auth_headers(&url, verb),
+                    "POST",
+                    "/git/alice/r1/git-upload-pack",
+                    strict
+                ));
+            }
+        }
 
         // Exact endpoint+method proofs succeed in BOTH Enforce and Off.
         for require_exact in [true, false] {

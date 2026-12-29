@@ -56,6 +56,9 @@ from the one Git contacts:
 
 - Git options before the subcommand (`buzz git -c … push`). Put them after
   the subcommand, or `cd` first.
+- Inherited Git options (non-empty `GIT_CONFIG_PARAMETERS`), including those
+  passed through an outer `git -c`, alias or hook. They can override the
+  launcher's credential and submodule settings.
 - Aliases.
 - A remote with several push or fetch URLs.
 - Fetches and pulls using `--all`, a configured remote group, or more than

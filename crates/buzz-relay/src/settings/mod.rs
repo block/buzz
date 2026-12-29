@@ -1634,7 +1634,7 @@ raw!(
     GIT_RELAY_TRACE,
     "BUZZ_GIT_RELAY_TRACE",
     PROCESS,
-    "New JSONL file for Git authorization traces. Unset or empty disables tracing."
+    "New JSONL file for Git authorization traces in builds with the git-auth-trace feature. Unset or empty disables tracing."
 );
 process!(
     GIT_CONFORMANCE_PROBE,

@@ -772,6 +772,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "git-auth-trace")]
     if let Some(path) = env
         .var_os(settings::GIT_RELAY_TRACE.name)
         .filter(|p| !p.is_empty())

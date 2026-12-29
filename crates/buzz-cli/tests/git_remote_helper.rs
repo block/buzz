@@ -68,3 +68,63 @@ fn a_handle_for_another_repository_is_refused_before_any_request() {
         "{stderr}"
     );
 }
+
+#[test]
+fn launcher_refuses_config_inherited_from_outer_git_alias_or_hook() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(dir.path())
+            .env_clear()
+            .env(
+                "PATH",
+                std::env::join_paths(
+                    std::iter::once(dir.path().to_owned())
+                        .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+                )
+                .unwrap(),
+            )
+            .env("HOME", dir.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("BUZZ_BIN", env!("CARGO_BIN_EXE_buzz"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init", "-q"]).status.success());
+    let wrapper = dir.path().join("git-probe");
+    std::fs::write(&wrapper, "#!/bin/sh\nexec \"$BUZZ_BIN\" git status\n").unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(git(&["config", "alias.outer", "!git-probe"])
+        .status
+        .success());
+    let plain = git(&["outer"]);
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("GIT_CONFIG_PARAMETERS"));
+    let hook = dir.path().join(".git/hooks/pre-commit");
+    std::fs::copy(&wrapper, hook).unwrap();
+    let mut missed = Vec::new();
+    for args in [
+        &["-c", "credential.helper=store", "probe"][..],
+        &["-c", "submodule.recurse=true", "outer"],
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "probe",
+        ],
+    ] {
+        let out = git(args);
+        if out.status.success()
+            || !String::from_utf8_lossy(&out.stderr).contains("GIT_CONFIG_PARAMETERS")
+        {
+            missed.push((args, out));
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}

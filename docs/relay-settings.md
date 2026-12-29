@@ -248,7 +248,7 @@ Read once at startup.
 | `BUZZ_AUTO_MIGRATE` | `false` | Run database migrations at startup. |
 | `BUZZ_AUTOMATIC_BACKFILLS` | `false` | Run registered data backfills automatically (docs/data-backfills.md). |
 | `BUZZ_EXAMPLE_BACKFILL` | `false` | Register the read-only example backfill (docs/data-backfills.md). |
-| `BUZZ_GIT_RELAY_TRACE` | `not set` | New JSONL file for Git authorization traces. Unset or empty disables tracing. |
+| `BUZZ_GIT_RELAY_TRACE` | `not set` | New JSONL file for Git authorization traces in builds with the git-auth-trace feature. Unset or empty disables tracing. |
 | `BUZZ_GIT_CONFORMANCE_PROBE` | `true` | Run the git storage conformance probe before the mesh boots. |
 | `BUZZ_GIT_PROBE_WRITERS` | `32` | Concurrent writers in the git probe race. |
 | `BUZZ_GIT_PROBE_ROUNDS` | `3` | Rounds in the git probe race. |

@@ -1038,8 +1038,9 @@ be the real HTTP method. Each service has exactly two forms:
 
 `{svc}` is `git-upload-pack` or `git-receive-pack`. Discovery carries exactly
 one query parameter, `service`. The RPC form carries no query. `{origin}` is
-the origin of the request as received, which identifies the tenant. It is never
-a configured relay URL. `{repo}` is compared as requested, including any `.git`
+formed from the request authority identifying the tenant and the public HTTP
+scheme. A relay behind TLS termination may derive the scheme from its configured
+relay URL, but MUST NOT substitute the configured host for the request authority. `{repo}` is compared as requested, including any `.git`
 suffix. Discovery binds the service in the query and RPC binds it in the path,
 so a proof for one service, one repository, or one tenant is not accepted for
 another.
@@ -1064,6 +1065,9 @@ The following controls are REQUIRED:
 2. The NIP-98 signature, `u`, `method` and timestamp MUST be verified on every
    request.
 3. The proof timestamp MUST remain within a `±120s` window.
+   Clients MUST sign a fresh exact proof for each request, including retries.
+   Relays MUST reject repeated exact proof event IDs within the tenant for
+   the proof's validity window, including when legacy root proofs are enabled.
 4. Production deployments MUST use TLS.
 5. Git endpoint routing MUST separate clone endpoints from push endpoints.
 6. Every push MUST pass pre-receive hook push authorization.
