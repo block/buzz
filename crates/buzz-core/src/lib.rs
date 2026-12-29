@@ -15,6 +15,8 @@ pub mod agent_turn_metric;
 pub mod attention;
 /// Channel and membership enums shared across crates.
 pub mod channel;
+/// One-shot WebSocket lookup of a listed channel's signed metadata.
+pub mod channel_lookup;
 /// Community roles, grants and settings shared across crates.
 pub mod community;
 /// NIP-AE Agent Engrams — slug grammar, conversation key, d-tag derivation,

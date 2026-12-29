@@ -292,6 +292,8 @@ impl RelayInfo {
             "nip-ar".to_string(),
             // NIP-CL: identity tags, labels and system channels.
             "nip-cl".to_string(),
+            // One-shot WebSocket REQ for signed kind:39000 by listed name.
+            buzz_core::channel_lookup::EXTENSION.to_string(),
             // Bridge `/query` search accepts `search_sort: "newest"`.
             "buzz-search-sort".to_string(),
             // Bridge `/query` search accepts `search_from: "people" | "agents"`.

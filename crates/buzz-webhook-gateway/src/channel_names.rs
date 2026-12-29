@@ -3,6 +3,7 @@ use crate::config::RelayScheme;
 use crate::relay_ws::RelaySession;
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::ClaimedDelivery;
+use buzz_core::channel_lookup::{self, listed_channel_id, AMBIGUOUS, NOT_FOUND};
 use buzz_ws_client::RelayMessage;
 use nostr::{Event, EventId, PublicKey};
 use sqlx::PgPool;
@@ -16,8 +17,6 @@ use uuid::Uuid;
 
 type Key = (String, Uuid, String, String);
 const MISS_TTL: Duration = Duration::from_secs(5);
-const PAGE_SIZE: usize = 200;
-const MAX_PAGES: usize = 50;
 
 struct LookupMiss {
     key: Key,
@@ -104,7 +103,7 @@ impl ChannelNames {
             return Ok(id);
         }
         // One recent miss per lock keeps a burst of typos from serially
-        // scanning the directory. Never remember transport or storage failures.
+        // querying the relay. Never remember transport or storage failures.
         if let Some(miss) = last_miss
             .as_ref()
             .filter(|m| m.key == key && m.at.elapsed() < MISS_TTL)
@@ -139,13 +138,9 @@ impl ChannelNames {
                 Identity::Remote { custodian, agent } => custodian.session(&url, *agent).await,
             }
             .map_err(|_| {
-                SignerError::Unavailable("channel listing connection unavailable".into())
+                SignerError::Unavailable("channel lookup connection unavailable".into())
             })?;
-            let result = lookup(&mut relay, &key.3, self.relay_pubkey)
-                .await
-                .and_then(|id| {
-                    id.ok_or_else(|| SignerError::Unconfigured("channel name not found".into()))
-                });
+            let result = lookup(&mut relay, &key.3, self.relay_pubkey).await;
             if let Err(SignerError::Unconfigured(reason)) = &result {
                 *last_miss = Some(LookupMiss {
                     key: key.clone(),
@@ -193,169 +188,99 @@ async fn lookup(
     relay: &mut RelaySession,
     name: &str,
     author: PublicKey,
-) -> Result<Option<Uuid>, SignerError> {
-    for attempt in 0..2 {
-        let (found, pages) = scan(relay, name, author).await?;
-        if let Some((id, event_id)) = found {
-            confirm(relay, name, author, id, event_id).await?;
-            return Ok(Some(id));
-        }
-        if pages == 1 || attempt == 1 {
-            break;
-        }
-    }
-    Ok(None)
+) -> Result<Uuid, SignerError> {
+    let found = query(relay, name, author, None).await?;
+    // A rename or metadata change between reads must not create a binding.
+    // Confirm by UUID using the same point query, without a directory read.
+    query(relay, name, author, Some(found)).await?;
+    Ok(found.0)
 }
 
-async fn next_event(
+async fn query(
     relay: &mut RelaySession,
-    sub: &str,
-) -> Result<Option<Box<Event>>, SignerError> {
+    name: &str,
+    author: PublicKey,
+    confirm: Option<(Uuid, EventId)>,
+) -> Result<(Uuid, EventId), SignerError> {
+    let sub = Uuid::new_v4().to_string();
+    let filter = channel_lookup::filter(name, author, confirm.map(|(id, _)| id));
+    relay
+        .request(&sub, vec![serde_json::json!(filter)])
+        .await
+        .map_err(|_| SignerError::Unavailable("channel lookup request failed".into()))?;
+    let mut found = None;
     loop {
         match relay
             .next(Duration::from_secs(10))
             .await
-            .map_err(|_| SignerError::Unavailable("channel listing unavailable".into()))?
+            .map_err(|_| SignerError::Unavailable("channel lookup unavailable".into()))?
         {
             RelayMessage::Event {
                 subscription_id,
                 event,
-            } if subscription_id == sub => return Ok(Some(event)),
-            RelayMessage::Eose { subscription_id } if subscription_id == sub => return Ok(None),
-            RelayMessage::Closed {
-                subscription_id, ..
             } if subscription_id == sub => {
-                return Err(SignerError::Unavailable("channel listing closed".into()))
+                let id = verified_channel(&event, name, author)
+                    .ok_or_else(|| SignerError::Unavailable("invalid channel metadata".into()))?;
+                let current = (id, event.id);
+                if confirm.is_some_and(|expected| expected != current) {
+                    return Err(SignerError::Unavailable(
+                        "channel changed during lookup".into(),
+                    ));
+                }
+                if let Some((previous, _)) = found {
+                    if confirm.is_none() && id != previous {
+                        return Err(SignerError::Unconfigured(
+                            "channel name is ambiguous".into(),
+                        ));
+                    }
+                    return Err(SignerError::Unavailable(
+                        "duplicate channel metadata".into(),
+                    ));
+                }
+                found = Some(current);
+            }
+            RelayMessage::Eose { subscription_id } if subscription_id == sub => {
+                // A relay predating the extension can simply match no events.
+                // Treating its empty EOSE as a miss would drop the delivery.
+                break;
+            }
+            RelayMessage::Closed {
+                subscription_id,
+                message,
+            } if subscription_id == sub => {
+                if confirm.is_none() && found.is_none() {
+                    match message.as_str() {
+                        NOT_FOUND => {
+                            return Err(SignerError::Unconfigured("channel name not found".into()))
+                        }
+                        AMBIGUOUS => {
+                            return Err(SignerError::Unconfigured(
+                                "channel name is ambiguous".into(),
+                            ))
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(SignerError::Unavailable("channel lookup closed".into()));
             }
             RelayMessage::Notice { .. } => {
-                return Err(SignerError::Unavailable("channel listing rejected".into()))
+                return Err(SignerError::Unavailable("channel lookup rejected".into()));
             }
             _ => {}
         }
     }
-}
-
-async fn scan(
-    relay: &mut RelaySession,
-    name: &str,
-    author: PublicKey,
-) -> Result<(Option<(Uuid, EventId)>, usize), SignerError> {
-    use std::cmp::Reverse;
-    let mut cursor = None;
-    let mut found = None;
-    for page in 0..MAX_PAGES {
-        let sub = Uuid::new_v4().to_string();
-        let mut filter = serde_json::json!({"kinds":[39000], "authors":[author.to_hex()], "#t":["stream", "forum"], "limit":PAGE_SIZE});
-        if let Some((Reverse(time), id)) = cursor {
-            filter["until"] = serde_json::json!(time);
-            filter["before_id"] = serde_json::json!(id);
-        }
-        tracing::debug!("webhook channel directory lookup page");
-        relay
-            .request(&sub, vec![filter])
-            .await
-            .map_err(|_| SignerError::Unavailable("channel listing request failed".into()))?;
-        let boundary = cursor;
-        let mut count = 0;
-        while let Some(event) = next_event(relay, &sub).await? {
-            let key = (Reverse(event.created_at.as_secs()), event.id);
-            if boundary.is_some_and(|last| key <= last)
-                || count == PAGE_SIZE
-                || !valid_author(&event, author)
-            {
-                return Err(SignerError::Unavailable("invalid channel listing".into()));
-            }
-            count += 1;
-            cursor = cursor.max(Some(key));
-            if let Some(id) = eligible(&event, name) {
-                if found.replace((id, event.id)).is_some() {
-                    return Err(SignerError::Unconfigured(
-                        "channel name is ambiguous".into(),
-                    ));
-                }
-            }
-        }
-        relay
-            .close(&sub)
-            .await
-            .map_err(|_| SignerError::Unavailable("channel listing close failed".into()))?;
-        if count < PAGE_SIZE {
-            return Ok((found, page + 1));
-        }
-    }
-    Err(SignerError::Unconfigured(
-        "channel listing is too large to resolve safely".into(),
-    ))
-}
-
-async fn confirm(
-    relay: &mut RelaySession,
-    name: &str,
-    author: PublicKey,
-    id: Uuid,
-    original: EventId,
-) -> Result<(), SignerError> {
-    let sub = Uuid::new_v4().to_string();
-    let filter = serde_json::json!({"kinds":[39000], "authors":[author.to_hex()], "#d":[id.to_string()], "limit":2});
-    tracing::debug!("webhook channel directory confirmation");
-    relay
-        .request(&sub, vec![filter])
-        .await
-        .map_err(|_| SignerError::Unavailable("channel confirmation request failed".into()))?;
-    let mut confirmed = false;
-    while let Some(event) = next_event(relay, &sub).await? {
-        if confirmed || !valid_confirmation(&event, name, author, id, original) {
-            return Err(SignerError::Unavailable(
-                "channel changed during lookup".into(),
-            ));
-        }
-        confirmed = true;
-    }
     relay
         .close(&sub)
         .await
-        .map_err(|_| SignerError::Unavailable("channel confirmation close failed".into()))?;
-    if confirmed {
-        Ok(())
-    } else {
-        Err(SignerError::Unavailable(
-            "channel changed during lookup".into(),
-        ))
-    }
+        .map_err(|_| SignerError::Unavailable("channel lookup close failed".into()))?;
+    found.ok_or_else(|| SignerError::Unavailable("empty or unsupported channel lookup".into()))
 }
 
-fn valid_author(event: &Event, author: PublicKey) -> bool {
-    event.pubkey == author && event.verify().is_ok()
-}
-
-fn valid_confirmation(
-    event: &Event,
-    name: &str,
-    author: PublicKey,
-    id: Uuid,
-    original: EventId,
-) -> bool {
-    valid_author(event, author) && event.id == original && eligible(event, name) == Some(id)
-}
-
-fn eligible(event: &Event, name: &str) -> Option<Uuid> {
-    let tags = || event.tags.iter().map(|tag| tag.as_slice());
-    let value = |key: &str| {
-        tags()
-            .find(|tag| tag.first().is_some_and(|v| v == key))
-            .and_then(|tag| tag.get(1))
-            .map(String::as_str)
-    };
-    if event.kind.as_u16() != 39000
-        || value("name").is_none_or(|v| !v.eq_ignore_ascii_case(name))
-        || !tags().any(|t| t.first().is_some_and(|v| v == "public"))
-        || tags().any(|t| t.first().is_some_and(|v| v == "unlisted" || v == "private"))
-        || value("archived") == Some("true")
-        || !matches!(value("t"), Some("stream" | "forum"))
-    {
+fn verified_channel(event: &Event, name: &str, author: PublicKey) -> Option<Uuid> {
+    if event.pubkey != author || event.verify().is_err() {
         return None;
     }
-    Uuid::parse_str(value("d")?).ok().filter(|id| !id.is_nil())
+    listed_channel_id(event, name)
 }
 
 #[cfg(test)]
@@ -388,44 +313,39 @@ mod metadata_tests {
     }
 
     #[test]
-    fn confirmation_requires_expected_signer_and_unchanged_event() {
-        let (event, id) = metadata("ops", "stream", &[&["public"]]);
+    fn requires_expected_signer_and_valid_signature() {
+        let (mut event, id) = metadata("ops", "stream", &[&["public"]]);
         let author = event.pubkey;
-        assert!(valid_confirmation(&event, "ops", author, id, event.id));
-        assert!(!valid_author(&event, Keys::generate().public_key()));
-        assert!(!valid_confirmation(
-            &event,
-            "ops",
-            Keys::generate().public_key(),
-            id,
-            event.id
-        ));
-        assert!(!valid_confirmation(
-            &event,
-            "ops",
-            author,
-            Uuid::new_v4(),
-            event.id
-        ));
-        assert!(!valid_confirmation(&event, "other", author, id, event.id));
-        let (other, _) = metadata("ops", "stream", &[&["public"]]);
-        assert!(!valid_confirmation(&event, "ops", author, id, other.id));
+        assert_eq!(verified_channel(&event, "ops", author), Some(id));
+        assert_eq!(
+            verified_channel(&event, "ops", Keys::generate().public_key()),
+            None
+        );
+        event.content.push('!');
+        assert_eq!(verified_channel(&event, "ops", author), None);
     }
 
     #[test]
     fn only_active_listed_public_streams_and_forums_match() {
         for kind in ["stream", "forum"] {
             let (event, id) = metadata("Operations", kind, &[&["public"]]);
-            assert_eq!(eligible(&event, "operations"), Some(id));
-            assert_eq!(eligible(&event, "different"), None);
+            assert_eq!(listed_channel_id(&event, "operations"), Some(id));
+            assert_eq!(listed_channel_id(&event, "different"), None);
         }
         for (kind, flags) in [
             ("group", vec![&["public"][..]]),
             ("stream", vec![&["private"][..]]),
+            ("stream", vec![&["public"][..], &["closed"][..]]),
             ("stream", vec![&["public"][..], &["unlisted"][..]]),
             ("stream", vec![&["public"][..], &["archived", "true"][..]]),
+            ("stream", vec![&["public"][..], &["private"][..]]),
+            ("stream", vec![&["public"][..], &["name", "other"][..]]),
+            ("stream", vec![&["public"][..], &["d", "other"][..]]),
         ] {
-            assert_eq!(eligible(&metadata("ops", kind, &flags).0, "ops"), None);
+            assert_eq!(
+                listed_channel_id(&metadata("ops", kind, &flags).0, "ops"),
+                None
+            );
         }
     }
 }

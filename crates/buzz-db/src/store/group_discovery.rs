@@ -1,4 +1,4 @@
-//! Finding channels whose relay-signed discovery events are missing.
+//! Reading relay-signed channel discovery events and finding missing ones.
 //!
 //! The relay publishes a channel's kind:39000 (metadata), kind:39001
 //! (admins) and kind:39002 (members) after the channel's own write commits,
@@ -162,6 +162,67 @@ pub async fn list_channels_missing_discovery(
 }
 
 impl Db {
+    /// Look up an active listed stream or forum by name in [`Scope::Community`].
+    /// Read the channel and its current signed metadata in one writer snapshot.
+    /// A channel awaiting publication is an error, never a definitive miss.
+    #[datastore_span(name = "listed_channel_metadata", system = "postgresql")]
+    pub async fn listed_channel_metadata(
+        &self,
+        scope: Scope,
+        name: &str,
+        relay_pubkey: &[u8],
+        allowed: Option<&[Uuid]>,
+    ) -> Result<Vec<buzz_core::StoredEvent>> {
+        let community = scope.whole_community_key()?;
+        let mut conn = observability::acquire_writer(
+            &self.pool,
+            observability::WriterOperation::SubscriptionHistory,
+        )
+        .await?;
+        // Keep the partial predicate of idx_channels_listed_name literal.
+        // Probe idx_events_addressable only for that channel. The second
+        // row lets an installation missing the unique index fail closed.
+        let rows = sqlx::query(
+            "SELECT ch.name, e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content,
+                    e.sig, e.received_at, e.channel_id
+             FROM channels ch
+             LEFT JOIN LATERAL (
+                 SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id
+                 FROM events
+                 WHERE community_id = $1 AND channel_id = ch.id AND kind = 39000
+                   AND pubkey = $3 AND deleted_at IS NULL
+                 LIMIT 2
+             ) e ON true
+             WHERE ch.community_id = $1 AND lower(ch.name) = lower($2)
+               AND ch.visibility = 'open' AND NOT ch.unlisted
+               AND ch.channel_type IN ('stream', 'forum') AND ch.deleted_at IS NULL
+               AND ch.archived_at IS NULL AND NOT ch.admin_adds
+               AND ($4::uuid[] IS NULL OR ch.id = ANY($4))
+             LIMIT 2",
+        )
+        .bind(community.as_uuid())
+        .bind(name)
+        .bind(relay_pubkey)
+        .bind(allowed)
+        .fetch_all(&mut *conn)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let pending = || crate::DbError::InvalidData("channel metadata unavailable".into());
+                let channel: Option<Uuid> = row.try_get("channel_id")?;
+                let id = channel.ok_or_else(pending)?;
+                let stored_name: String = row.try_get("name")?;
+                let stored = crate::event::row_to_stored_event(row)?.ok_or_else(pending)?;
+                if buzz_core::channel_lookup::listed_channel_id(&stored.event, &stored_name)
+                    != Some(id)
+                {
+                    return Err(pending());
+                }
+                Ok(stored)
+            })
+            .collect()
+    }
+
     /// Whether a live channel lacks any of its relay-signed discovery events.
     /// See [`channel_missing_discovery`].
     ///
