@@ -49,8 +49,7 @@ deployment must enforce the new replica-fence probe pin table before the first
 import session runs**:
 
 1. **Phase 1 — Schema and reader rollout (`BUZZ_CHANNEL_IMPORT_ENABLED=false`):**
-   Apply the `channel_import_jobs` / `channel_import_event_map` migration and
-   roll out the updated `buzz-relay` and deletion-executor binaries across all
+   Apply the `channel_import_jobs` migration and roll out the updated `buzz-relay` and deletion-executor binaries across all
    pods with `BUZZ_CHANNEL_IMPORT_ENABLED=false`. Old relay pods do not collect
    channel-import pins in `ReplicaFence`, so mixed versions must never accept
    backdated writes.
@@ -119,12 +118,14 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
      `spawn_blocking`), commits with set-based `UNNEST` writes, updates
      historical `thread_metadata.last_reply_at`, enqueues `search_outbox`, and
      advances `last_batch_seq` atomically.
+   - Skips every message whose source ID is already in the channel (see
+     [Re-importing](#re-importing)).
    - Retrying `seq == last_batch_seq` with the identical payload returns
      `200 OK` with `duplicate: true` without duplicating rows or re-checking
      media storage.
    - Status codes: `400 Bad Request` (invalid request or `invalid_timestamp`
-     for recent/future messages), `409 Conflict` (sequence conflict, duplicate
-     source ID, or closed session), `410 Gone` (idle expiry past 5 minutes —
+     for recent/future messages), `409 Conflict` (sequence conflict, a
+     source ID repeated within the batch, or closed session), `410 Gone` (idle expiry past 5 minutes —
      call `POST /jobs` with `resume_job_id` to re-arm warm-up),
      `413 Payload Too Large` (body limit exceeded), `425 Too Early` (warming
      up), `429 Too Many Requests` (pod batch permits saturated or search outbox
@@ -136,6 +137,25 @@ to align with Buzz's channel-sharded storage model (`Scope::Channel`).
    - `abort` allows the original requester, any current channel `owner`/`admin`,
      or a relay Operator to clean up an open session even if the channel was
      archived, deleted, or converted to a TTL channel.
+
+## Re-importing
+
+An imported message is identified by its source namespace, source channel and
+source message ID, which its `buzz:import-source`, `buzz:import-channel` and
+`buzz:import-id` tags carry. No separate mapping table exists: each batch finds
+earlier messages by `buzz:import-id` through the GIN index on `events.tags`, so
+a later session sees everything an earlier one imported into the channel.
+
+- **The first version is kept.** A message that is already in the channel is
+  skipped, even when its content changed at the source. Importing again does not
+  update it.
+- **Deleted messages stay deleted.** A message that was imported and then deleted
+  in Buzz is skipped too.
+- **Replies find earlier parents.** A new reply attaches to a parent that an
+  earlier batch or an earlier session imported. If that parent was deleted, the
+  reply is imported as a top-level message.
+- **A source ID repeated within one batch is an error** (`409 Conflict`). Reused
+  in a later batch, it is skipped.
 
 ## Trust Boundaries & Replica Safety
 

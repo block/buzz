@@ -102,8 +102,8 @@ pub const PURGE_BATCH_ROWS: i64 = 5_000;
 /// [`DeletionStore::validate_catalog`], runs in CI against the fully migrated
 /// schema, so a migration that adds a tenant table must add it here and to
 /// [`PURGE_SCOPED_TABLES`], or to [`EXCLUDED_SCOPED_TABLES`], in the same PR.
-/// [`PENDING_SCOPED_TABLES`] are accepted present or absent and are not listed
-/// here.
+/// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] are accepted present
+/// or absent and are not listed here.
 pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "nip_fi_profile_heads",
     "agent_grant_admissions",
@@ -113,7 +113,6 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "artifact_revisions",
     "audit_log",
     "channel_heads",
-    "channel_import_event_map",
     "channel_import_jobs",
     "channel_members",
     "channels",
@@ -166,6 +165,18 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
 /// they are gone. Remove this list once no approval from before migration 20261209173346
 /// can remain.
 pub const DROPPED_SCOPED_TABLES: &[&str] = &["delivery_log", "subscriptions"];
+
+/// Tenant tables that no code reads or writes any more and that a later
+/// release's migration drops.
+///
+/// Like [`PENDING_SCOPED_TABLES`], the catalog accepts each one present or
+/// absent; when present, the purge deletes its rows and verification proves it
+/// empty. `validate_approved_schema` in `buzz-deletion` accepts that a table
+/// from this list, frozen by an approval, is gone. Community deletion then
+/// works before the drop, after it, and in a mixed fleet. The release that
+/// ships the drop moves the table to [`DROPPED_SCOPED_TABLES`]
+/// (docs/database.md, "Retiring a tenant-owned table").
+pub const RETIRING_SCOPED_TABLES: &[&str] = &["channel_import_event_map"];
 
 /// Tenant tables that a later release's expand migration adds.
 ///
@@ -236,7 +247,6 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "media_uploaders",
     "media_publications",
     "channel_heads",
-    "channel_import_event_map",
     "channel_import_jobs",
     "thread_heads",
     "moderation_reports",
@@ -2513,11 +2523,11 @@ impl DeletionStore {
                 .await?;
         }
 
-        let pending = {
+        let optional = {
             let mut tx = self.begin_purge_batch(token, generation, &skipped).await?;
-            let pending = live_pending_tables_on(&mut tx).await?;
+            let optional = live_optional_tables_on(&mut tx).await?;
             tx.commit().await?;
-            pending
+            optional
         };
         // Staff enforcement rows are operator-global, so the scoped loop never
         // sees them. They go before moderation_reports (child before parent),
@@ -2531,7 +2541,7 @@ impl DeletionStore {
             .iter()
             .map(|(table, predicate)| (*table, *predicate, true))
             .chain(
-                pending
+                optional
                     .iter()
                     .map(|table| (*table, "community_id = $1", false)),
             )
@@ -2809,10 +2819,10 @@ impl DeletionStore {
                 token.community_id
             )));
         }
-        let pending = live_pending_tables_on(&mut tx).await?;
+        let optional = live_optional_tables_on(&mut tx).await?;
         let scoped = EXPECTED_SCOPED_TABLES
             .iter()
-            .chain(&pending)
+            .chain(&optional)
             .map(|table| (*table, "community_id = $1"));
         for (table, predicate) in scoped.chain(RELAY_ADMIN_TABLES.iter().copied()) {
             // scope-lint: manual: every table uses community_id = $1 or a relay-admin predicate
@@ -3997,7 +4007,7 @@ async fn lock_schema_destruction_shared(conn: &mut PgConnection) -> Result<()> {
 /// Live scoped tables compared with this binary's catalog.
 struct CatalogDrift {
     /// Live tables this binary purges: [`EXPECTED_SCOPED_TABLES`] plus the
-    /// [`PENDING_SCOPED_TABLES`] that exist.
+    /// [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
     known: BTreeSet<String>,
     /// [`EXPECTED_SCOPED_TABLES`] that do not exist.
     missing: Vec<String>,
@@ -4029,6 +4039,7 @@ async fn catalog_drift_on(conn: &mut PgConnection) -> Result<CatalogDrift> {
             EXPECTED_SCOPED_TABLES
                 .iter()
                 .chain(PENDING_SCOPED_TABLES)
+                .chain(RETIRING_SCOPED_TABLES)
                 .any(|listed| listed == table)
         });
     Ok(CatalogDrift {
@@ -4107,12 +4118,14 @@ async fn purge_catalog_on(conn: &mut PgConnection, skipped: &[String]) -> Result
     }
 }
 
-/// The [`PENDING_SCOPED_TABLES`] that exist. Call under the shared
-/// schema/destruction lock so the answer holds until the transaction ends.
-async fn live_pending_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
+/// The [`PENDING_SCOPED_TABLES`] and [`RETIRING_SCOPED_TABLES`] that exist.
+/// Call under the shared schema/destruction lock so the answer holds until the
+/// transaction ends.
+async fn live_optional_tables_on(conn: &mut PgConnection) -> Result<Vec<&'static str>> {
     let live = live_scoped_tables_on(conn).await?;
     Ok(PENDING_SCOPED_TABLES
         .iter()
+        .chain(RETIRING_SCOPED_TABLES)
         .copied()
         .filter(|table| live.contains(*table))
         .collect())
@@ -4876,6 +4889,17 @@ mod tests {
         }
     }
 
+    /// A retiring table is optional everywhere, and in no other list.
+    #[test]
+    fn retiring_scoped_tables_are_only_optional() {
+        for table in RETIRING_SCOPED_TABLES {
+            assert!(!EXPECTED_SCOPED_TABLES.contains(table), "{table}");
+            assert!(!PURGE_SCOPED_TABLES.contains(table), "{table}");
+            assert!(!PENDING_SCOPED_TABLES.contains(table), "{table}");
+            assert!(!DROPPED_SCOPED_TABLES.contains(table), "{table}");
+        }
+    }
+
     /// The purge deletes from exactly the required tables. A table that is
     /// required but not purged keeps its rows, and verification then blocks
     /// every deletion at runtime; a duplicate would purge a table twice.
@@ -5545,8 +5569,10 @@ pub(crate) mod postgres_tests {
         for table in COMMUNITY_SCOPED_CONTROL_PLANE_TABLES {
             assert!(live.contains(table), "stale exclusion {table}");
         }
+        // A retiring table exists until the release that drops it unlists it.
         let accounted = EXPECTED_SCOPED_TABLES
             .iter()
+            .chain(RETIRING_SCOPED_TABLES)
             .chain(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES.iter())
             .map(|table| (*table).to_owned())
             .collect::<BTreeSet<_>>();
@@ -9811,16 +9837,16 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(first["media_publications"], 1);
         assert_eq!(first["channel_heads"], 1);
         assert_eq!(first["thread_heads"], 1);
-        let pending = {
+        let optional = {
             let mut conn = db.pool.acquire().await.expect("acquire connection");
-            live_pending_tables_on(&mut conn)
+            live_optional_tables_on(&mut conn)
                 .await
-                .expect("live pending tables")
+                .expect("live optional tables")
         };
         let expected_tables: BTreeSet<&str> = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(RELAY_ADMIN_TABLES.iter().map(|(table, _)| table))
-            .chain(&pending)
+            .chain(&optional)
             .copied()
             .collect();
         assert_eq!(
@@ -10977,9 +11003,10 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
-    async fn channel_import_tables_refuse_writes_after_the_fence_and_are_purged() {
+    async fn channel_import_jobs_refuse_writes_after_the_fence_and_are_purged() {
         use crate::channel_import::{
             ChannelImportAuth, PreparedImportBatch, PreparedImportItem, StartImportSessionParams,
+            IMPORT_CHANNEL_TAG, IMPORT_ID_TAG,
         };
         use buzz_core::channel::{ChannelType, ChannelVisibility};
 
@@ -11049,7 +11076,13 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .tags([
                 nostr::Tag::parse(["h", &channel_id.to_string()]).expect("h"),
                 nostr::Tag::parse([buzz_core::attention::IMPORT_SOURCE_TAG, "slack"])
-                    .expect("import tag"),
+                    .expect("import source tag"),
+                nostr::Tag::parse([
+                    IMPORT_CHANNEL_TAG,
+                    session.source_channel_discriminator().as_str(),
+                ])
+                .expect("import channel tag"),
+                nostr::Tag::parse([IMPORT_ID_TAG, "1700000000.000100"]).expect("import id tag"),
             ])
             .custom_created_at(nostr::Timestamp::from(1_700_000_000))
             .sign_with_keys(&owner)
@@ -11067,7 +11100,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                         event: ev,
                         thread_meta: None,
                     }],
-                    skipped_source_message_ids: Vec::new(),
                     media_publication_hashes: Vec::new(),
                 },
             )
@@ -11120,7 +11152,99 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("bindings");
         let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("channel_import_jobs"), Some(&1));
+    }
+
+    async fn seed_import_event_map(db: &Db, community: Uuid) {
+        sqlx::query(
+            "INSERT INTO channel_import_event_map \
+                 (community_id, channel_id, job_id, source_message_id, event_id, event_created_at) \
+             VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'm1', \
+                     decode(repeat('51', 32), 'hex'), now())",
+        )
+        .bind(community)
+        .execute(&db.pool)
+        .await
+        .expect("seed retiring table");
+    }
+
+    /// While a retiring table exists, the purge deletes the target community's
+    /// rows and no one else's, and verification proves it empty.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn retiring_scoped_tables_are_purged_and_verified_while_present() {
+        let (db, store, _scratch) = scratch_store("deletion_retiring_present").await;
+        store.validate_catalog().await.expect("present");
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = *request.community_id.as_uuid();
+        let bystander = Uuid::new_v4();
+        seed_import_event_map(&db, community).await;
+        seed_import_event_map(&db, bystander).await;
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
         assert_eq!(deleted.get("channel_import_event_map"), Some(&1));
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+
+        seed_import_event_map(&db, community).await;
+        let error = store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect_err("a straggler in a retiring table fails verification");
+        assert!(
+            error.to_string().contains("channel_import_event_map"),
+            "{error}"
+        );
+        sqlx::query("DELETE FROM channel_import_event_map WHERE community_id = $1")
+            .bind(community)
+            .execute(&db.pool)
+            .await
+            .expect("remove straggler");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_import_event_map")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count bystander rows");
+        assert_eq!(kept, 1, "the bystander keeps its row");
+    }
+
+    /// A deletion inventoried while a retiring table existed still completes
+    /// after a later migration drops it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn retiring_scoped_tables_may_be_dropped_before_purge() {
+        let (db, store, _scratch) = scratch_store("deletion_retiring_dropped").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        for table in RETIRING_SCOPED_TABLES {
+            assert!(
+                inventory.schema.scoped_tables.iter().any(|t| t == table),
+                "{table} is frozen while it exists"
+            );
+            sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+                .execute(&db.pool)
+                .await
+                .expect("drop retiring table");
+        }
+        store.validate_catalog().await.expect("absent");
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        for table in RETIRING_SCOPED_TABLES {
+            assert!(!deleted.contains_key(*table), "{table}");
+        }
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify");
     }
 
     async fn grant_deletion_subjects(

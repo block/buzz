@@ -101,7 +101,7 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
     t("channel_heads", Handled, &[PurgeContent],
         "Content clears latest-message previews that point at deleted messages."),
     t("channel_import_event_map", NotUserData, &[],
-        "Source-message to event-ID mapping for channel import deduplication and cross-batch thread resolution; contains no user identity columns."),
+        "Unused; a later migration drops it. Contains no user identity columns."),
     t("channel_import_jobs", Keep, &[],
         "Channel import session history survives the requester, matching channels; requester_pubkey records who initiated the import."),
     t("channel_members", Handled, &[PurgeAccount],

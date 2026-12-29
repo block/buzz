@@ -38,8 +38,7 @@ use super::auth::{self, Error, Principal};
 use crate::api::admin::auth::{lookup_admin_principal, AdminRole, AdminSource};
 use crate::api::media_access::MediaReadMode;
 use crate::channel_import::{
-    compute_in_batch_parent_ids, current_unix_secs, extract_batch_attachment_hashes,
-    prepare_import_batch, SigningPolicy,
+    current_unix_secs, extract_batch_attachment_hashes, prepare_import_batch, SigningPolicy,
 };
 use crate::handlers::auth::BanSource;
 use crate::handlers::ingest::{BanRefusal, IngestError};
@@ -702,10 +701,14 @@ pub(super) async fn commit_batch(
         return Ok(resp);
     };
 
-    let parent_ids: Vec<String> = req
+    // The batch's messages and the parents they reply to: preflight finds the
+    // ones already imported into the channel.
+    let source_ids: Vec<String> = req
         .messages
         .iter()
-        .filter_map(|m| m.parent_source_message_id.clone())
+        .flat_map(|m| {
+            std::iter::once(m.source_message_id.clone()).chain(m.parent_source_message_id.clone())
+        })
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
@@ -717,12 +720,13 @@ pub(super) async fn commit_batch(
 
     let mut authorized_media_hashes: Option<HashSet<String>> = None;
 
-    // Up to 2 attempts: attempt 2 only runs if a live parent delete raced
-    // between preflight and the locked commit transaction (`ParentStale`).
+    // Up to 2 attempts: attempt 2 only runs if, between preflight and the
+    // locked commit transaction, a parent was deleted or a message in the
+    // batch was imported (`ParentStale`).
     for attempt in 0..2 {
         // Step 1: Run read-only authorization + session + duplicate-ack +
-        // parent preflight BEFORE any media I/O or Schnorr signing.
-        let (session, parent_map) = match state
+        // already-imported preflight BEFORE any media I/O or Schnorr signing.
+        let (session, imported) = match state
             .db
             .preflight_channel_import_batch(
                 scope.clone(),
@@ -730,15 +734,12 @@ pub(super) async fn commit_batch(
                 &import_auth,
                 req.seq,
                 digest,
-                &parent_ids,
+                &source_ids,
             )
             .await
             .map_err(|err| map_db_error(err, has_token_owner))?
         {
-            BatchPreflightOutcome::Ready {
-                session,
-                parent_map,
-            } => (session, parent_map),
+            BatchPreflightOutcome::Ready { session, imported } => (session, imported),
             BatchPreflightOutcome::DuplicateAck { session } => {
                 return Ok(no_store_json(
                     StatusCode::OK,
@@ -808,60 +809,7 @@ pub(super) async fn commit_batch(
             now_secs: current_unix_secs(),
         };
 
-        // Step 3: Load previously imported source_message_ids for this
-        // channel+source so re-importing a reply whose parent was deleted never
-        // republishes deleted text (or duplicates a live reply) under a new
-        // top-level event ID, then detect any soft-deleted deterministic
-        // in-batch parents (roots AND nested replies) in a fixed-point loop.
-        let batch_source_ids: Vec<String> = req
-            .messages
-            .iter()
-            .filter(|m| m.parent_source_message_id.is_some())
-            .map(|m| m.source_message_id.clone())
-            .collect();
-        let prior_source_ids = state
-            .db
-            .lookup_prior_source_message_ids(
-                scope.clone(),
-                &session.source_namespace,
-                &session.source_channel_id,
-                &batch_source_ids,
-            )
-            .await
-            .map_err(|err| map_db_error(err, has_token_owner))?;
-
-        let mut checked_parent_ids: HashSet<[u8; 32]> = HashSet::new();
-        let mut tombstoned_ids: HashSet<[u8; 32]> = HashSet::new();
-        loop {
-            let candidate_ids = compute_in_batch_parent_ids(
-                &state.relay_keypair,
-                &session,
-                &req.messages,
-                &parent_map,
-                &tombstoned_ids,
-                &prior_source_ids,
-                &policy,
-            )
-            .map_err(|err| map_db_error(err, has_token_owner))?;
-            let unchecked: Vec<[u8; 32]> = candidate_ids
-                .into_iter()
-                .filter(|id| checked_parent_ids.insert(*id))
-                .collect();
-            if unchecked.is_empty() {
-                break;
-            }
-            let found = state
-                .db
-                .lookup_tombstoned_event_ids(scope.clone(), &unchecked)
-                .await
-                .map_err(|err| map_db_error(err, has_token_owner))?;
-            if found.is_empty() {
-                break;
-            }
-            tombstoned_ids.extend(found);
-        }
-
-        // Step 4: Perform all Schnorr signing on a blocking thread OUTSIDE any
+        // Step 3: Perform all Schnorr signing on a blocking thread OUTSIDE any
         // DB transaction or lock hold.
         let relay_keys = state.relay_keypair.clone();
         let messages_for_sign = req.messages.clone();
@@ -871,9 +819,7 @@ pub(super) async fn commit_batch(
                 &relay_keys,
                 &session_for_sign,
                 &messages_for_sign,
-                &parent_map,
-                &tombstoned_ids,
-                &prior_source_ids,
+                &imported,
                 &policy,
             )
         })
@@ -882,7 +828,7 @@ pub(super) async fn commit_batch(
         .map_err(|err| map_db_error(err, has_token_owner))?;
 
         let batch_item_count = prepared.items.len();
-        let skipped_item_count = prepared.skipped_source_message_ids.len();
+        let skipped_item_count = req.messages.len().saturating_sub(batch_item_count);
         let audit_hook = build_operator_import_audit_hook(
             community,
             actor_bytes,
@@ -897,7 +843,7 @@ pub(super) async fn commit_batch(
             }),
         );
 
-        // Step 5: Commit pre-signed batch with set-based UNNEST writes (and
+        // Step 4: Commit pre-signed batch with set-based UNNEST writes (and
         // transactional operator audit append if applicable).
         let outcome = state
             .db
