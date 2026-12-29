@@ -317,7 +317,7 @@ Two more optional expressions shape a delivery's event:
   reply, so clients notify them. An edit carries no `p` tags. The message text does not change.
   The gateway does not resolve usernames: the caller looks up pubkeys itself.
   It does not check pubkeys against channel membership. Any other entry,
-  including a username, is skipped and never fails the delivery. The gateway
+  including a username or a pubkey that is not a valid secp256k1 x-only point, is skipped and never fails the delivery. The gateway
   counts entries in `webhook_gateway_mentions_total{outcome}` (`tagged`,
   `invalid`, `dropped_by_signer`). The list is deduplicated and capped at 50. The gateway computes
   it once, at fan-out, and stores the pubkeys on the message, so every resend

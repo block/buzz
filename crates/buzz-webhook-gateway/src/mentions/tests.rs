@@ -43,3 +43,24 @@ fn classify_accepts_uniform_case_npubs_and_rejects_mixed_case() {
     let entries = classify(&strings(&[&mixed, &format!("Npub1{}", &lower[5..])]));
     assert_eq!((entries.keys.len(), entries.invalid), (0, 2));
 }
+
+#[test]
+fn classify_counts_keys_off_the_curve_as_invalid() {
+    let (first, second) = (Keys::generate().public_key(), Keys::generate().public_key());
+    let zero = "0".repeat(64);
+    let five = format!("{:064x}", 5);
+    // Both parse, so only the curve check can reject them.
+    let npub = nostr::ToBech32::to_bech32(&PublicKey::from_hex(&zero).unwrap()).unwrap();
+    assert!(PublicKey::from_hex(&five).is_ok());
+    assert!(PublicKey::from_bech32(&npub).is_ok());
+
+    let entries = classify(&strings(&[
+        &first.to_hex(),
+        &zero,
+        &five,
+        &npub,
+        &nostr::ToBech32::to_bech32(&second).unwrap(),
+    ]));
+    assert_eq!(entries.keys, vec![first, second]);
+    assert_eq!(entries.invalid, 3);
+}

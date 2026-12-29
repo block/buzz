@@ -8,12 +8,14 @@ use nostr::{FromBech32, PublicKey};
 pub struct Entries {
     /// Pubkeys and `npub`s, in order, without repeats.
     pub keys: Vec<PublicKey>,
-    /// Entries that are neither a pubkey nor an `npub`.
+    /// Entries that are neither a pubkey nor an `npub`, or whose pubkey is not
+    /// a point on the curve.
     pub invalid: usize,
 }
 
 /// Parse `values` as 64-character hex pubkeys or `npub`s. Anything else counts
-/// as invalid.
+/// as invalid, including a key that is not a point on the curve: `PublicKey`
+/// parses any 32 bytes, but a remote signer may reject the whole message for one.
 pub fn classify(values: &[String]) -> Entries {
     let mut entries = Entries::default();
     for value in values {
@@ -28,7 +30,7 @@ pub fn classify(values: &[String]) -> Entries {
         } else {
             None
         };
-        match key {
+        match key.filter(|key| key.xonly().is_ok()) {
             Some(key) if !entries.keys.contains(&key) => entries.keys.push(key),
             Some(_) => {}
             None => entries.invalid += 1,
