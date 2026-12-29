@@ -131,7 +131,7 @@ buzz-core    (zero default I/O — types, verification, filter matching, kind re
     ├── buzz-db          (Postgres: events, channels, tokens, workflows, audit)
     ├── buzz-auth        (NIP-42, NIP-98, API tokens, scopes, rate limiting)
     ├── buzz-pubsub      (Redis pub/sub, presence, typing indicators)
-    ├── buzz-search      (Postgres FTS: query, delete)
+    ├── buzz-search      (Postgres FTS and optional OpenSearch: query, index, delete)
     ├── buzz-audit       (hash-chain tamper-evident log)
     └── buzz-workflow    (YAML-as-code automation engine)
          │
@@ -288,7 +288,7 @@ When the relay receives `["EVENT", <event>]`, the handler in `handlers/event.rs`
 11. WORKFLOW TRIGGER — wf.on_event (spawned async, excludes kinds 46001–46012)
 ```
 
-Steps 10–11 are fire-and-forget: audit and workflow triggers are spawned as independent async tasks. A failure in either does not fail the event submission. Search has no asynchronous indexing step: Postgres maintains the generated `events.search_tsv` column as part of step 7, and `buzz-search` only queries it. The client receives `["OK", <id>, true, ""]` at the end of the pipeline, not immediately after DB insert.
+Steps 10–11 are fire-and-forget: audit and workflow triggers are spawned as independent async tasks. A failure in either does not fail the event submission. Postgres maintains the generated `events.search_tsv` column as part of step 7; when OpenSearch is configured, the same transaction also queues a `search_outbox` row that the indexer writes to OpenSearch afterwards (see [docs/opensearch-search-deployment.md](docs/opensearch-search-deployment.md)). The client receives `["OK", <id>, true, ""]` at the end of the pipeline, not immediately after DB insert.
 
 Step 9 (fan-out) explicitly **excludes** global subscriptions (no `channel_id` constraint) from channel-scoped events — global subscriptions do NOT receive events from private channels, regardless of filter match. This is a deliberate security boundary: only subscriptions scoped to an accessible `channel_id` receive those events.
 
@@ -568,11 +568,13 @@ EXPIRE buzz:typing:{channel_id} 60
 
 ---
 
-### buzz-search — Postgres FTS Integration
+### buzz-search — Postgres FTS and OpenSearch
 
-Full-text search via Postgres FTS. Events are searchable through the
+Full-text search via Postgres FTS by default. Events are searchable through the
 `events.search_tsv` generated `tsvector` column (populated on insert, indexed
-by a GIN index) — there is no separate search service or out-of-band indexer.
+by a GIN index). An operator can also configure an OpenSearch index, which the
+outbox indexer keeps up to date from the `search_outbox` table; see
+[docs/opensearch-search-deployment.md](docs/opensearch-search-deployment.md).
 Privacy-sensitive kinds are excluded at the storage level (the `search_tsv`
 `CASE WHEN kind IN (...)` yields `NULL`, which never matches `@@`). In
 multi-community mode every query filter includes `community_id`, so the shared
@@ -604,7 +606,8 @@ script, which must happen before the emoji migration rollout.
   owner gates) before delivering it.
 
 **Does NOT:** enforce channel membership or access control. Does NOT write
-events (indexing is the `search_tsv` generated column on the `events` insert).
+events (Postgres indexing is the `search_tsv` generated column on the `events`
+insert; the OpenSearch indexer only reads the outbox).
 
 ---
 
@@ -1002,8 +1005,10 @@ Docker Compose provides the full local development stack. All services include h
 
 ### Full-Text Search (Postgres FTS)
 
-Search runs over the `events.search_tsv` generated `tsvector` column on the
-`events` table (no separate collection or service). The column is populated on
+With the default Postgres backend, search runs over the `events.search_tsv`
+generated `tsvector` column on the `events` table. The optional OpenSearch
+backend is described in
+[docs/opensearch-search-deployment.md](docs/opensearch-search-deployment.md). The column is populated on
 insert — `to_tsvector('simple', content)` — and excludes privacy-sensitive
 kinds via `CASE WHEN kind IN (1059, 30300, 30622) THEN NULL`, so those rows are
 storage-level unsearchable (a `NULL` tsvector never matches `@@`). A GIN index
