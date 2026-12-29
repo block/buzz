@@ -963,8 +963,10 @@ async fn at_two_a_deleted_message_left_in_the_index_is_dropped() {
 /// At 2, deleted messages still in the index do not end an HTTP search early.
 /// Clients read `page` after `page` and stop at the first one shorter than
 /// `limit`, so the relay replaces the hits it drops with later ones. A page
-/// that drops nothing still costs one search.
-/// Mutation: read only the requested page in `handle_bridge_search` → RED.
+/// that drops nothing still costs one search, and a slow search is not
+/// followed by more: the page comes back short before clients give up.
+/// Mutation: read only the requested page in `handle_bridge_search`, or
+/// ignore `SEARCH_REFILL_WINDOW` → RED.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres, Redis and OpenSearch"]
 async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
@@ -1037,6 +1039,27 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
         }
     }
     assert_eq!(found, hex(&newest_first[2..]));
+
+    // The same first page, with its one search taking ten seconds. Any longer
+    // would also run out the pool's 30 second wait for a connection.
+    recorded.collect();
+    let before = recorded.requests("opensearch", "primary", "hits");
+    let slow_search = async {
+        while recorded.requests("opensearch", "primary", "hits") == before {
+            tokio::task::yield_now().await;
+            recorded.collect();
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+    };
+    let (ids, ()) = tokio::join!(read_page(1), slow_search);
+    assert_eq!(ids, Vec::<String>::new());
+    recorded.collect();
+    assert_eq!(
+        recorded.requests("opensearch", "primary", "hits"),
+        before + 1
+    );
     f.delete().await;
 }
 

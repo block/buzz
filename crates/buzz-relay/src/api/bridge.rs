@@ -3085,6 +3085,12 @@ fn search_hit_accepted(
 /// can cost; past it the page is returned short.
 const MAX_SEARCH_REFILLS: u32 = 4;
 
+/// How long after the request starts a refill may still begin. One read can
+/// take as long as a whole search may (15 seconds on OpenSearch, 20 on
+/// Postgres), so this keeps the relay answering before the desktop's 30
+/// second request timeout; past it the page is returned short.
+const SEARCH_REFILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Handle search filters by routing to Postgres FTS, then fetching full events
 /// from DB. Supports a bridge-only `page` extension over the FTS result set.
 ///
@@ -3103,6 +3109,7 @@ async fn handle_bridge_search(
     reader_pubkey_hex: &str,
     pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let started = tokio::time::Instant::now();
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
@@ -3272,7 +3279,10 @@ async fn handle_bridge_search(
             }
 
             // A short page of hits is the last one.
-            if emitted >= limit || hit_keys.len() < limit as usize {
+            if emitted >= limit
+                || hit_keys.len() < limit as usize
+                || started.elapsed() >= SEARCH_REFILL_WINDOW
+            {
                 break;
             }
             search_query.page = search_query.page.saturating_add(1);
