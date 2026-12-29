@@ -101,8 +101,8 @@ not search for all messages marked as replies. Mixed-case references without
 thread metadata may be missed; replies with thread metadata use binary IDs and
 remain covered regardless of spelling.
 
-This fallback runs during planning and before each batch that physically deletes
-events. All probes share one SQL statement and a 10,000-match limit. The
+This fallback runs during planning and once in each batch that physically deletes
+events or erases imported replies, covering both. All probes share one SQL statement and a 10,000-match limit. The
 statement may run for 30 seconds during planning, which holds no community
 lock, and for one second inside a batch, which holds the exclusive community
 deletion lock. A message matching several probes counts several times.

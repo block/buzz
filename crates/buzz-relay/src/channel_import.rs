@@ -320,18 +320,20 @@ fn materialize_message_parts(
             if depth > MAX_IMPORT_THREAD_DEPTH {
                 return Err(DbError::InvalidData("thread depth limit exceeded".into()));
             }
-            let root_hex = hex::encode(effective_root_id);
-            tags.push(
-                Tag::parse(["e", root_hex.as_str(), "", "root"])
-                    .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
-            );
+            // As the SDK marks replies: a direct reply names only its parent, as
+            // `reply`. A lone `root` marker would read as a top-level message.
             if effective_root_id != parent.event_id {
-                let parent_hex = hex::encode(parent.event_id);
+                let root_hex = hex::encode(effective_root_id);
                 tags.push(
-                    Tag::parse(["e", parent_hex.as_str(), "", "reply"])
-                        .map_err(|e| DbError::InvalidData(format!("invalid reply e tag: {e}")))?,
+                    Tag::parse(["e", root_hex.as_str(), "", "root"])
+                        .map_err(|e| DbError::InvalidData(format!("invalid root e tag: {e}")))?,
                 );
             }
+            let parent_hex = hex::encode(parent.event_id);
+            tags.push(
+                Tag::parse(["e", parent_hex.as_str(), "", "reply"])
+                    .map_err(|e| DbError::InvalidData(format!("invalid reply e tag: {e}")))?,
+            );
             if msg.broadcast {
                 tags.push(
                     Tag::parse(["broadcast", "1"])
@@ -864,11 +866,13 @@ mod tests {
         assert_eq!(meta.parent_event_id.as_deref(), Some([1u8; 32].as_slice()));
         assert_eq!(meta.root_event_id.as_deref(), Some([1u8; 32].as_slice()));
         assert_eq!(meta.depth, 1);
-        assert!(batch.items[0]
-            .event
-            .tags
-            .iter()
-            .any(|t| t.as_slice() == ["e", &hex::encode([1u8; 32]), "", "root"]));
+        // A direct reply carries only the `reply` marker, so other clients see
+        // that it is in the thread.
+        let parent = hex::encode([1u8; 32]);
+        assert_eq!(
+            buzz_core::nip10::parse_thread_markers(&batch.items[0].event.tags).resolve(),
+            Some((parent.clone(), parent))
+        );
 
         // A new reply under an imported reply whose root is deleted (so the
         // lookup reports it not live) becomes a top-level message.

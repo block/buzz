@@ -236,30 +236,62 @@ async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) ->
         .bind(number)
         .fetch_one(tx.conn())
         .await?;
-    let removed: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT decode(row_key->>'id','hex'),(row_key->>'created_at')::timestamptz
-         FROM content_batch_work WHERE table_name='events' AND batch=$1 AND action='would_delete'",
+    // Every row of the batch, and whether it is an imported reply to erase. Such
+    // a reply stays only so that a later import skips it, so it leaves its
+    // thread unless a surviving reply needs it there.
+    let rows: Vec<(Vec<u8>, DateTime<Utc>, bool, bool)> = sqlx::query_as(
+        "SELECT e.id,e.created_at,w.action='would_delete',
+            w.action='would_scrub' AND e.kind=9 AND COALESCE(e.pubkey=decode($3,'hex'),false)
+              AND e.tags @> $4
+              AND EXISTS(SELECT 1 FROM thread_metadata tm WHERE tm.community_id=$1
+                AND tm.event_id=e.id AND tm.event_created_at=e.created_at)
+         FROM content_batch_work w JOIN events e ON e.community_id=$1
+          AND e.id=decode(w.row_key->>'id','hex')
+          AND e.created_at=(w.row_key->>'created_at')::timestamptz
+         WHERE w.table_name='events' AND w.batch=$2",
     )
+    .bind(community)
     .bind(number)
+    .bind(relay)
+    .bind(json!(IMPORT_TAGS.map(|name| [name])))
     .fetch_all(tx.conn())
     .await?;
+    // One lookup, while every row still has its thread metadata: a reply this
+    // batch deletes or detaches is not mistaken for a surviving one.
+    let leaving: Vec<(Vec<u8>, DateTime<Utc>)> = rows
+        .iter()
+        .filter(|(_, _, delete, imported_reply)| *delete || *imported_reply)
+        .map(|(id, at, _, _)| (id.clone(), *at))
+        .collect();
     let legacy =
-        legacy_replies::needed(tx.conn(), community, &removed, legacy_replies::LOCKED).await?;
-    if referenced || !legacy.is_empty() {
+        legacy_replies::needed(tx.conn(), community, &leaving, legacy_replies::LOCKED).await?;
+    if referenced
+        || rows
+            .iter()
+            .any(|(id, _, delete, _)| *delete && legacy.contains(&hex::encode(id)))
+    {
         return Err(invalid("new surviving references appeared; current batch rolled back; rerun to classify delete versus scrub"));
     }
+    let (imported, imported_at): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) = rows
+        .iter()
+        .filter(|(_, _, _, imported_reply)| *imported_reply)
+        .map(|(id, at, _, _)| (id.clone(), *at))
+        .unzip();
+    let detached: Vec<Vec<u8>> = if imported.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(include_str!("detach.sql"))
+            .bind(community)
+            .bind(number)
+            .bind(&imported)
+            .bind(&imported_at)
+            .bind(legacy.into_iter().collect::<Vec<_>>())
+            .fetch_all(tx.conn())
+            .await?
+    };
     // Queue the index changes while every row and its edit target still exist.
     let (changed, changed_at): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) =
-        sqlx::query_as::<_, (Vec<u8>, DateTime<Utc>)>(
-            "SELECT decode(row_key->>'id','hex'),(row_key->>'created_at')::timestamptz
-         FROM content_batch_work WHERE table_name='events' AND batch=$1
-           AND action IN ('would_delete','would_scrub')",
-        )
-        .bind(number)
-        .fetch_all(tx.conn())
-        .await?
-        .into_iter()
-        .unzip();
+        rows.into_iter().map(|(id, at, _, _)| (id, at)).unzip();
     crate::search_outbox::enqueue_events_in_transaction(tx, &changed, &changed_at).await?;
     forget_activity_previews(tx.conn(), community, number).await?;
     // Keep counters consistent in every committed prefix, including interruption.
@@ -272,7 +304,7 @@ async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) ->
         tags=COALESCE((SELECT jsonb_agg(jsonb_build_array('e',lower(tag->>1),'',tag->>3))
             FROM jsonb_array_elements(e.tags) tag WHERE tag->>0='e'
               AND tag->>3 IN ('root','reply') AND tag->>1 ~ '^[0-9a-fA-F]{64}$'
-              AND NOT(e.kind=ANY($3))),'[]'::jsonb)
+              AND NOT(e.kind=ANY($3)) AND NOT(e.id=ANY($6))),'[]'::jsonb)
           || COALESCE((SELECT jsonb_agg(jsonb_build_array(tag->>0,tag->>1))
             FROM jsonb_array_elements(e.tags) tag WHERE e.kind=9
               AND e.pubkey=decode($5,'hex') AND tag->>0=ANY($4)),'[]'::jsonb),
@@ -283,10 +315,9 @@ async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) ->
         AND e.id=decode(w.row_key->>'id','hex') AND e.created_at=(w.row_key->>'created_at')::timestamptz")
         // A pin command's `e` tag names its target, not an ancestor to keep.
         .bind(community).bind(number).bind(crate::pins::COMMAND_KINDS.as_slice())
-        .bind(IMPORT_TAGS.as_slice()).bind(relay)
+        .bind(IMPORT_TAGS.as_slice()).bind(relay).bind(&detached)
         .execute(tx.conn()).await?;
-    erase_event_metadata(tx, number).await?;
-    detach_imported_leaves(tx, number).await?;
+    erase_event_metadata(tx, number, &detached).await?;
     sqlx::query(
         "DELETE FROM events e USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
@@ -300,80 +331,24 @@ async fn erase_events(tx: &mut CommunityTx, number: i64, relay: Option<&str>) ->
     Ok(())
 }
 
-/// Take erased imported messages that no reply needs out of their threads:
-/// drop their thread metadata and reply links. They stay only so that a later
-/// import skips them, which needs neither, and thread reads then never visit
-/// them. Runs after the erasing update, which leaves [`IMPORT_TAGS`] only on
-/// messages the trusted relay signed.
-async fn detach_imported_leaves(tx: &mut CommunityTx, number: i64) -> Result<()> {
-    let community = *tx.community().as_uuid();
-    let erased: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT e.id,e.created_at FROM content_batch_work w JOIN events e
-           ON e.community_id=$1 AND e.id=decode(w.row_key->>'id','hex')
-          AND e.created_at=(w.row_key->>'created_at')::timestamptz
-         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_scrub'
-           AND e.kind=9 AND e.tags @> jsonb_build_array(jsonb_build_array($3::text))",
-    )
-    .bind(community)
-    .bind(number)
-    .bind(crate::channel_import::IMPORT_ID_TAG)
-    .fetch_all(tx.conn())
-    .await?;
-    if erased.is_empty() {
-        return Ok(());
-    }
-    // Replies without thread metadata name their ancestors only in tags.
-    let legacy =
-        legacy_replies::needed(tx.conn(), community, &erased, legacy_replies::LOCKED).await?;
-    let (ids, created): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) = erased
-        .into_iter()
-        .filter(|(id, _)| !legacy.contains(&hex::encode(id)))
-        .unzip();
-    // A parent in the same batch becomes a leaf once its replies are detached.
-    loop {
-        let detached: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
-            "DELETE FROM thread_metadata tm
-             USING UNNEST($2::bytea[],$3::timestamptz[]) AS leaf(id,created_at)
-             WHERE tm.community_id=$1 AND tm.event_id=leaf.id
-               AND tm.event_created_at=leaf.created_at
-               AND NOT EXISTS(SELECT 1 FROM thread_metadata child
-                 WHERE child.community_id=$1
-                   AND (child.parent_event_id=leaf.id OR child.root_event_id=leaf.id))
-             RETURNING tm.event_id,tm.event_created_at",
-        )
-        .bind(community)
-        .bind(&ids)
-        .bind(&created)
-        .fetch_all(tx.conn())
-        .await?;
-        if detached.is_empty() {
-            return Ok(());
-        }
-        let (ids, created): (Vec<Vec<u8>>, Vec<DateTime<Utc>>) = detached.into_iter().unzip();
-        sqlx::query(
-            "UPDATE events e SET tags=COALESCE((SELECT jsonb_agg(tag)
-                FROM jsonb_array_elements(e.tags) tag WHERE tag->>0<>'e'),'[]'::jsonb)
-             FROM UNNEST($2::bytea[],$3::timestamptz[]) AS leaf(id,created_at)
-             WHERE e.community_id=$1 AND e.id=leaf.id AND e.created_at=leaf.created_at",
-        )
-        .bind(community)
-        .bind(&ids)
-        .bind(&created)
-        .execute(tx.conn())
-        .await?;
-    }
-}
-
-async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
+/// Delete the thread metadata of the batch's deleted events and of the imported
+/// replies in `detached`, and the grant admissions of all its events.
+async fn erase_event_metadata(
+    tx: &mut CommunityTx,
+    number: i64,
+    detached: &[Vec<u8>],
+) -> Result<()> {
     let community = *tx.community().as_uuid();
     sqlx::query(
         "DELETE FROM thread_metadata tm USING content_batch_work w
-        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_delete'
+        WHERE w.table_name='events' AND w.batch=$2
+          AND (w.action='would_delete' OR tm.event_id=ANY($3))
           AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
           AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz",
     )
     .bind(community)
     .bind(number)
+    .bind(detached)
     .execute(tx.conn())
     .await?;
     sqlx::query(
