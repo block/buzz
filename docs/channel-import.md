@@ -158,6 +158,9 @@ was imported in between.
 - **Erased messages stay erased.** [Account cleanup](operator-user-deletion-executor.md#content-batches)
   of someone an operator mapped imported messages to keeps an empty tombstone with
   the source channel and message ID, so importing again skips those messages too.
+- **Source IDs must be opaque.** Because they [outlive account cleanup](operator-user-account-retention.md),
+  source message and channel IDs must not contain names, email addresses or other
+  personal data. The relay does not check this.
 - **Skipped messages need no media access.** Their attachment URLs must still be
   valid, but only the attachments of new messages are authorized against the
   importer.

@@ -1810,6 +1810,7 @@ fn attributed_msg(
     source_message_id: &str,
     created_at: i64,
     actor: &Keys,
+    parent: Option<&Event>,
 ) -> Event {
     let plain = signed_imported_msg(f, session, source_message_id, created_at, "private words");
     let author = actor.public_key().to_hex();
@@ -1819,6 +1820,9 @@ fn attributed_msg(
             Tag::parse(["actor", author.as_str()]).expect("actor tag"),
             Tag::parse(["buzz:import-author", "Alice"]).expect("author tag"),
         ])
+        .tags(parent.map(|parent| {
+            Tag::parse(["e", parent.id.to_hex().as_str(), "", "reply"]).expect("reply tag")
+        }))
         .custom_created_at(plain.created_at)
         .sign_with_keys(&f.relay_keys)
         .expect("sign attributed message")
@@ -1844,11 +1848,13 @@ fn reply_to(source_message_id: &str, event: Event, parent: &Event) -> PreparedIm
 /// imported. A leaf reply nobody refers to, which cleanup would otherwise
 /// delete, and a root that keeps a surviving reply both stay as empty rows
 /// that a later import finds, so neither comes back. A new reply under either
-/// has no live parent. Import tags on an event the relay did not sign are not
+/// has no live parent. A leaf leaves its thread, so thread reads skip it, while
+/// an erased message with a surviving reply keeps its place. Import tags on an
+/// event the relay did not sign are not
 /// kept.
 ///
-/// Mutation: drop the imported IDs from `retention::needed`, or the import
-/// tags from the erasing update → RED.
+/// Mutation: drop the imported IDs from `retention::needed`, the import tags
+/// from the erasing update, or the call to `detach_imported_leaves` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn account_cleanup_keeps_erased_imports_from_coming_back() {
@@ -1859,10 +1865,13 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
         .await
         .expect("alice");
     let first = warmed_session(&f, f.channel_id, "C1").await;
-    let root = attributed_msg(&f, &first, "root", ts, &alice);
+    let root = attributed_msg(&f, &first, "root", ts, &alice, None);
     let kept_reply = signed_imported_msg(&f, &first, "kept-reply", ts + 1, "someone else");
     let parent = signed_imported_msg(&f, &first, "parent", ts + 2, "someone else's root");
-    let leaf = attributed_msg(&f, &first, "leaf", ts + 3, &alice);
+    let leaf = attributed_msg(&f, &first, "leaf", ts + 3, &alice, Some(&parent));
+    let middle = attributed_msg(&f, &first, "middle", ts + 4, &alice, Some(&parent));
+    let deep = attributed_msg(&f, &first, "deep", ts + 6, &alice, Some(&leaf));
+    let under_middle = signed_imported_msg(&f, &first, "under-middle", ts + 5, "someone else");
     let outcome = commit(
         &f,
         &first,
@@ -1872,13 +1881,16 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
             reply_to("kept-reply", kept_reply.clone(), &root),
             top_level("parent", parent.clone()),
             reply_to("leaf", leaf.clone(), &parent),
+            reply_to("deep", deep.clone(), &leaf),
+            reply_to("middle", middle.clone(), &parent),
+            reply_to("under-middle", under_middle, &middle),
         ],
     )
     .await;
     assert!(matches!(
         outcome,
         BatchCommitOutcome::Committed {
-            newly_inserted: 4,
+            newly_inserted: 7,
             ..
         }
     ));
@@ -1904,7 +1916,7 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
         community: *f.community.as_uuid(),
         pubkey: alice.public_key().to_hex(),
         relay_pubkey: Some(f.relay_keys.public_key().to_hex()),
-        batch_size: 1,
+        batch_size: 100,
         max_items: 1000,
     };
     let clean = || async {
@@ -1919,7 +1931,7 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
             .expect("account cleanup")
     };
     let summary = clean().await;
-    assert_eq!((summary.items, summary.scrubbed_events), (3, 2));
+    assert_eq!((summary.items, summary.scrubbed_events), (5, 4));
     assert_eq!(clean().await.items, 0, "a rerun finds nothing left");
 
     let forged_left: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE id = $1")
@@ -1928,7 +1940,14 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
         .await
         .expect("count");
     assert_eq!(forged_left, 0);
-    for (id, event) in [("root", &root), ("leaf", &leaf)] {
+    let parent_id = parent.id.to_hex();
+    for (id, event, reply_link, in_thread) in [
+        ("root", &root, None, true),
+        // A leaf only once the same batch has detached "deep".
+        ("leaf", &leaf, None, false),
+        ("deep", &deep, None, false),
+        ("middle", &middle, Some(parent_id.as_str()), true),
+    ] {
         let (pubkey, content, sig, tags, deleted): (
             Vec<u8>,
             String,
@@ -1945,19 +1964,41 @@ async fn account_cleanup_keeps_erased_imports_from_coming_back() {
         .await
         .expect("tombstone");
         assert!(pubkey.is_empty() && content.is_empty() && sig.is_empty() && deleted);
-        assert_eq!(
-            tags,
-            serde_json::json!([
-                [IMPORT_CHANNEL_TAG, first.source_channel_discriminator()],
-                [IMPORT_ID_TAG, id],
-            ])
-        );
+        let mut expected: Vec<serde_json::Value> = reply_link
+            .map(|parent| serde_json::json!(["e", parent, "", "reply"]))
+            .into_iter()
+            .collect();
+        expected.push(serde_json::json!([
+            IMPORT_CHANNEL_TAG,
+            first.source_channel_discriminator()
+        ]));
+        expected.push(serde_json::json!([IMPORT_ID_TAG, id]));
+        assert_eq!(tags, serde_json::Value::Array(expected), "{id}");
+        let threaded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM thread_metadata \
+             WHERE community_id = $1 AND event_id = $2)",
+        )
+        .bind(f.community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .fetch_one(f.db.pool())
+        .await
+        .expect("thread metadata");
+        assert_eq!(threaded, in_thread, "{id}");
     }
 
     let second = warmed_session(&f, f.channel_id, "C1").await;
-    let ids = ["root", "kept-reply", "parent", "leaf", "new"];
+    let ids = [
+        "root",
+        "kept-reply",
+        "parent",
+        "leaf",
+        "deep",
+        "middle",
+        "under-middle",
+        "new",
+    ];
     let found = already_imported(&f, &second, 1, &ids).await;
-    assert_eq!(found.len(), 4, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     assert!(found.values().all(|event| !event.is_live), "{found:?}");
 
     // A reply imported later still finds its erased parent, and cannot join it.

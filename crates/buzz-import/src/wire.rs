@@ -100,6 +100,8 @@ pub struct ImportReaction {
 #[serde(deny_unknown_fields)]
 pub struct ImportMessage {
     /// Unique, stable message ID within the import session (e.g. Slack `"1700000100.000200"`).
+    /// Must be opaque: it outlives account cleanup, so it must not contain a
+    /// name, an email address or other personal data. The relay does not check.
     pub source_message_id: String,
     /// Original historical creation timestamp in Unix seconds.
     pub created_at: i64,

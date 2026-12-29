@@ -2701,6 +2701,7 @@ impl DeletionStore {
             let mut tx = self.begin_purge_batch(token, generation, skipped).await?;
             // The batch's shared schema lock keeps the table until it commits.
             if *optional && !table_exists_on(&mut tx, table).await? {
+                lock_lease_for_commit(&mut tx, token, generation).await?;
                 checkpoint_purge_progress_tx(
                     &mut tx,
                     token,
@@ -11272,6 +11273,94 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .expect("a dropped table has nothing left to purge");
         }
         store.purge_postgres(&token).await.expect("purge finishes");
+    }
+
+    /// A worker that loses its lease after opening a batch must not complete
+    /// the unit of a dropped table or clear its successor's error.
+    /// Mutation oracle: drop `lock_lease_for_commit` from the missing-table
+    /// path in `purge_in_batches` → the unit completes → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_dropped_table_is_not_completed_under_a_lost_lease() {
+        let (db, store, _scratch) = scratch_store("deletion_retiring_lost_lease").await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        let generation = token.fence_generation.expect("fenced");
+        let table = RETIRING_SCOPED_TABLES[0];
+        sqlx::query(AssertSqlSafe(format!("DROP TABLE {table}")))
+            .execute(&db.pool)
+            .await
+            .expect("drop retiring table");
+        let checkpoint = format!("purge:{table}");
+        sqlx::query(
+            "INSERT INTO community_deletion_checkpoints \
+             (request_id, stage, unit_key, status, lease_generation, detail, error) \
+             VALUES ($1, $2, $3, 'failed', $4, '{}'::jsonb, 'successor error')",
+        )
+        .bind(request.id)
+        .bind(DeletionStage::BindingsRemoved.to_string())
+        .bind(&checkpoint)
+        .bind(token.generation + 1)
+        .execute(&db.pool)
+        .await
+        .expect("seed the successor's checkpoint");
+
+        // Hold the successor's claim open: the batch still reads the old lease
+        // when it begins, then waits for this row before it can commit.
+        let mut successor = db.pool.begin().await.expect("begin");
+        sqlx::query(
+            "UPDATE community_deletion_requests SET lease_owner = 'successor', \
+             lease_generation = lease_generation + 1 WHERE id = $1",
+        )
+        .bind(request.id)
+        .execute(&mut *successor)
+        .await
+        .expect("take the lease");
+        let unit = PurgeUnit {
+            action: PurgeAction::Delete,
+            table,
+            predicate: "community_id = $1".to_owned(),
+            lock_rows: false,
+            optional: true,
+            checkpoint: checkpoint.clone(),
+        };
+        let purge = store.purge_in_batches(&token, generation, &[], &unit, 2);
+        let hand_over = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                         WHERE datname = current_database() AND wait_event_type = 'Lock')",
+                    )
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("read activity");
+                    if waiting {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .ok();
+            successor.commit().await.expect("commit the successor");
+        };
+        let (result, ()) = tokio::join!(purge, hand_over);
+        let error = result.expect_err("a lost lease cannot complete the unit");
+        assert!(error.to_string().contains("stale lease"), "{error}");
+        let row: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error FROM community_deletion_checkpoints \
+             WHERE request_id = $1 AND unit_key = $2",
+        )
+        .bind(request.id)
+        .bind(&checkpoint)
+        .fetch_one(&db.pool)
+        .await
+        .expect("checkpoint");
+        assert_eq!(
+            row,
+            ("failed".to_owned(), Some("successor error".to_owned()))
+        );
     }
 
     /// A deletion inventoried while a retiring table existed still completes

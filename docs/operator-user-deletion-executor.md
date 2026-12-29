@@ -87,7 +87,8 @@ The handler preserves actual reply ancestry and other users' reactions by erasin
 selected messages into structural tombstones. An imported message attributed to
 the user (selected through `--relay-pubkey`) always becomes a tombstone, even with
 no replies: it keeps its `buzz:import-id` and `buzz:import-channel` tags, without
-content or author, so a later import skips it instead of restoring it. Those tags
+content or author, so a later import skips it instead of restoring it. If no reply
+needs it, its thread metadata and reply links are removed. Those tags
 are kept only on messages the trusted relay signed. Plain links, quotes and unmarked
 references do not require retaining their destinations. Other authors' signed
 messages remain unchanged. Reply parent/root lookups use existing

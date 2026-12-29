@@ -307,8 +307,10 @@ fn build_operator_import_audit_hook(
 
 /// Validate every attachment URL in `messages`, then authorize the local
 /// Blossom media of those not already `imported` against the authenticated
-/// importer (`actor_bytes`) — independently of the relay signing key and any `trusted_actor_pubkey` — matching
-/// `handlers/media_access.rs`.
+/// importer (`actor_bytes`) — independently of the relay signing key and any
+/// `trusted_actor_pubkey` — matching `handlers/media_access.rs`. Adds each file
+/// to `authorized`, and does not check again a file already there, so a second
+/// attempt within one request reuses the first one's answers.
 async fn authorize_batch_media(
     state: &AppState,
     principal: &Principal,
@@ -316,13 +318,11 @@ async fn authorize_batch_media(
     media_base_url: &str,
     messages: &[ImportMessage],
     imported: &HashMap<String, MappedImportEvent>,
-) -> Result<HashSet<String>, RespErr> {
+    authorized: &mut HashSet<String>,
+) -> Result<(), RespErr> {
     let has_token_owner = principal.token_owner.is_some();
     let hashes = extract_batch_attachment_hashes(messages, imported, media_base_url)
         .map_err(|err| map_db_error(err, has_token_owner))?;
-    if hashes.is_empty() {
-        return Ok(HashSet::new());
-    }
     let mode = state.config.media_read_mode;
     if hashes.len() > MAX_BATCH_MEDIA_REFERENCES {
         metrics::counter!(
@@ -334,15 +334,19 @@ async fn authorize_batch_media(
         if mode == MediaReadMode::Enforce {
             return Err(Error::new(StatusCode::BAD_REQUEST, "invalid_attachment").into());
         }
-        return Ok(hashes.into_iter().collect());
+        authorized.extend(hashes);
+        return Ok(());
     }
     if mode == MediaReadMode::Off {
-        return Ok(hashes.into_iter().collect());
+        authorized.extend(hashes);
+        return Ok(());
     }
 
     let community = principal.tenant.community();
-    let mut authorized = HashSet::with_capacity(hashes.len());
     for hash in hashes {
+        if authorized.contains(&hash) {
+            continue;
+        }
         let checked: Result<(), (&'static str, Error)> = async {
             let meta = state
                 .media_storage
@@ -416,7 +420,7 @@ async fn authorize_batch_media(
             }
         }
     }
-    Ok(authorized)
+    Ok(())
 }
 
 fn warming_up_response(warm_until: chrono::DateTime<Utc>, retry_after_secs: u64) -> Response {
@@ -719,6 +723,9 @@ pub(super) async fn commit_batch(
         principal.tenant.host(),
     );
 
+    // Files authorized for this request, kept across attempts.
+    let mut authorized_media_hashes: HashSet<String> = HashSet::new();
+
     // Up to 2 attempts: attempt 2 only runs if a parent was deleted between
     // the lookup and the locked commit transaction (`ParentStale`).
     for attempt in 0..2 {
@@ -790,13 +797,14 @@ pub(super) async fn commit_batch(
         // Step 2: Validate every attachment reference, and authorize the local
         // Blossom media of the messages this batch can publish (only after
         // session/role/duplicate-ack checks have passed).
-        let authorized_media_hashes = authorize_batch_media(
+        authorize_batch_media(
             &state,
             &principal,
             &actor_bytes,
             &media_base_url,
             &req.messages,
             &imported,
+            &mut authorized_media_hashes,
         )
         .await?;
 
@@ -804,7 +812,7 @@ pub(super) async fn commit_batch(
             allow_trusted_actor_attribution: import_auth.allow_operator_override,
             media_base_url: media_base_url.clone(),
             enforce_media_authorization: state.config.media_read_mode == MediaReadMode::Enforce,
-            authorized_media_hashes,
+            authorized_media_hashes: authorized_media_hashes.clone(),
             now_secs: current_unix_secs(),
         };
 
