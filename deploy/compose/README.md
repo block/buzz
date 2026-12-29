@@ -79,6 +79,12 @@ restores the backup and starts the relay only when every step succeeded. Redis
 is cleared because its caches describe the replaced data. If a step fails, the
 relay stays stopped; run the same command again.
 
+A git repository that was already broken when the backup was taken (a missing
+or damaged pack or manifest) doesn't block a restore: the check prints a
+warning for each one before the confirmation, and with `--yes` prints them and
+continues. Those repositories come back as broken as they were. Damage to the
+backup itself still refuses.
+
 Search must be on Postgres before a restore starts: set
 `BUZZ_SEARCH_BACKEND=postgres` in `.env`, and the same in any live flag
 provider that overrides it. Restore refuses while the relay's environment
