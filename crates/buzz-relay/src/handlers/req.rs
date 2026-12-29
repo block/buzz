@@ -1,5 +1,7 @@
 //! REQ handler — subscribe, deliver historical events, then EOSE.
 
+mod channel_name;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -119,6 +121,21 @@ pub async fn handle_admitted_req(
             }
         }
     };
+    // A listed-name lookup checks visibility and token scope in the point
+    // read itself. Don't first enumerate every channel visible to the user.
+    if filters.iter().any(buzz_core::channel_lookup::has_marker) {
+        channel_name::handle(
+            &sub_id,
+            owner,
+            &filters,
+            token_channel_ids.as_deref(),
+            &conn,
+            &state,
+            &mut access,
+        )
+        .await;
+        return;
+    }
     let pubkey_bytes = pubkey.to_vec();
 
     // A live mention subscription (see `crate::addressed`): validate it and
@@ -372,7 +389,7 @@ pub async fn handle_admitted_req(
             }
         };
         // One-shot like search: accepting it replaces the ID's old holder.
-        let Some(owner) = claim_admitted_search(&sub_id, owner, &conn, &state).await else {
+        let Some(owner) = claim_admitted_one_shot(&sub_id, owner, &conn, &state).await else {
             return;
         };
         unless_cancelled(
@@ -503,7 +520,7 @@ pub async fn handle_admitted_req(
                 return;
             }
         };
-        let Some(owner) = claim_admitted_search(&sub_id, owner, &conn, &state).await else {
+        let Some(owner) = claim_admitted_one_shot(&sub_id, owner, &conn, &state).await else {
             return;
         };
         let search = async {
@@ -2115,14 +2132,14 @@ async fn claim_search_subscription(
     state: &AppState,
 ) -> Option<u64> {
     let owner = super::close::admit(sub_id, conn).await.ok()?;
-    claim_admitted_search(sub_id, owner, conn, state).await
+    claim_admitted_one_shot(sub_id, owner, conn, state).await
 }
 
-/// Claim `sub_id` for the one-shot search or huddle-liveness REQ admitted with
+/// Claim `sub_id` for a one-shot REQ admitted with
 /// `owner`, under the lifecycle lock. Accepting it retires whatever holds the
-/// ID (NIP-01 replacement), even though neither registers for fan-out. `None`
+/// ID (NIP-01 replacement), even though it never registers for fan-out. `None`
 /// once the connection is closing or this request was superseded.
-async fn claim_admitted_search(
+async fn claim_admitted_one_shot(
     sub_id: &str,
     owner: u64,
     conn: &ConnectionState,
@@ -3591,7 +3608,7 @@ mod tests {
             &state,
         )
         .await;
-        let late_search = claim_admitted_search("y", pending, &conn, &state).await;
+        let late_search = claim_admitted_one_shot("y", pending, &conn, &state).await;
         assert_eq!((late, late_search), (None, None));
         assert!(!registered(&state, &conn, "y"));
         assert_eq!(refcount(a).await, 0);

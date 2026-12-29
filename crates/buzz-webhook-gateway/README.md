@@ -421,6 +421,9 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
 
 ## Experimental channel-name fallback
 
+Upgrade all community relays first. Check that each relay advertises
+`buzz-channel-name` in NIP-11 `supported_extensions` and serves the
+[listed channel lookup](../../NOSTR.md#listed-channel-lookup).
 Run the gateway migrations before starting the new binary. To enable the
 fallback for one signed `internal` integration, set both
 `BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
@@ -434,14 +437,16 @@ A present `channel_id` always takes precedence. An invalid one fails delivery.
 Only if absent does the gateway use a string `channel_name`, such as
 `"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
 match must be a unique, visible, listed, active public stream or forum.
+Channels with admin-only adds carry the NIP-29 `closed` flag and are excluded.
 Missing or ambiguous names fail during processing after intake. Check the
 delivery timeline. The intake acknowledgement alone does not prove delivery.
 
-The first lookup scans signed metadata and confirms the matching event by
-UUID before saving the binding. Later sends use that UUID for the same
-community, integration, agent and normalized name, even after a rename
-or reuse of the old name. The normal membership and posting checks still
-apply. To target the replacement explicitly, supply its UUID. The gateway never
+On a cold miss the gateway requests signed metadata by name and verifies the
+relay signature, name and visibility before saving the binding. Later sends use
+that UUID for the same community, integration, agent and normalized name, even
+after a rename or reuse of the old name. The normal membership and posting
+checks still apply. To target the replacement explicitly, supply its UUID. The
+gateway never
 automatically redirects alerts to a new channel with the same name.
 
 For a name-only sender, verify the replacement UUID and posting permissions
@@ -467,16 +472,13 @@ destination. A name is a routing hint, not an authorization check.
 The gateway keeps up to 1,024 positive bindings per process. Concurrent
 requests for the same new name share a successful lookup in that process.
 A cache miss checks PostgreSQL first. Each process remembers up to 64
-recent lookup failures (missing, ambiguous or over the scan limit) for
-five seconds. Transient failures are never cached. During that window a newly created
-channel may still appear missing. Distinct unknown names can each trigger
-a full scan. Prefer IDs for high-volume senders with many distinct
-destinations.
+recent missing or ambiguous names for five seconds. During that window a
+newly created channel may still appear missing. The gateway retries transient
+failures, including an older relay's empty response and missing or stale signed
+metadata, without caching them.
 
 Each lookup has eight seconds, including time waiting for other lookups.
-A scan is limited to 50 pages of 200 events and fails closed if the last
-page is full. Multi-page misses are scanned once more. A first binding depends on the relay’s latest
-published metadata. No check makes the read and a concurrent rename atomic.
+No check makes the read and a concurrent rename atomic.
 Use a UUID for sensitive destinations or when a precise binding is required.
 
 ## Channel-owned subscriptions

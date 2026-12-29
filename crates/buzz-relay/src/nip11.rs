@@ -294,6 +294,8 @@ impl RelayInfo {
             "nip-cl".to_string(),
             // NIP-SR: kind:39012 tells a key its own staff role.
             "nip-sr".to_string(),
+            // One-shot WebSocket REQ for signed kind:39000 by listed name.
+            buzz_core::channel_lookup::EXTENSION.to_string(),
             // Bridge `/query` search accepts `search_sort: "newest"`.
             "buzz-search-sort".to_string(),
             // Bridge `/query` search accepts `search_from: "people" | "agents"`.
