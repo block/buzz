@@ -41,7 +41,9 @@ containers:
       {{- omit $root.Values.relay.containerSecurityContext "readOnlyRootFilesystem" | toYaml | nindent 6 }}
       readOnlyRootFilesystem: true
     command: ["/usr/local/bin/buzz-admin"]
-    args: {{ toJson .args }}
+    # Old relay pods may still be draining when the Job starts; wait out their
+    # grace period instead of refusing at once.
+    args: {{ toJson (concat .args (list "--wait" (add $root.Values.relay.terminationGracePeriodSeconds 60 | toString))) }}
     env:
       - { name: BUZZ_BACKUP_DIR, value: {{ $b.mountPath | quote }} }
       {{- $s3Endpoint := include "buzz.s3Endpoint" $root }}

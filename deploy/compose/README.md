@@ -69,8 +69,9 @@ Run `./run.sh backup-hint` for the backup checklist.
 again, even when the backup fails. The backup does not include the secrets in
 `.env`; keep those separately.
 
-`./run.sh restore <id>` first verifies `backups/<id>` while everything still
-runs; a damaged backup stops it with nothing changed. It then lists the
+`./run.sh restore <id>` first checks `backups/<id>` while everything still
+runs; a damaged backup, or one from another schema version, stops it with
+nothing changed. It then lists the
 Postgres, object storage and Redis volumes of this Compose project it will
 delete and asks you to type `yes` (`--yes` skips the question; without a
 terminal it refuses unless given). It stops the relay, recreates those volumes,

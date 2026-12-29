@@ -72,8 +72,9 @@ backup_restore() {
     echo "No backup at deploy/compose/backups/${id}" >&2
     exit 1
   fi
-  # Verify first, while everything still runs: a bad backup changes nothing.
-  backup_admin ":ro" verify "${id}"
+  # Check first, while everything still runs: a damaged backup, or one from
+  # another schema version, is refused before anything is deleted.
+  backup_admin ":ro" restore "${id}" --check
 
   local volumes
   volumes="$(state_volumes)"

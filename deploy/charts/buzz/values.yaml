@@ -514,8 +514,6 @@ backup:
     run: ""
   # Bounds one backup or restore run. backoffLimit is 0 for both.
   activeDeadlineSeconds: 21600
-  successfulJobsHistoryLimit: 3
-  failedJobsHistoryLimit: 3
   resources:
     requests:
       cpu: 100m

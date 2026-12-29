@@ -279,8 +279,6 @@
         "relayAccess": { "type": "boolean" },
         "mountPath": { "type": "string", "pattern": "^/" },
         "activeDeadlineSeconds": { "type": "integer", "minimum": 1 },
-        "successfulJobsHistoryLimit": { "type": "integer", "minimum": 0, "maximum": 10 },
-        "failedJobsHistoryLimit": { "type": "integer", "minimum": 0, "maximum": 10 },
         "resources": { "type": "object" },
         "persistence": {
           "type": "object",

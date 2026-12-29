@@ -86,7 +86,7 @@ tests:
         template: templates/backup-job.yaml
       - equal:
           path: spec.template.spec.containers[0].args
-          value: ["backup", "create"]
+          value: ["backup", "create", "--wait", "120"]
         template: templates/backup-job.yaml
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
@@ -149,6 +149,8 @@ tests:
       backup.enabled: true
       backup.relayAccess: true
       backup.restore.id: 20261229T140000Z
+      # The Job waits out the relay's grace period plus 60 seconds.
+      relay.terminationGracePeriodSeconds: 90
       replicaCount: 3
       autoscaling.enabled: true
       storageAccounting.enabled: true
@@ -179,7 +181,7 @@ tests:
         template: templates/restore-job.yaml
       - equal:
           path: spec.template.spec.containers[0].args
-          value: ["backup", "restore", "20261229T140000Z"]
+          value: ["backup", "restore", "20261229T140000Z", "--wait", "150"]
         template: templates/restore-job.yaml
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
