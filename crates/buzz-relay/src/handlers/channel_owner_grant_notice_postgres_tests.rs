@@ -1,8 +1,9 @@
 //! A channel owner grant's notices survive a late first delivery, a failed
 //! publish and a crash between delivery and finish: the item, delivered 17
 //! minutes after the grant, stores both notices and retries when Redis is
-//! down, and each later delivery, signing with another relay key, republishes
-//! them without storing new ones.
+//! down. The recovery, signing with another relay key, republishes them
+//! without storing new ones and clears what it sent, so a later delivery
+//! sends nothing.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -131,6 +132,32 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     ));
     assert_eq!(stored().await, (1, 1));
 
+    // Heard on both topics from before recovery to the final claim.
+    use futures_util::StreamExt as _;
+    let channel_topic = format!("buzz:{}:channel:{channel}", tenant.community());
+    let global_topic = format!("buzz:{}:global", tenant.community());
+    let mut subscriber = redis::Client::open(redis_url())
+        .expect("redis client")
+        .get_async_pubsub()
+        .await
+        .expect("redis subscriber");
+    subscriber
+        .subscribe(&[&channel_topic, &global_topic])
+        .await
+        .expect("subscribe");
+    let mut heard = subscriber.into_on_message();
+    let mut drain = async || {
+        let mut ids = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(500), heard.next()).await
+        {
+            let payload: String = message.get_payload().expect("payload");
+            let event = nostr::Event::from_json(payload).expect("event");
+            ids.push((message.get_channel_name().to_owned(), event.id));
+        }
+        ids
+    };
+
     // Retried with Redis up: it republishes the stored notices, then the
     // worker dies before it finishes the item.
     sqlx::query("UPDATE outbox SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
@@ -147,6 +174,8 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     };
     assert!(matches!(live().await.handle(item).await, Outcome::Done));
     assert_eq!(stored().await, (1, 1), "a retry stores no second event");
+    let recovered = drain().await;
+    assert_eq!(recovered.len(), 5, "recovery sends all five: {recovered:?}");
     let recorded: Vec<u8> = sqlx::query_scalar(
         "SELECT grant_receiver_event_id FROM relay_admin_actions \
          WHERE report_community_id = $1 AND id = $2",
@@ -195,6 +224,11 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
         stored().await,
         (1, 1),
         "a redelivery stores no second event"
+    );
+    assert_eq!(
+        drain().await,
+        [],
+        "the recovery cleared what it sent, so the redelivery sends nothing"
     );
     assert_eq!(history().await, [recorded]);
 }
@@ -270,6 +304,20 @@ async fn handler_on(state: &Arc<AppState>, redis_url: String) -> GrantNoticeHand
     GrantNoticeHandler::new(
         crate::state::tests::build_test_state(config, state.db.pool().clone()).await,
     )
+}
+
+/// [`handler_on`], signing with `state`'s relay key, so its discovery
+/// events replace the ones `state` created the channel with.
+async fn handler_signing_as(state: &Arc<AppState>, redis_url: String) -> GrantNoticeHandler {
+    let mut config = crate::config::Config::for_test();
+    config.require_relay_membership = false;
+    config.redis_url = redis_url;
+    config.relay_private_key = state.config.relay_private_key.clone();
+    let mut other = crate::state::tests::build_test_state(config, state.db.pool().clone()).await;
+    Arc::get_mut(&mut other)
+        .expect("the test owns its state")
+        .relay_keypair = state.relay_keypair.clone();
+    GrantNoticeHandler::new(other)
 }
 
 fn redis_url() -> String {
@@ -671,7 +719,7 @@ async fn a_failed_metadata_publish_retries_only_the_metadata() {
     let login = PublishOnlyLogin::create(&redis_url(), &format!("&{global_topic}")).await;
     let (metadata_arrived, metadata_release) = group_state_lock_hook::arm(community);
     let item = claim(&state, &tenant, channel).await;
-    let handler = handler_on(&state, login.url.clone()).await;
+    let handler = handler_signing_as(&state, login.url.clone()).await;
     let gate = async {
         metadata_arrived
             .await

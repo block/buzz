@@ -112,9 +112,11 @@ impl Handler for GrantNoticeHandler {
             Ok(recorded) => recorded,
             Err(e) => return gone_or_retry(e),
         };
-        let (notices, published) = match recorded {
+        // `resent`: the notices were stored before this attempt, so its
+        // publishes are a retry's.
+        let (notices, published, resent) = match recorded {
             Some(notices) => match self.resend(&tenant, &scope, channel_id, &notices).await {
-                Ok(published) => (notices, published),
+                Ok(published) => (notices, published, true),
                 Err(e) => return retry(e),
             },
             None => match self
@@ -125,10 +127,11 @@ impl Handler for GrantNoticeHandler {
                 Err(outcome) => return outcome,
             },
         };
-        if published == notices.pending {
-            return Outcome::Done;
-        }
-        if published != 0 {
+        let finished = published == notices.pending;
+        // A first delivery that published everything makes no extra write; a
+        // retry clears what it sent, so a stop before the item finishes does
+        // not send it all again.
+        if published != 0 && (resent || !finished) {
             if let Err(e) = state
                 .db
                 .clear_channel_owner_grant_published(scope, payload.action_id, published)
@@ -136,6 +139,9 @@ impl Handler for GrantNoticeHandler {
             {
                 return retry(e);
             }
+        }
+        if finished {
+            return Outcome::Done;
         }
         retry("a channel owner grant event was not published to Redis")
     }
@@ -158,7 +164,13 @@ impl GrantNoticeHandler {
         if notices.pending & DISCOVERY_BITS != 0 {
             let mut query = buzz_db::EventQuery::for_community(tenant.community());
             query.channel_id = Some(channel_id);
-            query.kinds = Some(DISCOVERY.iter().map(|&(k, _)| k as i32).collect());
+            query.kinds = Some(
+                DISCOVERY
+                    .iter()
+                    .filter(|&&(_, bit)| notices.pending & bit != 0)
+                    .map(|&(kind, _)| kind as i32)
+                    .collect(),
+            );
             query.d_tag = Some(channel_id.to_string());
             let mut events = state.db.query_events(scope.clone(), &query).await?;
             // A kind's head is its newest event, then its lowest id.
@@ -193,7 +205,8 @@ impl GrantNoticeHandler {
 
     /// Refresh the channel's discovery events, sign and store the grant's
     /// notices with every publish not yet made as pending, then deliver the
-    /// notices. The notices and the bits that published.
+    /// notices. The notices, the bits that published and whether they are a
+    /// retry's, because another delivery stored the notices first.
     async fn first_delivery(
         &self,
         tenant: &TenantContext,
@@ -202,7 +215,7 @@ impl GrantNoticeHandler {
         payload: &Payload,
         actor: &[u8],
         receiver: &[u8],
-    ) -> Result<(GrantNotices, i16), Outcome> {
+    ) -> Result<(GrantNotices, i16, bool), Outcome> {
         let state = &self.state;
         let discovery = emit_group_discovery_events_awaited(tenant, state, channel_id)
             .await
@@ -259,7 +272,7 @@ impl GrantNoticeHandler {
                 .resend(tenant, scope, channel_id, &notices)
                 .await
                 .map_err(retry)?;
-            return Ok((notices, published));
+            return Ok((notices, published, true));
         }
         // Both go to this relay's subscribers even when Redis fails.
         let mut published = 0;
@@ -269,7 +282,7 @@ impl GrantNoticeHandler {
         if deliver_relay_event(state, tenant, &notices.receiver).await {
             published |= pending::RECEIVER;
         }
-        Ok((notices, published))
+        Ok((notices, published, false))
     }
 }
 
