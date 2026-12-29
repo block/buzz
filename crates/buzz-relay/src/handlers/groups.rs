@@ -31,9 +31,10 @@ use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, MemberRole};
 use buzz_core::kind::{
-    KIND_DELETION, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP,
-    KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST,
-    KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_DELETION, KIND_FORUM_COMMENT, KIND_FORUM_POST, KIND_NIP29_CREATE_GROUP,
+    KIND_NIP29_DELETE_EVENT, KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_STREAM_MESSAGE, KIND_STREAM_MESSAGE_EDIT, KIND_STREAM_MESSAGE_V2,
 };
 use buzz_core::CommunityId;
 use nostr::Event;
@@ -189,6 +190,134 @@ pub(crate) fn mention_settings(
     Ok(settings)
 }
 
+/// Most distinct groups one event may mention with `g` tags: the composer's
+/// recipient limit, which also bounds the lookup.
+pub(crate) const MAX_GROUP_MENTIONS: usize = 32;
+
+/// Refusal for a `g` tag that names no mentionable group of the community.
+/// One reason for every such case, so a refusal does not tell a missing
+/// group from a private channel or another community's group.
+pub(crate) const GROUP_MENTION_INVALID: &str =
+    "g tag must name a mentionable group in this community";
+
+/// Whether events of `kind` mention groups with `g` tags: the kinds that
+/// mention people with `p` tags (messages, their edits, forum posts and
+/// comments). Every other kind keeps `g` for its own uses, such as a NIP-52
+/// geohash or a NIP-PMA generation.
+pub(crate) fn mentions_groups(kind: u32) -> bool {
+    matches!(
+        kind,
+        KIND_STREAM_MESSAGE
+            | KIND_STREAM_MESSAGE_V2
+            | KIND_STREAM_MESSAGE_EDIT
+            | KIND_FORUM_POST
+            | KIND_FORUM_COMMENT
+    )
+}
+
+/// The distinct group ids `event`'s `g` tags name, or why they are refused:
+/// a `g` tag whose value is not a UUID in its canonical lowercase,
+/// hyphenated form (the form `#g` filters match exactly), or more than
+/// [`MAX_GROUP_MENTIONS`] distinct groups.
+pub(crate) fn mentioned_group_ids(event: &Event) -> Result<Vec<uuid::Uuid>, String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for tag in event.tags.iter() {
+        if !is_group_tag(tag) {
+            continue;
+        }
+        let id = tag
+            .content()
+            .and_then(canonical_group_id)
+            .ok_or(GROUP_MENTION_INVALID)?;
+        ids.insert(id);
+        if ids.len() > MAX_GROUP_MENTIONS {
+            return Err(format!(
+                "at most {MAX_GROUP_MENTIONS} groups may be mentioned in one event"
+            ));
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+/// Whether `tag` is a group mention's tag: its name is `g`. Ingest and
+/// push both read `g` tags through this and [`canonical_group_id`], so they
+/// agree on which tags count.
+fn is_group_tag(tag: &nostr::Tag) -> bool {
+    tag.as_slice().first().map(String::as_str) == Some("g")
+}
+
+/// The group a `g` value names: a UUID in canonical lowercase hyphenated
+/// form, and nothing for any other spelling.
+fn canonical_group_id(value: &str) -> Option<uuid::Uuid> {
+    uuid::Uuid::parse_str(value)
+        .ok()
+        .filter(|id| id.to_string() == value)
+}
+
+/// The groups a channel event mentions, as push reads them: the first
+/// [`MAX_GROUP_MENTIONS`] distinct canonical ids among its `g` tags, and
+/// none unless it has a channel and a kind that [`mentions_groups`]. Unlike
+/// [`mentioned_group_ids`] it skips what ingest would refuse instead of
+/// failing, since an event stored by an older relay or with mentions off
+/// was never checked.
+pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    if event.channel_id.is_none() || !mentions_groups(u32::from(event.event.kind.as_u16())) {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for tag in event.event.tags.iter() {
+        if !is_group_tag(tag) {
+            continue;
+        }
+        let Some(id) = tag.content().and_then(canonical_group_id) else {
+            continue;
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+            if ids.len() == MAX_GROUP_MENTIONS {
+                break;
+            }
+        }
+    }
+    ids
+}
+
+/// Checks the `g` tags of a channel event of a kind that
+/// [`mentions_groups`]: each must name a mentionable group of `community`
+/// (unarchived, undeleted, `mentionable` on). Like a `p` mention, it does not
+/// depend on a channel-scoped token's channels. While the relay's
+/// `mentionable_groups` switch is off, `g` tags are left alone: they reach
+/// nobody, since push and reads ignore them too. Without `g` tags, and with
+/// the switch off, it reads nothing.
+pub(crate) async fn check_group_mentions(
+    state: &AppState,
+    community: CommunityId,
+    event: &Event,
+) -> Result<(), crate::handlers::ingest::IngestError> {
+    use crate::handlers::ingest::IngestError;
+    if !state.config.mentionable_groups || !mentions_groups(u32::from(event.kind.as_u16())) {
+        return Ok(());
+    }
+    let ids =
+        mentioned_group_ids(event).map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let refused = || IngestError::Rejected(format!("invalid: {GROUP_MENTION_INVALID}"));
+    // The writer pool, like the other ingest checks: a replica could still
+    // call a group mentionable after its owner turned that off.
+    let found = state
+        .db
+        .mentionable_groups_among(buzz_db::Scope::Channels(community, ids.clone()))
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+    if ids.iter().all(|id| found.contains(id)) {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
 /// Why one person named by a kind:9000 may not be put in a group: they are
 /// an agent (`agent_owner` is their recorded owner), or the event asks
 /// for the `bot` role, or for `writer`, which means nothing in a group.
@@ -238,6 +367,19 @@ pub(crate) async fn require_people(
 mod tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag};
+
+    /// The kinds whose `g` tags mention groups: the five that `p`-mention
+    /// people, and no other.
+    /// Mutation: drop any arm of `mentions_groups` → RED.
+    #[test]
+    fn mentions_groups_covers_the_p_mention_kinds() {
+        for kind in [9, 40002, 40003, 45001, 45003] {
+            assert!(mentions_groups(kind), "{kind}");
+        }
+        for kind in [1, 5, 7, 9000, 9002, 9007, 30023, 45002, 46010] {
+            assert!(!mentions_groups(kind), "{kind}");
+        }
+    }
 
     fn event(tags: &[&[&str]]) -> Event {
         let tags = tags
@@ -296,6 +438,47 @@ mod tests {
         ] {
             assert!(mention_settings(group, &bad, true).is_err());
         }
+    }
+
+    /// `g` tags parse to distinct UUIDs, up to the cap; an empty or non-UUID
+    /// value is refused.
+    /// Mutation: drop the UUID check, the dedupe or the cap → RED.
+    #[test]
+    fn mentioned_group_ids_are_distinct_uuids_up_to_the_cap() {
+        // Fixed ids with letters: an all-digit UUID has no uppercase form.
+        let a = "0f8e2c4a-6b1d-4e3f-9a7c-5d2b8e1f0a3c".to_owned();
+        let b = "b3c9d1e7-2f4a-4c8b-a6d0-e5f7a9b1c3d2".to_owned();
+        let ids = mentioned_group_ids(&event(&[&["g", &a], &["p", "x"], &["g", &b], &["g", &a]]))
+            .expect("two groups");
+        assert_eq!(ids.len(), 2);
+        assert!(mentioned_group_ids(&event(&[&["p", "x"]]))
+            .unwrap()
+            .is_empty());
+        let upper = a.to_uppercase();
+        let simple = uuid::Uuid::parse_str(&a).unwrap().simple().to_string();
+        for bad in [
+            event(&[&["g"]]),
+            event(&[&["g", "design"]]),
+            event(&[&["g", ""]]),
+            event(&[&["g", &upper]]),
+            event(&[&["g", &simple]]),
+        ] {
+            assert_eq!(
+                mentioned_group_ids(&bad),
+                Err(GROUP_MENTION_INVALID.to_string())
+            );
+        }
+        let many: Vec<String> = (0..=MAX_GROUP_MENTIONS)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        let tags: Vec<[&str; 2]> = many.iter().map(|id| ["g", id.as_str()]).collect();
+        let tags: Vec<&[&str]> = tags.iter().map(|t| &t[..]).collect();
+        assert!(mentioned_group_ids(&event(&tags)).is_err());
+        let tags: Vec<&[&str]> = tags[..MAX_GROUP_MENTIONS].to_vec();
+        assert_eq!(
+            mentioned_group_ids(&event(&tags)).unwrap().len(),
+            MAX_GROUP_MENTIONS
+        );
     }
 
     /// A group create carries no content: it would be the group's first

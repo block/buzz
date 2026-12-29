@@ -1134,7 +1134,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
 
     // Ingest rejects relay-only kinds, but ephemeral kinds never reach it.
     if is_ephemeral(kind_u32) && buzz_core::kind::is_relay_only_kind(kind_u32) {
-        reject("invalid");
+        reject("restricted");
         write.ok(&conn, &event_id_hex, false, "restricted: relay-only kind");
         return;
     }

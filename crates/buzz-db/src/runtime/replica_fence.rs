@@ -60,11 +60,22 @@
 //! Raw SQL and `session_replication_role = replica` restores bypass the
 //! application floor check. These operational bypasses are outside the proof
 //! and require holding the fence closed.
+//!
+//! Per-channel historical imports (`store/channel_import.rs`) deliberately
+//! bypass the `created_at` floor for backdated history. Covered reads stay
+//! sound with zero extra per-read queries: each writer probe collects active
+//! and recently-ended `channel_import_jobs` pins on the writer clock and
+//! publishes them into [`ReplicaFence`]. Any importing channel warms up for
+//! [`crate::channel_import::IMPORT_WARMUP_SECS`] (exceeding `FENCE_STALENESS`
+//! plus `PROBE_DEADLINE`) before admitting backdated rows, and covered reads
+//! for that channel route to the writer until the reader session proves a
+//! writer heartbeat committed strictly after the import ended.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::pool::PoolConnection;
 use sqlx::postgres::PgPoolOptions;
@@ -108,6 +119,51 @@ pub(crate) async fn guard_event_created_at_floor(
     .fetch_one(tx.conn())
     .await?;
     if below_floor {
+        return Err(crate::DbError::CreatedAtFloorRejected);
+    }
+    Ok(())
+}
+
+/// Replica-fence gate for historical per-channel import batch transactions.
+///
+/// Backdated channel events are admitted ONLY when `job_id` is currently
+/// active (`warming_up` or `active`) for `(tx.community(), channel_id)`,
+/// `session_expires_at` still has at least
+/// [`crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS`] remaining on the
+/// database clock (leaving the full reader grace window untouched for lagging
+/// replicas), and its post-commit `warm_until` barrier has elapsed.
+pub(crate) async fn guard_event_created_at_floor_for_channel_import(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    job_id: Uuid,
+) -> crate::Result<()> {
+    let row = sqlx::query(
+        "SELECT \
+             COALESCE( \
+                 status IN ('warming_up', 'active') \
+                     AND session_expires_at > clock_timestamp() + make_interval(secs => $4::double precision), \
+                 false \
+             ) AS session_live, \
+             (warm_until <= clock_timestamp()) AS warmed \
+         FROM channel_import_jobs \
+         WHERE community_id = $1 \
+           AND channel_id = $2 \
+           AND id = $3 \
+         FOR SHARE",
+    )
+    .bind(tx.community().as_uuid())
+    .bind(channel_id)
+    .bind(job_id)
+    .bind(crate::channel_import::IMPORT_EXPIRY_COMMIT_MARGIN_SECS as f64)
+    .fetch_optional(tx.conn())
+    .await?;
+
+    let Some(row) = row else {
+        return Err(crate::DbError::CreatedAtFloorRejected);
+    };
+    let session_live: bool = row.try_get("session_live")?;
+    let warmed: bool = row.try_get("warmed")?;
+    if !session_live || !warmed {
         return Err(crate::DbError::CreatedAtFloorRejected);
     }
     Ok(())
@@ -186,6 +242,19 @@ pub const fn min_read_budget(probe_interval: Duration) -> Duration {
 /// just stops spending reader checkouts once the probe is evidently dead.
 pub const FENCE_STALENESS: Duration = Duration::from_secs(30);
 
+/// Maximum age of a retained heartbeat proof for which the writer-probe
+/// channel-import pin retention window (`IMPORT_PIN_RETENTION_SECS = 1800s`) is
+/// guaranteed to retain every recently-ended import. Strictly greater than the
+/// maximum possible ring span (`RING_CAPACITY * MAX_PROBE_INTERVAL = 1200s`) so
+/// lagging replicas on non-importing channels are never evicted, while failing
+/// closed on pathological >25-minute-old proofs.
+pub const MAX_IMPORT_RING_PROOF_AGE: Duration = Duration::from_secs(1500);
+
+const _: () = assert!(
+    MAX_IMPORT_RING_PROOF_AGE.as_secs() > RING_CAPACITY as u64 * MAX_PROBE_INTERVAL.as_secs(),
+    "MAX_IMPORT_RING_PROOF_AGE must exceed maximum ring span (RING_CAPACITY * MAX_PROBE_INTERVAL)"
+);
+
 /// `application_name` of the probe's dedicated connection, so it is
 /// identifiable in `pg_stat_activity` and database-side wait reports.
 pub const PROBE_APPLICATION_NAME: &str = "buzz-replica-fence-probe";
@@ -255,6 +324,26 @@ pub struct TokenEntry {
     pub fence_wall: DateTime<Utc>,
 }
 
+/// Channel-level historical import pin state sampled on the writer clock by
+/// [`probe_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelImportPinState {
+    /// An import session is currently warming up or active (`session_expires_at > db_now`).
+    Active,
+    /// The most recent import session on this channel ended (completed, aborted,
+    /// or reached `session_expires_at`) at `ended_at` on the writer clock.
+    EndedAt(DateTime<Utc>),
+}
+
+impl ChannelImportPinState {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Active, _) | (_, Self::Active) => Self::Active,
+            (Self::EndedAt(a), Self::EndedAt(b)) => Self::EndedAt(a.max(b)),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct FenceInner {
     /// Epoch the retained ring belongs to. `None` until the first probe —
@@ -263,6 +352,10 @@ struct FenceInner {
     epoch: Option<Uuid>,
     /// Retained entries in strictly increasing token order.
     ring: VecDeque<TokenEntry>,
+    /// Channel import pins captured on the writer during the most recent probe,
+    /// keyed by `(community_id, channel_id)`. Empty whenever no channel has an
+    /// active import or one within [`crate::channel_import::IMPORT_PIN_RETENTION_SECS`].
+    import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
 }
 
 /// Outcome of recording one probe sample.
@@ -289,7 +382,7 @@ pub enum ResolveOutcome {
     /// different timeline (restore) or the ring was rotated under it.
     EpochMismatch,
     /// The observed token is below every retained entry: the reader lags
-    /// further than the ring's history (or the ring is empty).
+    /// further than the ring remembers (or the ring is empty).
     TokenBehind,
 }
 
@@ -337,6 +430,19 @@ impl ReplicaFence {
         committed_at: Instant,
         fence_wall: DateTime<Utc>,
     ) -> RecordOutcome {
+        self.record_with_import_pins(token, epoch, committed_at, fence_wall, HashMap::new())
+    }
+
+    /// Record one probe sample along with the writer-sampled channel-import pin
+    /// table observed before `token` committed.
+    pub fn record_with_import_pins(
+        &self,
+        token: i64,
+        epoch: Uuid,
+        committed_at: Instant,
+        fence_wall: DateTime<Utc>,
+        import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
+    ) -> RecordOutcome {
         let mut inner = self.inner.lock().expect("fence lock poisoned");
         if inner.epoch != Some(epoch) {
             inner.ring.clear();
@@ -353,9 +459,49 @@ impl ReplicaFence {
             committed_at,
             fence_wall,
         });
+        inner.import_pins = import_pins;
         drop(inner);
         self.recorded.notify_waiters();
         RecordOutcome::Recorded
+    }
+
+    /// Check in memory (zero DB queries) whether covered reads for
+    /// `(community_id, channel_id)` — or any channel in `community_id` when
+    /// `channel_id` is `None` — must route to the writer for a reader session
+    /// that proved `entry`.
+    ///
+    /// Both `entry.fence_wall + CREATED_AT_FLOOR_SECS` (equal to
+    /// `min(oldest_xact_start, S) - FENCE_CLOCK_MARGIN_SECS`) and `ended_at`
+    /// originate from the writer's database clock, eliminating cross-host clock
+    /// skew.
+    pub fn is_channel_import_pinned(
+        &self,
+        community_id: CommunityId,
+        channel_id: Option<Uuid>,
+        entry: &TokenEntry,
+    ) -> bool {
+        if entry.committed_at.elapsed() > MAX_IMPORT_RING_PROOF_AGE {
+            return true;
+        }
+        let inner = self.inner.lock().expect("fence lock poisoned");
+        if inner.import_pins.is_empty() {
+            return false;
+        }
+        let entry_barrier = entry.fence_wall + chrono::Duration::seconds(CREATED_AT_FLOOR_SECS);
+        let pinned = |state: &ChannelImportPinState| match *state {
+            ChannelImportPinState::Active => true,
+            ChannelImportPinState::EndedAt(ended_at) => entry_barrier <= ended_at,
+        };
+        match channel_id {
+            Some(ch) => inner
+                .import_pins
+                .get(&(community_id, ch))
+                .is_some_and(pinned),
+            None => inner
+                .import_pins
+                .iter()
+                .any(|((cid, _), state)| *cid == community_id && pinned(state)),
+        }
     }
 
     /// Wait until the fence holds a heartbeat sent at or after `since`, or
@@ -483,6 +629,9 @@ struct WriterSample {
     /// Monotonic instant captured immediately before committing `M` — an
     /// upper bound on how old a session observing `token >= M` can be.
     committed_at: Instant,
+    /// Active and recently-ended channel import pins observed on the writer
+    /// before `M` committed.
+    import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState>,
 }
 
 /// Errors that fail one probe. All variants are logged and treated
@@ -697,7 +846,7 @@ async fn sample_writer(
     })
     .await?;
 
-    let (sampled_at, oldest_xact_start) = timed(&mut timings.scan, async {
+    let (sampled_at, oldest_xact_start, import_pins) = timed(&mut timings.scan, async {
         // 1. S first.
         let sampled_at: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
             .fetch_one(&mut *tx)
@@ -762,7 +911,45 @@ async fn sample_writer(
             return Err(ProbeError::PreparedTransactions { prepared });
         }
         let oldest_xact_start: Option<DateTime<Utc>> = row.get("oldest_xact_start");
-        Ok((sampled_at, oldest_xact_start))
+
+        // 2b. Collect active and recently-ended channel import pins on the
+        //     sampled writer clock (`sampled_at`). Binding `sampled_at` as a
+        //     parameter (instead of volatile `clock_timestamp()`) lets
+        //     `idx_channel_import_jobs_writer_pin` serve this as a narrow index
+        //     range scan regardless of historical job count, and excludes
+        //     long-expired abandoned sessions whose `writer_pinned_until` has
+        //     elapsed.
+        // scope-lint: fleet: deployment-wide replica-fence probe collects active/recent channel import pins across all communities
+        let pin_rows = sqlx::query(
+            "SELECT community_id, channel_id, \
+                    CASE \
+                        WHEN status IN ('warming_up', 'active') AND session_expires_at > $1 THEN NULL \
+                        WHEN status IN ('warming_up', 'active') THEN session_expires_at \
+                        ELSE COALESCE(completed_at, updated_at) \
+                    END AS ended_at \
+             FROM channel_import_jobs \
+             WHERE writer_pinned_until > $1",
+        )
+        .bind(sampled_at)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut import_pins: HashMap<(CommunityId, Uuid), ChannelImportPinState> =
+            HashMap::with_capacity(pin_rows.len());
+        for pin_row in pin_rows {
+            let cid = CommunityId::from_uuid(pin_row.get::<Uuid, _>("community_id"));
+            let ch_id: Uuid = pin_row.get("channel_id");
+            let ended_at: Option<DateTime<Utc>> = pin_row.get("ended_at");
+            let state = match ended_at {
+                None => ChannelImportPinState::Active,
+                Some(ts) => ChannelImportPinState::EndedAt(ts),
+            };
+            import_pins
+                .entry((cid, ch_id))
+                .and_modify(|cur| *cur = cur.merge(state))
+                .or_insert(state);
+        }
+
+        Ok((sampled_at, oldest_xact_start, import_pins))
     })
     .await?;
 
@@ -788,6 +975,7 @@ async fn sample_writer(
         token: row.get("token"),
         epoch: row.get("epoch"),
         committed_at,
+        import_pins,
     };
     timed(&mut timings.commit, tx.commit()).await?;
     Ok(sample)
@@ -883,7 +1071,14 @@ async fn probe_untraced(
 ) -> Result<TokenEntry, ProbeError> {
     let sample = sample_writer(writer, timings).await?;
     let wall = fence_wall(sample.sampled_at, sample.oldest_xact_start);
-    match fence.record(sample.token, sample.epoch, sample.committed_at, wall) {
+    let import_pins = sample.import_pins;
+    match fence.record_with_import_pins(
+        sample.token,
+        sample.epoch,
+        sample.committed_at,
+        wall,
+        import_pins.clone(),
+    ) {
         RecordOutcome::Recorded => Ok(TokenEntry {
             token: sample.token,
             committed_at: sample.committed_at,
@@ -910,7 +1105,7 @@ async fn probe_untraced(
             let epoch: Uuid = row.get("epoch");
             // A fresh epoch always clears and records; regression is
             // impossible against an empty ring.
-            fence.record(token, epoch, committed_at, wall);
+            fence.record_with_import_pins(token, epoch, committed_at, wall, import_pins);
             Ok(TokenEntry {
                 token,
                 committed_at,
@@ -1258,6 +1453,65 @@ mod postgres_tests {
             ResolveOutcome::EpochMismatch,
             "epoch mismatch fails closed"
         );
+    }
+
+    /// Channel-import pins scope writer routing to the importing channel (or
+    /// community when channel is unknown), unpin once a post-completion writer
+    /// heartbeat advances past `ended_at`, never penalize non-importing
+    /// channels on lagging replicas, and fail closed past
+    /// `MAX_IMPORT_RING_PROOF_AGE`.
+    #[test]
+    fn channel_import_pin_scopes_by_channel_and_unpins_after_writer_heartbeat() {
+        let fence = ReplicaFence::new();
+        let epoch = Uuid::new_v4();
+        let community = CommunityId::from_uuid(Uuid::new_v4());
+        let other_community = CommunityId::from_uuid(Uuid::new_v4());
+        let importing_ch = Uuid::new_v4();
+        let quiet_ch = Uuid::new_v4();
+
+        let now = Utc::now();
+        let wall_before = fence_wall(now - chrono::Duration::seconds(30), None);
+        let wall_after = fence_wall(now + chrono::Duration::seconds(10), None);
+
+        let mut active_pins = HashMap::new();
+        active_pins.insert((community, importing_ch), ChannelImportPinState::Active);
+        fence.record_with_import_pins(
+            10,
+            epoch,
+            Instant::now() - Duration::from_secs(90),
+            wall_before,
+            active_pins,
+        );
+
+        // Lagging >60s proof STILL resolves on non-importing channels (no global 60s eviction).
+        let old_entry = fence
+            .resolve(10, epoch)
+            .proved()
+            .expect("90s proof still resolves");
+        assert!(fence.is_channel_import_pinned(community, Some(importing_ch), &old_entry));
+        assert!(fence.is_channel_import_pinned(community, None, &old_entry));
+        assert!(!fence.is_channel_import_pinned(community, Some(quiet_ch), &old_entry));
+        assert!(!fence.is_channel_import_pinned(other_community, None, &old_entry));
+
+        // Once the import ends at `now`, old_entry (sampled before `now`) stays pinned,
+        // while a new entry sampled past `now + FENCE_CLOCK_MARGIN_SECS` unpins immediately.
+        let mut ended_pins = HashMap::new();
+        ended_pins.insert(
+            (community, importing_ch),
+            ChannelImportPinState::EndedAt(now),
+        );
+        fence.record_with_import_pins(20, epoch, Instant::now(), wall_after, ended_pins);
+        let new_entry = fence.resolve(20, epoch).proved().expect("new entry");
+        assert!(fence.is_channel_import_pinned(community, Some(importing_ch), &old_entry));
+        assert!(!fence.is_channel_import_pinned(community, Some(importing_ch), &new_entry));
+
+        // Proof older than MAX_IMPORT_RING_PROOF_AGE fails closed for import pinning.
+        let ancient = TokenEntry {
+            token: 1,
+            committed_at: Instant::now() - (MAX_IMPORT_RING_PROOF_AGE + Duration::from_secs(1)),
+            fence_wall: wall_before,
+        };
+        assert!(fence.is_channel_import_pinned(other_community, Some(quiet_ch), &ancient));
     }
 
     /// An epoch change clears the ring and starts a new one; a same-epoch

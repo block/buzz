@@ -89,7 +89,7 @@ async fn admitted_insert_projects_media_and_rolls_back_on_projection_error() {
         .bind(&b)
         .execute(tx.conn()).await.unwrap();
     for _ in 0..2 {
-        upsert_media_references(&mut tx, &event, created_at)
+        upsert_media_references(&mut tx, &[(&event, created_at)])
             .await
             .unwrap();
     }

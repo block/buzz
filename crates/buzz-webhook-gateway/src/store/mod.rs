@@ -31,7 +31,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
+    Buildkite,
     Github,
+    Launchdarkly,
     Pagerduty,
     Internal,
 }
@@ -40,7 +42,9 @@ impl Provider {
     /// Stable storage and wire name.
     pub fn as_str(self) -> &'static str {
         match self {
+            Provider::Buildkite => "buildkite",
             Provider::Github => "github",
+            Provider::Launchdarkly => "launchdarkly",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
         }
@@ -49,7 +53,9 @@ impl Provider {
     /// Inverse of [`Provider::as_str`].
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
+            "launchdarkly" => Some(Provider::Launchdarkly),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
             _ => None,

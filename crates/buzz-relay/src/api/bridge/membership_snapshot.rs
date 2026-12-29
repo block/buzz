@@ -247,4 +247,4 @@ pub(super) async fn query(
 }
 
 #[cfg(test)]
-mod postgres_tests;
+pub(super) mod postgres_tests;

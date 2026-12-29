@@ -1461,6 +1461,7 @@ mod postgres_tests {
                 ADVANCE,
                 fixed_now(),
                 std::time::Duration::from_secs(10),
+                None,
             )
             .await;
             assert_eq!(
@@ -1480,6 +1481,7 @@ mod postgres_tests {
             ADVANCE,
             fixed_now(),
             std::time::Duration::from_secs(10),
+            None,
         )
         .await
         .expect("losing runner");
@@ -1519,6 +1521,7 @@ mod postgres_tests {
             CREATE_ONLY,
             fixed_now(),
             std::time::Duration::from_secs(10),
+            None,
         )
         .await;
         assert_eq!(

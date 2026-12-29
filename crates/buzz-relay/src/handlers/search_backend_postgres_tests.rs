@@ -1002,6 +1002,9 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("migrate scratch db");
 
+    // As on the relay holding the indexer lease.
+    let gauges = buzz_search::outbox_metrics::QueueGauges::default();
+    gauges.lead();
     let read = |recorded: &mut Recorded| {
         recorded.collect();
         (
@@ -1009,11 +1012,10 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
             recorded.gauge("buzz_search_index_lag_seconds"),
         )
     };
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     // Paused indexer: two queued changes, the older from 90 s ago.
@@ -1036,11 +1038,10 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("queue a change");
     }
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     let (depth, lag) = read(&mut recorded);
     assert_eq!(depth, Some(2.0));
     let lag = lag.expect("lag");
@@ -1061,11 +1062,10 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .drain()
         .await
         .expect("drain");
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     let _ = index.delete().await;
