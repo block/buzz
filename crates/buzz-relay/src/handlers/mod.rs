@@ -42,12 +42,16 @@ mod edit_metadata_postgres_tests;
 /// EVENT handler — WS dispatcher → ingest pipeline → fan-out.
 pub mod event;
 #[cfg(test)]
+mod event_virtual_fanout_postgres_tests;
+#[cfg(test)]
 mod git_grant_postgres_tests;
 mod governance;
 #[cfg(test)]
 mod governance_postgres_tests;
 #[cfg(test)]
 mod group_gates_postgres_tests;
+#[cfg(test)]
+mod group_mentions_postgres_tests;
 #[cfg(test)]
 pub(crate) mod group_state_postgres_tests;
 /// Rules for groups (`channel_type = group`).
@@ -111,6 +115,8 @@ mod schedule_privacy_postgres_tests;
 pub mod scheduled_release;
 #[cfg(test)]
 mod scheduled_release_postgres_tests;
+#[cfg(test)]
+mod scheduled_release_ungranted_postgres_tests;
 /// NIP-SL scheduled sends.
 pub(crate) mod scheduled_send;
 #[cfg(test)]

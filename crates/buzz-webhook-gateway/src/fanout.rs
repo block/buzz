@@ -79,7 +79,11 @@ struct Evaluated {
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
 /// destination its integration selects when there are none.
-fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluated {
+fn evaluate(
+    delivery: &ClaimedDelivery,
+    rules: Option<&RuleSet>,
+    channel_override: Option<uuid::Uuid>,
+) -> Evaluated {
     let settled = |outcome| Evaluated {
         evaluation: Evaluation::Settled(outcome),
         entries: None,
@@ -92,7 +96,7 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluated {
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
     let outcome = match rules {
         Some(rules) => fanned(delivery, &input, rules),
-        None => directed(delivery, &input),
+        None => directed(delivery, &input, channel_override),
     };
     match outcome {
         Ok((outcome, entries)) => Evaluated {
@@ -158,6 +162,7 @@ fn fanned(
 fn directed(
     delivery: &ClaimedDelivery,
     input: &Delivery,
+    channel_override: Option<uuid::Uuid>,
 ) -> Result<(FanoutOutcome, Option<Entries>), EvalError> {
     let failed = |error: &str| EvalError::Failed(error.to_owned());
     let author = delivery
@@ -169,10 +174,12 @@ fn directed(
         .channel_expr
         .as_deref()
         .ok_or_else(|| failed("missing channel_expr"))?;
-    let channel = uuid::Uuid::parse_str(&render(source, input)?)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
+    let channel = match channel_override {
+        Some(id) => Some(id),
+        None => uuid::Uuid::parse_str(&render(source, input)?).ok(),
+    }
+    .filter(|id| !id.is_nil())
+    .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
     let message = message_for(delivery, input)?;
     let (group, thread_group) = placement(delivery, channel, &message);
     let outcome = FanoutOutcome::Directed {
@@ -312,6 +319,7 @@ pub struct Fanout {
     pub(crate) store: Arc<dyn Store>,
     /// The channels' current subscription rules.
     pub(crate) subscriptions: Arc<dyn SubscriptionSource>,
+    pub(crate) channel_names: Option<Arc<crate::channel_names::ChannelNames>>,
     /// Deliveries claimed and evaluated per poll.
     pub(crate) concurrency: usize,
     /// How long after receipt a delivery keeps retrying before it fails.
@@ -332,10 +340,17 @@ impl Fanout {
         Self {
             store,
             subscriptions,
+            channel_names: None,
             concurrency,
             retry_max_age,
             now: Utc::now,
         }
+    }
+
+    /// Enable the local channel-name pilot.
+    pub fn with_channel_names(mut self, names: Arc<crate::channel_names::ChannelNames>) -> Self {
+        self.channel_names = Some(names);
+        self
     }
 
     /// Claim one batch and fan it out. Returns how many deliveries were claimed.
@@ -350,10 +365,18 @@ impl Fanout {
         for delivery in batch {
             let store = Arc::clone(&self.store);
             let subscriptions = Arc::clone(&self.subscriptions);
+            let channel_names = self.channel_names.clone();
             let retry_max_age = self.retry_max_age;
             let now_fn = self.now;
             tasks.spawn(async move {
-                let fanned = fan_out(&*store, delivery, retry_max_age, now_fn, &*subscriptions);
+                let fanned = fan_out(
+                    &*store,
+                    delivery,
+                    retry_max_age,
+                    now_fn,
+                    &*subscriptions,
+                    channel_names.as_deref(),
+                );
                 if let Err(error) = fanned.await {
                     record_fanout_failure();
                     tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
@@ -380,6 +403,7 @@ async fn fan_out(
     retry_max_age: Duration,
     now: fn() -> DateTime<Utc>,
     subscriptions: &dyn SubscriptionSource,
+    channel_names: Option<&crate::channel_names::ChannelNames>,
 ) -> Result<(), StoreError> {
     let (integration_id, delivery_id, received_at, attempts) = (
         delivery.integration_id,
@@ -387,7 +411,7 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let (evaluation, entries) = evaluate_delivery(delivery, subscriptions).await;
+    let (evaluation, entries) = evaluate_delivery(delivery, subscriptions, channel_names).await;
     let outcome = match evaluation {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
@@ -437,7 +461,28 @@ async fn fan_out(
 async fn evaluate_delivery(
     delivery: ClaimedDelivery,
     subscriptions: &dyn SubscriptionSource,
+    channel_names: Option<&crate::channel_names::ChannelNames>,
 ) -> (Evaluation, Option<Entries>) {
+    let mut channel_override = None;
+    if let Some(names) = channel_names {
+        match fallback_name(&delivery, names.integration) {
+            Ok(Some(name)) => match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                names.resolve(&delivery, &name),
+            )
+            .await
+            .unwrap_or_else(|_| Err(SignerError::Unavailable("channel lookup timed out".into())))
+            {
+                Ok(id) => channel_override = Some(id),
+                Err(SignerError::Unavailable(error)) => return (Evaluation::Retry(error), None),
+                Err(SignerError::Unconfigured(error)) => {
+                    return (Evaluation::Settled(FanoutOutcome::Failed(error)), None)
+                }
+            },
+            Ok(None) => {}
+            Err(error) => return (Evaluation::Settled(FanoutOutcome::Failed(error)), None),
+        }
+    }
     let snapshot = match delivery.config.delivery_mode {
         DeliveryMode::CallerSelectsChannel => None,
         DeliveryMode::ChannelSubscriptions => match subscriptions
@@ -458,8 +503,10 @@ async fn evaluate_delivery(
     let rules = snapshot
         .as_ref()
         .map(|snapshot| Arc::clone(&snapshot.rules));
-    let evaluated =
-        tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref())).await;
+    let evaluated = tokio::task::spawn_blocking(move || {
+        evaluate(&delivery, rules.as_deref(), channel_override)
+    })
+    .await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
         return (
             Evaluation::Retry("channel subscriptions changed during fan-out".into()),
@@ -493,6 +540,34 @@ fn record_mention_entries(queued: usize, entries: &Entries) {
     }
     record_mentions(MentionOutcome::Invalid, entries.invalid);
     record_mentions(MentionOutcome::Tagged, entries.keys.len() * queued);
+}
+
+fn fallback_name(
+    delivery: &ClaimedDelivery,
+    integration: uuid::Uuid,
+) -> Result<Option<String>, String> {
+    if delivery.provider != crate::store::Provider::Internal
+        || integration != delivery.integration_id
+        || delivery.config.delivery_mode != DeliveryMode::CallerSelectsChannel
+        || delivery.config.expressions.channel_expr.as_deref() != Some("payload.channel_id")
+    {
+        return Ok(None);
+    }
+    let Ok(serde_json::Value::Object(payload)) = serde_json::from_slice(&delivery.body) else {
+        return Ok(None);
+    };
+    if payload.contains_key("channel_id") {
+        return Ok(None);
+    }
+    payload
+        .get("channel_name")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "channel_name must be a string".to_owned())
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -590,6 +665,7 @@ mod tests {
         let fanout = Fanout {
             store: store.clone(),
             subscriptions: Arc::new(subscriptions),
+            channel_names: None,
             concurrency: 1,
             retry_max_age: Duration::hours(24),
             now: one_second_later,
@@ -647,6 +723,7 @@ mod tests {
         let fanout = Fanout {
             store: store.clone(),
             subscriptions: Arc::new(subscriptions),
+            channel_names: None,
             concurrency: 1,
             retry_max_age: Duration::hours(24),
             now: one_second_later,
@@ -659,6 +736,72 @@ mod tests {
         };
         let stored = store.message(&key).unwrap().mentions;
         assert_eq!(stored, keys[..buzz_sdk::mentions::MENTION_CAP]);
+    }
+
+    #[tokio::test]
+    async fn name_fallback_requires_pilot_and_absent_id() {
+        let store = MemoryStore::default();
+        let id = integration(&store, None, None).await;
+        deliver(&store, id, "fallback", br##"{"channel_name":"#Ops"}"##).await;
+        let mut delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        delivery.provider = Provider::Internal;
+        delivery.config.delivery_mode = DeliveryMode::CallerSelectsChannel;
+        delivery.config.expressions.channel_expr = Some("payload.channel_id".into());
+        assert_eq!(fallback_name(&delivery, id), Ok(Some("#Ops".into())));
+        assert_eq!(fallback_name(&delivery, Uuid::new_v4()), Ok(None));
+        delivery.body = br#"{"channel_id":"bad","channel_name":"ops"}"#.to_vec();
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.body = br#"{"channel_id":null,"channel_name":"ops"}"#.to_vec();
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.body = br#"{"channel_name":"ops"}"#.to_vec();
+        delivery.provider = Provider::Github;
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.provider = Provider::Internal;
+        delivery.config.expressions.channel_expr = Some("payload.other".into());
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.config.expressions.channel_expr = Some("payload.channel_id".into());
+        delivery.body = br#"{"channel_name":123}"#.to_vec();
+        assert!(fallback_name(&delivery, id).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_resolved_channel_name_scopes_the_thread_and_keeps_mentions() {
+        let store = MemoryStore::default();
+        let id = integration(&store, Some("payload.message"), None).await;
+        let who = nostr::Keys::generate().public_key();
+        let body = serde_json::json!({
+            "channel_name": "ops", "message": "Paged", "who": who.to_hex(), "parent": "incident-1"
+        });
+        deliver(&store, id, "named", &serde_json::to_vec(&body).unwrap()).await;
+        let mut delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        delivery.source_agent = Some(nostr::Keys::generate().public_key());
+        delivery.config.delivery_mode = DeliveryMode::CallerSelectsChannel;
+        let expressions = &mut delivery.config.expressions;
+        expressions.channel_expr = Some("payload.channel_id".into());
+        expressions.mentions_expr = Some("[payload.who]".into());
+        expressions.thread_key_expr = Some("payload.parent".into());
+
+        let resolved = Uuid::new_v4();
+        let Evaluation::Settled(FanoutOutcome::Directed { message, .. }) =
+            evaluate(&delivery, None, Some(resolved)).evaluation
+        else {
+            panic!("expected a directed delivery");
+        };
+        assert_eq!(message.channel_id, resolved);
+        assert_eq!(message.mentions, vec![who]);
+        assert_eq!(message.group, None);
+        assert_eq!(
+            message.thread_group,
+            message_group(&delivery, resolved, Some("incident-1")).map(|group| group.id)
+        );
     }
 
     #[test]
@@ -723,7 +866,7 @@ mod tests {
         }
 
         let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
-            evaluate_delivery(delivery, &subscriptions).await.0
+            evaluate_delivery(delivery, &subscriptions, None).await.0
         else {
             panic!("expected a fanned delivery");
         };
@@ -813,6 +956,7 @@ mod tests {
         let deferred = Fanout {
             store: store.clone(),
             subscriptions: Arc::new(NotReady),
+            channel_names: None,
             concurrency: 1,
             retry_max_age: Duration::hours(24),
             now: five_seconds_later,
@@ -820,6 +964,7 @@ mod tests {
         assert_eq!(deferred.run_once().await.unwrap(), 1);
         let settled = Fanout {
             subscriptions: Arc::new(subscriptions),
+            channel_names: None,
             now: after_the_lease,
             ..deferred
         };
@@ -889,6 +1034,7 @@ mod tests {
         let fanout = Fanout {
             store: store.clone(),
             subscriptions: Arc::new(subscriptions),
+            channel_names: None,
             concurrency: 8,
             retry_max_age: Duration::hours(24),
             now: one_second_later,

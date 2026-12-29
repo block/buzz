@@ -18,6 +18,8 @@ pub mod audit_log;
 pub mod backfill;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
+/// Opt-in per-channel historical import jobs and batched event writes.
+pub mod channel_import;
 /// Channel membership and roster persistence.
 pub mod channel_members;
 /// Community lifecycle and host-map persistence.
@@ -43,6 +45,8 @@ pub mod git_visibility;
 pub mod nip_fi_binding;
 /// Operator-global NIP-FI command replay seen-set and durable disconnect store.
 pub mod nip_fi_disconnect;
+/// Community allowlist storage and grant generations.
+pub mod nip_fi_virtual;
 /// Recent-first passes for newest-first `events` page reads.
 pub(crate) mod recent_pass;
 /// In-transaction parent checks for channel, user and relay-member references.

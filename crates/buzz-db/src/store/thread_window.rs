@@ -237,7 +237,7 @@ impl Db {
         if let RouteDecision::Replica(mut tx, _, reason) = self
             .route_read(
                 path,
-                RoutePredicate::from_channel_cursor(request.channel, &cursor),
+                RoutePredicate::from_channel_cursor(community, request.channel, &cursor),
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
             .await?

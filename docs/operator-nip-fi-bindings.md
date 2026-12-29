@@ -8,6 +8,8 @@ it creates a community; `buzz-admin nip-fi` backfills and edits them.
 To make an existing community require federated sign-in, use the separate
 [community policy management command](operator-nip-fi-upgrade.md).
 An issuer binding alone does not change that community's required policy.
+To admit listed Nostr keys without an external issuer, see the
+[virtual issuer deployment guide](nip-fi-virtual-issuer-deployment.md).
 
 A host may hold a binding only when it is exactly one DNS label under the
 suffix, has no port, and is not *reserved*. A host is reserved when

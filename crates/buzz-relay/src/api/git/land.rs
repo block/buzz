@@ -110,6 +110,7 @@ pub(super) struct Change<'a> {
     pub brought: Option<&'a [String]>,
     /// When the actor's NIP-FI assertion lapses, in enforce mode only.
     pub issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
     /// The kind:30618 to commit with the change. `None` only when the change
     /// leaves the refs and HEAD as they are.
     pub notice: Option<Notice<'a>>,
@@ -207,13 +208,17 @@ pub(super) async fn land(
             } else {
                 #[cfg(test)]
                 crate::nip_fi_test_hooks::before_git_swap(tx.community()).await;
+                let grant_until = authority.valid_until;
+                #[cfg(test)]
+                let grant_until = swap_hooks::grant_until(grant_until);
                 let swapped = git_land::swap(
                     &mut tx,
                     change.repo,
                     change.seen,
                     change.new,
-                    authority.valid_until,
+                    grant_until,
                     change.issuer_until,
+                    change.virtual_grant,
                 )
                 .await
                 .map_err(unavailable)?;
@@ -225,6 +230,11 @@ pub(super) async fn land(
                         }
                         (Verdict::Landed, authority.role, Some(swapped.version))
                     }
+                    Err(git_land::Miss::GrantRetired) => (
+                        Verdict::Refused(refuse_all(&change, "authorization denied")),
+                        authority.role,
+                        Some(version),
+                    ),
                     Err(git_land::Miss::Superseded) => {
                         (Verdict::Superseded, authority.role, Some(version))
                     }
@@ -343,6 +353,25 @@ async fn commit_notice(
         )));
     }
     Ok(stored)
+}
+
+/// Test-only: inside a future scoped with `LAPSED`, a swap deadline equal to
+/// the carried one has already passed, as if that grant lapsed after the
+/// decision. Other deadlines are untouched.
+#[cfg(test)]
+pub(crate) mod swap_hooks {
+    use chrono::{DateTime, Utc};
+
+    tokio::task_local! {
+        pub(crate) static LAPSED: DateTime<Utc>;
+    }
+
+    pub(crate) fn grant_until(until: Option<DateTime<Utc>>) -> Option<DateTime<Utc>> {
+        until.map(|until| match LAPSED.try_with(|lapsed| *lapsed == until) {
+            Ok(true) => DateTime::UNIX_EPOCH,
+            _ => until,
+        })
+    }
 }
 
 enum Judged {

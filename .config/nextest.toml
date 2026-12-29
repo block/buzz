@@ -42,6 +42,13 @@ test-group = "postgres-cluster-global"
 # activity; claim every worker so they run alone.
 threads-required = "num-test-threads"
 
+[[profile.postgres-ci.overrides]]
+filter = "binary(=boot_lifecycle) & test(/^nip_fi_/)"
+# Each NIP-FI boot test starts two or three relays with full connection pools
+# and shares one Redis and fixture host, so overlapping runs exhaust
+# PostgreSQL's connections and can revoke each other's sockets; run them alone.
+threads-required = "num-test-threads"
+
 [[profile.postgres-ci.scripts]]
 # Script filters are separate from default-filter: they attach the setup and
 # isolation wrapper to the same automatically discovered test set.
@@ -58,17 +65,6 @@ fail-fast = false
 
 [profile.flake.junit]
 path = "junit.xml"
-
-[test-groups.desktop-same-user-check]
-# Most of buzz-cli's `desktop_provider::` tests reach the real same-user
-# check, which runs `lsof` with a 5-second limit. Run all at once on a busy
-# Mac, they starve each other past that limit, so the whole module takes
-# turns; the few that never reach the check run serially too.
-max-threads = 1
-
-[[profile.default.overrides]]
-filter = "package(buzz-cli) and test(/^desktop_provider::/)"
-test-group = "desktop-same-user-check"
 
 [[profile.default.overrides]]
 # These turn the shared e2e relay's community auto_join on, which adds every

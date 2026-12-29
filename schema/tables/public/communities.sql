@@ -19,6 +19,7 @@ CREATE TABLE communities (
     requires_nip_fi BOOLEAN NOT NULL DEFAULT false,
     require_relay_membership BOOLEAN NOT NULL DEFAULT false,
     policy_generation BIGINT NOT NULL DEFAULT 0,
+    nip_fi_allowlist_enabled BOOLEAN NOT NULL DEFAULT false,
     -- Per-community workspace icon (NIP-11 `icon`), set via kind:9033.
     -- Added by migration 0003; kept here so desired-state applies match.
     icon            TEXT,

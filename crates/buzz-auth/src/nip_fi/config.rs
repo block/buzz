@@ -30,15 +30,15 @@ use std::fmt;
 use super::jwks::JwksSourceContract;
 
 /// Maximum accepted length of an `iss` or `aud` string.
-const MAX_URI_LEN: usize = 2_048;
+pub(super) const MAX_URI_LEN: usize = 2_048;
 /// Maximum accepted length of a claim name.
 const MAX_CLAIM_NAME_LEN: usize = 128;
 /// Maximum accepted length of a configured claim value (subject-class markers).
 const MAX_CLAIM_VALUE_LEN: usize = 2_048;
 /// Maximum accepted clock skew, in seconds.
-const MAX_SKEW_SECONDS: u64 = 300;
+pub(super) const MAX_SKEW_SECONDS: u64 = 300;
 /// Maximum accepted assertion age, in seconds.
-const MAX_ASSERTION_AGE_SECONDS: u64 = 86_400;
+pub(super) const MAX_ASSERTION_AGE_SECONDS: u64 = 86_400;
 
 // Normative size rules for the assertion the verifier bounds before lookup or
 // logging. They live here so they fold into `assertion_policy_id`: a change to
@@ -115,6 +115,11 @@ pub const SUBJECT_CLAIM: &str = "sub";
 pub struct AssertionPolicyId([u8; 32]);
 
 impl AssertionPolicyId {
+    /// Construct an [`AssertionPolicyId`] from a domain-separated SHA-256 digest.
+    pub(super) const fn from_digest(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The stable 32-byte policy digest.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -157,6 +162,27 @@ impl TransportContractId {
         hash_field(
             &mut hasher,
             b"no-fallback;single-field;request-attached;server-owned-context",
+        );
+        Self(hasher.finalize().into())
+    }
+
+    /// The virtual-issuer Nostr-event client-attached transport contract identity.
+    ///
+    /// Distinct from [`Self::core_client_attached`] (which covers `Bearer` JWTs
+    /// and preserves its golden digest): covers the `Nostr <standard-base64>`
+    /// carrier in [`super::CLIENT_ATTACHED_HEADER`].
+    pub fn virtual_nostr_attached() -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(b"buzz:nip-fi:transport-contract:virtual-nostr:v1\0");
+        hasher.update(TRANSPORT_CONTRACT_VERSION.to_be_bytes());
+        hash_field(&mut hasher, super::CLIENT_ATTACHED_HEADER.as_bytes());
+        hash_field(
+            &mut hasher,
+            super::virtual_issuer::VIRTUAL_ISSUER_SCHEME.as_bytes(),
+        );
+        hash_field(
+            &mut hasher,
+            b"no-fallback;single-field;request-attached;server-owned-context;standard-base64-event",
         );
         Self(hasher.finalize().into())
     }
@@ -450,7 +476,10 @@ impl IssuerPolicy {
         // exact `iss`/`aud`/`sub` bytes select policies and form the identity
         // tuple (NIP-FI.md, "Terms and identifier classes"). The subject
         // coordinate is the fixed `sub` claim, not a configurable name.
-        if issuer.is_empty() || issuer.len() > MAX_URI_LEN {
+        if issuer.is_empty()
+            || issuer.len() > MAX_URI_LEN
+            || super::virtual_issuer::is_virtual_issuer(&issuer)
+        {
             return Err(IssuerPolicyError::InvalidIssuer);
         }
         if command_audiences.is_empty()
@@ -782,7 +811,7 @@ fn derive_assertion_policy_id(policy: &IssuerPolicy) -> AssertionPolicyId {
 }
 
 /// Length-prefix one field so distinct field boundaries cannot collide.
-fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+pub(super) fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_be_bytes());
     hasher.update(bytes);
 }

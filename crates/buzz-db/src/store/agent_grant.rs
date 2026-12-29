@@ -170,7 +170,7 @@ pub(super) async fn lock_agent_admin_grants(
     // scope-lint: manual: multi-table FOR SHARE; agent.community_id = $1 and every join matches it
     let mut candidates = sqlx::query_as::<_, AdminGrant>(sqlx::AssertSqlSafe(format!(
         "SELECT agent.pubkey AS agent, role_grant.id AS event_id, role_grant.pubkey AS owner, \
-                fi.issuer, co.requires_nip_fi \
+                fi.issuer, fi.virtual_grant_generation, co.requires_nip_fi \
          FROM users agent \
          JOIN channel_members roster ON roster.community_id = agent.community_id \
            AND roster.pubkey = $4 AND roster.removed_at IS NULL AND roster.role IN ('owner', 'admin', 'member') \

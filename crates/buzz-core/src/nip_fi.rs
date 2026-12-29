@@ -1,4 +1,10 @@
-//! Shared NIP-FI mode and deterministic community rollout policy.
+//! Shared NIP-FI protocol constants, mode and deterministic community rollout policy.
+
+/// Reserved namespace for community allowlist issuers.
+pub const VIRTUAL_ISSUER_PREFIX: &str = "urn:buzz:nip-fi:allowlist:";
+
+/// Maximum clock difference for an allowlist command, including its replay receipt.
+pub const MAX_COMMAND_AGE_SECONDS: u64 = 120;
 
 /// Variant names are stable contract values; do not rename without a
 /// `VERIFIER_CONTRACT_VERSION` bump. The default is `Off`, so a `Db` built
@@ -29,6 +35,17 @@ impl NipFiMode {
         if self.denies_unconditionally() {
             self
         } else if self.observes_only() && required {
+            Self::Enforce
+        } else {
+            self
+        }
+    }
+
+    /// Relay modes govern only the configured JWT issuers. Virtual evidence
+    /// names a community's own allowlist, which its operator switch governs,
+    /// so a request presenting it is enforced in every mode but repair.
+    pub const fn with_virtual_evidence(self, presented: bool) -> Self {
+        if presented && !self.denies_unconditionally() {
             Self::Enforce
         } else {
             self

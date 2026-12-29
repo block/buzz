@@ -2,6 +2,7 @@
 //! them durably, fans each out to the channel subscriptions of its
 //! integration, and sends the matches to the owning community relay as signed
 //! kind-9 channel messages.
+pub mod channel_names;
 pub mod channel_subscriptions;
 pub mod config;
 pub mod fanout;

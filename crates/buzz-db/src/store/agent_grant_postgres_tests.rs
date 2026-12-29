@@ -232,6 +232,8 @@ fn fi(issuer: &str, iat: (i64, i32), admitted_at: i64) -> NipFiAdmissionContext<
         iat_nanos: iat.1,
         admission: NipFiAdmissionTime::Exact(admitted_at, 0),
         admission_owner: None,
+        grant_generation: None,
+        authority_deadline: None,
     }
 }
 
@@ -839,4 +841,159 @@ async fn a_grant_stops_placing_once_its_signer_becomes_an_agent() {
 
     fixture.enroll_owner_as_agent().await;
     assert!(!fixture.authorized().await);
+}
+
+/// A virtual-issuer `kind:30181` admin grant captures `virtual_grant_generation`,
+/// stops placing immediately upon key removal or allowlist disablement, is not
+/// revived by a regrant, is swept durably by `disable_ungranted_grants`, and
+/// refuses acceptance once `authority_deadline` has passed on the storage clock.
+/// Mutations: omitting `virtual_grant_generation` in `admission::replace` or
+/// `lock_and_find_disabled` leaves `authorized()` true after removal/regrant;
+/// omitting `is_authority_expired` in `GrantAdmission::is_fenced` stores an
+/// expired-deadline grant.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn virtual_agent_grant_fenced_on_removal_disable_regrant_and_authority_expiry() {
+    use crate::nip_fi_virtual::NipFiAllowlistMutation;
+    use crate::Scope;
+
+    let fixture = fixture().await;
+    let group = fixture.group().await;
+    let scope = Scope::Home(fixture.community);
+    let host: String = sqlx::query_scalar("SELECT host FROM communities WHERE id = $1")
+        .bind(fixture.community.as_uuid())
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("community host");
+    let relay_keys = Keys::generate();
+    assert!(
+        fixture
+            .db
+            .add_relay_member(
+                scope.clone(),
+                &fixture.owner.public_key().to_hex(),
+                "owner",
+                None,
+                &relay_keys,
+            )
+            .await
+            .expect("add owner")
+            .outcome
+    );
+    fixture
+        .db
+        .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+        .await
+        .expect("enable allowlist")
+        .expect("active");
+
+    let now_u64 = chrono::Utc::now().timestamp() as u64;
+    let owner_bytes = fixture.owner.public_key().to_bytes();
+    let edit = |cmd: u8, add: bool| {
+        let db = fixture.db.clone();
+        let scope = scope.clone();
+        async move {
+            let (_, outcome) = db
+                .mutate_nip_fi_allowlist(
+                    scope.clone(),
+                    &owner_bytes,
+                    &owner_bytes,
+                    &[cmd; 32],
+                    now_u64,
+                    add,
+                )
+                .await
+                .expect("allowlist edit");
+            assert!(matches!(outcome, NipFiAllowlistMutation::Applied { .. }));
+            db.nip_fi_virtual_grant(scope, &owner_bytes)
+                .await
+                .expect("read grant")
+        }
+    };
+
+    let g1 = edit(1, true).await.expect("initial virtual grant");
+    let virt_issuer = format!("{}https://{host}", buzz_core::nip_fi::VIRTUAL_ISSUER_PREFIX);
+    let storage_now = fixture.db.storage_clock_now().await.expect("storage clock");
+    let vfi = |gen_id: i64, deadline: Option<(i64, i32)>| NipFiAdmissionContext {
+        issuer: &virt_issuer,
+        iat_secs: storage_now.0 - 10,
+        iat_nanos: 0,
+        admission: NipFiAdmissionTime::Exact(storage_now.0, storage_now.1),
+        admission_owner: None,
+        grant_generation: Some(gen_id),
+        authority_deadline: deadline,
+    };
+
+    // Expired authority_deadline is refused at acceptance even while g1 is active.
+    let expired_write = fixture
+        .store_fi(group, 1_000, vfi(g1, Some((storage_now.0, 0))))
+        .await;
+    assert!(
+        matches!(
+            expired_write,
+            GrantWrite::Refused(GrantRefusal::Disconnected)
+        ),
+        "expired authority_deadline must refuse acceptance: {expired_write:?}"
+    );
+
+    // Fresh virtual admission stores and authorizes agent placement.
+    let stored = fixture
+        .store_fi(group, 1_001, vfi(g1, Some((storage_now.0 + 300, 0))))
+        .await;
+    assert!(matches!(stored, GrantWrite::Stored(_)), "{stored:?}");
+    assert!(fixture.authorized().await, "active g1 grant authorizes");
+
+    // Removing owner immediately fences placement and acceptance under g1.
+    assert_eq!(edit(2, false).await, None);
+    assert!(
+        !fixture.authorized().await,
+        "removed virtual grant must stop placing immediately"
+    );
+    let stale_write = fixture
+        .store_fi(group, 1_002, vfi(g1, Some((storage_now.0 + 300, 0))))
+        .await;
+    assert!(
+        matches!(stale_write, GrantWrite::Refused(GrantRefusal::Disconnected)),
+        "retired g1 must refuse acceptance: {stale_write:?}"
+    );
+
+    // Regranting allocates g2 != g1 and does NOT revive the g1 admin grant.
+    let g2 = edit(3, true).await.expect("regrant");
+    assert_ne!(g2, g1);
+    assert!(
+        !fixture.authorized().await,
+        "regrant must not revive an admin grant admitted under retired g1"
+    );
+
+    // Sweep durably disables the retired g1 admission row.
+    let (disabled, drained) = fixture
+        .db
+        .disable_ungranted_grants(100)
+        .await
+        .expect("sweep ungranted grants");
+    assert_eq!((disabled, drained), (1, true));
+
+    // Re-admitting under g2 restores authorization; disabling the community fences & sweeps it.
+    let renewed = fixture
+        .store_fi(group, 1_003, vfi(g2, Some((storage_now.0 + 300, 0))))
+        .await;
+    assert!(matches!(renewed, GrantWrite::Stored(_)), "{renewed:?}");
+    assert!(fixture.authorized().await, "renewed g2 grant authorizes");
+
+    fixture
+        .db
+        .set_nip_fi_allowlist_enabled(scope.clone(), &host, false)
+        .await
+        .expect("disable allowlist")
+        .expect("active");
+    assert!(
+        !fixture.authorized().await,
+        "disabling allowlist must stop placing immediately"
+    );
+    let (disabled2, drained2) = fixture
+        .db
+        .disable_ungranted_grants(100)
+        .await
+        .expect("sweep after disable");
+    assert_eq!((disabled2, drained2), (1, true));
 }

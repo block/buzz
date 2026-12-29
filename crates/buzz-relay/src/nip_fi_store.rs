@@ -211,9 +211,9 @@ impl CommandReplayGuard for PostgresCommandReplayGuard {
     }
 }
 
-/// Run one bounded prune pass over expired NIP-FI command replays and expired
-/// historical disconnect rows.
-pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
+/// Run one bounded prune pass over expired NIP-FI command replays, expired
+/// historical disconnect rows and expired allowlist command receipts.
+pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64, u64)> {
     let mut replays_total = 0u64;
     for _ in 0..MAX_BATCHES_PER_PASS {
         let deleted = db
@@ -236,7 +236,18 @@ pub async fn prune_nip_fi_store_once(db: &Db) -> buzz_db::Result<(u64, u64)> {
         }
     }
 
-    Ok((replays_total, disconnects_total))
+    let mut receipts_total = 0u64;
+    for _ in 0..MAX_BATCHES_PER_PASS {
+        let deleted = db
+            .prune_expired_nip_fi_virtual_replays(PRUNE_BATCH_LIMIT)
+            .await?;
+        receipts_total += deleted;
+        if (deleted as i64) < PRUNE_BATCH_LIMIT {
+            break;
+        }
+    }
+
+    Ok((replays_total, disconnects_total, receipts_total))
 }
 
 async fn disable_disconnected_grants(
@@ -298,7 +309,29 @@ impl GrantSweep {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "nip-fi pruner: grant sweep failed"),
         }
+        match disable_ungranted_grants(db, cancel).await {
+            Ok(disabled) if disabled > 0 => {
+                tracing::debug!(disabled, "nip-fi pruner: disabled virtual grants")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "nip-fi pruner: virtual grant sweep failed"),
+        }
     }
+}
+
+async fn disable_ungranted_grants(db: &Db, cancel: &CancellationToken) -> buzz_db::Result<u64> {
+    let mut disabled = 0;
+    for _ in 0..MAX_BATCHES_PER_PASS {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let (batch_disabled, drained) = db.disable_ungranted_grants(PRUNE_BATCH_LIMIT).await?;
+        disabled += batch_disabled;
+        if drained {
+            break;
+        }
+    }
+    Ok(disabled)
 }
 
 /// Single-leader background grant sweep and retention pruner for NIP-FI commands.
@@ -348,9 +381,14 @@ pub async fn run_nip_fi_store_pruner(
 
         grant_sweep.maintain(&db, modes, &cancel).await;
         match prune_nip_fi_store_once(&db).await {
-            Ok((replays, disconnects)) => {
-                if replays > 0 || disconnects > 0 {
-                    tracing::debug!(replays, disconnects, "nip-fi pruner: pruned expired rows");
+            Ok((replays, disconnects, receipts)) => {
+                if replays > 0 || disconnects > 0 || receipts > 0 {
+                    tracing::debug!(
+                        replays,
+                        disconnects,
+                        receipts,
+                        "nip-fi pruner: pruned expired rows"
+                    );
                 }
             }
             Err(e) => {
@@ -427,6 +465,22 @@ mod postgres_tests {
         .await
         .unwrap();
 
+        // One expired and one live allowlist receipt in a community whose
+        // list never changes again, so only the pruner can remove the first.
+        let dormant = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO nip_fi_virtual_replays (community_id, event_id, expires_at) VALUES \
+             ($1, $2, $4), ($1, $3, $5)",
+        )
+        .bind(dormant)
+        .bind([0x33u8; 32].as_slice())
+        .bind([0x44u8; 32].as_slice())
+        .bind(now_secs - 1)
+        .bind(now_secs + 600)
+        .execute(db.pool())
+        .await
+        .unwrap();
+
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run_nip_fi_store_pruner(
             db.clone(),
@@ -449,12 +503,23 @@ mod postgres_tests {
                     .fetch_one(db.pool())
                     .await
                     .unwrap();
-            if remaining_replays == 1 && remaining_disconnects == 1 {
+            let remaining_receipts: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT event_id FROM nip_fi_virtual_replays WHERE community_id = $1",
+            )
+            .bind(dormant)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+            if remaining_replays == 1
+                && remaining_disconnects == 1
+                && remaining_receipts == [vec![0x44u8; 32]]
+            {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "pruner did not delete expired rows in time: replays={remaining_replays}, disconnects={remaining_disconnects}"
+                "pruner did not delete expired rows in time: replays={remaining_replays}, disconnects={remaining_disconnects}, receipts={}",
+                remaining_receipts.len()
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -497,5 +562,64 @@ mod postgres_tests {
         .execute(&admin_pool)
         .await;
         admin_pool.close().await;
+    }
+
+    /// `GrantSweep::maintain` disables retired virtual-issuer rows in
+    /// `agent_grant_admissions`.
+    /// Mutation: removing `disable_ungranted_grants` from `GrantSweep::maintain`
+    /// leaves `disabled = false` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn grant_sweep_maintain_disables_retired_virtual_agent_grants() {
+        let db = Db::from_pool(
+            sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .expect("connect test db"),
+        );
+        let community_id = uuid::Uuid::new_v4();
+        let host = format!("grant-sweep-{}.example.org", community_id.simple());
+        sqlx::query(
+            "INSERT INTO communities (id, host, nip_fi_allowlist_enabled) VALUES ($1, $2, true)",
+        )
+        .bind(community_id)
+        .bind(&host)
+        .execute(db.pool())
+        .await
+        .expect("insert community");
+        let owner = [0x11u8; 32];
+        let event_id = [0x22u8; 32];
+        let issuer = format!("{}https://{host}", buzz_core::nip_fi::VIRTUAL_ISSUER_PREFIX);
+        sqlx::query(
+            "INSERT INTO agent_grant_admissions                 (community_id, event_id, owner, d_tag, issuer, iat_secs, iat_nanos,                  admitted_at_secs, admitted_at_nanos, virtual_grant_generation, disabled)              VALUES ($1, $2, $3, 'd', $4, 100, 0, 100, 0, 99, false)",
+        )
+        .bind(community_id)
+        .bind(event_id.as_slice())
+        .bind(owner.as_slice())
+        .bind(&issuer)
+        .execute(db.pool())
+        .await
+        .expect("seed retired virtual grant admission");
+
+        let mut sweep = GrantSweep::new();
+        sweep
+            .maintain(
+                &db,
+                &[NipFiDisconnectMode::Enforce],
+                &CancellationToken::new(),
+            )
+            .await;
+
+        let disabled: bool = sqlx::query_scalar(
+            "SELECT disabled FROM agent_grant_admissions WHERE community_id = $1 AND event_id = $2",
+        )
+        .bind(community_id)
+        .bind(event_id.as_slice())
+        .fetch_one(db.pool())
+        .await
+        .expect("read admission");
+        assert!(
+            disabled,
+            "GrantSweep::maintain must disable retired virtual grant"
+        );
     }
 }

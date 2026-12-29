@@ -345,7 +345,7 @@ pub(crate) async fn upload_blob(
     // The closure must verify the auth event against the tenant host BEFORE
     // returning the proven pubkey to the admission gate — same ordering invariant
     // as the read path. [FI-TRACE-AUTHORITY-UNIFORM]
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &headers);
     let tenant_host = ctx.tenant.host().to_owned();
     let proof = crate::nip_fi_shadow::EnforcedProof::new(&state, &headers, "blossom");
     crate::nip_fi_shadow::observe_strict_proof(&state, &headers, "blossom", || {
@@ -856,7 +856,7 @@ async fn enforce_blossom_read_membership(
     state: &AppState,
     tenant: &TenantContext,
     auth_event: &nostr::Event,
-    token_owner: Option<nostr::PublicKey>,
+    token_owner: Option<crate::nip_fi_http::TokenOwner>,
     headers: &HeaderMap,
     strictness: BlossomStrictness,
     slot: &AccessSlot,
@@ -979,7 +979,7 @@ pub(crate) async fn get_blob(
         .next()
         .unwrap_or(&sha256_ext)
         .to_owned();
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &req_headers);
     let tenant_host = tenant.host().to_owned();
     let headers_clone = req_headers.clone();
     // NIP-FI admission with Blossom extraction as the NIP-98 closure.
@@ -1302,7 +1302,7 @@ pub(crate) async fn head_blob(
         .next()
         .unwrap_or(&sha256_ext)
         .to_owned();
-    let strictness = blossom_strictness_from_state(&state);
+    let strictness = blossom_strictness(state.config.nip_fi.mode, &headers);
     let tenant_host = tenant.host().to_owned();
     let headers_clone = headers.clone();
     use crate::nip_fi_http::admit_nip_fi_http_on_state;
@@ -1745,13 +1745,11 @@ fn extract_blossom_auth(headers: &HeaderMap) -> Result<nostr::Event, MediaError>
     Ok(event)
 }
 
-/// Derive `BlossomStrictness` from the relay's NIP-FI mode.
-///
-/// Enforce applies the strict NIP-FI kind-24242 rules. Off keeps the
-/// pre-NIP-FI permissive verifier [FI-INV-15]. DenyProtected never reaches a
-/// verifier: `admit_nip_fi_http_on_state` answers 503 first.
-fn blossom_strictness_from_state(state: &AppState) -> BlossomStrictness {
-    if state.config.nip_fi.is_enforce() {
+/// Use the guarded community mode, including virtual evidence even when
+/// called directly outside the guard. Ordinary Off requests stay permissive.
+fn blossom_strictness(global: buzz_auth::NipFiMode, headers: &HeaderMap) -> BlossomStrictness {
+    use crate::nip_fi_policy::{request_mode, with_virtual_evidence};
+    if with_virtual_evidence(request_mode(global), headers).enforces() {
         BlossomStrictness::Strict
     } else {
         BlossomStrictness::Permissive
@@ -4377,7 +4375,7 @@ mod tests {
         // Enforce selects the Strict kind-24242 verifier; Off keeps the
         // pre-NIP-FI Permissive one.  Each proof below is accepted by
         // Permissive and rejected by Strict (lifetime > 60s, or no `server`
-        // tag), so reverting `blossom_strictness_from_state` to Permissive
+        // tag), so reverting `blossom_strictness` to Permissive
         // turns the Enforce denials into the 415 the Off cases pin.
 
         fn permissive_only_upload_proofs(keys: &Keys, host: &str) -> [(String, &'static str); 2] {
@@ -4464,6 +4462,31 @@ mod tests {
                         &format!("Off {route}: {case}"),
                     );
                 }
+            }
+        }
+
+        #[test]
+        fn virtual_media_binds_reads_to_the_signed_hash() {
+            let host = "media.example.org";
+            let proof = blossom_get_auth_value_with(&Keys::generate(), host, &"a".repeat(64), 55);
+            let mut headers = HeaderMap::new();
+            headers.insert(axum::http::header::AUTHORIZATION, proof.parse().unwrap());
+            for mode in [NipFiMode::Off, NipFiMode::Shadow] {
+                let read = |h: &HeaderMap| {
+                    extract_blossom_read_proof(
+                        h,
+                        &"b".repeat(64),
+                        host,
+                        blossom_strictness(mode, h),
+                    )
+                };
+                assert!(read(&headers).is_ok());
+                headers.insert(
+                    buzz_auth::CLIENT_ATTACHED_HEADER,
+                    "Nostr assertion".parse().unwrap(),
+                );
+                assert!(matches!(read(&headers), Err(MediaError::ServerMismatch)));
+                headers.remove(buzz_auth::CLIENT_ATTACHED_HEADER);
             }
         }
 

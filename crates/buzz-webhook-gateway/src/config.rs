@@ -43,6 +43,8 @@ pub struct Config {
     pub database_url: String,
     /// Nostr key the gateway signs webhook-call events with.
     pub signing_keys: Option<Keys>,
+    /// Enable the local channel-name routing pilot.
+    pub channel_names_integration: Option<(uuid::Uuid, PublicKey)>,
     /// Operator-configured directory of the remote custody HTTP API.
     pub signer_url: Option<nostr::Url>,
     /// Request a fresh NIP-FI assertion for each remote-signer WebSocket session.
@@ -66,6 +68,10 @@ pub struct Config {
     /// Provider-specific intake hostnames, keyed by provider wire name.
     pub provider_hosts: HashMap<String, String>,
     pub max_body_bytes: usize,
+    /// Maximum concurrent public intake requests per process.
+    pub intake_concurrency: usize,
+    /// Whole-request intake deadline in milliseconds.
+    pub intake_timeout_ms: u64,
     /// Accepted skew between a provider's signed timestamp and gateway time.
     pub timestamp_tolerance_seconds: i64,
     pub forward_concurrency: usize,
@@ -234,6 +240,11 @@ impl Config {
                 return Err(ConfigError::Invalid("BUZZ_WEBHOOK_MANAGEMENT_ORIGINS"));
             }
         }
+        let intake_timeout_ms =
+            bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", 10_000, 120_000)? as u64;
+        if intake_timeout_ms < 1_000 {
+            return Err(ConfigError::Invalid("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS"));
+        }
         let shared_sources: HashMap<String, SharedSources> = env
             .get("BUZZ_WEBHOOK_SHARED_SOURCES")
             .map(|value| serde_json::from_str(value))
@@ -257,6 +268,25 @@ impl Config {
             private_addr,
             database_url: req(env, "DATABASE_URL")?.to_owned(),
             signing_keys,
+            channel_names_integration: match (
+                env.get("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION"),
+                env.get("BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY"),
+            ) {
+                (None, None) => None,
+                (Some(id), Some(key)) => Some((
+                    id.parse().map_err(|_| {
+                        ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION")
+                    })?,
+                    PublicKey::parse(key).map_err(|_| {
+                        ConfigError::Invalid("BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY")
+                    })?,
+                )),
+                _ => {
+                    return Err(ConfigError::Invalid(
+                        "BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY",
+                    ))
+                }
+            },
             signer_url,
             signer_assertions,
             relay_ws_connect_addr,
@@ -268,6 +298,9 @@ impl Config {
             provider_hosts,
             max_body_bytes: bounded_positive(env, "BUZZ_WEBHOOK_MAX_BODY_BYTES", 1 << 20, 16 << 20)?
                 as usize,
+            intake_concurrency: bounded_positive(env, "BUZZ_WEBHOOK_INTAKE_CONCURRENCY", 32, 1024)?
+                as usize,
+            intake_timeout_ms,
             timestamp_tolerance_seconds: bounded_positive(
                 env,
                 "BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS",
@@ -399,6 +432,28 @@ mod tests {
     }
 
     #[test]
+    fn channel_name_pilot_requires_both_integration_and_relay_identity() {
+        let mut env = base();
+        let integration = uuid::Uuid::new_v4();
+        let key = nostr::Keys::generate().public_key();
+        env.insert(
+            "BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION".into(),
+            integration.to_string(),
+        );
+        assert!(Config::from_map(&env).is_err());
+        env.insert(
+            "BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY".into(),
+            key.to_hex(),
+        );
+        assert_eq!(
+            Config::from_map(&env).unwrap().channel_names_integration,
+            Some((integration, key))
+        );
+        env.remove("BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION");
+        assert!(Config::from_map(&env).is_err());
+    }
+
+    #[test]
     fn defaults_apply_when_optional_variables_are_absent() {
         let c = Config::from_map(&base()).unwrap();
         assert_eq!(c.listen_addr.port(), 8080);
@@ -409,6 +464,8 @@ mod tests {
         assert_eq!(c.public_host, None);
         assert!(c.provider_hosts.is_empty());
         assert_eq!(c.max_body_bytes, 1 << 20);
+        assert_eq!(c.intake_concurrency, 32);
+        assert_eq!(c.intake_timeout_ms, 10_000);
         assert_eq!(c.timestamp_tolerance_seconds, 300);
         assert_eq!(c.forward_concurrency, 16);
         assert_eq!(c.retry_max_age_seconds, 86_400);
@@ -606,6 +663,8 @@ mod tests {
             ("BUZZ_WEBHOOK_RELAY_SCHEME", "ftp"),
             ("BUZZ_WEBHOOK_PUBLIC_HOST", "https://hooks.example.org"),
             ("BUZZ_WEBHOOK_MAX_BODY_BYTES", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_CONCURRENCY", "0"),
+            ("BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS", "999"),
             ("BUZZ_WEBHOOK_RETENTION_DAYS", "9999"),
             ("BUZZ_WEBHOOK_FORWARD_CONCURRENCY", "-1"),
         ];

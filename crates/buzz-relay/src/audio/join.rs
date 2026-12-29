@@ -1902,11 +1902,12 @@ impl HuddleTeardownCause {
 
 /// Forward authoritative roster control to one ingress client until teardown.
 /// Revision gaps trigger a snapshot resync request before any newer delta is applied.
-pub async fn read_owner_control(
+pub(crate) async fn read_owner_control(
     stream: &mut MeshStream,
     fenced: FencedHeader,
     mut revision: u64,
     ctrl_tx: &tokio::sync::mpsc::Sender<axum::extract::ws::Message>,
+    live_grant: Option<&crate::nip_fi_virtual_trust::AudioLiveGrant>,
 ) -> HuddleTeardownCause {
     loop {
         match stream.recv_frame().await {
@@ -1918,6 +1919,15 @@ pub async fn read_owner_control(
                     revision: next,
                     peers,
                 }) => {
+                    match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => {
+                            return HuddleTeardownCause::SessionEnded;
+                        }
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => {
+                            return HuddleTeardownCause::StreamClosed;
+                        }
+                    }
                     revision = next;
                     let json = serde_json::json!({
                         "type": "roster", "revision": revision,
@@ -1939,6 +1949,15 @@ pub async fn read_owner_control(
                     joined,
                     left,
                 }) if next == revision.wrapping_add(1) => {
+                    match crate::nip_fi_virtual_trust::audio_frame_admitted(live_grant).await {
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Admitted => {}
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Revoked => {
+                            return HuddleTeardownCause::SessionEnded;
+                        }
+                        crate::nip_fi_virtual_trust::AudioFrameVerdict::Unavailable => {
+                            return HuddleTeardownCause::StreamClosed;
+                        }
+                    }
                     revision = next;
                     let json = if let Some(peer) = joined {
                         serde_json::json!({
@@ -2715,8 +2734,9 @@ mod tests {
         let fenced = fenced_owned_by(rt(1), session_id);
         let (mut owner, mut client) = stream_pair();
         let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
-        let reader =
-            tokio::spawn(async move { read_owner_control(&mut client, fenced, 1, &ctrl_tx).await });
+        let reader = tokio::spawn(async move {
+            read_owner_control(&mut client, fenced, 1, &ctrl_tx, None).await
+        });
 
         owner
             .send_frame(MeshStreamFrame::Data {
@@ -4692,6 +4712,273 @@ mod tests {
             client.finish().unwrap();
             drop(client);
             served.await.unwrap().unwrap();
+        }
+    }
+
+    /// `read_owner_control` withholds cross-pod `RosterSnapshot` frames and
+    /// ends with `StreamClosed` when a virtual peer's grant read fails.
+    #[tokio::test]
+    async fn read_owner_control_fails_closed_on_db_error_for_virtual_roster() {
+        let state = crate::state::tests::test_state_with_unreachable_database_url(
+            "postgres://u@127.0.0.1:1/x",
+        )
+        .await;
+        let control = crate::state::CommunityConnectionControl::new(
+            tokio_util::sync::CancellationToken::new(),
+        );
+        control.set_proven_identity(
+            vec![3; 32],
+            Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                "urn:buzz:nip-fi:allowlist:https://a.example.org",
+                None,
+                7,
+            )),
+        );
+        let community = buzz_core::CommunityId::from_uuid(Uuid::from_u128(7));
+        let gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community, &control)
+            .expect("virtual session is gated");
+
+        let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+        let (mut owner, mut client) = stream_pair();
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
+        let reader = tokio::spawn(async move {
+            read_owner_control(&mut client, fenced, 1, &ctrl_tx, Some(&gate)).await
+        });
+
+        owner
+            .send_frame(MeshStreamFrame::Data {
+                fenced,
+                payload: encode_control(&HuddleControlMsg::RosterSnapshot {
+                    revision: 2,
+                    peers: vec![RosterEntry {
+                        pubkey: "bob".into(),
+                        peer_index: 1,
+                        epoch: 0,
+                    }],
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap();
+
+        let cause = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .expect("reader returns on DB failure")
+            .unwrap();
+        assert_eq!(cause, HuddleTeardownCause::StreamClosed);
+        assert!(
+            ctrl_rx.try_recv().is_err(),
+            "roster snapshot must not be delivered on DB failure"
+        );
+    }
+
+    mod postgres_tests {
+        use super::*;
+        use buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied;
+        use buzz_db::CreateCommunityWithOwnerResult::Created;
+        use buzz_db::Scope;
+
+        /// After a missed disconnect notification, a revoked virtual ingress
+        /// peer stops receiving cross-pod `RosterDelta` and `RosterSnapshot`
+        /// updates from `read_owner_control` and closes as `AuthorizationDenied`.
+        #[tokio::test]
+        #[ignore = "requires Postgres"]
+        async fn removed_virtual_grant_stops_cross_pod_owner_roster_updates() {
+            let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
+                .await
+                .expect("connect test database");
+            let state = crate::state::tests::test_state_with_database_pool(pool).await;
+            let (owner, listener) = (
+                nostr::Keys::generate().public_key(),
+                nostr::Keys::generate().public_key(),
+            );
+            let host = format!("fi-join-roster-{}.example.org", Uuid::new_v4().simple());
+            let issuer = format!("urn:buzz:nip-fi:allowlist:https://{host}");
+            let Created(community) = state
+                .db
+                .create_community_with_owner(
+                    Scope::Fleet,
+                    &host,
+                    &owner.to_hex(),
+                    &nostr::Keys::generate(),
+                )
+                .await
+                .expect("create community")
+                .outcome
+            else {
+                panic!("community created");
+            };
+            let scope = Scope::Home(community.id);
+            state
+                .db
+                .set_nip_fi_allowlist_enabled(scope.clone(), &host, true)
+                .await
+                .expect("enable allowlist");
+            let now = chrono::Utc::now().timestamp() as u64;
+            let edit = |id: u8, add: bool| {
+                let (state, scope) = (Arc::clone(&state), scope.clone());
+                async move {
+                    let (_, outcome) = state
+                        .db
+                        .mutate_nip_fi_allowlist(
+                            scope,
+                            owner.as_bytes(),
+                            listener.as_bytes(),
+                            &[id; 32],
+                            now,
+                            add,
+                        )
+                        .await
+                        .expect("allowlist edit");
+                    assert!(matches!(outcome, Applied { .. }));
+                }
+            };
+            edit(1, true).await;
+            let generation = state
+                .db
+                .nip_fi_virtual_grant(scope.clone(), listener.as_bytes())
+                .await
+                .unwrap()
+                .unwrap();
+
+            let control = crate::state::CommunityConnectionControl::new(
+                tokio_util::sync::CancellationToken::new(),
+            );
+            control.set_proven_identity(
+                listener.to_bytes().to_vec(),
+                Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                    &issuer, None, generation,
+                )),
+            );
+            let gate =
+                crate::nip_fi_virtual_trust::AudioLiveGrant::new(&state, community.id, &control)
+                    .expect("virtual session is gated");
+
+            let fenced = fenced_owned_by(rt(1), Uuid::new_v4());
+            let (mut owner_stream, mut client_stream) = stream_pair();
+            let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel(4);
+            let gate_for_task = gate.clone();
+            let reader = tokio::spawn(async move {
+                read_owner_control(
+                    &mut client_stream,
+                    fenced,
+                    1,
+                    &ctrl_tx,
+                    Some(&gate_for_task),
+                )
+                .await
+            });
+
+            // Granted: rev 2 delta arrives.
+            owner_stream
+                .send_frame(MeshStreamFrame::Data {
+                    fenced,
+                    payload: encode_control(&HuddleControlMsg::RosterDelta {
+                        revision: 2,
+                        joined: Some(RosterEntry {
+                            pubkey: "before".into(),
+                            peer_index: 2,
+                            epoch: 0,
+                        }),
+                        left: None,
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            let first = tokio::time::timeout(std::time::Duration::from_secs(5), ctrl_rx.recv())
+                .await
+                .expect("granted delta arrives");
+            assert!(matches!(
+                first,
+                Some(axum::extract::ws::Message::Text(t)) if t.contains("before")
+            ));
+
+            // Revoke grant in Postgres (no disconnect signal) and send rev 3 delta.
+            edit(2, false).await;
+            owner_stream
+                .send_frame(MeshStreamFrame::Data {
+                    fenced,
+                    payload: encode_control(&HuddleControlMsg::RosterDelta {
+                        revision: 3,
+                        joined: Some(RosterEntry {
+                            pubkey: "after".into(),
+                            peer_index: 3,
+                            epoch: 0,
+                        }),
+                        left: None,
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            let cause = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+                .await
+                .expect("reader exits on revocation")
+                .unwrap();
+            assert_eq!(cause, HuddleTeardownCause::SessionEnded);
+            assert!(
+                matches!(
+                    ctrl_rx.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                ),
+                "revoked peer must not receive post-revocation cross-pod delta"
+            );
+            assert_eq!(
+                *control.disconnect_reason().borrow(),
+                Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+            );
+            assert!(control.cancellation_token().is_cancelled());
+
+            // Snapshot is equally gated after revocation.
+            let snap_control = crate::state::CommunityConnectionControl::new(
+                tokio_util::sync::CancellationToken::new(),
+            );
+            snap_control.set_proven_identity(
+                listener.to_bytes().to_vec(),
+                Some(crate::nip_fi_core::NipFiSession::virtual_for_test(
+                    &issuer, None, generation,
+                )),
+            );
+            let snap_gate = crate::nip_fi_virtual_trust::AudioLiveGrant::new(
+                &state,
+                community.id,
+                &snap_control,
+            )
+            .expect("virtual session is gated");
+            let (mut snap_owner, mut snap_client) = stream_pair();
+            let (snap_tx, mut snap_rx) = tokio::sync::mpsc::channel(4);
+            let snap_reader = tokio::spawn(async move {
+                read_owner_control(&mut snap_client, fenced, 1, &snap_tx, Some(&snap_gate)).await
+            });
+            snap_owner
+                .send_frame(MeshStreamFrame::Data {
+                    fenced,
+                    payload: encode_control(&HuddleControlMsg::RosterSnapshot {
+                        revision: 5,
+                        peers: vec![RosterEntry {
+                            pubkey: "secret".into(),
+                            peer_index: 4,
+                            epoch: 0,
+                        }],
+                    })
+                    .unwrap(),
+                })
+                .await
+                .unwrap();
+            let snap_cause = tokio::time::timeout(std::time::Duration::from_secs(5), snap_reader)
+                .await
+                .expect("snapshot reader exits on revocation")
+                .unwrap();
+            assert_eq!(snap_cause, HuddleTeardownCause::SessionEnded);
+            assert!(matches!(
+                snap_rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+            ));
+            assert_eq!(
+                *snap_control.disconnect_reason().borrow(),
+                Some(crate::state::CommunityDisconnectReason::AuthorizationDenied)
+            );
         }
     }
 }
