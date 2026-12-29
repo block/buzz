@@ -49,6 +49,11 @@ filter = "binary(=boot_lifecycle) & test(/^nip_fi_/)"
 # PostgreSQL's connections and can revoke each other's sockets; run them alone.
 threads-required = "num-test-threads"
 
+[[profile.postgres-ci.overrides]]
+# Include the transaction timing at the DM conversion limit in the job log.
+filter = "test(/::conversion_at_the_membership_limit_resets_every_account$/)"
+success-output = "immediate"
+
 [[profile.postgres-ci.scripts]]
 # Script filters are separate from default-filter: they attach the setup and
 # isolation wrapper to the same automatically discovered test set.

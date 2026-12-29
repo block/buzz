@@ -1560,6 +1560,10 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
 }
 
 impl ChannelSettingsWriter<'_> {
+    pub(crate) fn channel_id(&self) -> Uuid {
+        self.channel_id
+    }
+
     /// The channel's visibility when the lock was taken (`"open"` or `"private"`).
     pub(crate) fn previous_visibility(&self) -> &str {
         &self.previous_visibility
@@ -2060,6 +2064,75 @@ pub struct ChannelMetadataEdit {
     /// Set when the actor is the channel's owner or admin. An operator rename
     /// without it applies only to a listed channel.
     pub channel_authority: bool,
+    /// Set when the event makes a group DM a private stream
+    /// (`["channel_type", "stream"]`). Such an edit may change only the name,
+    /// which it must set, and the description.
+    pub convert_dm: Option<DmConversionRequest>,
+}
+
+/// A kind:9002 conversion of a group DM to a private stream. See
+/// [`crate::dm::convert_dm_in_transaction`].
+pub struct DmConversionRequest {
+    /// The relay's keys. Its moderation DM (the one that holds its pubkey)
+    /// never becomes a channel, and it signs the visibility snapshot of every
+    /// member who had the DM hidden, in the conversion's transaction.
+    pub relay_keys: nostr::Keys,
+    /// The converter's kind:9 notice, checked by the relay. It is stored as
+    /// an ordinary message in the conversion's transaction, so the channel
+    /// never converts without it; one already stored refuses the conversion.
+    pub notice: nostr::Event,
+    /// Whether the relay routes group mentions, so its kind:39000 may
+    /// advertise the group as mentionable. The conversion stores that 39000.
+    pub mentionable_groups: bool,
+}
+
+/// The relay-signed group lists a DM conversion replaces in its own
+/// transaction, in the order their replacement locks are taken: before the
+/// channel's row and membership locks, as every roster writer takes them.
+const DM_CONVERSION_GROUP_STATE_KINDS: [i32; 3] = [39000, 39001, 39002];
+
+impl ChannelMetadataEdit {
+    /// Whether a DM conversion changes only what one may change: the name,
+    /// which it must set, and the description.
+    fn conversion_is_name_only(&self) -> bool {
+        // No `..`: a new field must be decided here before this compiles.
+        let Self {
+            columns:
+                ChannelUpdate {
+                    name,
+                    description: _,
+                    visibility,
+                    ttl_seconds,
+                    labels,
+                    join_role,
+                    unlisted,
+                    auto_join,
+                    admin_adds,
+                    mentionable,
+                    handle,
+                },
+            topic,
+            purpose,
+            archived,
+            operator_rename,
+            channel_authority: _,
+            convert_dm: _,
+        } = self;
+        name.is_some()
+            && visibility.is_none()
+            && ttl_seconds.is_none()
+            && labels.is_none()
+            && join_role.is_none()
+            && unlisted.is_none()
+            && auto_join.is_none()
+            && admin_adds.is_none()
+            && mentionable.is_none()
+            && handle.is_none()
+            && topic.is_none()
+            && purpose.is_none()
+            && archived.is_none()
+            && !operator_rename
+    }
 }
 
 /// The result of [`Db::apply_channel_metadata_event`].
@@ -2071,6 +2144,8 @@ pub struct ChannelMetadataWrite {
     pub inserted: bool,
     /// The channel's visibility before this event (`"open"` or `"private"`).
     pub previous_visibility: String,
+    /// Set when the event made a group DM a private stream.
+    pub converted: Option<crate::dm::DmConversion>,
 }
 
 /// The refusal of a private-to-open change on a channel that holds, or once
@@ -2119,8 +2194,29 @@ pub(crate) async fn apply_channel_metadata_event(
     tx.set_push_enqueue(push_enqueue);
 
     // The row lock also orders two copies of the same event: the second
-    // waits, then sees the first stored.
-    let mut locked = lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?;
+    // waits, then sees the first stored. A DM conversion changes roles and
+    // the channel's type, which decide admission, so it also takes the
+    // membership lock: a membership write (kind:41011 included) or a huddle
+    // join either commits first or sees the channel converted. It never
+    // changes the TTL (`conversion_is_name_only` refuses one), so the TTL
+    // lock is SHARED.
+    if let Some(request) = &edit.convert_dm {
+        let relay_pubkey = request.relay_keys.public_key().to_bytes();
+        for kind in DM_CONVERSION_GROUP_STATE_KINDS {
+            crate::replaceable::take_replacement_lock(
+                &mut tx,
+                kind,
+                &relay_pubkey,
+                Some(channel_id),
+            )
+            .await?;
+        }
+    }
+    let mut locked = if edit.convert_dm.is_some() {
+        lock_channel_row(&mut tx, channel_id, true, TtlLock::Shared).await?
+    } else {
+        lock_channel_for_settings_write(&mut tx, channel_id, &edit.columns).await?
+    };
     let previous_visibility = locked.previous_visibility().to_owned();
 
     // The same writes as `Db::insert_event_with_thread_metadata`.
@@ -2137,6 +2233,7 @@ pub(crate) async fn apply_channel_metadata_event(
             stored,
             inserted,
             previous_visibility,
+            converted: None,
         });
     }
     // Decide the archive state and an operator's right to rename here,
@@ -2211,6 +2308,12 @@ pub(crate) async fn apply_channel_metadata_event(
     ) {
         return Err(DbError::AccessDenied(refusal.into()));
     }
+    if edit.convert_dm.is_some() && !edit.conversion_is_name_only() {
+        return Err(DbError::AccessDenied(
+            "a DM conversion sets the channel's name and may set its description, nothing else"
+                .to_string(),
+        ));
+    }
     crate::insert_mentions_in_transaction(locked.tx(), event, Some(channel_id)).await?;
 
     let ChannelMetadataEdit {
@@ -2220,8 +2323,48 @@ pub(crate) async fn apply_channel_metadata_event(
         archived,
         operator_rename: _,
         channel_authority: _,
+        convert_dm,
     } = edit;
     let actor = event.pubkey.to_bytes();
+    // Convert first: the checks it makes under the locks (still a DM, the
+    // actor a person in it) decide whether this event may rename it at all.
+    let mut group_state_request = None;
+    let converted = match convert_dm {
+        Some(request) => {
+            let relay_pubkey = request.relay_keys.public_key().to_bytes();
+            let (mut conversion, reset) =
+                crate::dm::convert_dm_in_transaction(&mut locked, &actor, &relay_pubkey).await?;
+            // Each unhiding member's snapshot commits with the conversion, so
+            // none can still list the channel as a hidden DM: a resend is a
+            // duplicate that changes nothing, and could not repair it.
+            for viewer in &conversion.unhidden {
+                let snapshot = crate::dm::write_dm_visibility_snapshot(
+                    locked.tx(),
+                    &request.relay_keys,
+                    viewer,
+                )
+                .await?;
+                conversion.snapshots.push(snapshot);
+            }
+            let (notice, inserted) =
+                crate::event::insert_event_with_thread_metadata_in_transaction(
+                    locked.tx(),
+                    &request.notice,
+                    Some(channel_id),
+                    None,
+                )
+                .await?;
+            if !inserted {
+                return Err(DbError::InvalidData(
+                    "the conversion notice is already stored".to_string(),
+                ));
+            }
+            conversion.notice = Some(notice);
+            group_state_request = Some((request.relay_keys, request.mentionable_groups, reset));
+            Some(conversion)
+        }
+        None => None,
+    };
     if !columns.is_empty() {
         update_channel_on(&mut locked, columns, &actor).await?;
     }
@@ -2243,12 +2386,67 @@ pub(crate) async fn apply_channel_metadata_event(
             crate::insert_mentions_in_transaction(locked.tx(), message, Some(channel_id)).await?;
         }
     }
+    // The group lists commit with the conversion, after its rename: a read
+    // never finds the channel converted while its 39000 still says DM.
+    let mut converted = converted;
+    if let (Some(conversion), Some((relay_keys, mentionable_groups, reset))) =
+        (converted.as_mut(), group_state_request)
+    {
+        conversion.group_state =
+            replace_converted_group_state(locked.tx(), channel_id, &relay_keys, mentionable_groups)
+                .await?;
+        // Take account locks last. Marks in other conversations use them too.
+        crate::activity::force_reset(locked.tx(), &reset).await?;
+    }
     tx.commit().await?;
     Ok(ChannelMetadataWrite {
         stored,
         inserted,
         previous_visibility,
+        converted,
     })
+}
+
+/// Replace a just-converted channel's relay-signed kind:39000, 39001 and
+/// 39002 on the conversion's transaction, which already holds their
+/// replacement locks ([`DM_CONVERSION_GROUP_STATE_KINDS`]). The tags are the
+/// ones the relay publishes for any channel.
+async fn replace_converted_group_state(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    relay_keys: &nostr::Keys,
+    mentionable_groups: bool,
+) -> Result<Vec<StoredEvent>> {
+    let community_id = tx.community();
+    let channel = select_channel(tx.conn(), community_id, channel_id)
+        .await?
+        .publishing_mentionable(mentionable_groups);
+    let members =
+        crate::channel_members::select_active_members(tx.conn(), community_id, channel_id).await?;
+    let group_id = channel_id.to_string();
+    let identity = channel.identity();
+    let invalid = |error: nostr::event::tag::Error| DbError::InvalidData(error.to_string());
+    let mut stored = Vec::with_capacity(DM_CONVERSION_GROUP_STATE_KINDS.len());
+    for kind in DM_CONVERSION_GROUP_STATE_KINDS {
+        let tags = match kind {
+            39000 => group_metadata_tags(&channel, &members)
+                .into_iter()
+                .map(nostr::Tag::parse)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(invalid)?,
+            39001 => group_admins_tags(&group_id, &identity, &members).map_err(invalid)?,
+            _ => group_members_tags(&group_id, Some(&identity), &members).map_err(invalid)?,
+        };
+        let (event, inserted) =
+            replace_signed_group_state_under_lock(tx, channel_id, kind, tags, relay_keys).await?;
+        if !inserted {
+            return Err(DbError::InvalidData(format!(
+                "the converted channel's kind:{kind} could not be stored"
+            )));
+        }
+        stored.push(event);
+    }
+    Ok(stored)
 }
 
 /// Soft-delete a channel by setting `deleted_at = NOW()`.

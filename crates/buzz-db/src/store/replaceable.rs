@@ -102,7 +102,7 @@ pub(crate) fn event_replacement_lock_key(
 /// or rolls back the outer transaction. The typed precondition can require the
 /// current live head to have an exact event ID or restrict the operation to an
 /// idempotent replay.
-async fn replace_parameterized_event_in_transaction_impl(
+pub(crate) async fn replace_parameterized_event_in_transaction_impl(
     tx: &mut CommunityTx,
     event: &nostr::Event,
     d_tag: &str,

@@ -873,6 +873,57 @@ pub(crate) async fn dispatch_persistent_event(
     0
 }
 
+/// [`dispatch_persistent_event`] for `events`, delivered one after another by
+/// a single task: each is published to its topic and handed to local
+/// subscribers before the next starts, so a connection receives them in this
+/// order. A first publish that fails is retried in the background, so that
+/// event alone may arrive later.
+pub(crate) async fn dispatch_persistent_events_in_order(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    events: Vec<StoredEvent>,
+) {
+    let mut ordered = Vec::with_capacity(events.len());
+    for stored_event in events {
+        let kind_u32 = u32::from(stored_event.event.kind.as_u16());
+        let actor_pubkey_hex = stored_event.event.pubkey.to_hex();
+        let event_id_hex = stored_event.event.id.to_hex();
+        enqueue_event_created_audit(
+            tenant,
+            state,
+            &stored_event,
+            kind_u32,
+            &actor_pubkey_hex,
+            &event_id_hex,
+        )
+        .await;
+        ordered.push((stored_event, kind_u32, actor_pubkey_hex));
+    }
+
+    let tenant = tenant.clone();
+    let state = Arc::clone(state);
+    metrics::counter!("buzz_post_commit_dispatch_scheduled_total").increment(ordered.len() as u64);
+    tokio::spawn(async move {
+        for (stored_event, kind_u32, actor_pubkey_hex) in ordered {
+            let recipients = dispatch_persistent_event_inner(
+                &tenant,
+                &state,
+                &stored_event,
+                kind_u32,
+                &actor_pubkey_hex,
+                false,
+                None,
+            )
+            .await;
+            debug!(
+                event_id = %stored_event.event.id.to_hex(),
+                recipients,
+                "post-commit ordered dispatch complete"
+            );
+        }
+    });
+}
+
 /// Run post-commit delivery/side effects for a stored event.
 async fn dispatch_persistent_event_inner(
     tenant: &TenantContext,
