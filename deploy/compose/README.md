@@ -37,6 +37,11 @@ relay and back up the database first, then follow the steps in
 Some databases need one stop at an earlier image. If `.env` does not set
 `BUZZ_IMAGE`, set it to `ghcr.io/block/buzz:0.3.0` until you are ready.
 
+**Before you upgrade past 0.4.0:** if this database ever ran a relay older than
+0.3.0, run [the cleanup script from the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#after-you-upgrade-remove-reactions-and-edits-that-old-deletions-left-live)
+once. It removes reactions and edits that were deleted back then but are still
+live in the database. If you skip it, a later release can show them again.
+
 ## Production notes
 
 - Every relay env var, with its default, is listed in
