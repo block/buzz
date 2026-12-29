@@ -765,6 +765,22 @@ mod tests {
 
     /// Blocker fix (Wren review of 8b077fdb): absent `BUZZ_MESH`, the mesh is
     /// OFF — an env-untouched image upgrade must not bind or write Redis.
+    /// Peers pick the older format for a relay that does not list these, so a
+    /// missing entry would go unnoticed.
+    #[test]
+    fn this_build_advertises_every_wire_format_it_reads() {
+        let advertised = capabilities();
+        for capability in [
+            crate::audio::join::HUDDLE_COMMIT_PHASE_CAPABILITY,
+            buzz_relay_mesh::wire::COMMUNITY_DATAGRAM_CAPABILITY,
+        ] {
+            assert!(
+                advertised.iter().any(|c| c == capability),
+                "{capability} is not advertised"
+            );
+        }
+    }
+
     #[test]
     fn mesh_defaults_off_when_env_absent() {
         // `Config::from_env` in the test env has no BUZZ_MESH set unless a
