@@ -5,8 +5,10 @@ use crate::RETRY_DELAY;
 use anyhow::{bail, ensure, Context, Result};
 use buzz_db::entity_deletion::{EntityDeletionStore, EntityLease, EntityStage};
 use buzz_db::user_deletion::{
-    account_batches::AccountBatchOptions, content_batches::ContentBatchOptions,
-    profile_batches::ProfileBatchOptions, UserDeletionInventory,
+    account_batches::{AccountBatchOptions, GlobalAccountBatchOptions},
+    content_batches::ContentBatchOptions,
+    profile_batches::ProfileBatchOptions,
+    UserDeletionInventory,
 };
 
 pub(super) enum HandlerProgress {
@@ -21,19 +23,11 @@ pub(super) async fn dispatch(
     row: &EntityStage,
     options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
-    // Identity handlers journal uncertainty before sending and own their retry state.
-    if options.delete {
-        match row.stage.as_str() {
-            "gate_user" => {
-                let request = store.get(lease.request_id).await?;
-                super::gate::handle(store, lease, row, &request, options).await?;
-                return Ok(HandlerProgress::Advance);
-            }
-            "delete_account" => {
-                return super::delete_account::handle(store, lease, row, options).await
-            }
-            _ => {}
-        }
+    // The access block journals its outbound call before sending.
+    if options.delete && row.stage == "gate_user" {
+        let request = store.get(lease.request_id).await?;
+        super::gate::handle(store, lease, row, &request, options).await?;
+        return Ok(HandlerProgress::Advance);
     }
     let row = store.start_stage(lease, row.id).await?;
     let outcome = execute_and_save(store, lease, &row, options).await;
@@ -54,6 +48,9 @@ async fn execute_and_save(
     row: &EntityStage,
     options: &HandlerOptions<'_>,
 ) -> Result<HandlerProgress> {
+    if options.delete && row.stage == "delete_account" {
+        return super::delete_account::handle(store, lease, row, options).await;
+    }
     if let Some(community) = row.target_community_id {
         if row.stage != "delete_owned_community" || !options.delete {
             let state = store
@@ -173,6 +170,9 @@ async fn execute(
         );
         return Ok(serde_json::to_value(summary)?);
     }
+    if row.stage == "purge_global" {
+        return purge_global(store, lease, row, options, subject).await;
+    }
     if matches!(
         row.stage.as_str(),
         "delete_owned_community"
@@ -244,6 +244,111 @@ async fn purge_content(
             "Relay-signed hidden-DM preferences (30622): missing trusted relay public key.".into();
     }
     Ok(result)
+}
+
+/// Remove the target's deployment-wide rows: database operator roles, listener
+/// registrations and all submitted feedback. The approved request is the
+/// authority; the relay's signing key is recorded as the role-revocation actor.
+async fn purge_global(
+    store: &EntityDeletionStore,
+    lease: &EntityLease,
+    row: &EntityStage,
+    options: &HandlerOptions<'_>,
+    subject: &str,
+) -> Result<serde_json::Value> {
+    let request = store.get(lease.request_id).await?;
+    let inventory = UserDeletionInventory::read(&request)?;
+    ensure!(
+        inventory.global_cleanup
+            && row.target_community_id.is_none()
+            && row.request_id == request.id
+            && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
+        "global cleanup stage differs from approved request"
+    );
+    let mode = options.mode();
+    let mut warning = None;
+    let mut actor = None;
+    let mut preview_skip_communities = Vec::new();
+    // Only this process's configuration is visible here, not every relay's.
+    let configured = super::account_batches::configured_operator(subject);
+    if options.delete {
+        ensure!(!configured?, CONFIGURED_OPERATOR);
+        actor = revocation_actor(
+            super::account_batches::configured_signer()?,
+            options.relay_pubkey.as_deref(),
+        );
+    } else {
+        warning = configured_operator_warning(configured);
+        if let Some(warning) = &warning {
+            eprintln!("Warning: {warning}");
+        }
+        // A preview counts each feedback row once: skip communities whose
+        // purge_account already counted theirs. An owned community's deletion
+        // only awaits approval, so this stage still counts its rows.
+        preview_skip_communities = store
+            .inspect(request.id)
+            .await?
+            .stage_history
+            .iter()
+            .filter(|stage| stage.stage == "purge_account" && stage.status == "completed")
+            .filter_map(|stage| stage.target_community_id)
+            .collect();
+    }
+    let summary = super::account_batches::store(&options.db, mode)?
+        .run_global_account_batches(
+            &GlobalAccountBatchOptions {
+                pubkey: subject.to_owned(),
+                actor,
+                batch_size: options.batch_size,
+                max_items: options.max_items,
+                preview_skip_communities,
+            },
+            mode,
+            &mut options.batch_output(row),
+            options.delete.then_some((lease, row.id)),
+        )
+        .await?;
+    // Deletion commits each batch, so a rerun continues. A preview keeps no
+    // cursor between runs, so only a higher limit gets it further.
+    ensure!(
+        summary.supported_scope_exhausted,
+        if options.delete {
+            "global batch limit reached; rerun to continue"
+        } else {
+            "global preview limit reached; a preview restarts from the first row, so rerun with a higher --max-items"
+        }
+    );
+    let mut result = serde_json::to_value(summary)?;
+    if let Some(warning) = warning {
+        result["warning"] = warning.into();
+    }
+    Ok(result)
+}
+
+const CONFIGURED_OPERATOR: &str = "target is a config-backed operator; remove that authority from every relay configuration, then rerun";
+
+/// Tell a preview's reader that deletion will refuse a configured operator.
+/// A preview changes nothing, so it warns instead of failing.
+fn configured_operator_warning(configured: Result<bool>) -> Option<String> {
+    match configured {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "deletion will stop at purge_global: {CONFIGURED_OPERATOR}"
+        )),
+        Err(error) => Some(format!(
+            "deletion will stop at purge_global: could not read configured operators: {error:#}"
+        )),
+    }
+}
+
+/// The key recorded as revoking the target's role. A `--relay-pubkey` override
+/// names whose events to treat as relay-signed; it must not choose the audit
+/// actor when the relay's signing key is known.
+fn revocation_actor(signer: Option<nostr::Keys>, relay_pubkey: Option<&str>) -> Option<String> {
+    match signer {
+        Some(keys) => Some(keys.public_key().to_hex()),
+        None => relay_pubkey.map(str::to_owned),
+    }
 }
 
 async fn handle_remaining_stage(
@@ -322,5 +427,32 @@ async fn handle_remaining_stage(
             Ok(serde_json::to_value(summary)?)
         }
         name => bail!("real handler {name} is not implemented for deletion"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{configured_operator_warning, revocation_actor};
+
+    #[test]
+    fn revocation_actor_prefers_the_relay_signing_key_over_the_override() {
+        let signer = nostr::Keys::generate();
+        let signer_hex = signer.public_key().to_hex();
+        let other = nostr::Keys::generate().public_key().to_hex();
+        assert_eq!(
+            revocation_actor(Some(signer), Some(&other)),
+            Some(signer_hex)
+        );
+        assert_eq!(revocation_actor(None, Some(&other)), Some(other));
+        assert_eq!(revocation_actor(None, None), None);
+    }
+
+    #[test]
+    fn preview_warns_when_deletion_would_refuse_a_configured_operator() {
+        assert_eq!(configured_operator_warning(Ok(false)), None);
+        let warning = configured_operator_warning(Ok(true)).unwrap();
+        assert!(warning.contains("config-backed operator"), "{warning}");
+        let warning = configured_operator_warning(Err(anyhow::anyhow!("bad key"))).unwrap();
+        assert!(warning.contains("bad key"), "{warning}");
     }
 }

@@ -95,6 +95,14 @@ ownerPubkey: ""
 #   BUZZ_S3_ACCESS_KEY            — S3 access key
 #   BUZZ_S3_SECRET_KEY            — S3 secret key
 #   BUZZ_KLIPY_API_KEY            — KLIPY GIF search key; omit to disable GIF search
+#   BUZZ_OPENSEARCH_URL           — optional OpenSearch endpoint; omit to leave search on Postgres only
+#   BUZZ_OPENSEARCH_USERNAME      — optional OpenSearch basic-auth user
+#   BUZZ_OPENSEARCH_PASSWORD      — optional OpenSearch basic-auth password
+#   BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE — optional SigV4 signing service for AWS OpenSearch
+#   BUZZ_OPENSEARCH_AWS_REGION    — optional SigV4 signing region for AWS OpenSearch
+# The BUZZ_OPENSEARCH_* keys are read only by the deletion-drain CronJob
+# (operatorJobs.deletionDrain). Relay pods need the same values through
+# relay.extraEnv or relay.extraEnvFrom; see docs/opensearch-search-deployment.md.
 secrets:
   existingSecret: ""
   # Inline overrides (NOT recommended for production; they land in values).
