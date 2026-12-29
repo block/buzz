@@ -1570,7 +1570,9 @@ async fn emit_typed_membership_notification(
         return Ok(());
     }
 
-    publish_membership_notification(tenant, state, channel_id, target_pubkey, &stored).await;
+    // Best-effort here: a failed Redis publish is logged inside.
+    let _ =
+        publish_membership_notification(tenant, state, channel_id, target_pubkey, &stored).await;
     Ok(())
 }
 
@@ -1629,13 +1631,15 @@ pub(crate) async fn sign_typed_membership_notification(
 }
 
 /// Send a stored membership notification to subscribers on every pod.
+/// Local subscribers get it even when the Redis publish fails; that failure
+/// is logged and returned so a durable caller can retry.
 pub(crate) async fn publish_membership_notification(
     tenant: &TenantContext,
     state: &Arc<AppState>,
     channel_id: Uuid,
     target_pubkey: &[u8],
     stored: &StoredEvent,
-) {
+) -> Result<(), buzz_pubsub::PubSubError> {
     let target_hex = hex::encode(target_pubkey);
     let notification_kind = stored.event.kind.as_u16();
     // Fan-out only — skip search indexing and workflow evaluation. Publish through
@@ -1644,11 +1648,12 @@ pub(crate) async fn publish_membership_notification(
     // Use the nil UUID sentinel for globally-scoped events, matching
     // `dispatch_persistent_event` and `fan_out_pubsub_event`.
     state.mark_local_event(tenant.community(), &stored.event.id);
-    if let Err(e) = state
+    let published = state
         .pubsub
         .publish_event(tenant, EventTopic::Global, &stored.event)
         .await
-    {
+        .map(drop);
+    if let Err(e) = &published {
         state
             .local_event_ids
             .invalidate(&(tenant.community(), stored.event.id.to_bytes()));
@@ -1671,6 +1676,7 @@ pub(crate) async fn publish_membership_notification(
         kind = notification_kind,
         "membership notification emitted"
     );
+    published
 }
 
 /// kind:9002 tags that only a channel owner or admin may change.

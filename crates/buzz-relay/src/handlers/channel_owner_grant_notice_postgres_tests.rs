@@ -1,7 +1,7 @@
-//! A channel owner grant's notices survive a late first delivery and a crash
-//! between delivery and finish: the item, delivered 17 minutes after the
-//! grant, stores both notices, and claimed again in a later clock second it
-//! stores no second ones.
+//! A channel owner grant's notices survive a late first delivery, a failed
+//! publish and a crash between delivery and finish: the item, delivered 17
+//! minutes after the grant, stores both notices and retries when Redis is
+//! down, and each later delivery republishes them without storing new ones.
 
 use std::time::Duration;
 
@@ -53,7 +53,15 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     };
 
     let queue = state.db.outbox_store();
+    // `state` publishes to a closed Redis port; `live` to the test Redis.
     let handler = GrantNoticeHandler::new(state.clone());
+    let mut config = crate::config::Config::for_test();
+    config.require_relay_membership = false;
+    config.redis_url =
+        std::env::var("REDIS_URL").expect("REDIS_URL must point to the isolated test Redis");
+    let live = GrantNoticeHandler::new(
+        crate::state::tests::build_test_state(config, state.db.pool().clone()).await,
+    );
     // Stored events of each kind that name this grant: the kind:40099
     // channel notice and the receiver's kind:44100 notification.
     let stored = || async {
@@ -108,16 +116,37 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     .await
     .expect("end the lease");
 
-    // Delivered, then the worker dies before it finishes the item.
+    // Delivered while Redis is down: both notices are stored, and the item
+    // retries rather than finishing unpublished.
     let first = queue
         .claim_due(&scope, &[GRANT_NOTICE_KIND], 1, Duration::from_secs(60))
         .await
         .expect("first claim");
-    let [item] = first.items.as_slice() else {
+    let [failed] = first.items.as_slice() else {
         panic!("one notice item: {:?}", first.items.len());
     };
-    assert!(matches!(handler.handle(item).await, Outcome::Done));
+    assert!(matches!(
+        handler.handle(failed).await,
+        Outcome::Retry { .. }
+    ));
     assert_eq!(stored().await, (1, 1));
+
+    // Retried with Redis up: it republishes the stored notices, then the
+    // worker dies before it finishes the item.
+    sqlx::query("UPDATE outbox SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(failed.id)
+        .execute(state.db.pool())
+        .await
+        .expect("end the lease");
+    let retried = queue
+        .claim_due(&scope, &[GRANT_NOTICE_KIND], 1, Duration::from_secs(60))
+        .await
+        .expect("retry claim");
+    let [item] = retried.items.as_slice() else {
+        panic!("the item is claimed again: {:?}", retried.items.len());
+    };
+    assert!(matches!(live.handle(item).await, Outcome::Done));
+    assert_eq!(stored().await, (1, 1), "a retry stores no second event");
     let recorded: Vec<u8> = sqlx::query_scalar(
         "SELECT grant_receiver_event_id FROM relay_admin_actions \
          WHERE report_community_id = $1 AND id = $2",
@@ -162,8 +191,8 @@ async fn a_notice_redelivered_after_a_crash_is_stored_once() {
     let [again] = second.items.as_slice() else {
         panic!("the item is claimed again: {:?}", second.items.len());
     };
-    assert_eq!((again.id, again.attempt), (item.id, 3));
-    assert!(matches!(handler.handle(again).await, Outcome::Done));
+    assert_eq!((again.id, again.attempt), (item.id, 4));
+    assert!(matches!(live.handle(again).await, Outcome::Done));
     assert_eq!(
         stored().await,
         (1, 1),

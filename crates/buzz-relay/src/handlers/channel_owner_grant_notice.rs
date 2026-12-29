@@ -18,11 +18,12 @@ use buzz_core::TenantContext;
 use buzz_db::channel_owner_grant::GRANT_NOTICE_KIND;
 use buzz_db::Scope;
 use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
+use buzz_pubsub::EventTopic;
 use tokio_util::sync::CancellationToken;
 
 use super::side_effects::{
-    emit_group_discovery_events, fan_out_system_message, publish_membership_notification,
-    sign_system_message, sign_typed_membership_notification,
+    emit_group_discovery_events, publish_membership_notification, sign_system_message,
+    sign_typed_membership_notification,
 };
 use crate::state::AppState;
 
@@ -154,9 +155,25 @@ impl Handler for GrantNoticeHandler {
             Ok(stored) => stored,
             Err(e) => return retry(e),
         };
-        fan_out_system_message(&tenant, state, channel_id, &stored.channel.event).await;
-        publish_membership_notification(&tenant, state, channel_id, &receiver, &stored.receiver)
-            .await;
+        // A failed publish retries; the redelivery finds both events stored
+        // and republishes them.
+        if let Err(e) = state
+            .pubsub
+            .publish_event(
+                &tenant,
+                EventTopic::Channel(channel_id),
+                &stored.channel.event,
+            )
+            .await
+        {
+            return retry(e);
+        }
+        if let Err(e) =
+            publish_membership_notification(&tenant, state, channel_id, &receiver, &stored.receiver)
+                .await
+        {
+            return retry(e);
+        }
         Outcome::Done
     }
 }
