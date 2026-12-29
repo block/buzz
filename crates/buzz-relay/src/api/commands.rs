@@ -836,7 +836,7 @@ async fn execute(
 /// signer is still an eligible operator: the request-level checks read the
 /// roster before the command row was locked, and a removal or service grant
 /// may have committed since.
-async fn check_signers_still_eligible(
+pub(crate) async fn check_signers_still_eligible(
     state: &AppState,
     completion: &mut CommandCompletion,
 ) -> Result<(), Error> {

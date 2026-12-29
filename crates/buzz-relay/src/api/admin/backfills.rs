@@ -308,7 +308,10 @@ pub(crate) async fn start_for_command(
                     message: "the backfill start timed out; retry the command".to_owned(),
                 }));
             };
-            let resumed = *resumed;
+            let mut resumed = *resumed;
+            // The timeout dropped the roster lock, so a signer may have been
+            // removed meanwhile; a refusal rolls back, recording nothing.
+            crate::api::commands::check_signers_still_eligible(state, &mut resumed).await?;
             (command, signers) = (resumed.command, resumed.signers);
             store
                 .record_start_timeout_in_transaction(resumed.tx, &current, limits, &request)

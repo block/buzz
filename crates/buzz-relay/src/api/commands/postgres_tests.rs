@@ -89,6 +89,9 @@ impl Backfill for Three {
 /// [`Three`] whose bound capture never finishes, so a start times out.
 struct Slow(Three);
 
+/// Signalled each time a slow capture starts, holding the roster lock.
+static CAPTURING: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 impl Backfill for Slow {
     type Position = i64;
     fn id(&self) -> &BackfillId {
@@ -104,6 +107,7 @@ impl Backfill for Slow {
         &'a self,
         _tx: &'a mut BackfillTx,
     ) -> BoxFuture<'a, StepResult<Option<i64>>> {
+        CAPTURING.notify_one();
         Box::pin(std::future::pending())
     }
     fn run_batch<'a>(
@@ -1133,6 +1137,83 @@ async fn a_timed_out_backfill_start_command_executes_with_its_failure_counted() 
         let row = state.db.backfill_store().get(&id).await.unwrap().unwrap();
         assert_eq!(row.attempts, attempts, "{row:?}");
         assert!(row.last_error.unwrap().contains("time bound"));
+    }
+}
+
+/// A signer removed while a `backfill_start` capture times out no longer
+/// counts: the resumed completion re-checks both signers, refuses, and rolls
+/// back, leaving no attempt or audit row and a mode-2 command still pending.
+/// The removed signer is database-only, since a config key stays eligible.
+/// Mutation: skip the resumed check → the start executes → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_signer_removed_during_a_timed_out_start_refuses_it() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_backfill_timeout_removed", &a).await;
+    let id = BackfillId::new(BACKFILL_SLOW.to_owned()).unwrap();
+    for mode in [1, 2] {
+        let (b, _c) = operators(&state).await;
+        set_signer_mode(&state, mode).await;
+        // Mode 1: `b` proposes alone. Mode 2: `a` proposes, `b` approves.
+        let command = Uuid::new_v4();
+        let intent = json!({ "id": BACKFILL_SLOW });
+        let (proposer, signer) = if mode == 1 { (&b, &b) } else { (&a, &b) };
+        if mode == 2 {
+            let (status, body) =
+                propose(&state, proposer, command, "backfill_start", intent.clone()).await;
+            assert_eq!(body["status"], "pending", "{status}: {body}");
+        }
+        let call = {
+            let (state, signer) = (state.clone(), signer.clone());
+            tokio::spawn(async move {
+                if mode == 1 {
+                    propose(&state, &signer, command, "backfill_start", intent).await
+                } else {
+                    approve(&state, &signer, command).await
+                }
+            })
+        };
+        CAPTURING.notified().await;
+        sqlx::query("DELETE FROM relay_operators WHERE pubkey = $1")
+            .bind(signer.public_key().to_bytes().as_slice())
+            .execute(state.db.pool())
+            .await
+            .expect("remove signer");
+        let (status, body) = call.await.unwrap();
+        let code = if mode == 1 {
+            "proposer_ineligible"
+        } else {
+            "not_operator"
+        };
+        assert_eq!(body["code"], code, "mode {mode}: {status}: {body}");
+        let stored = state
+            .db
+            .control_plane()
+            .get_operator_command(command)
+            .await
+            .unwrap();
+        if mode == 1 {
+            assert!(stored.is_none(), "mode 1 rolls back the insertion");
+        } else {
+            let stored = stored.expect("mode 2 keeps the proposal");
+            assert_eq!(
+                stored.status(),
+                buzz_db::operator_commands::CommandStatus::Pending
+            );
+            assert!(stored.approved_by.is_none(), "the approval rolled back");
+        }
+        let row = state.db.backfill_store().get(&id).await.unwrap().unwrap();
+        assert_eq!(
+            (row.attempts, row.retry_at, row.last_error),
+            (0, None, None)
+        );
+        let audits: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM backfill_audit WHERE backfill_id = $1")
+                .bind(BACKFILL_SLOW)
+                .fetch_one(state.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(audits, 0, "mode {mode}");
     }
 }
 
