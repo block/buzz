@@ -133,15 +133,20 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
             unfinished.join("; ")
         ));
     }
-    let schema_version = lock
-        .schema_version()
-        .await?
-        .ok_or_else(|| anyhow!("the database has no migrations"))?;
-    let build_schema = buzz_db::migration::latest_migration_version();
-    if schema_version != build_schema {
+    let migrations = lock.migrations().await?;
+    if let Some((failed, _)) = migrations.iter().find(|(_, success)| !success) {
         return refuse(format!(
-            "the database is at migration {schema_version}, this buzz-admin at {build_schema}; \
-             run the buzz-admin from the relay's image"
+            "migration {failed} failed in this database; fix it before backing up"
+        ));
+    }
+    let applied: Vec<i64> = migrations.iter().map(|(version, _)| *version).collect();
+    let Some(&schema_version) = applied.iter().max() else {
+        return refuse("the database has no migrations");
+    };
+    let migration_set = buzz_backup::migration_set(&applied);
+    if let Some(mismatch) = migration_mismatch(schema_version, &migration_set) {
+        return refuse(format!(
+            "the database {mismatch}; run the buzz-admin from the relay's image"
         ));
     }
     let server_version = lock.server_version_num().await?;
@@ -190,6 +195,7 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
                 .unwrap_or("unknown")
                 .to_string(),
             schema_version,
+            migration_set,
             postgres_version: format!("{}.{}", server_version / 10000, server_version % 10000),
             pg_dump_version,
             object_count,
@@ -243,6 +249,23 @@ async fn ensure_writers_stopped(lock: &mut BackupLock, wait: &Wait) -> Result<()
     Ok(())
 }
 
+/// How migrations at `newest` with fingerprint `set` differ from this
+/// build's, or `None` when they match.
+fn migration_mismatch(newest: i64, set: &str) -> Option<String> {
+    let build = buzz_db::migration::migration_versions();
+    if buzz_backup::migration_set(&build) == set {
+        return None;
+    }
+    let build_newest = build.iter().copied().max().unwrap_or(0);
+    Some(if newest == build_newest {
+        format!(
+            "and this buzz-admin are both at migration {newest} but applied different migrations"
+        )
+    } else {
+        format!("is at migration {newest}, this buzz-admin at {build_newest}")
+    })
+}
+
 async fn copy_objects(storage: &MediaStorage, root: &Path) -> Result<u64> {
     let mut keys = Vec::new();
     let mut token = None;
@@ -278,7 +301,17 @@ async fn copy_object(storage: &MediaStorage, key: &str, size: u64, path: &Path) 
         .get_stream(key)
         .await
         .with_context(|| format!("read {key}"))?;
-    let mut file = tokio::fs::File::create(path).await?;
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => bail!(
+            "{key}: another object already wrote this path; the folder may ignore letter case, so use a case-sensitive folder"
+        ),
+        file => file?,
+    };
     let mut written = 0u64;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.with_context(|| format!("read {key}"))?;
@@ -328,12 +361,10 @@ async fn restore_check(dir: &Path) -> Result<(Manifest, Vec<PathBuf>)> {
     // A repository that was already broken comes back exactly as it was.
     warn_repositories(&findings);
     let manifest = buzz_backup::read_manifest(dir)?;
-    let build_schema = buzz_db::migration::latest_migration_version();
-    if manifest.schema_version != build_schema {
+    if let Some(mismatch) = migration_mismatch(manifest.schema_version, &manifest.migration_set) {
         return refuse(format!(
-            "the backup is at migration {}, this buzz-admin at {build_schema}; \
-             restore with the Buzz version that made it ({}), then upgrade",
-            manifest.schema_version, manifest.buzz_version
+            "the backup {mismatch}; restore with the Buzz version that made it ({}), then upgrade",
+            manifest.buzz_version
         ));
     }
     // Listed here, before anything is deleted or restored: a copy that

@@ -50,6 +50,7 @@ fn folder(objects: &[(&str, &[u8])]) -> tempfile::TempDir {
         created_at: "2026-12-29T22:45:00Z".into(),
         buzz_version: "test".into(),
         schema_version: 1,
+        migration_set: migration_set(&[1]),
         postgres_version: "17.0".into(),
         pg_dump_version: "pg_dump (PostgreSQL) 17.0".into(),
         object_count: objects.len() as u64,
@@ -210,7 +211,12 @@ fn pointer_key() -> String {
 #[test]
 fn a_repository_needs_a_pointer_or_a_committed_manifest() {
     let root = folder(&[]);
-    let error = check_repository(&dir(&root).join(OBJECTS), &repository(None)).unwrap_err();
+    let error = check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(None),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("no pointer"));
 }
 
@@ -221,14 +227,22 @@ fn a_repository_needs_its_manifest_and_packs() {
     let key = format!("manifests/{digest}");
     let objects: Vec<(&str, &[u8])> = vec![(&key, &bytes)];
     let root = folder(&objects);
-    let error =
-        check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap_err();
+    let error = check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(Some(&digest)),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(error.to_string().contains("is missing"), "{error}");
 
     let wrong_pack: Vec<(&str, &[u8])> = vec![(&key, &bytes), (&pack, b"pack")];
     let root = folder(&wrong_pack);
-    let error =
-        check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap_err();
+    let error = check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(Some(&digest)),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
     assert!(
         error.to_string().contains("does not match its digest"),
         "{error}"
@@ -239,7 +253,12 @@ fn a_repository_needs_its_manifest_and_packs() {
     let key = format!("manifests/{digest}");
     let with_pack: Vec<(&str, &[u8])> = vec![(&key, &bytes), (&pack, b"pack")];
     let root = folder(&with_pack);
-    check_repository(&dir(&root).join(OBJECTS), &repository(Some(&digest))).unwrap();
+    check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(Some(&digest)),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -256,7 +275,12 @@ fn a_pointer_may_trail_or_lead_the_committed_manifest_by_its_history() {
             (&pointer, pointer_digest.as_bytes()),
         ];
         let root = folder(&objects);
-        check_repository(&dir(&root).join(OBJECTS), &repository(Some(row))).unwrap();
+        check_repository(
+            &dir(&root).join(OBJECTS),
+            &repository(Some(row)),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
     }
 
     let (unrelated, unrelated_bytes) = manifest(Some(&"d".repeat(64)), &[]);
@@ -267,7 +291,12 @@ fn a_pointer_may_trail_or_lead_the_committed_manifest_by_its_history() {
         (&pointer, unrelated.as_bytes()),
     ];
     let root = folder(&objects);
-    assert!(check_repository(&dir(&root).join(OBJECTS), &repository(Some(&first))).is_err());
+    assert!(check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(Some(&first)),
+        &AtomicBool::new(false)
+    )
+    .is_err());
 }
 
 #[test]
@@ -316,4 +345,81 @@ fn a_symlinked_backup_folder_is_not_a_backup() {
     std::os::unix::fs::symlink(dir(&real), &link).unwrap();
     let error = read_manifest(&link).unwrap_err();
     assert!(error.to_string().contains("not a folder"), "{error}");
+}
+
+fn check(objects: &[(&str, &[u8])], row: Option<&str>) -> Result<()> {
+    let root = folder(objects);
+    check_repository(
+        &dir(&root).join(OBJECTS),
+        &repository(row),
+        &AtomicBool::new(false),
+    )
+}
+
+#[test]
+fn a_seed_pointer_alone_is_an_empty_repository() {
+    let (seed, seed_bytes) = manifest(None, &[]);
+    let key = format!("manifests/{seed}");
+    let pointer = pointer_key();
+    check(&[(&key, &seed_bytes), (&pointer, seed.as_bytes())], None).unwrap();
+    // Like any pointer, its manifest must be there.
+    assert!(check(&[(&pointer, seed.as_bytes())], None).is_err());
+}
+
+#[test]
+fn a_seed_pointer_over_a_committed_manifest_counts_as_missing() {
+    let (seed, seed_bytes) = manifest(None, &[]);
+    let (gone, _) = manifest(None, &["packs/x"]);
+    let (row, row_bytes) = manifest(Some(&gone), &[]);
+    let (seed_key, row_key) = (format!("manifests/{seed}"), format!("manifests/{row}"));
+    let pointer = pointer_key();
+    // Missing, the pointer is rebuilt from the row's history, so its parent
+    // must be there even though the seed pointer is valid on its own.
+    let error = check(
+        &[
+            (&seed_key, &seed_bytes),
+            (&row_key, &row_bytes),
+            (&pointer, seed.as_bytes()),
+        ],
+        Some(&row),
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("manifest {gone} is missing")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_missing_pointer_needs_the_committed_manifests_parents() {
+    let (gone, _) = manifest(None, &["packs/x"]);
+    let (row, row_bytes) = manifest(Some(&gone), &[]);
+    let row_key = format!("manifests/{row}");
+    let error = check(&[(&row_key, &row_bytes)], Some(&row)).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("manifest {gone} is missing")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_trailing_pointer_needs_no_older_history() {
+    let (gone, _) = manifest(None, &["packs/x"]);
+    let (old, old_bytes) = manifest(Some(&gone), &[]);
+    let (row, row_bytes) = manifest(Some(&old), &[]);
+    let (old_key, row_key) = (format!("manifests/{old}"), format!("manifests/{row}"));
+    let pointer = pointer_key();
+    check(
+        &[
+            (&old_key, &old_bytes),
+            (&row_key, &row_bytes),
+            (&pointer, old.as_bytes()),
+        ],
+        Some(&row),
+    )
+    .unwrap();
 }

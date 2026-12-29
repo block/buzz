@@ -35,7 +35,7 @@ fn write_backup(root: &Path, id: &str) {
     std::fs::create_dir_all(&dir).expect("backup dir");
     let manifest = json!({
         "id": id, "format": 1, "createdAt": "2026-12-29T19:00:00Z",
-        "buzzVersion": "test", "schemaVersion": 1, "postgresVersion": "17.2",
+        "buzzVersion": "test", "schemaVersion": 1, "migrationSet": "x", "postgresVersion": "17.2",
         "pgDumpVersion": "17.2", "objectCount": 0, "sizeBytes": 0,
         "keepSeparately": ["BUZZ_RELAY_PRIVATE_KEY"],
     });

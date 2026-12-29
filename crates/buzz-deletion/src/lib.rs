@@ -479,7 +479,8 @@ pub async fn run(command: Command) -> Result<i32> {
             Ok(0)
         }
         Command::Run { id, executor_id } => {
-            let (store, _backup_lock) = connect_locked_store().await?;
+            let db = connect_database().await?;
+            let store = store(&db);
             let services = match connect_services_with_store(store.clone()).await {
                 Ok(services) => services,
                 Err(error) => {
@@ -491,6 +492,7 @@ pub async fn run(command: Command) -> Result<i32> {
                     return Err(error);
                 }
             };
+            let _backup_lock = hold_backup_lock(&db).await?;
             run_loop(
                 services,
                 LoopMode::Run,
@@ -500,8 +502,10 @@ pub async fn run(command: Command) -> Result<i32> {
             .await
         }
         Command::Drain { .. } => {
-            let (store, _backup_lock) = connect_locked_store().await?;
-            run_with_services(command, connect_services_with_store(store).await?).await
+            let db = connect_database().await?;
+            let services = connect_services_with_store(store(&db)).await?;
+            let _backup_lock = hold_backup_lock(&db).await?;
+            run_with_services(command, services).await
         }
         command => run_with_services(command, connect_services().await?).await,
     }
@@ -608,20 +612,14 @@ async fn connect_store() -> Result<DeletionStore> {
 }
 
 /// Hold the backup lock shared on `db`, which is already connected, so a
-/// backup can't start between this check and the work. Take it before
-/// claiming or deleting anything, and keep it until the command ends.
+/// backup can't start between this check and the work. Take it after
+/// slow setup and before claiming or deleting anything, and keep it until the command ends.
 pub async fn hold_backup_lock(db: &Db) -> Result<buzz_db::backup::BackupLock> {
     db.try_lock_backup(buzz_db::backup::BackupLockMode::Shared)
         .await?
         .ok_or_else(|| {
             anyhow::anyhow!("a backup or restore is running; run this again once it finishes")
         })
-}
-
-async fn connect_locked_store() -> Result<(DeletionStore, buzz_db::backup::BackupLock)> {
-    let db = connect_database().await?;
-    let lock = hold_backup_lock(&db).await?;
-    Ok((store(&db), lock))
 }
 
 async fn connect_database() -> Result<Db> {

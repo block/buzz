@@ -79,7 +79,7 @@ stop_relay
 docker exec "$pg_container" psql -U buzz -d "$src_db" -qtAc \
   "SELECT pg_advisory_lock(7094711454047892848); SELECT pg_sleep(20)" >/dev/null &
 holder=$!; sleep 2
-set +e; admin deletions drain >"$work/out" 2>&1; set -e
+set +e; REDIS_URL="${REDIS_URL:-redis://localhost:6379}" admin deletions drain >"$work/out" 2>&1; set -e
 grep -q "a backup or restore is running" "$work/out" || { cat "$work/out"; echo "FAIL deletion during backup"; exit 1; }
 pass "deletion refused while a backup holds the lock"
 kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null || true

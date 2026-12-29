@@ -14,9 +14,9 @@ use crate::Result;
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
-/// The newest migration this build carries: the schema it runs against.
-pub fn latest_migration_version() -> i64 {
-    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+/// Every migration this build carries.
+pub fn migration_versions() -> Vec<i64> {
+    MIGRATOR.iter().map(|m| m.version).collect()
 }
 
 /// Run all pending Buzz database migrations.

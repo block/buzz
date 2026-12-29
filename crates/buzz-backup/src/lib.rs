@@ -53,6 +53,17 @@ pub const GIT: &str = "git";
 const ID_FORMAT: &str = "%Y%m%dT%H%M%SZ";
 const PG_RESTORE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// SHA-256 of the migration versions, sorted, one per line.
+pub fn migration_set(versions: &[i64]) -> String {
+    let mut versions = versions.to_vec();
+    versions.sort_unstable();
+    let mut hash = Sha256::new();
+    for version in versions {
+        hash.update(format!("{version}\n"));
+    }
+    hex::encode(hash.finalize())
+}
+
 /// A backup's manifest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +78,9 @@ pub struct Manifest {
     pub buzz_version: String,
     /// Newest applied migration: a restore needs a build at exactly this one.
     pub schema_version: i64,
+    /// [`migration_set`] of every applied migration: a restore needs a build
+    /// that carries exactly these.
+    pub migration_set: String,
     /// The server's `server_version`.
     pub postgres_version: String,
     /// `pg_dump --version` of the client that wrote the dump.
@@ -290,7 +304,7 @@ fn check_repositories(dir: &Path, stop: &AtomicBool) -> Result<Findings> {
                 if stop.load(Ordering::Relaxed) {
                     bail!("verify stopped");
                 }
-                if let Err(error) = check_repository(&objects, r) {
+                if let Err(error) = check_repository(&objects, r, stop) {
                     findings.push(
                         GIT,
                         format!("{}/{}/{}: {error:#}", r.community, r.owner, r.repo),
@@ -330,10 +344,10 @@ async fn read_whole_dump(dump: &Path) -> std::result::Result<(), String> {
 }
 
 /// A restored repository serves and accepts pushes when it has a manifest to
-/// start from, every manifest and pack that manifest needs is in the backup,
-/// and a pointer that differs from the committed manifest is close enough in
-/// its history for the relay to reconcile.
-fn check_repository(objects: &Path, repository: &Repository) -> Result<()> {
+/// start from, the manifest the relay serves has every pack, and a pointer
+/// that differs from the committed manifest is close enough in its history
+/// for the relay to reconcile.
+fn check_repository(objects: &Path, repository: &Repository, stop: &AtomicBool) -> Result<()> {
     let pointer_path = object_path(
         objects,
         &format!(
@@ -346,39 +360,64 @@ fn check_repository(objects: &Path, repository: &Repository) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let (start, target) = match (&pointer, &repository.manifest) {
-        (None, None) => bail!("no pointer and no committed manifest"),
-        (Some(p), None) | (None, Some(p)) => (p.clone(), None),
-        (Some(p), Some(m)) => (p.clone(), (p != m).then(|| m.clone())),
+    let pointer = match pointer {
+        Some(digest) => Some((read_git_manifest(objects, &digest)?, digest)),
+        None => None,
     };
-    let Some(target) = target else {
-        return check_manifest(objects, &start).map(|_| ());
+    let Some(committed) = &repository.manifest else {
+        // Without a committed manifest the relay serves the pointer, and a
+        // seed pointer alone is a valid empty repository.
+        let Some((links, digest)) = pointer else {
+            bail!("no pointer and no committed manifest");
+        };
+        return check_packs(objects, &digest, &links, stop);
     };
-    // Either side may trail the other; walk each towards the other.
-    for (from, to) in [(&start, &target), (&target, &start)] {
-        let mut digest = from.clone();
-        for _ in 0..=MAX_POINTER_DISTANCE {
-            if digest == *to {
-                return check_manifest(objects, to).map(|_| ());
-            }
-            match check_manifest(objects, &digest)? {
-                Some(parent) => digest = parent,
-                None => break,
-            }
+    let links = read_git_manifest(objects, committed)?;
+    // The relay treats a seed pointer over a committed manifest as missing.
+    let (pointer_links, pointer) = match pointer.filter(|(links, _)| !links.seed) {
+        None => {
+            // The relay rebuilds the pointer from the committed manifest's
+            // history, so its recent parents must be readable.
+            walk(objects, &links, None)?;
+            return check_packs(objects, committed, &links, stop);
         }
+        Some((_, pointer)) if pointer == *committed => {
+            return check_packs(objects, committed, &links, stop);
+        }
+        Some(pointer) => pointer,
+    };
+    // The relay first checks whether the pointer trails the committed
+    // manifest, and only on a clean miss whether it is ahead.
+    if walk(objects, &links, Some(&pointer))? {
+        return check_packs(objects, committed, &links, stop);
+    }
+    if walk(objects, &pointer_links, Some(committed))? {
+        return check_packs(objects, &pointer, &pointer_links, stop);
     }
     bail!(
-        "the pointer ({start}) and the committed manifest ({target}) are not within \
+        "the pointer ({pointer}) and the committed manifest ({committed}) are not within \
          {MAX_POINTER_DISTANCE} links of each other"
     )
 }
 
-/// Check one manifest and its packs; return its parent digest.
-fn check_manifest(objects: &Path, digest: &str) -> Result<Option<String>> {
+/// What the checks need from one git manifest.
+struct GitManifest {
+    packs: Vec<String>,
+    parent: Option<String>,
+    seed: bool,
+}
+
+/// Read the manifest `digest` names and check it matches.
+fn read_git_manifest(objects: &Path, digest: &str) -> Result<GitManifest> {
     #[derive(Deserialize)]
-    struct Links {
+    struct Fields {
+        head: String,
+        #[serde(default)]
+        refs: BTreeMap<String, String>,
+        #[serde(default)]
         packs: Vec<String>,
         parent: Option<String>,
+        published_at: Option<u64>,
     }
     if !is_digest(digest) {
         bail!("malformed manifest digest {digest:?}");
@@ -388,9 +427,46 @@ fn check_manifest(objects: &Path, digest: &str) -> Result<Option<String>> {
     if hex::encode(Sha256::digest(&bytes)) != digest {
         bail!("manifest {digest} does not match its digest");
     }
-    let links: Links = serde_json::from_slice(&bytes)
+    let f: Fields = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow!("manifest {digest} is not a git manifest"))?;
-    for pack in &links.packs {
+    // The relay's announce-time seed: an empty repository.
+    let seed = f.head == "refs/heads/main"
+        && f.refs.is_empty()
+        && f.packs.is_empty()
+        && f.parent.is_none()
+        && f.published_at.is_none();
+    Ok(GitManifest {
+        packs: f.packs,
+        parent: f.parent,
+        seed,
+    })
+}
+
+/// Follow parents from `from` for up to [`MAX_POINTER_DISTANCE`] links,
+/// reading each; true once one is `target`. A history that ends sooner is a
+/// clean miss.
+fn walk(objects: &Path, from: &GitManifest, target: Option<&str>) -> Result<bool> {
+    let mut parent = from.parent.clone();
+    for _ in 0..MAX_POINTER_DISTANCE {
+        let Some(digest) = parent else {
+            return Ok(false);
+        };
+        if Some(digest.as_str()) == target {
+            return Ok(true);
+        }
+        parent = read_git_manifest(objects, &digest)?.parent;
+    }
+    Ok(false)
+}
+
+/// Check every pack the served manifest `digest` names is present and whole.
+fn check_packs(
+    objects: &Path,
+    digest: &str,
+    manifest: &GitManifest,
+    stop: &AtomicBool,
+) -> Result<()> {
+    for pack in &manifest.packs {
         if !pack.strip_prefix("packs/").is_some_and(is_digest) {
             bail!("manifest {digest} names malformed pack {pack:?}");
         }
@@ -398,11 +474,11 @@ fn check_manifest(objects: &Path, digest: &str) -> Result<Option<String>> {
         if !path.is_file() {
             bail!("pack {pack} named by manifest {digest} is missing");
         }
-        if sha256_file(&path)? != pack["packs/".len()..] {
+        if sha256_until(&path, stop)? != pack["packs/".len()..] {
             bail!("pack {pack} does not match its digest");
         }
     }
-    Ok(links.parent)
+    Ok(())
 }
 
 fn is_digest(s: &str) -> bool {

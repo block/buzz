@@ -13,16 +13,19 @@ All three read `BUZZ_BACKUP_DIR`, a folder with one subfolder per backup.
 | `buzz-admin backup create` | With the relay stopped, writes a new backup named by the UTC time, `YYYYMMDDTHHMMSSZ`. |
 | `buzz-admin backup verify <id>` | Checks the backup without touching any database or bucket. |
 | `buzz-admin backup restore <id>` | Verifies the backup, then restores it into an empty database and an empty bucket. |
-| `buzz-admin backup restore <id> --check` | Runs every restore check that needs no database or bucket: integrity, format, the backup's schema version against this build, and that `objects/` holds the manifest's `objectCount` files. Writes nothing; exits 0 when the backup can be restored, 2 when refused. |
+| `buzz-admin backup restore <id> --check` | Runs every restore check that needs no database or bucket: integrity, format, the backup's applied migrations against this build, and that `objects/` holds the manifest's `objectCount` files. Writes nothing; exits 0 when the backup can be restored, 2 when refused. |
 
 A refusal exits with status 2; any other failure exits with 5.
 
 **Create** (like restore) refuses while any other session is connected to the database (`--wait <seconds>` waits that long for them to disconnect first), while
-a community or user purge is half done, or when the database's schema isn't
-this build's. It writes to `.<id>.partial` and renames it into place only when
+a community or user purge is half done, when a migration is recorded as
+failed, or when the database's applied migrations aren't exactly this build's.
+Two keys that differ only in letter case fail the copy on a case-insensitive
+disk; back up to a case-sensitive folder. It writes to `.<id>.partial` and renames it into place only when
 the backup is complete, and never replaces an existing id.
 
-**Restore** refuses unless the backup's schema version is this build's, no
+**Restore** refuses unless the backup's applied migrations are exactly this
+build's, no
 other session is connected, the database has no tables and the bucket has no
 objects. The database is restored in one transaction. If copying objects then
 fails, empty both and run restore again. Afterwards, set the secrets listed in
@@ -44,7 +47,7 @@ supplies an empty database and bucket.
 
 | File | Contents |
 |---|---|
-| `manifest.json` | Format version, id, creation time, Buzz build, schema version, PostgreSQL and `pg_dump` versions, object count, size, and `keepSeparately`. Its `id` must equal the folder name. |
+| `manifest.json` | Format version, id, creation time, Buzz build, schema version, `migrationSet` (SHA-256 of the applied migration versions), PostgreSQL and `pg_dump` versions, object count, size, and `keepSeparately`. Its `id` must equal the folder name. |
 | `database.dump` | `pg_dump -Fc` of the whole database. |
 | `git-repositories.json` | Every repository with its committed manifest digest. |
 | `objects/` | Each bucket object at its key, except `probe/` and `pointers/`. |

@@ -93,17 +93,19 @@ impl BackupLock {
     }
 
     /// The newest successfully applied migration, `None` before any.
-    pub async fn schema_version(&mut self) -> Result<Option<i64>> {
+    /// Every recorded migration with whether it succeeded; empty when the
+    /// database has never been migrated.
+    pub async fn migrations(&mut self) -> Result<Vec<(i64, bool)>> {
         let table: Option<String> =
             sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations')::text")
                 .fetch_one(&mut self.connection)
                 .await?;
         if table.is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Ok(
-            sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
-                .fetch_one(&mut self.connection)
+            sqlx::query_as("SELECT version, success FROM _sqlx_migrations ORDER BY version")
+                .fetch_all(&mut self.connection)
                 .await?,
         )
     }
