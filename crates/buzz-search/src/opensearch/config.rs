@@ -83,13 +83,11 @@ impl IndexSettings {
         replicas: Option<String>,
         refresh_interval: Option<String>,
     ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| {
-            value
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
-        let (shards, replicas, refresh_interval) =
-            (set(shards), set(replicas), set(refresh_interval));
+        let (shards, replicas, refresh_interval) = (
+            trimmed(shards),
+            trimmed(replicas),
+            trimmed(refresh_interval),
+        );
         if shards.is_none() && replicas.is_none() && refresh_interval.is_none() {
             return Ok(None);
         }
@@ -125,6 +123,14 @@ impl IndexSettings {
             refresh_interval,
         }))
     }
+}
+
+/// `value` without surrounding whitespace, or `None` when that leaves it
+/// empty.
+fn trimmed(value: Option<String>) -> Option<String> {
+    value
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Whether `value` is a positive OpenSearch time value: a whole number
@@ -178,6 +184,7 @@ impl OpenSearchConfig {
         username: Option<String>,
         password: Option<String>,
     ) -> Result<Option<Self>, String> {
+        // Credentials are kept as given; only a blank value counts as unset.
         let set = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
         let (username, password) = (set(username), set(password));
         let Some(raw) = set(url) else {
@@ -233,12 +240,7 @@ impl OpenSearchConfig {
         region: Option<String>,
         aws_region: Option<String>,
     ) -> Result<Option<Self>, String> {
-        let set = |value: Option<String>| {
-            value
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-        };
-        let (service, region) = (set(service), set(region));
+        let (service, region) = (trimmed(service), trimmed(region));
         let Some(service) = service else {
             if region.is_some() {
                 return Err(
@@ -256,7 +258,7 @@ impl OpenSearchConfig {
         if opensearch.basic_auth.is_some() {
             return Err("set BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE or BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, not both".into());
         }
-        let Some(region) = region.or(set(aws_region)) else {
+        let Some(region) = region.or(trimmed(aws_region)) else {
             return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs a region: set BUZZ_OPENSEARCH_AWS_REGION or AWS_REGION".into());
         };
         opensearch.aws_sigv4 = Some(AwsSigV4 { service, region });
@@ -296,36 +298,46 @@ impl OpenSearchConfig {
         Ok(Some(opensearch))
     }
 
-    /// Parse OpenSearch connection settings from process environment variables.
+    /// Parse OpenSearch connection settings from process environment
+    /// variables; a non-UTF-8 value counts as unset. See
+    /// [`OpenSearchConfig::from_lookup`].
+    pub fn from_env() -> Result<Option<Self>, String> {
+        Self::from_lookup(|name| Ok(std::env::var(name).ok()))
+    }
+
+    /// Parse OpenSearch connection settings, reading each variable through
+    /// `lookup` (`Ok(None)` when unset; an error is returned as is).
     ///
     /// Reads `BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
     /// `BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
     /// `BUZZ_OPENSEARCH_AWS_REGION` (falling back to `AWS_REGION`, then
     /// `AWS_DEFAULT_REGION`), and the index settings read by
-    /// [`OpenSearchConfig::with_index_settings`]. Returns `Ok(None)` when
-    /// `BUZZ_OPENSEARCH_URL` is unset or empty.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        let env = |name: &str| std::env::var(name).ok();
+    /// [`OpenSearchConfig::with_index_settings`], in that order, stopping at
+    /// the first error. Returns `Ok(None)` when `BUZZ_OPENSEARCH_URL` is
+    /// unset or empty.
+    pub fn from_lookup(
+        mut lookup: impl FnMut(&'static str) -> Result<Option<String>, String>,
+    ) -> Result<Option<Self>, String> {
         let opensearch = Self::parse_parts(
-            env("BUZZ_OPENSEARCH_URL"),
-            env("BUZZ_OPENSEARCH_USERNAME"),
-            env("BUZZ_OPENSEARCH_PASSWORD"),
+            lookup("BUZZ_OPENSEARCH_URL")?,
+            lookup("BUZZ_OPENSEARCH_USERNAME")?,
+            lookup("BUZZ_OPENSEARCH_PASSWORD")?,
         )?;
-        let aws_region = match env("AWS_REGION") {
+        let aws_region = match lookup("AWS_REGION")? {
             Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env("AWS_DEFAULT_REGION"),
+            _ => lookup("AWS_DEFAULT_REGION")?,
         };
         let opensearch = Self::with_aws_sigv4(
             opensearch,
-            env("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
-            env("BUZZ_OPENSEARCH_AWS_REGION"),
+            lookup("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE")?,
+            lookup("BUZZ_OPENSEARCH_AWS_REGION")?,
             aws_region,
         )?;
         Self::with_index_settings(
             opensearch,
-            env("BUZZ_OPENSEARCH_INDEX_SHARDS"),
-            env("BUZZ_OPENSEARCH_INDEX_REPLICAS"),
-            env("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL"),
+            lookup("BUZZ_OPENSEARCH_INDEX_SHARDS")?,
+            lookup("BUZZ_OPENSEARCH_INDEX_REPLICAS")?,
+            lookup("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL")?,
         )
     }
 }

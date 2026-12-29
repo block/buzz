@@ -1160,6 +1160,94 @@ pub fn build_create_group(
     .tags(extra))
 }
 
+/// Longest group handle, in characters.
+pub const MAX_GROUP_HANDLE_LEN: usize = 64;
+
+/// Why `handle` is not a valid group handle, or `None` when it is: 1 to
+/// [`MAX_GROUP_HANDLE_LEN`] characters, each a lowercase ASCII letter, a
+/// digit or `-`. People mention a group as `@<handle>`.
+pub fn group_handle_error(handle: &str) -> Option<String> {
+    if handle.is_empty() || handle.len() > MAX_GROUP_HANDLE_LEN {
+        return Some(format!(
+            "group handle must be 1 to {MAX_GROUP_HANDLE_LEN} characters"
+        ));
+    }
+    if !handle
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Some(format!(
+            "group handle {handle:?} may use only lowercase letters, digits and -"
+        ));
+    }
+    None
+}
+
+/// The group-settings tags a kind:9007 or kind:9002 carries for a group:
+/// `["handle", <handle>]` and `["mentionable", "true"|"false"]`. `None`
+/// leaves a setting out. Only owners and admins may set them. Check the
+/// relay's NIP-11 `buzz-mentionable-groups` extension first: a relay without
+/// it does not honor them.
+pub fn group_settings_tags(
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<Vec<Tag>, SdkError> {
+    let mut tags = Vec::new();
+    if let Some(handle) = handle {
+        if let Some(error) = group_handle_error(handle) {
+            return Err(SdkError::InvalidTag(error));
+        }
+        tags.push(tag(&["handle", handle])?);
+    }
+    if let Some(mentionable) = mentionable {
+        tags.push(tag(&[
+            "mentionable",
+            if mentionable { "true" } else { "false" },
+        ])?);
+    }
+    Ok(tags)
+}
+
+/// Build an edit event (kind 9002) for a group: its name, description
+/// (`about`), handle and whether it is mentionable. `None` leaves a setting
+/// unchanged; at least one must be given. See [`group_settings_tags`].
+pub fn build_update_group(
+    channel_id: Uuid,
+    name: Option<&str>,
+    about: Option<&str>,
+    handle: Option<&str>,
+    mentionable: Option<bool>,
+) -> Result<EventBuilder, SdkError> {
+    if name.is_none() && about.is_none() && handle.is_none() && mentionable.is_none() {
+        return Err(SdkError::InvalidTag(
+            "at least one of name, about, handle or mentionable must be provided".into(),
+        ));
+    }
+    if let Some(error) = name.and_then(buzz_core::channel::channel_name_error) {
+        return Err(SdkError::InvalidTag(error.replacen("channel", "group", 1)));
+    }
+    let mut tags = vec![tag(&["h", &channel_id.to_string()])?];
+    if let Some(name) = name {
+        tags.push(tag(&[
+            "name",
+            buzz_core::channel::canonical_channel_name(name),
+        ])?);
+    }
+    if let Some(about) = about {
+        tags.push(tag(&["about", about])?);
+    }
+    tags.extend(group_settings_tags(handle, mentionable)?);
+    Ok(EventBuilder::new(Kind::Custom(9002), "").tags(tags))
+}
+
+/// The tag a message carries for each group it mentions: `["g", <group
+/// id>]`. The message text still writes the mention as `@<handle>`; the
+/// relay notifies the group's current members. Check the relay's NIP-11
+/// `buzz-mentionable-groups` extension first.
+pub fn group_mention_tag(group_id: Uuid) -> Result<Tag, SdkError> {
+    tag(&["g", &group_id.to_string()])
+}
+
 /// Build a NIP-29 join-request event (kind 9021).
 pub fn build_join(channel_id: Uuid) -> Result<EventBuilder, SdkError> {
     let tags = vec![tag(&["h", &channel_id.to_string()])?];
@@ -4508,6 +4596,84 @@ mod tests {
         assert!(has_tag(&ev, "admin_adds", "false"));
         assert!(has_tag(&ev, "channel_type", "group"));
         assert!(has_tag(&ev, "visibility", "open"));
+    }
+
+    #[test]
+    fn group_handles_are_lowercase_letters_digits_and_hyphens() {
+        for ok in ["design", "design-team", "a", "team-2", &"x".repeat(64)] {
+            assert_eq!(group_handle_error(ok), None, "{ok}");
+        }
+        for bad in [
+            "",
+            "Design",
+            "design team",
+            "design_team",
+            "@design",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(group_handle_error(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn group_settings_tags_are_explicit_and_validated() {
+        let tags = group_settings_tags(Some("design"), Some(false)).unwrap();
+        let pairs: Vec<(String, String)> = tags
+            .iter()
+            .map(|t| {
+                (
+                    t.kind().to_string(),
+                    t.content().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("handle".into(), "design".into()),
+                ("mentionable".into(), "false".into())
+            ]
+        );
+        assert!(group_settings_tags(None, None).unwrap().is_empty());
+        assert!(group_settings_tags(Some("Design"), None).is_err());
+    }
+
+    #[test]
+    fn update_group_sends_only_the_settings_given() {
+        let cid = uuid();
+        let ev = sign(build_update_group(cid, None, None, None, Some(true)).unwrap());
+        assert_eq!(ev.kind.as_u16(), 9002);
+        assert!(has_tag(&ev, "h", &cid.to_string()));
+        assert!(has_tag(&ev, "mentionable", "true"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| matches!(t.kind().to_string().as_str(), "name" | "about" | "handle")));
+
+        let ev = sign(
+            build_update_group(cid, Some("# reviewers"), Some("d"), Some("reviewers"), None)
+                .unwrap(),
+        );
+        assert!(has_tag(&ev, "name", "reviewers"));
+        assert!(has_tag(&ev, "about", "d"));
+        assert!(has_tag(&ev, "handle", "reviewers"));
+        assert!(!ev
+            .tags
+            .iter()
+            .any(|t| t.kind().to_string() == "mentionable"));
+
+        assert!(build_update_group(cid, None, None, None, None).is_err());
+        assert!(build_update_group(cid, Some("##"), None, None, None).is_err());
+        assert!(build_update_group(cid, None, None, Some("no spaces"), None).is_err());
+    }
+
+    #[test]
+    fn group_mention_tag_names_the_group() {
+        let cid = uuid();
+        let tag = group_mention_tag(cid).unwrap();
+        assert_eq!(tag.kind().to_string(), "g");
+        assert_eq!(tag.content(), Some(cid.to_string().as_str()));
     }
 
     #[test]

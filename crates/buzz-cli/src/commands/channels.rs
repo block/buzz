@@ -712,13 +712,25 @@ const ADMIN_ADDS_EXTENSION: &str = "buzz-admin-adds";
 /// Whether the relay's NIP-11 document lists `extension` in
 /// `supported_extensions`.
 pub(crate) async fn relay_supports(client: &BuzzClient, extension: &str) -> Result<bool, CliError> {
+    Ok(relay_extensions(client)
+        .await?
+        .iter()
+        .any(|e| e == extension))
+}
+
+/// The relay's NIP-11 `supported_extensions`, read once for callers that
+/// check several.
+pub(crate) async fn relay_extensions(client: &BuzzClient) -> Result<Vec<String>, CliError> {
     let raw = client.get_public("/info").await?;
     let info: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| CliError::Other(format!("invalid NIP-11 response: {e}")))?;
     Ok(info
         .get("supported_extensions")
         .and_then(|v| v.as_array())
-        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(extension))))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .collect())
 }
 
 /// Refuse to unlist a channel on a relay that does not advertise

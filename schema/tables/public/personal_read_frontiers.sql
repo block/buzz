@@ -23,5 +23,8 @@ CREATE TABLE personal_read_frontiers (
     -- is still that and through_message_id is NULL. 20261209170110, without a CHECK.
     unread_from_message_id BYTEA,
     unread_from_at TIMESTAMPTZ,
+    -- When set_state or set_follow last wrote state. NULL: never explicitly
+    -- set (or set before 20261219191535), so carry_state may apply.
+    state_set_at TIMESTAMPTZ,
     PRIMARY KEY (community_id, actor, channel_id, root_id)
 );

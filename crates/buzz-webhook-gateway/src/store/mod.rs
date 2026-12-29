@@ -8,7 +8,7 @@ mod memory;
 mod outbox;
 
 pub use integration_config::{
-    DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
+    DeliveryMode, ExpressionsEdit, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
 };
 
 /// The in-memory reference store, for tests here and in `tests/`. Not for production use.
@@ -17,7 +17,7 @@ pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
-    NewMessage, OutboxStore,
+    NewMessage, OutboxStore, NO_THREAD_GROUP,
 };
 
 use async_trait::async_trait;
@@ -31,7 +31,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
+    Buildkite,
     Github,
+    Launchdarkly,
     Pagerduty,
     Internal,
 }
@@ -40,7 +42,9 @@ impl Provider {
     /// Stable storage and wire name.
     pub fn as_str(self) -> &'static str {
         match self {
+            Provider::Buildkite => "buildkite",
             Provider::Github => "github",
+            Provider::Launchdarkly => "launchdarkly",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
         }
@@ -49,7 +53,9 @@ impl Provider {
     /// Inverse of [`Provider::as_str`].
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
+            "launchdarkly" => Some(Provider::Launchdarkly),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
             _ => None,
@@ -121,10 +127,10 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the four CEL expressions on an existing integration.
+    /// Edit only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<OwnerEdit>,
-        expressions: IntegrationExpressions,
+        expressions: ExpressionsEdit,
     },
     PutSecret {
         binding: Option<OwnerEdit>,
@@ -331,6 +337,7 @@ pub enum InsertOutcome {
     Duplicate,
     MissingIntegration,
     InvalidSecret,
+    RateLimited,
 }
 
 /// A stored delivery without its payload, for the admin timeline.
@@ -531,7 +538,15 @@ pub trait Store: OutboxStore + Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<ApplyOutcome, StoreError>;
     /// Record a delivery exactly once if the verifying secret is still valid at admission.
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError>;
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError>;
+    #[cfg(test)]
+    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+        self.admit_delivery(delivery, u32::MAX).await
+    }
     /// Delivery summaries for one integration, newest first, payloads omitted.
     async fn list_deliveries(
         &self,
@@ -642,7 +657,7 @@ pub fn transition(
         (Mutation::CreateIntegration { .. }, Some(_)) => return Err(ApplyOutcome::Conflict),
         (_, None) => return Err(ApplyOutcome::NotFound),
         (Mutation::ReplaceExpressions { expressions, .. }, Some(mut existing)) => {
-            existing.config.expressions = expressions.clone();
+            existing.config.expressions = expressions.applied_to(&existing.config.expressions);
             existing
         }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,

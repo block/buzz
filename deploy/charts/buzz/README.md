@@ -801,6 +801,14 @@ Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run 
 
 If you upgrade with NULL rows left, migration 20261210222100 fails, the relay does not start, and the checks from the first migration already refuse NULL writes. No data is lost. In a rolling update the old pods keep serving, and they can finish the backfill: finish it as above, then restart so the migration resumes at the validation. A deployment with no old pod left is stranded: a single relay, or the `Recreate` strategy. Its new pod retries the failing migration on every restart before the worker or the admin API starts, so the backfill cannot run. With `migrate.autoMigrate=false` and a separately run `buzz-admin migrate`, that job fails instead and the serving pods keep running. Recover it by restarting with `migrate.autoMigrate=false` on a build that includes block/buzz#10367. Complete the backfill from the admin controls and confirm the readiness check prints `completed|0|0`. Then set `migrate.autoMigrate=true` again, so the migrations resume at the validation. To roll back after migration 20261210222200 has run, set `migrate.autoMigrate=false` first, then roll back only to a build that includes block/buzz#10363.
 
+**Reactions and edits that old deletions left behind.** Before relay 0.3.0 a failure partway through a deletion could store the deletion and leave its target in place. Clients hid such a reaction or edit because the relay also sent the deletion. A later release stops looking that deletion up on channel pages, so remove these rows once before you take it. Move every relay pod, job and rollback target to relay 0.3.0 or later first. Then run [`scripts/maintenance/remove-deleted-reactions-and-edits.sql`](../../../scripts/maintenance/remove-deleted-reactions-and-edits.sql) as a role that can write to the database:
+
+```bash
+psql -X "$DATABASE_URL" -f scripts/maintenance/remove-deleted-reactions-and-edits.sql
+```
+
+It prints how many rows it removed and ends with `still_to_remove`, which must be `0`. The relay can serve while it runs, and it is safe to run again. It reads the whole `events` table twice, so on a large database expect minutes. If you skip it, no data is lost, but a few reactions or edits that were deleted before relay 0.3.0 can show again until you run it.
+
 **Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
 
 **Legacy `BUZZ_FEATURE_FLAG_*` vars.** The old `BUZZ_FEATURE_FLAG_*` names now apply under every flag provider, not only `environment`, as a fallback below the new name listed in [`docs/relay-settings.md`](../../../docs/relay-settings.md). When both are set, the new name wins. A malformed or empty old value is ignored with a warning. Rename them to the new names and remove the old ones.
@@ -856,8 +864,9 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 - **Minimal-mode is not yet supported.** The relay's `BUZZ_PUBSUB=local` /
   filesystem media paths are upstream work in progress — even quickstart
   currently stands up real Redis and S3 rather than the relay's single-node
-  fallbacks. (Full-text search already runs in Postgres, so no separate search
-  service is provisioned.)
+  fallbacks. (Full-text search runs in Postgres by default, so the chart provisions no
+  search service; the optional OpenSearch backend is described in
+  [docs/opensearch-search-deployment.md](../../../docs/opensearch-search-deployment.md).)
 - **Cosign signing of the published chart** is a follow-up (the relay image is
   attested via `actions/attest-build-provenance`; the chart is not yet). The
   chart itself is published to GHCR — see [Releasing](#releasing).
