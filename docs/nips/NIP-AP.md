@@ -296,10 +296,10 @@ Changing who is on a team is a change to the channel's membership, under the cha
 
 - a member of the channel, other than a guest or a `writer`, can add someone who is not yet in the channel as a member, bot or guest, and can make a guest a member or bot. Both are subject to that person's add policy: a policy of only their owner admits these changes by their owner alone, and a policy of nobody rejects every one by someone else, including their owner;
 - only an owner or admin can add someone as an admin or make any other role change, up or down, and only an owner can add someone as an owner or change an owner's role;
-- only an owner or admin can remove someone else, except that a member can remove an agent they own;
+- only an owner or admin can remove someone else, except that a member can remove an agent they own, and an agent's owner who is an owner, admin or member of the channel can remove it even when it is an owner;
 - a guest or a `writer` (the write-only role, granted only by an owner or admin) can add and remove no one;
 - anyone can leave;
-- the channel's last owner cannot leave, be removed, or be demoted.
+- the channel's last owner cannot leave, be removed, or be demoted, except that its owner can remove a last-owner agent as above, becoming an owner in the same change.
 
 ### Team instructions
 
