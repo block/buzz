@@ -98,7 +98,7 @@ pub(crate) async fn after_admitted_insert(
     let event_id = event.id.as_bytes().as_slice();
     let kind = i32::from(event.kind.as_u16());
     if MEDIA_REFERENCE_WRITER_ENABLED.load(Ordering::Acquire) {
-        upsert_media_references(tx, event, created_at).await?;
+        upsert_media_references(tx, &[(event, created_at)]).await?;
     }
     tx.record_push_event(event_id, created_at, kind);
     crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
@@ -110,61 +110,72 @@ pub(crate) async fn after_admitted_insert(
     Ok(())
 }
 
-/// Upsert the references of the event just inserted on this transaction.
-async fn upsert_media_references(
+/// Follow-up for historical imported event rows inserted in an admitted
+/// channel-import batch transaction. Pass only events the INSERT added, each
+/// with the signed `created_at` it bound.
+///
+/// Projects media references and enqueues `search_outbox` rows, one batch
+/// statement each, so imported history is readable and searchable. It
+/// deliberately skips push-notification wakes, live channel activity bumps,
+/// and ephemeral TTL refreshes.
+pub(crate) async fn after_admitted_import_insert(
     tx: &mut CommunityTx,
-    event: &Event,
-    created_at: DateTime<Utc>,
+    events: &[(&Event, DateTime<Utc>)],
 ) -> Result<()> {
-    let entries = buzz_core::media::extract_reference_entries(event);
-    metrics::histogram!("buzz_media_reference_rows_per_event").record(entries.len() as f64);
-    if entries.is_empty() {
+    if events.is_empty() {
         return Ok(());
     }
-    let mut hashes = Vec::with_capacity(entries.len());
-    let mut bases = Vec::with_capacity(entries.len());
-    let mut masks = Vec::with_capacity(entries.len());
-    for ((hash, base), mask) in entries {
-        hashes.push(hash);
-        bases.push(base);
-        masks.push(mask);
+    if MEDIA_REFERENCE_WRITER_ENABLED.load(Ordering::Acquire) {
+        upsert_media_references(tx, events).await?;
+    }
+    let (event_ids, created_ats): (Vec<_>, Vec<_>) = events
+        .iter()
+        .map(|(event, created_at)| (event.id.as_bytes().to_vec(), *created_at))
+        .unzip();
+    crate::search_outbox::enqueue_events_in_transaction(tx, &event_ids, &created_ats).await
+}
+
+/// Upsert the references of distinct events just inserted on this transaction.
+async fn upsert_media_references(
+    tx: &mut CommunityTx,
+    events: &[(&Event, DateTime<Utc>)],
+) -> Result<()> {
+    let mut hashes = Vec::new();
+    let mut bases = Vec::new();
+    let mut masks = Vec::new();
+    let mut created_ats = Vec::new();
+    let mut event_ids = Vec::new();
+    for (event, created_at) in events {
+        let entries = buzz_core::media::extract_reference_entries(event);
+        metrics::histogram!("buzz_media_reference_rows_per_event").record(entries.len() as f64);
+        for ((hash, base), mask) in entries {
+            hashes.push(hash);
+            bases.push(base);
+            masks.push(mask);
+            created_ats.push(*created_at);
+            event_ids.push(event.id.as_bytes().as_slice());
+        }
+    }
+    if hashes.is_empty() {
+        return Ok(());
     }
     sqlx::query(
         "INSERT INTO media_references \
              (community_id, sha256, url_base, event_created_at, event_id, source_mask) \
-         SELECT $1, r.sha256, r.url_base, $2, $3, r.source_mask \
-         FROM UNNEST($4::text[], $5::text[], $6::smallint[]) AS r(sha256, url_base, source_mask) \
+         SELECT $1, r.sha256, r.url_base, r.created_at, r.event_id, r.source_mask \
+         FROM UNNEST($2::text[], $3::text[], $4::timestamptz[], $5::bytea[], $6::smallint[]) \
+             AS r(sha256, url_base, created_at, event_id, source_mask) \
          ON CONFLICT (community_id, sha256, url_base, event_created_at, event_id) \
          DO UPDATE SET source_mask = media_references.source_mask | EXCLUDED.source_mask",
     )
     .bind(tx.community().as_uuid())
-    .bind(created_at)
-    .bind(event.id.as_bytes().as_slice())
     .bind(&hashes)
     .bind(&bases)
+    .bind(&created_ats)
+    .bind(&event_ids)
     .bind(&masks)
     .execute(tx.conn())
     .await?;
-    Ok(())
-}
-
-/// Follow-up for historical imported event rows inserted in an admitted
-/// channel-import batch transaction.
-///
-/// Enqueues `search_outbox` rows in a single batch statement so full-text
-/// search indexes imported history, while deliberately skipping
-/// push-notification wakes, live channel activity bumps, and ephemeral TTL
-/// refreshes.
-pub(crate) async fn after_admitted_import_insert(
-    tx: &mut CommunityTx,
-    event_ids: &[Vec<u8>],
-    created_ats: &[DateTime<Utc>],
-    _channel_id: Option<Uuid>,
-) -> Result<()> {
-    if event_ids.is_empty() {
-        return Ok(());
-    }
-    crate::search_outbox::enqueue_events_in_transaction(tx, event_ids, created_ats).await?;
     Ok(())
 }
 
