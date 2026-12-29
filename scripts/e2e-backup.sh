@@ -14,11 +14,14 @@ src_db="${tag}_src" dst_db="${tag}_dst" src_bucket="${tag}-src" dst_bucket="${ta
 work="$(mktemp -d)"
 export BUZZ_BACKUP_DIR="$work/backups" BUZZ_E2E_BACKUP_STATE="$work/state"
 mkdir -p "$BUZZ_BACKUP_DIR"
-pg="postgres://buzz:buzz_dev@localhost:5432"
+# BUZZ_E2E_PG_CONTAINER and BUZZ_E2E_PG_PORT point the run at another server,
+# such as a PostgreSQL 16 container.
+pg_container="${BUZZ_E2E_PG_CONTAINER:-buzz-postgres}"
+pg="postgres://buzz:buzz_dev@localhost:${BUZZ_E2E_PG_PORT:-5432}"
 export BUZZ_S3_ENDPOINT=http://localhost:9000 BUZZ_S3_ACCESS_KEY=buzz_dev \
   BUZZ_S3_SECRET_KEY=buzz_dev_secret BUZZ_S3_REGION=us-east-1 BUZZ_S3_ADDRESSING_STYLE=path
-psql_admin() { docker exec buzz-postgres psql -U buzz -d postgres -qtAc "$1"; }
-sql() { docker exec buzz-postgres psql -U buzz -d "$1" -qtAc "$2"; }
+psql_admin() { docker exec "$pg_container" psql -U buzz -d postgres -qtAc "$1"; }
+sql() { docker exec "$pg_container" psql -U buzz -d "$1" -qtAc "$2"; }
 mc() { docker run --rm --network host -e MC_HOST_l="http://buzz_dev:buzz_dev_secret@localhost:9000" pgsty/mc:RELEASE.2026-09-16T00-00-00Z "$@"; }
 relay_pid=""
 created_dbs=() created_buckets=()
@@ -73,7 +76,7 @@ expect_refusal "create refused while the relay is connected" admin backup create
 stop_relay
 
 # Deletion and backup exclude each other through the lock.
-docker exec buzz-postgres psql -U buzz -d "$src_db" -qtAc \
+docker exec "$pg_container" psql -U buzz -d "$src_db" -qtAc \
   "SELECT pg_advisory_lock(7094711454047892848); SELECT pg_sleep(20)" >/dev/null &
 holder=$!; sleep 2
 set +e; admin deletions drain >"$work/out" 2>&1; set -e

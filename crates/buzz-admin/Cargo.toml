@@ -39,6 +39,7 @@ sha2 = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+percent-encoding = "2.3"
 url = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }

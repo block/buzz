@@ -26,8 +26,12 @@ the backup is complete, and never replaces an existing id.
 other session is connected, the database has no tables and the bucket has no
 objects. The database is restored in one transaction. If copying objects then
 fails, empty both and run restore again. Afterwards, set the secrets listed in
-the manifest's `keepSeparately` (they are never in a backup), start the relay,
-and run `buzz-admin search-index replace` to rebuild OpenSearch.
+the manifest's `keepSeparately` (they are never in a backup) and start the
+relay. With OpenSearch, a restored relay must not serve search from the old
+index: set search to Postgres (`BUZZ_SEARCH_BACKEND=postgres`, and any live
+flag that overrides it) **before** starting the relay, then rebuild the index
+with the steps in [OpenSearch search deployment](opensearch-search-deployment.md)
+and switch back.
 
 Compose wraps these as `./run.sh backup` and `./run.sh restore <id> [--yes]`.
 Compose restore verifies the backup first, then, once confirmed, deletes and
@@ -74,8 +78,15 @@ refuses.
 A backup or restore holds the PostgreSQL advisory lock `BACKUP_LOCK_KEY`
 (`0x6275_7a7a_626b_7570`, `"buzzbkup"`) exclusively. The commands that delete
 stored objects — `deletions run` and `drain`, `user-deletions run --delete`
-and `media-batches --delete` — hold it shared. Either side refuses rather than
-waits.
+and `media-batches --delete` — hold it shared, taken once their own database
+connection is open and before they claim or delete anything. Either side
+refuses rather than waits. A connected deletion is itself a session that
+create refuses, and create and restore recheck the sessions when they finish
+and fail if anything connected meanwhile.
+
+`create` and `restore` use the PostgreSQL client matching the server's major
+(the image installs 16 and 17), and restore refuses a dump made by a newer
+`pg_dump` major than the target server.
 
 ## Relay admin API
 

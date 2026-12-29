@@ -1373,6 +1373,7 @@ dependencies = [
  "hex",
  "libc",
  "nostr 0.44.7",
+ "percent-encoding",
  "reqwest 0.13.4",
  "rustls",
  "serde",

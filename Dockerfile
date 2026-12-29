@@ -147,8 +147,9 @@ LABEL org.opencontainers.image.title="Buzz" \
 
 # `buzz-admin backup` runs pg_dump and pg_restore, which refuse a server newer
 # than the client. Debian's client is too old, so it comes from the PostgreSQL
-# apt repository (PGDG) at the newest major we test (16 and 17).
-ARG POSTGRES_CLIENT_MAJOR=17
+# apt repository (PGDG). Both supported majors are installed: buzz-admin runs
+# the one matching the server, since a newer pg_restore sends settings an
+# older server rejects.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -162,7 +163,7 @@ RUN apt-get update \
     && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
         > /etc/apt/sources.list.d/pgdg.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends postgresql-client-${POSTGRES_CLIENT_MAJOR} \
+    && apt-get install -y --no-install-recommends postgresql-client-16 postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 1000 buzz \
     && useradd  --system --uid 1000 --gid 1000 --home-dir /var/lib/buzz \

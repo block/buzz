@@ -6,7 +6,6 @@
 //! database that names objects a concurrent purge is removing.
 
 use sqlx::postgres::PgConnection;
-use sqlx::Connection as _;
 
 use crate::error::Result;
 use crate::{observability, Db};
@@ -70,20 +69,16 @@ impl Db {
 }
 
 impl BackupLock {
-    /// Whether the session holding the lock still answers.
-    pub async fn is_live(&mut self) -> bool {
-        tokio::time::timeout(std::time::Duration::from_secs(5), self.connection.ping())
-            .await
-            .is_ok_and(|r| r.is_ok())
-    }
-
-    /// Client sessions connected to this database other than this one.
+    /// Client sessions connected to this database other than this one,
+    /// including those whose `backend_type` this role can't see but which
+    /// have a user.
     pub async fn other_sessions(&mut self) -> Result<i64> {
         // scope-lint: fleet: a backup checks every session on the database
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND pid <> pg_backend_pid() \
-               AND backend_type = 'client backend'",
+               AND (backend_type = 'client backend' \
+                    OR (backend_type IS NULL AND usename IS NOT NULL))",
         )
         .fetch_one(&mut self.connection)
         .await?)
@@ -145,11 +140,14 @@ impl BackupLock {
         // scope-lint: fleet: a backup checks every user deletion
         found.extend(
             sqlx::query_scalar::<_, String>(
-                "SELECT 'user deletion ' || request_id::text || ' at stage purge_media (' \
-                     || status || ')' \
-                 FROM entity_deletion_stage_history \
-                 WHERE is_current AND stage = 'purge_media' AND status IN ('running', 'failed') \
-                 ORDER BY request_id",
+                "SELECT 'user deletion ' || h.request_id::text || ' at stage purge_media (' \
+                     || h.status || ')' \
+                 FROM entity_deletion_stage_history h \
+                 JOIN entity_deletion_requests r ON r.id = h.request_id \
+                 WHERE h.is_current AND h.stage = 'purge_media' \
+                   AND h.status IN ('running', 'failed') \
+                   AND r.target NOT LIKE 'read-only:%' \
+                 ORDER BY h.request_id",
             )
             .fetch_all(&mut self.connection)
             .await?,

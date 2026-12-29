@@ -148,9 +148,10 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
     let pg_dump_version = pg_tool_version("pg_dump", server_version).await?;
 
     std::fs::create_dir_all(partial.join(OBJECTS))?;
-    let result = async {
+    let result: Result<_> = async {
         pg_tool(
             "pg_dump",
+            server_version,
             &database_url,
             &["--format=custom", "--file"],
             &partial.join(DUMP),
@@ -172,11 +173,11 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
             serde_json::to_vec_pretty(&repositories)?,
         )?;
         let object_count = copy_objects(&storage, &partial.join(OBJECTS)).await?;
-        if !lock.is_live().await {
-            bail!(
-                "lost the backup lock's database session; a deletion may have run during the copy"
-            );
-        }
+        // Nothing may have connected during the copy, and the lock's own
+        // session must still answer.
+        ensure_writers_stopped(&mut lock, &Wait { seconds: 0 })
+            .await
+            .context("recheck the database sessions after the copy")?;
         let size_bytes = buzz_backup::list_files(&partial)?
             .iter()
             .map(|p| p.metadata().map(|m| m.len()))
@@ -247,7 +248,7 @@ async fn copy_objects(storage: &MediaStorage, root: &Path) -> Result<u64> {
     let mut token = None;
     loop {
         let page = storage.list_page(token, LIST_PAGE).await?;
-        keys.extend(page.objects.into_iter().map(|(key, _)| key).filter(|key| {
+        keys.extend(page.objects.into_iter().filter(|(key, _)| {
             !buzz_backup::SKIPPED_PREFIXES
                 .iter()
                 .any(|p| key.starts_with(p))
@@ -259,17 +260,17 @@ async fn copy_objects(storage: &MediaStorage, root: &Path) -> Result<u64> {
     }
     let paths = keys
         .iter()
-        .map(|key| buzz_backup::object_path(root, key))
+        .map(|(key, _)| buzz_backup::object_path(root, key))
         .collect::<Result<Vec<_>>>()?;
     futures_util::stream::iter(keys.iter().zip(&paths))
-        .map(|(key, path)| copy_object(storage, key, path))
+        .map(|((key, size), path)| copy_object(storage, key, *size, path))
         .buffer_unordered(COPY_CONCURRENCY)
         .try_collect::<()>()
         .await?;
     Ok(keys.len() as u64)
 }
 
-async fn copy_object(storage: &MediaStorage, key: &str, path: &Path) -> Result<()> {
+async fn copy_object(storage: &MediaStorage, key: &str, size: u64, path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -278,11 +279,18 @@ async fn copy_object(storage: &MediaStorage, key: &str, path: &Path) -> Result<(
         .await
         .with_context(|| format!("read {key}"))?;
     let mut file = tokio::fs::File::create(path).await?;
+    let mut written = 0u64;
     while let Some(chunk) = stream.next().await {
-        file.write_all(&chunk.with_context(|| format!("read {key}"))?)
-            .await?;
+        let chunk = chunk.with_context(|| format!("read {key}"))?;
+        file.write_all(&chunk).await?;
+        written += chunk.len() as u64;
     }
+    // Tokio's file buffers a write; flush surfaces its error before syncing.
+    file.flush().await?;
     file.sync_all().await?;
+    if written != size {
+        bail!("{key}: copied {written} bytes, the bucket listed {size}");
+    }
     Ok(())
 }
 
@@ -355,9 +363,23 @@ async fn restore(dir: &Path, wait: &Wait) -> Result<()> {
     if !storage.list_page(None, 1).await?.objects.is_empty() {
         return refuse("the bucket is not empty; restore into a new, empty bucket");
     }
+    let server_version = lock.server_version_num().await?;
+    let dump_major = major(&manifest.pg_dump_version).ok_or_else(|| {
+        anyhow!(
+            "unrecognized pg_dump version {:?}",
+            manifest.pg_dump_version
+        )
+    })?;
+    if dump_major > server_version / 10000 {
+        return refuse(format!(
+            "the backup was dumped by pg_dump {dump_major}; restore it into PostgreSQL {dump_major} or newer, not {}",
+            server_version / 10000
+        ));
+    }
 
     pg_tool(
         "pg_restore",
+        server_version,
         &database_url,
         &[
             "--exit-on-error",
@@ -376,6 +398,9 @@ async fn restore(dir: &Path, wait: &Wait) -> Result<()> {
         .try_collect::<()>()
         .await
         .context("restore stored objects (empty the database and bucket before retrying)")?;
+    ensure_writers_stopped(&mut lock, &Wait { seconds: 0 })
+        .await
+        .context("recheck the database sessions after restoring")?;
     drop(lock);
     println!(
         "{}",
@@ -384,8 +409,9 @@ async fn restore(dir: &Path, wait: &Wait) -> Result<()> {
             "objects": files.len(),
             "next": [
                 "set the secrets listed in keepSeparately",
-                "start the relay",
-                "with OpenSearch, run `buzz-admin search-index replace` to rebuild the index from Postgres",
+                "with OpenSearch, set search to Postgres (BUZZ_SEARCH_BACKEND=postgres and any live flag that overrides it) before starting the relay",
+                "start the relay if it isn't running",
+                "with OpenSearch, rebuild the index by following docs/opensearch-search-deployment.md, then switch search back",
             ],
         })
     );
@@ -421,37 +447,40 @@ async fn lock(database_url: &str, read_only: bool) -> Result<BackupLock> {
     }
 }
 
-/// Hold the backup lock shared for a command that deletes stored objects.
-pub async fn lock_for_deletion() -> Result<BackupLock> {
-    let db = Db::connect_cold_start(
-        DbConfig {
-            database_url: crate::required_env("DATABASE_URL")?,
-            max_connections: 1,
-            min_connections: 0,
-            ..DbConfig::default()
-        },
-        "backup_lock",
-    )
-    .await?;
-    db.try_lock_backup(BackupLockMode::Shared)
-        .await?
-        .ok_or_else(|| anyhow!("a backup or restore is running; run this again once it finishes"))
+/// The client for the server's major: Debian's PGDG packages install each
+/// major under `/usr/lib/postgresql/<major>/bin`, and a newer `pg_restore`
+/// sends settings an older server rejects. Otherwise whatever is on `PATH`.
+fn client(tool: &str, server_version_num: i32) -> PathBuf {
+    let matching = PathBuf::from(format!(
+        "/usr/lib/postgresql/{}/bin/{tool}",
+        server_version_num / 10000
+    ));
+    if matching.is_file() {
+        matching
+    } else {
+        PathBuf::from(tool)
+    }
+}
+
+/// The major of a `<tool> (PostgreSQL) 17.4` version line.
+fn major(version: &str) -> Option<i32> {
+    version
+        .split_whitespace()
+        .nth(2)
+        .and_then(|v| v.split('.').next())
+        .and_then(|v| v.parse().ok())
 }
 
 /// `pg_dump --version`, refusing a client older than the server.
 async fn pg_tool_version(tool: &str, server_version_num: i32) -> Result<String> {
-    let output = tokio::process::Command::new(tool)
+    let output = tokio::process::Command::new(client(tool, server_version_num))
         .arg("--version")
         .output()
         .await
         .with_context(|| format!("run {tool}; is the PostgreSQL client installed?"))?;
     let version = String::from_utf8(output.stdout)?.trim().to_string();
-    let major: i32 = version
-        .split_whitespace()
-        .nth(2)
-        .and_then(|v| v.split('.').next())
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| anyhow!("unrecognized {tool} version {version:?}"))?;
+    let major =
+        major(&version).ok_or_else(|| anyhow!("unrecognized {tool} version {version:?}"))?;
     if major < server_version_num / 10000 {
         return refuse(format!(
             "{tool} {major} can't dump PostgreSQL {}; use a buzz-admin image with a newer client",
@@ -463,12 +492,15 @@ async fn pg_tool_version(tool: &str, server_version_num: i32) -> Result<String> 
 
 /// Run a PostgreSQL client tool against `database_url`, keeping the password
 /// out of its arguments.
-async fn pg_tool(tool: &str, database_url: &str, args: &[&str], file: &Path) -> Result<()> {
-    let mut url = url::Url::parse(database_url).context("parse DATABASE_URL")?;
-    let password = url.password().map(|p| percent_decode(p)).transpose()?;
-    url.set_password(None)
-        .map_err(|()| anyhow!("DATABASE_URL can't hold a password"))?;
-    let mut command = tokio::process::Command::new(tool);
+async fn pg_tool(
+    tool: &str,
+    server_version_num: i32,
+    database_url: &str,
+    args: &[&str],
+    file: &Path,
+) -> Result<()> {
+    let (url, password) = split_password(database_url)?;
+    let mut command = tokio::process::Command::new(client(tool, server_version_num));
     command.args(args).arg(file).arg(format!("--dbname={url}"));
     if let Some(password) = password {
         command.env("PGPASSWORD", password);
@@ -476,13 +508,33 @@ async fn pg_tool(tool: &str, database_url: &str, args: &[&str], file: &Path) -> 
     run_tool(&mut command).await
 }
 
-fn percent_decode(s: &str) -> Result<String> {
-    Ok(
-        url::form_urlencoded::parse(format!("p={}", s.replace('+', "%2B")).as_bytes())
-            .next()
-            .map(|(_, v)| v.into_owned())
-            .unwrap_or_default(),
-    )
+/// `database_url` without its password, and the password, from the userinfo
+/// or a `password=` query value (which libpq prefers).
+fn split_password(database_url: &str) -> Result<(url::Url, Option<String>)> {
+    let mut url = url::Url::parse(database_url).context("parse DATABASE_URL")?;
+    let mut password = url
+        .password()
+        .map(|p| {
+            percent_encoding::percent_decode_str(p)
+                .decode_utf8()
+                .map(|p| p.into_owned())
+                .context("DATABASE_URL's password is not UTF-8")
+        })
+        .transpose()?;
+    url.set_password(None)
+        .map_err(|()| anyhow!("DATABASE_URL can't hold a password"))?;
+    let (secret, rest): (Vec<_>, Vec<_>) = url
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .partition(|(k, _)| k == "password");
+    if let Some((_, value)) = secret.into_iter().last() {
+        password = Some(value);
+        url.set_query(None);
+        if !rest.is_empty() {
+            url.query_pairs_mut().extend_pairs(rest);
+        }
+    }
+    Ok((url, password))
 }
 
 async fn run_tool(command: &mut tokio::process::Command) -> Result<()> {
@@ -507,7 +559,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn percent_decode_restores_reserved_characters() {
-        assert_eq!(percent_decode("p%40ss%2Bw+rd").unwrap(), "p@ss+w+rd");
+    fn passwords_leave_the_url_decoded() {
+        let (url, password) = split_password("postgres://u:p%40s%26s%2Bw+rd@h/db").unwrap();
+        assert_eq!(password.as_deref(), Some("p@s&s+w+rd"));
+        assert_eq!(url.as_str(), "postgres://u@h/db");
+
+        let (url, password) =
+            split_password("postgres://u@h/db?sslmode=require&password=a%26b").unwrap();
+        assert_eq!(password.as_deref(), Some("a&b"));
+        assert_eq!(url.as_str(), "postgres://u@h/db?sslmode=require");
     }
 }
