@@ -29,14 +29,18 @@ SET statement_timeout = 0;
 -- deletions there are, and would otherwise look up every target by itself.
 SET enable_nestloop = off;
 SET work_mem = '256MB';
+-- Each check below must see what committed while it waited for the lock.
+SET default_transaction_isolation = 'read committed';
 
 -- The live reactions (kind 7) and edits (kind 40003) that a deletion applies
--- to, by the rules of the relay. Kind 5 names every valid `e` tag. Kind 9005
--- names its first one, in its own channel. The relay checked the signer's right
--- to delete a target that it already had. It could not check one that arrived
--- later, so only its own author's deletion applies to that one.
+-- to, each with that deletion, by the rules of the relay. Kind 5 names every
+-- valid `e` tag. Kind 9005 names its first one, in its own channel. The relay
+-- checked the signer's right to delete a target that it already had. It could
+-- not check one that arrived later, so only its own author's deletion applies
+-- to that one.
 CREATE TEMP VIEW unremoved_targets AS
-SELECT DISTINCT target.community_id, target.created_at, target.id, target.kind
+SELECT DISTINCT target.community_id, target.created_at, target.id, target.kind,
+       deletion.created_at AS deletion_created_at, deletion.id AS deletion_id
 FROM events AS deletion
 CROSS JOIN LATERAL (
     SELECT decode(tag ->> 1, 'hex') AS id
@@ -64,8 +68,9 @@ DECLARE
     removals BIGINT := 0;
 BEGIN
     FOR target IN SELECT * FROM unremoved_targets LOOP
-        -- The lock that community deletion takes exclusively. Read the state
-        -- again under it, because a deletion can start at any time.
+        -- The lock that community deletion takes exclusively. Under it, read
+        -- again that the community is active and that the deletion is still
+        -- live. Either can change after the view was read.
         PERFORM pg_advisory_xact_lock_shared(
             hashtextextended('buzz-community-deletion:' || target.community_id::text, 0)
         );
@@ -78,6 +83,13 @@ BEGIN
               SELECT FROM communities AS c
               WHERE c.id = target.community_id
                 AND c.deletion_state = 'active' AND c.deleted_at IS NULL
+          )
+          AND EXISTS (
+              SELECT FROM events AS deletion
+              WHERE deletion.community_id = target.community_id
+                AND deletion.created_at = target.deletion_created_at
+                AND deletion.id = target.deletion_id
+                AND deletion.deleted_at IS NULL
           )
         RETURNING e.channel_id, e.tags INTO removed;
         IF FOUND THEN

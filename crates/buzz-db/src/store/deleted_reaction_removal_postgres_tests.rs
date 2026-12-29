@@ -2,6 +2,7 @@
 //! reactions and edits that old deletions left live, and nothing else.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -45,6 +46,8 @@ impl Fixture {
         }
     }
 
+    /// Start the script as a role whose default isolation level would hide
+    /// what commits while the script waits for a lock.
     fn start_script(&self) -> Child {
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../scripts/maintenance/remove-deleted-reactions-and-edits.sql");
@@ -53,6 +56,10 @@ impl Fixture {
             .arg(script)
             .arg("--dbname")
             .arg(self.scratch.url())
+            .env(
+                "PGOPTIONS",
+                r"-c default_transaction_isolation=repeatable\ read",
+            )
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -84,6 +91,25 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(30), blocked)
             .await
             .expect("the script waits for the community's lock");
+    }
+
+    /// Run the script, and make `change` while it waits for the lock of
+    /// `community`. Return how many rows it says it removed.
+    async fn run_script_during(&self, community: Uuid, change: impl Future<Output = ()>) -> u32 {
+        let mut lock = self.pool.begin().await.expect("begin");
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock( \
+                 hashtextextended('buzz-community-deletion:' || $1::text, 0))",
+        )
+        .bind(community)
+        .execute(&mut *lock)
+        .await
+        .expect("lock the community");
+        let script = self.start_script();
+        self.wait_for_blocked_script().await;
+        change.await;
+        lock.commit().await.expect("release the community");
+        finish(script).await
     }
 
     /// For each queued search change, whether it is for `message`.
@@ -396,21 +422,32 @@ async fn script_leaves_a_community_whose_deletion_started() {
     deleting.unapplied("reaction", REACTION, 10).await;
     active.unapplied("reaction", REACTION, 10).await;
 
-    let mut deletion = f.pool.begin().await.expect("begin deletion");
-    sqlx::query(
-        "SELECT pg_advisory_xact_lock( \
-             hashtextextended('buzz-community-deletion:' || $1::text, 0))",
-    )
-    .bind(deleting.id)
-    .execute(&mut *deletion)
-    .await
-    .expect("lock the community");
-    let script = f.start_script();
-    f.wait_for_blocked_script().await;
-    set_deletion_state(&f.pool, deleting.id, "quiescing").await;
-    deletion.commit().await.expect("release the community");
-
-    assert_eq!(finish(script).await, 1);
+    let start_deletion = set_deletion_state(&f.pool, deleting.id, "quiescing");
+    assert_eq!(f.run_script_during(deleting.id, start_deletion).await, 1);
     assert_eq!(deleting.live(&["reaction"]).await, set(&["reaction"]));
     assert_eq!(active.live(&["reaction"]).await, set(&[]));
+}
+
+/// A deletion that is itself deleted while the script waits no longer removes
+/// its target, but another live deletion of the same target still does.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn script_leaves_the_target_of_a_deletion_withdrawn_meanwhile() {
+    let f = Fixture::new("removal_withdrawn").await;
+    let c = f.community().await;
+    c.unapplied("kept", REACTION, 10).await;
+    c.unapplied("removed", REACTION, 10).await;
+    c.insert(
+        event("second deletion", STANDARD, "author")
+            .at(12)
+            .naming(&["removed"]),
+    )
+    .await;
+
+    let withdraw = async {
+        c.soft_delete("deletion of kept").await;
+        c.soft_delete("deletion of removed").await;
+    };
+    assert_eq!(f.run_script_during(c.id, withdraw).await, 1);
+    assert_eq!(c.live(&["kept", "removed"]).await, set(&["kept"]));
 }
