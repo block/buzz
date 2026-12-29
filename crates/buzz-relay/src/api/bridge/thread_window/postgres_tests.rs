@@ -11,7 +11,7 @@ use buzz_core::{
 use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -641,27 +641,41 @@ async fn torn_deletions_still_cancel_live_rows_and_thread_window_aux() {
     let window = json!({"top_level":true,"#h":[f.channel],"kinds":[9],"include_aux":true});
     let legacy = json!({"#h":[f.channel],"#e":[f.root.id.to_hex()],"kinds":[9],
         "depth_limit":2147483647,"include_aux":true});
-    let root = (&f.root, &root_deletion);
-    let reply = (&reply, &reply_deletion);
-    let aux = [(&reaction, &reaction_deletion), (&edit, &edit_deletion)];
-    for (filter, path, pairs) in [
-        (window, "channel window", vec![root]),
-        (legacy, "legacy thread", vec![reply]),
-        (f.filter(), "thread window", vec![reply, aux[0], aux[1]]),
+    // The exact events of each page. A legacy thread page returns its replies,
+    // plus the reactions, edits and deletions of the root and the replies.
+    for (filter, path, expected) in [
+        (
+            window,
+            "channel window",
+            vec![&f.root, &reaction, &root_deletion],
+        ),
+        (
+            legacy,
+            "legacy thread",
+            vec![&reply, &reaction, &edit, &root_deletion, &reply_deletion],
+        ),
+        (
+            f.filter(),
+            "thread window",
+            vec![
+                &reply,
+                &reaction,
+                &edit,
+                &root_deletion,
+                &reply_deletion,
+                &reaction_deletion,
+                &edit_deletion,
+            ],
+        ),
     ] {
         let page = f.query(&filter).await;
-        let all = ids(&page, None);
-        for (target, deletion) in pairs {
-            assert!(
-                all.contains(&target.id.to_hex().as_str()),
-                "{path}: fixture target must still be live: {page}"
-            );
-            assert!(
-                all.contains(&deletion.id.to_hex().as_str()),
-                "{path}: live kind {} served without its deletion: {page}",
-                target.kind.as_u16()
-            );
-        }
+        let served: BTreeSet<_> = [5, 7, 9, 9005, 40003]
+            .into_iter()
+            .flat_map(|kind| ids(&page, Some(kind)))
+            .map(str::to_owned)
+            .collect();
+        let expected: BTreeSet<_> = expected.iter().map(|event| event.id.to_hex()).collect();
+        assert_eq!(served, expected, "{path}: {page}");
     }
 }
 
