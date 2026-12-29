@@ -356,6 +356,57 @@ pub struct GrantNotices {
     pub receiver: StoredEvent,
 }
 
+async fn load_notices(
+    pool: &PgPool,
+    community: CommunityId,
+    channel: Vec<u8>,
+    receiver: Vec<u8>,
+) -> Result<GrantNotices> {
+    let load = |id: Vec<u8>| async move {
+        crate::event::get_event_by_id_including_deleted(pool, community, &id)
+            .await?
+            .ok_or_else(|| crate::DbError::InvalidData("grant notice event missing".into()))
+    };
+    Ok(GrantNotices {
+        channel: load(channel).await?,
+        receiver: load(receiver).await?,
+    })
+}
+
+async fn recorded_notices(
+    pool: &PgPool,
+    community: CommunityId,
+    channel_id: Uuid,
+    action_id: Uuid,
+) -> Result<Option<GrantNotices>> {
+    // scope-lint: manual: binds c.community_id = $1 through the action's community
+    let row = sqlx::query(
+        "SELECT a.grant_notice_event_id, a.grant_receiver_event_id, \
+                c.deleted_at IS NULL AS live \
+         FROM relay_admin_actions a \
+         LEFT JOIN channels c ON c.community_id = $1 AND c.id = $3 \
+         WHERE a.report_community_id = $1 AND a.id = $2 AND a.action = $4",
+    )
+    .bind(community.as_uuid())
+    .bind(action_id)
+    .bind(channel_id)
+    .bind(ACTION)
+    .fetch_one(pool)
+    .await?;
+    if !row.try_get::<Option<bool>, _>("live")?.unwrap_or(false) {
+        return Err(crate::DbError::ChannelNotFound(channel_id));
+    }
+    match (
+        row.try_get::<Option<Vec<u8>>, _>("grant_notice_event_id")?,
+        row.try_get::<Option<Vec<u8>>, _>("grant_receiver_event_id")?,
+    ) {
+        (Some(channel), Some(receiver)) => Ok(Some(
+            load_notices(pool, community, channel, receiver).await?,
+        )),
+        _ => Ok(None),
+    }
+}
+
 async fn store_notices(
     pool: &PgPool,
     community: CommunityId,
@@ -385,15 +436,7 @@ async fn store_notices(
     );
     if let (Some(channel), Some(receiver)) = stored {
         drop(tx);
-        let load = |id: Vec<u8>| async move {
-            crate::event::get_event_by_id_including_deleted(pool, community, &id)
-                .await?
-                .ok_or_else(|| crate::DbError::InvalidData("grant notice event missing".into()))
-        };
-        return Ok(GrantNotices {
-            channel: load(channel).await?,
-            receiver: load(receiver).await?,
-        });
+        return load_notices(pool, community, channel, receiver).await;
     }
     let (channel, channel_inserted) =
         crate::event::insert_event_in_transaction(&mut tx, channel_notice, Some(channel_id))
@@ -497,6 +540,21 @@ impl Db {
             ));
         }
         grant(&self.pool, &self.control_plane(), input).await
+    }
+
+    /// Grant `action_id`'s notices if they were stored, so a redelivery
+    /// republishes them without rebuilding the channel's discovery events.
+    /// [`crate::DbError::ChannelNotFound`] once the channel is deleted.
+    ///
+    /// Scope: [`Scope::Channel`], the grant's community and channel.
+    #[datastore_span(name = "channel_owner_grant_notices", system = "postgresql")]
+    pub async fn channel_owner_grant_notices(
+        &self,
+        scope: Scope,
+        action_id: Uuid,
+    ) -> Result<Option<GrantNotices>> {
+        let (community, channel) = scope.channel_key()?;
+        recorded_notices(&self.pool, community, channel, action_id).await
     }
 
     /// Store grant `action_id`'s notices once. The first call inserts

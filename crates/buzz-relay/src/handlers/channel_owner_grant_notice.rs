@@ -15,15 +15,14 @@ use std::sync::Arc;
 
 use buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION;
 use buzz_core::TenantContext;
-use buzz_db::channel_owner_grant::GRANT_NOTICE_KIND;
+use buzz_db::channel_owner_grant::{GrantNotices, GRANT_NOTICE_KIND};
 use buzz_db::Scope;
 use buzz_outbox::{ClaimedItem, Handler, Outcome, Policy, Worker};
-use buzz_pubsub::EventTopic;
 use tokio_util::sync::CancellationToken;
 
+use super::event::deliver_relay_event;
 use super::side_effects::{
-    emit_group_discovery_events, publish_membership_notification, sign_system_message,
-    sign_typed_membership_notification,
+    emit_group_discovery_events, sign_system_message, sign_typed_membership_notification,
 };
 use crate::state::AppState;
 
@@ -87,94 +86,105 @@ impl Handler for GrantNoticeHandler {
             Err(e) => return retry(e),
         };
         let tenant = TenantContext::resolved(item.community, host);
+        let scope = Scope::Channel(item.community, channel_id);
 
         state.invalidate_membership(&tenant, channel_id, &receiver);
-        if let Err(e) = emit_group_discovery_events(&tenant, state, channel_id).await {
-            return retry(e);
+        // A redelivery republishes the stored notices: discovery ran before
+        // they were stored, and rebuilding it would hand subscribers a new
+        // roster event on every retry.
+        let stored = match state
+            .db
+            .channel_owner_grant_notices(scope.clone(), payload.action_id)
+            .await
+        {
+            Ok(Some(stored)) => stored,
+            Ok(None) => match self
+                .store(&tenant, scope, channel_id, &payload, &actor, &receiver)
+                .await
+            {
+                Ok(stored) => stored,
+                Err(outcome) => return outcome,
+            },
+            Err(e) => return gone_or_retry(e),
+        };
+        // Both go to this relay's subscribers even when Redis fails; a
+        // failed publish retries so other pods get them too.
+        let channel_published = deliver_relay_event(state, &tenant, &stored.channel).await;
+        let receiver_published = deliver_relay_event(state, &tenant, &stored.receiver).await;
+        if channel_published && receiver_published {
+            Outcome::Done
+        } else {
+            retry("a channel owner grant notice was not published to Redis")
         }
+    }
+}
+
+impl GrantNoticeHandler {
+    /// Refresh the channel's discovery events, then sign and store the
+    /// grant's notices.
+    async fn store(
+        &self,
+        tenant: &TenantContext,
+        scope: Scope,
+        channel_id: uuid::Uuid,
+        payload: &Payload,
+        actor: &[u8],
+        receiver: &[u8],
+    ) -> Result<GrantNotices, Outcome> {
+        let state = &self.state;
+        emit_group_discovery_events(tenant, state, channel_id)
+            .await
+            .map_err(gone_or_retry)?;
         let notice = serde_json::json!({
             "type": "owner_granted",
             "actor": payload.actor,
             "target": payload.receiver,
             "action_id": payload.action_id,
         });
-        let channel_type = match state
-            .db
-            .channel_type_of(Scope::Channel(item.community, channel_id))
-            .await
-        {
+        let channel_type = match state.db.channel_type_of(scope.clone()).await {
             Ok(Some(channel_type)) => channel_type,
             // A deleted channel's purge removes this item.
-            Ok(None) => return Outcome::Done,
-            Err(e) => return retry(e),
+            Ok(None) => return Err(Outcome::Done),
+            Err(e) => return Err(retry(e)),
         };
-        let signed = nostr::Tag::parse(["action_id", &payload.action_id.to_string()])
-            .map_err(anyhow::Error::from)
-            .and_then(|tag| {
-                Ok((
-                    sign_system_message(state, channel_id, notice, chrono::Utc::now())?,
-                    tag,
-                ))
-            });
-        let (channel_notice, action_tag) = match signed {
-            Ok(signed) => signed,
-            Err(e) => {
-                return Outcome::Fail {
-                    error: e.to_string(),
-                }
-            }
+        let fail = |e: anyhow::Error| Outcome::Fail {
+            error: e.to_string(),
         };
-        let receiver_notice = match sign_typed_membership_notification(
+        let action_tag = nostr::Tag::parse(["action_id", &payload.action_id.to_string()])
+            .map_err(|e| fail(e.into()))?;
+        let channel_notice =
+            sign_system_message(state, channel_id, notice, chrono::Utc::now()).map_err(fail)?;
+        let receiver_notice = sign_typed_membership_notification(
             state,
             channel_id,
             &channel_type,
-            &receiver,
-            &actor,
+            receiver,
+            actor,
             KIND_MEMBER_ADDED_NOTIFICATION,
             &[action_tag],
         )
         .await
-        {
-            Ok(event) => event,
-            Err(e) => {
-                return Outcome::Fail {
-                    error: e.to_string(),
-                }
-            }
-        };
-        let stored = match state
+        .map_err(fail)?;
+        state
             .db
             .store_channel_owner_grant_notices(
-                Scope::Channel(item.community, channel_id),
+                scope,
                 payload.action_id,
                 &channel_notice,
                 &receiver_notice,
             )
             .await
-        {
-            Ok(stored) => stored,
-            Err(e) => return retry(e),
-        };
-        // A failed publish retries; the redelivery finds both events stored
-        // and republishes them.
-        if let Err(e) = state
-            .pubsub
-            .publish_event(
-                &tenant,
-                EventTopic::Channel(channel_id),
-                &stored.channel.event,
-            )
-            .await
-        {
-            return retry(e);
-        }
-        if let Err(e) =
-            publish_membership_notification(&tenant, state, channel_id, &receiver, &stored.receiver)
-                .await
-        {
-            return retry(e);
-        }
-        Outcome::Done
+            .map_err(retry)
+    }
+}
+
+/// `Done` once the channel is deleted (its purge removes the item); else a
+/// retry.
+fn gone_or_retry(error: impl Into<anyhow::Error>) -> Outcome {
+    let error = error.into();
+    match error.downcast_ref::<buzz_db::DbError>() {
+        Some(buzz_db::DbError::ChannelNotFound(_)) => Outcome::Done,
+        _ => retry(error),
     }
 }
 
