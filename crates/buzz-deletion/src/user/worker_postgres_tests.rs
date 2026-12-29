@@ -710,3 +710,77 @@ async fn version_two_plan_keeps_its_approved_path_without_global_cleanup() {
 async fn version_three_plan_keeps_its_approved_path_without_global_cleanup() {
     assert_earlier_plan_skips_global_cleanup(3).await;
 }
+
+async fn current_stage_error(f: &media_fixture::Fixture, id: Uuid) -> String {
+    let saved = f.store.inspect(id).await.unwrap();
+    let current = saved.stage_history.iter().find(|s| s.is_current).unwrap();
+    assert_eq!(current.stage, "purge_global");
+    current.last_error.clone().unwrap()
+}
+
+/// Let a failed request run again without waiting out its retry delay.
+async fn skip_retry_delay(f: &media_fixture::Fixture, id: Uuid) {
+    sqlx::query("UPDATE entity_deletion_requests SET next_attempt_at = now() WHERE id = $1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+}
+
+// At the row limit a preview needs a higher limit, while deletion keeps what it
+// committed and continues at the same limit.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn global_row_limit_gives_advice_that_works_in_each_mode() {
+    let f = media_fixture::approved_fixture(&[]).await;
+    let target = f.store.get(f.id).await.unwrap().target;
+    seed_global_rows(&f.pool, &target).await;
+    let cancel = CancellationToken::new();
+
+    let preview = Db::from_pool(f.pool.clone())
+        .user_deletion_store()
+        .create_preview(f.id)
+        .await
+        .unwrap();
+    let mut options = f.options();
+    options.delete = false;
+    options.identity = None;
+    options.cleanup_verified = false;
+    options.max_items = 1;
+    for attempt in 0..2 {
+        skip_retry_delay(&f, preview.id).await;
+        run(&f.store, preview.id, "preview", &options, &cancel)
+            .await
+            .unwrap_err();
+        let error = current_stage_error(&f, preview.id).await;
+        assert!(error.contains("higher --max-items"), "{attempt}: {error}");
+    }
+    skip_retry_delay(&f, preview.id).await;
+    options.max_items = 3;
+    assert_eq!(
+        run(&f.store, preview.id, "preview", &options, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(global_row_counts(&f.pool, &target).await, (1, 1, 1));
+
+    let mut options = f.options();
+    options.max_items = 1;
+    for remaining in [(0, 1, 1), (0, 0, 1)] {
+        run(&f.store, f.id, "delete", &options, &cancel)
+            .await
+            .unwrap_err();
+        let error = current_stage_error(&f, f.id).await;
+        assert!(error.contains("rerun to continue"), "{error}");
+        assert_eq!(global_row_counts(&f.pool, &target).await, remaining);
+        skip_retry_delay(&f, f.id).await;
+    }
+    assert_eq!(
+        run(&f.store, f.id, "delete", &options, &cancel)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(global_row_counts(&f.pool, &target).await, (0, 0, 0));
+}

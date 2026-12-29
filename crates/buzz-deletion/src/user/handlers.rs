@@ -271,28 +271,34 @@ async fn purge_global(
         "global cleanup stage differs from approved request"
     );
     let mode = options.mode();
+    let mut warning = None;
+    let mut actor = None;
+    let mut preview_skip_communities = Vec::new();
+    // Only this process's configuration is visible here, not every relay's.
+    let configured = super::account_batches::configured_operator(subject);
     if options.delete {
-        // Only this process's configuration is visible here, not every relay's.
-        ensure!(
-            !super::account_batches::configured_operator(subject)?,
-            "target is a config-backed operator; remove that authority from every relay configuration, then rerun"
+        ensure!(!configured?, CONFIGURED_OPERATOR);
+        actor = revocation_actor(
+            super::account_batches::configured_signer()?,
+            options.relay_pubkey.as_deref(),
         );
+    } else {
+        warning = configured_operator_warning(configured);
+        if let Some(warning) = &warning {
+            eprintln!("Warning: {warning}");
+        }
+        // A preview counts each feedback row once: skip communities whose
+        // purge_account already counted theirs. An owned community's deletion
+        // only awaits approval, so this stage still counts its rows.
+        preview_skip_communities = store
+            .inspect(request.id)
+            .await?
+            .stage_history
+            .iter()
+            .filter(|stage| stage.stage == "purge_account" && stage.status == "completed")
+            .filter_map(|stage| stage.target_community_id)
+            .collect();
     }
-    let actor = revocation_actor(
-        super::account_batches::configured_signer()?,
-        options.relay_pubkey.as_deref(),
-    );
-    // A preview counts each feedback row once: skip communities whose
-    // purge_account already counted theirs. An owned community's deletion
-    // only awaits approval, so this stage still counts and removes its rows.
-    let preview_skip_communities = store
-        .inspect(request.id)
-        .await?
-        .stage_history
-        .iter()
-        .filter(|stage| stage.stage == "purge_account" && stage.status == "completed")
-        .filter_map(|stage| stage.target_community_id)
-        .collect();
     let summary = super::account_batches::store(&options.db, mode)?
         .run_global_account_batches(
             &GlobalAccountBatchOptions {
@@ -307,11 +313,37 @@ async fn purge_global(
             options.delete.then_some((lease, row.id)),
         )
         .await?;
+    // Deletion commits each batch, so a rerun continues. A preview keeps no
+    // cursor between runs, so only a higher limit gets it further.
     ensure!(
         summary.supported_scope_exhausted,
-        "global batch limit reached; rerun to continue"
+        if options.delete {
+            "global batch limit reached; rerun to continue"
+        } else {
+            "global preview limit reached; a preview restarts from the first row, so rerun with a higher --max-items"
+        }
     );
-    Ok(serde_json::to_value(summary)?)
+    let mut result = serde_json::to_value(summary)?;
+    if let Some(warning) = warning {
+        result["warning"] = warning.into();
+    }
+    Ok(result)
+}
+
+const CONFIGURED_OPERATOR: &str = "target is a config-backed operator; remove that authority from every relay configuration, then rerun";
+
+/// Tell a preview's reader that deletion will refuse a configured operator.
+/// A preview changes nothing, so it warns instead of failing.
+fn configured_operator_warning(configured: Result<bool>) -> Option<String> {
+    match configured {
+        Ok(false) => None,
+        Ok(true) => Some(format!(
+            "deletion will stop at purge_global: {CONFIGURED_OPERATOR}"
+        )),
+        Err(error) => Some(format!(
+            "deletion will stop at purge_global: could not read configured operators: {error:#}"
+        )),
+    }
 }
 
 /// The key recorded as revoking the target's role. A `--relay-pubkey` override
@@ -405,7 +437,7 @@ async fn handle_remaining_stage(
 
 #[cfg(test)]
 mod tests {
-    use super::revocation_actor;
+    use super::{configured_operator_warning, revocation_actor};
 
     #[test]
     fn revocation_actor_prefers_the_relay_signing_key_over_the_override() {
@@ -418,5 +450,14 @@ mod tests {
         );
         assert_eq!(revocation_actor(None, Some(&other)), Some(other));
         assert_eq!(revocation_actor(None, None), None);
+    }
+
+    #[test]
+    fn preview_warns_when_deletion_would_refuse_a_configured_operator() {
+        assert_eq!(configured_operator_warning(Ok(false)), None);
+        let warning = configured_operator_warning(Ok(true)).unwrap();
+        assert!(warning.contains("config-backed operator"), "{warning}");
+        let warning = configured_operator_warning(Err(anyhow::anyhow!("bad key"))).unwrap();
+        assert!(warning.contains("bad key"), "{warning}");
     }
 }

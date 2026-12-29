@@ -3,7 +3,7 @@ use super::*;
 const OTHER_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const ACTOR: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
-async fn snapshot(pool: &PgPool, tables: &[&str]) -> Value {
+pub(super) async fn snapshot(pool: &PgPool, tables: &[&str]) -> Value {
     let mut result = serde_json::Map::new();
     for table in tables {
         let sql = format!(

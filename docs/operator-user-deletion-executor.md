@@ -534,6 +534,11 @@ other relays' configuration, so check those yourself. Like the standalone
 command, it refuses to remove the target's role, operator or moderator, unless
 another operator remains in the database. An operator set only in relay
 configuration does not count. Add a database operator, then rerun. A batch limit
-stops the stage before it completes, and rerunning continues from the remaining
-rows. A read-only preview skips feedback in communities whose `purge_account`
-already counted it.
+stops the stage before it completes. In delete mode, rerunning continues from
+the remaining rows.
+
+A read-only preview restarts from the first row on every run, so if it reaches
+the limit, rerun it with a higher `--max-items`. It skips feedback in
+communities whose `purge_account` already counted it. If the worker's
+environment lists the target as an operator, the preview prints a warning and
+saves it in the stage result, because deletion would stop at this stage.
