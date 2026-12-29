@@ -5,7 +5,7 @@
 //! on the relay. Backups are read from that folder; verify results come from
 //! PostgreSQL, so a restore rolls them back with everything else.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use axum::{
@@ -92,15 +92,29 @@ fn root(state: &AppState) -> Result<&FsPath, ApiError> {
     }
 }
 
-/// The finished backup `id` under `root`, or `None` when there is none.
-fn find(root: &FsPath, id: &str) -> Option<Manifest> {
-    let dir: PathBuf = buzz_backup::backup_dir(root, id).ok()?;
-    buzz_backup::read_manifest(&dir).ok()
+/// The finished backup `id` under `root`, or `None` when there is none. A
+/// manifest that exists but can't be read is storage trouble, not absence.
+fn find(root: &FsPath, id: &str) -> Result<Option<Manifest>, ApiError> {
+    let Ok(dir) = buzz_backup::backup_dir(root, id) else {
+        return Ok(None);
+    };
+    match buzz_backup::read_manifest(&dir) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(error) => match error.downcast_ref::<std::io::Error>() {
+            Some(io) if io.kind() != std::io::ErrorKind::NotFound => Err(storage_unavailable()),
+            _ => Ok(None),
+        },
+    }
 }
 
 fn verify_view(verification: Option<&BackupVerification>, findings: bool) -> Value {
     let Some(v) = verification else {
-        return json!({ "state": "never" });
+        let mut view = json!({ "state": "never" });
+        if findings {
+            view["findings"] = json!([]);
+            view["truncated"] = json!(false);
+        }
+        return view;
     };
     let mut view = json!({
         "state": v.state,
@@ -209,7 +223,7 @@ pub(super) async fn detail(
     if !buzz_backup::is_backup_id(&id) {
         return Err(not_found());
     }
-    let manifest = find(root(&state)?, &id).ok_or_else(not_found)?;
+    let manifest = find(root(&state)?, &id)?.ok_or_else(not_found)?;
     let verification = verification(&state, &id).await?;
     Ok(Json(view(&manifest, verification.as_ref(), true)))
 }
@@ -241,7 +255,7 @@ pub(super) async fn verify(
     if !buzz_backup::is_backup_id(&id) {
         return Err(not_found());
     }
-    let manifest = find(root, &id);
+    let manifest = find(root, &id)?;
     let answer = state
         .db
         .request_backup_verify(request_id, &operator.pubkey, &id, manifest.is_some())

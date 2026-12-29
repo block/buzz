@@ -93,6 +93,8 @@ async fn backup_verify_replays_refuses_and_records_results() {
     let (status, body) = signed(&state, &keys, "GET", &format!("/backups/{id}"), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["verify"]["state"], "never");
+    assert_eq!(body["verify"]["findings"], json!([]));
+    assert_eq!(body["verify"]["truncated"], false);
     assert_eq!(body["location"], id.as_str());
     assert_eq!(
         body["manifest"]["keepSeparately"][0],
