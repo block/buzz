@@ -12,7 +12,7 @@ This chart has two operating profiles selected by values:
 ## Quickstart (eval only)
 
 ```sh
-helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.12 \
+helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.14 \
   --create-namespace --namespace buzz \
   --set quickstart=true \
   --set postgresql.enabled=true \
@@ -784,6 +784,8 @@ default so long-lived WebSocket connections have time to drain.
 ## Upgrades
 
 Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. Outside the required stops below, `helm upgrade` is the entire upgrade procedure.
+
+**From relay 0.3.0 to 0.4.0.** Chart 0.1.14 is the first to default to relay 0.4.0. Do not run a plain `helm upgrade` from relay 0.3.0: a rolling update between these two releases is not supported. Scale the relay to 0, back up the database, and follow the steps in [the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030). They say when you must also stop at an earlier image, and which of the required stops below the downtime replaces. To upgrade the chart but stay on relay 0.3.0 for now, set `image.tag=0.3.0`.
 
 **Required stop before migrations 0089–0091, 0095 and 0096.** These migrations drop database triggers whose work the relay now does in application code. Before you upgrade to a build that contains any of them, every relay pod, job and rollback target must run a stop build. An older relay that keeps serving after they run can write data the dropped triggers used to refuse, and some older builds refuse to start without the 0032 roster trigger or the community tombstone trigger. [`docs/trigger-retirement-deployment.md`](../../../docs/trigger-retirement-deployment.md) names the stop build and gives the procedure and rollback.
 

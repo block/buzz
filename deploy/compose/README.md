@@ -25,11 +25,17 @@ keypair.
 
 ## Upgrade
 
-Compose defaults to the exact relay release `ghcr.io/block/buzz:0.3.0`.
+Compose defaults to the exact relay release `ghcr.io/block/buzz:0.4.0`.
 A `BUZZ_IMAGE` already set in `.env` takes precedence over that default.
 To upgrade to a newer release, set `BUZZ_IMAGE` in `.env` to its exact relay
 image tag, then run `./run.sh upgrade`. For rolling test builds, set
 `BUZZ_IMAGE=ghcr.io/block/buzz:main`.
+
+**From relay 0.3.0 to 0.4.0:** do not start with `./run.sh upgrade`. Stop the
+relay and back up the database first, then follow the steps in
+[the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030).
+Some databases need one stop at an earlier image. If `.env` does not set
+`BUZZ_IMAGE`, set it to `ghcr.io/block/buzz:0.3.0` until you are ready.
 
 ## Production notes
 
