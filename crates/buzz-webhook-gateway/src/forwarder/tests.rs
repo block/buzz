@@ -146,7 +146,7 @@ type Seen = (Url, Event, PublicKey);
 type MembershipReads =
     std::collections::HashMap<Uuid, std::collections::VecDeque<Result<bool, String>>>;
 
-struct FakeRelay {
+pub(crate) struct FakeRelay {
     memberships: Mutex<MembershipReads>,
     responses: Mutex<Vec<SubmitResult>>,
     lookups: Mutex<Vec<LookupResult>>,
@@ -157,7 +157,7 @@ struct FakeRelay {
 }
 
 impl FakeRelay {
-    fn new(responses: Vec<SubmitResult>) -> Arc<Self> {
+    pub(crate) fn new(responses: Vec<SubmitResult>) -> Arc<Self> {
         Self::with_lookups(responses, vec![])
     }
 
