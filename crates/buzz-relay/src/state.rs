@@ -545,6 +545,18 @@ impl CommunityConnectionRegistry {
         closed
     }
 
+    /// The cancellation token of the community's only socket.
+    #[cfg(test)]
+    pub(crate) fn cancel_token_for_test(&self, community_id: CommunityId) -> CancellationToken {
+        let mut sockets = self
+            .connections
+            .iter()
+            .filter(|entry| entry.value().0 == community_id);
+        let socket = sockets.next().expect("a registered socket");
+        assert!(sockets.next().is_none(), "more than one socket");
+        socket.value().1.cancellation_token()
+    }
+
     /// Enforced FI admission is attached before registration. Later NIP-42 AUTH
     /// cannot turn a legacy or observed-shadow socket into an FI admission.
     fn disconnect_auth_policy(&self, community_id: CommunityId) -> usize {

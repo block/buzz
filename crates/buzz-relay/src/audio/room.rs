@@ -13,11 +13,13 @@
 use buzz_core::CommunityId;
 use buzz_relay_mesh::FencedHeader;
 use bytes::Bytes;
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 use uuid::Uuid;
+
+use super::join::HuddleOwnerRegistry;
 
 /// A connected audio peer.
 pub struct AudioPeer {
@@ -272,6 +274,9 @@ pub struct Room {
     /// Owner and generation of the newest cross-pod registration that passed
     /// validation. See [`Self::is_admitted_fence`].
     admitted_fence: std::sync::Mutex<Option<FencedHeader>>,
+    /// Registry and generation this pod owns the room under, once a local join
+    /// has resolved it. See [`Self::set_owner`].
+    owner: std::sync::Mutex<Option<(Arc<HuddleOwnerRegistry>, u64)>>,
 }
 
 impl Room {
@@ -286,7 +291,66 @@ impl Room {
             roster_tx,
             end_handler: std::sync::OnceLock::new(),
             admitted_fence: std::sync::Mutex::new(None),
+            owner: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Record that this pod owns the room under `generation`. Whichever
+    /// connection removes the room then releases that owner entry with it, also
+    /// one that joined before this pod became the owner. An older generation
+    /// cannot replace a newer one.
+    pub(crate) fn set_owner(&self, owners: &Arc<HuddleOwnerRegistry>, generation: u64) {
+        if let Ok(mut owner) = self.owner.lock() {
+            if owner
+                .as_ref()
+                .is_none_or(|(_, current)| *current <= generation)
+            {
+                *owner = Some((Arc::clone(owners), generation));
+            }
+        }
+    }
+
+    /// The newest generation this pod has owned the room under. Known from the
+    /// owner join's slot on, before that join commits.
+    pub(crate) fn owner_generation(&self) -> Option<u64> {
+        let owner = self.owner.lock().ok()?;
+        owner.as_ref().map(|(_, generation)| *generation)
+    }
+
+    fn release_owner(&self) {
+        if let Ok(mut owner) = self.owner.lock() {
+            if let Some((owners, generation)) = owner.take() {
+                owners.release(self.community_id, self.channel_id, generation);
+            }
+        }
+    }
+
+    /// Close an empty room for good, so that a remote registration still holding
+    /// it cannot take a slot after its removal. Returns `false` if a peer is
+    /// left, or if a finalizer is still ending the room and this is not its
+    /// caller (`finalized`).
+    fn close_if_empty(&self, finalized: bool) -> bool {
+        let Ok(mut g) = self.guard.lock() else {
+            return false;
+        };
+        let finalizing = g.ended && self.end_handler.get().is_some() && !finalized;
+        if finalizing || !self.peers.is_empty() {
+            return false;
+        }
+        g.ended = true;
+        true
+    }
+
+    /// End a room that a forwarding client has just left empty, if a local join
+    /// has committed here: this pod may own the huddle by now, and nobody else
+    /// is left to end it. Returns `true` if the caller must run the end handler.
+    fn end_if_last(&self) -> bool {
+        let Ok(mut g) = self.guard.lock() else {
+            return false;
+        };
+        let ends = !g.ended && self.peers.is_empty() && self.end_handler.get().is_some();
+        g.ended |= ends;
+        ends
     }
 
     /// Record the fence of a validated cross-pod registration: on the owner pod
@@ -954,22 +1018,76 @@ impl AudioRoomManager {
         Some(room)
     }
 
-    /// Remove only this room instance after its finalizer has settled.
-    pub(crate) fn cleanup_ended_room(&self, expected: &Arc<Room>) -> bool {
-        self.rooms
-            .remove_if(&(expected.community_id, expected.channel_id), |_, room| {
-                Arc::ptr_eq(room, expected) && room.is_empty()
-            })
-            .is_some()
+    /// Get or create the room and run `admit` on it, in one step for its key. A
+    /// cleanup cannot remove the room between the two, so a slot that `admit`
+    /// takes is always in the room that the key maps to. A refusal adds no room.
+    /// `admit` holds the key's lock: it must not use this manager.
+    pub(crate) fn admit<T, E>(
+        &self,
+        community_id: CommunityId,
+        channel_id: Uuid,
+        admit: impl FnOnce(&Room) -> Result<T, E>,
+    ) -> Result<(Arc<Room>, T), E> {
+        match self.rooms.entry((community_id, channel_id)) {
+            Entry::Occupied(room) => {
+                let admitted = admit(room.get())?;
+                Ok((Arc::clone(room.get()), admitted))
+            }
+            Entry::Vacant(vacant) => {
+                let room = Arc::new(Room::new(community_id, channel_id));
+                let admitted = admit(&room)?;
+                vacant.insert(Arc::clone(&room));
+                Ok((room, admitted))
+            }
+        }
     }
 
-    /// Remove the room if it has no peers. Returns `true` if the room was removed.
-    pub fn cleanup_if_empty(&self, community_id: CommunityId, channel_id: Uuid) -> bool {
+    /// Remove only this room instance after its finalizer has settled.
+    pub(crate) fn cleanup_ended_room(&self, expected: &Arc<Room>) -> bool {
+        self.remove(expected, true)
+    }
+
+    /// End the huddle of a room whose last participant has left, then remove the
+    /// room. If the ending fails, the room stays for the next join.
+    pub(crate) async fn end_huddle(&self, room: &Arc<Room>, participant: Option<&str>) {
+        if let Some(handler) = room.end_handler.get() {
+            if !handler.finish(room, participant).await {
+                return;
+            }
+        }
+        self.cleanup_ended_room(room);
+    }
+
+    /// Clean up after a forwarding client that left by itself. It ends the
+    /// huddle if this pod has taken it over and this client was the last one.
+    /// Do not call it for a client that was told to rejoin: use
+    /// [`Self::cleanup_if_empty`].
+    pub(crate) async fn forwarding_client_left(&self, room: &Arc<Room>, participant: Option<&str>) {
+        if room.end_if_last() {
+            self.end_huddle(room, participant).await;
+        } else {
+            self.cleanup_if_empty(room);
+        }
+    }
+
+    /// Remove only this room instance if it has no peers and no finalizer is
+    /// ending it. For a forwarding client that must rejoin because its owner went
+    /// away: the huddle goes on. Returns `true` if the room was removed.
+    pub(crate) fn cleanup_if_empty(&self, expected: &Arc<Room>) -> bool {
+        self.remove(expected, false)
+    }
+
+    /// Remove `expected` and release its owner entry in one step. No join can
+    /// make a new room under the key until it returns, so a room never sees the
+    /// owner entry of the one it replaced.
+    fn remove(&self, expected: &Arc<Room>, finalized: bool) -> bool {
         self.rooms
-            .remove_if(&(community_id, channel_id), |_, room| {
-                room.is_empty()
-                    && !(room.end_handler.get().is_some()
-                        && room.guard.lock().map_or(true, |guard| guard.ended))
+            .remove_if(&(expected.community_id, expected.channel_id), |_, room| {
+                let removed = Arc::ptr_eq(room, expected) && room.close_if_empty(finalized);
+                if removed {
+                    room.release_owner();
+                }
+                removed
             })
             .is_some()
     }
@@ -1141,7 +1259,7 @@ mod tests {
             .remove_peer_and_check_ended(peer_id)
             .expect("peer existed");
         assert!(ended, "single-peer room should end on its last departure");
-        assert!(manager.cleanup_if_empty(community_id, channel_id));
+        assert!(manager.cleanup_if_empty(&room1));
 
         // Next joiner with a different version on the same channel id gets a
         // brand-new room (no v=2 pin carried over from the prior generation).
@@ -1149,6 +1267,189 @@ mod tests {
         let _ = room2
             .add_peer("bob".to_string(), 1)
             .expect("fresh room must accept any version");
+    }
+
+    /// Records whether the room's key was locked when it was woken.
+    struct KeyLockProbe {
+        manager: Arc<AudioRoomManager>,
+        key: (CommunityId, Uuid),
+        locked: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl KeyLockProbe {
+        fn is_locked(&self) -> bool {
+            self.manager.rooms.try_get(&self.key).is_locked()
+        }
+    }
+
+    impl std::task::Wake for KeyLockProbe {
+        fn wake(self: Arc<Self>) {
+            *self.locked.lock().unwrap() = Some(self.is_locked());
+        }
+    }
+
+    struct Fixture {
+        manager: Arc<AudioRoomManager>,
+        owners: Arc<HuddleOwnerRegistry>,
+        key: (CommunityId, Uuid),
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                manager: Arc::new(AudioRoomManager::new()),
+                owners: Arc::new(HuddleOwnerRegistry::new()),
+                key: (CommunityId::from_uuid(Uuid::new_v4()), Uuid::new_v4()),
+            }
+        }
+
+        fn probe(&self) -> Arc<KeyLockProbe> {
+            Arc::new(KeyLockProbe {
+                manager: Arc::clone(&self.manager),
+                key: self.key,
+                locked: std::sync::Mutex::new(None),
+            })
+        }
+
+        /// Take a slot as a local join does.
+        fn join(&self) -> (Arc<Room>, Uuid) {
+            let admitted = self.manager.admit(self.key.0, self.key.1, |room| {
+                room.add_peer_pending("peer".into(), 2)
+            });
+            let (room, slot) = admitted.unwrap();
+            (room, slot.0)
+        }
+
+        /// What a local join leaves once this pod owns the room.
+        fn own(&self, room: &Room, generation: u64) {
+            self.owners
+                .install_for_test(self.key.0, self.key.1, generation);
+            room.set_owner(&self.owners, generation);
+            let _ = room.end_handler.set(Arc::new(NoopRoomEnd));
+        }
+
+        fn is_owner(&self) -> bool {
+            self.owners.has_entry(self.key.0, self.key.1)
+        }
+    }
+
+    struct NoopRoomEnd;
+
+    #[async_trait::async_trait]
+    impl RoomEndHandler for NoopRoomEnd {
+        async fn finish(&self, _room: &Room, _participant: Option<&str>) -> bool {
+            true
+        }
+    }
+
+    /// The room's key stays locked while the owner entry is released. A join
+    /// that made a new room before that would leave a remote registration
+    /// checking the old lease for the new room.
+    #[test]
+    fn owner_entry_is_released_while_the_room_key_is_locked() {
+        let f = Fixture::new();
+        let (room, last) = f.join();
+        f.own(&room, 7);
+        let released = f.owners.release_token_for_test(f.key.0, f.key.1);
+        let probe = f.probe();
+        let waker = std::task::Waker::from(Arc::clone(&probe));
+        let mut wait = std::pin::pin!(released.cancelled());
+        let mut context = std::task::Context::from_waker(&waker);
+        assert!(std::future::Future::poll(wait.as_mut(), &mut context).is_pending());
+
+        assert!(!f.manager.cleanup_ended_room(&room), "the room is in use");
+        assert!(f.is_owner());
+        assert_eq!(room.remove_peer_silent_and_check_ended(last), (true, true));
+        assert!(f.manager.cleanup_ended_room(&room));
+        assert_eq!(*probe.locked.lock().unwrap(), Some(true));
+        assert!(!f.is_owner());
+
+        let (next, next_peer) = f.join();
+        f.own(&next, 8);
+        // Empty too, so only the room instance tells the two apart.
+        next.remove_peer(next_peer).unwrap();
+        assert!(!Arc::ptr_eq(&next, &room));
+        assert!(!f.manager.cleanup_ended_room(&room), "not this room");
+        assert!(!f.manager.cleanup_if_empty(&room), "not this room");
+        assert!(f.is_owner());
+    }
+
+    /// A connection that forwarded to another pod leaves, and cleans up only
+    /// after this pod has taken the huddle over. While the owner is ending the
+    /// room, the owner removes it. If nobody is ending it, the late cleanup
+    /// removes it and releases the owner entry too.
+    #[test]
+    fn late_forwarding_leave_never_separates_a_room_from_its_owner_entry() {
+        for owner_ending in [true, false] {
+            let f = Fixture::new();
+            let (room, forwarded) = f.join();
+            let (_, owner_peer) = f.join();
+            f.own(&room, 7);
+            if owner_ending {
+                room.remove_peer(forwarded).unwrap();
+                let (_, ended) = room.remove_peer_and_check_ended(owner_peer).unwrap();
+                assert!(ended);
+                assert!(!f.manager.cleanup_if_empty(&room));
+                assert!(f.is_owner());
+                assert!(f.manager.cleanup_ended_room(&room));
+            } else {
+                let (_, ended) = room.remove_peer_and_check_ended(owner_peer).unwrap();
+                assert!(!ended, "the forwarded peer is still here");
+                room.remove_peer(forwarded).unwrap();
+                assert!(f.manager.cleanup_if_empty(&room));
+            }
+            assert!(!f.is_owner(), "owner_ending={owner_ending}");
+            assert!(f.manager.get(f.key.0, f.key.1).is_none());
+            // A remote registration that looked the room up before its removal.
+            assert_eq!(
+                room.add_peer_pending("remote".into(), 2).unwrap_err(),
+                AdmissionError::Ended
+            );
+        }
+    }
+
+    /// The room releases its newest owner generation, whichever join recorded it
+    /// last. An older entry left by an owner that lost its lease goes too: every
+    /// later join of the huddle would find it and close at once.
+    #[test]
+    fn room_releases_its_newest_owner_generation_and_any_older_entry() {
+        for entry in [8, 7] {
+            let f = Fixture::new();
+            let (room, last) = f.join();
+            f.own(&room, entry);
+            room.set_owner(&f.owners, 8);
+            room.set_owner(&f.owners, 7);
+            room.remove_peer_silent_and_check_ended(last);
+            assert!(f.manager.cleanup_ended_room(&room));
+            assert!(!f.is_owner(), "entry {entry} kept");
+        }
+    }
+
+    /// A local join looks the room up and takes its slot under one lock, so a
+    /// cleanup cannot remove the room in between and leave the join in a room
+    /// that nothing can find.
+    #[test]
+    fn join_takes_its_slot_while_the_room_key_is_locked() {
+        let f = Fixture::new();
+        let probe = f.probe();
+        let refused = f.manager.admit(f.key.0, f.key.1, |_| Err::<(), _>(()));
+        assert!(refused.is_err());
+        assert!(
+            f.manager.get(f.key.0, f.key.1).is_none(),
+            "no room for a refused join"
+        );
+
+        let admitted = f.manager.admit(f.key.0, f.key.1, |room| {
+            room.add_peer_pending("peer".into(), 2)
+                .map(|_| probe.is_locked())
+        });
+        let (room, locked) = admitted.unwrap();
+        assert!(locked);
+        assert!(!f.manager.cleanup_if_empty(&room));
+        assert!(Arc::ptr_eq(
+            &room,
+            &f.manager.get(f.key.0, f.key.1).unwrap()
+        ));
     }
 
     #[test]
