@@ -155,12 +155,19 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Build the private router for health probes and Prometheus scrapes.
-pub fn private_router(state: AppState, handle: PrometheusHandle) -> Router {
-    Router::new()
+/// Build the private router for probes, metrics and optional job-signed deletion.
+pub fn private_router(
+    state: AppState,
+    handle: PrometheusHandle,
+    deletion: Option<crate::config::DeletionAuthority>,
+) -> Router {
+    let mut app = Router::new()
         .route("/_liveness", get(live))
-        .route("/_readiness", get(ready))
-        .with_state(state)
+        .route("/_readiness", get(ready));
+    if let Some(authority) = deletion {
+        app = app.merge(crate::management::community::routes(authority));
+    }
+    app.with_state(state)
         .route("/metrics", get(scrape_metrics).with_state(handle))
         .layer(middleware::from_fn(log_http_error))
 }
@@ -178,6 +185,7 @@ async fn scrape_metrics(State(handle): State<PrometheusHandle>) -> impl IntoResp
 
 #[cfg(test)]
 mod tests {
+    mod community;
     use super::*;
     use axum::{
         body::{to_bytes, Body},
@@ -228,7 +236,7 @@ mod tests {
         };
         let public = router(state.clone());
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let private = private_router(state, recorder.handle());
+        let private = private_router(state, recorder.handle(), None);
         for path in ["/_liveness", "/_readiness", "/metrics"] {
             assert_eq!(
                 get_response(public.clone(), path).await.0,
@@ -286,7 +294,7 @@ mod tests {
         let state = memory_state();
         state.draining.cancel();
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
-        let private = private_router(state, recorder.handle());
+        let private = private_router(state, recorder.handle(), None);
         assert_eq!(
             get_response(private.clone(), "/_readiness").await.0,
             StatusCode::SERVICE_UNAVAILABLE

@@ -1,5 +1,6 @@
 //! Configuration and validation for individually owned integrations.
 mod cel_validator;
+pub(crate) mod community;
 pub mod user;
 
 use cel_validator::{invalid_expression, refuse_expressions};

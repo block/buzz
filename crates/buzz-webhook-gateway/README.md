@@ -27,6 +27,48 @@ Omitting an expression or sending `null` clears it. Caller-selected delivery
 requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
+## Delete a community from the gateway
+
+After the relay stops serving the community, the deletion job can call
+`POST /v1/communities/delete` on the **private listener**. Wait for a successful
+response before purging the relay. An already dispatched request cannot be recalled.
+Use the exact lower-case relay host stored on the integrations, including when
+providers deliver to a shared public host. Call once per host if the relay uses aliases.
+
+Set
+`BUZZ_WEBHOOK_DELETION_AUTHORITY` to a JSON object such as
+`{"origin":"https://jobs.example.org","pubkey":"<job public key in hex>"}`.
+Use a dedicated Nostr key pair for the job. Its private key can authorize deletion
+of any community on this gateway. Keep it with the job. Without this setting the
+route is absent. Restrict access to the private port and preserve the configured
+Host through TLS termination. The default Helm Service exposes only port 8080.
+
+Sign the full HTTPS URL, POST method and exact body bytes with NIP-98. Send the
+proof in `Authorization` and a JSON body of at most 1 KiB.
+
+```json
+{
+  "community_host": "gone.example.org"
+}
+```
+
+One transaction removes integrations, encrypted secrets, agent bindings, operation
+history, deliveries, messages and their groups. The gateway uses retained operation
+history to identify records for integrations their owners already removed.
+Subscription artifacts live on the relay.
+
+The endpoint returns HTTP 200 with `{"deleted":true}` even if nothing matched.
+Retry a timeout or 503 with a fresh proof. Reused proofs return 401. The job may
+include a non-nil UUID as `operation_id` in the signed body. The gateway stores
+no deletion record and allows later registrations. Each call removes the records
+present at that time, so keep the community offline through retries.
+
+After each successful commit, including an empty retry, the gateway logs the
+community host, signer public key, proof event ID, optional operation ID and
+number of rows deleted from each table. This structured log is enabled by
+default. If you override `RUST_LOG`, include `buzz_webhook_gateway::audit=info`
+to keep it enabled.
+
 ## Configure an individually owned integration
 
 Enable direct user management by setting `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS` to a JSON
