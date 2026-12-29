@@ -5,7 +5,7 @@ use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::ClaimedDelivery;
 use buzz_core::channel_lookup::{self, listed_channel_id, AMBIGUOUS, NOT_FOUND};
 use buzz_ws_client::RelayMessage;
-use nostr::{Event, EventId, PublicKey};
+use nostr::{Event, PublicKey};
 use sqlx::PgPool;
 use std::{
     collections::HashMap,
@@ -189,21 +189,8 @@ async fn lookup(
     name: &str,
     author: PublicKey,
 ) -> Result<Uuid, SignerError> {
-    let found = query(relay, name, author, None).await?;
-    // A rename or metadata change between reads must not create a binding.
-    // Confirm by UUID using the same point query, without a directory read.
-    query(relay, name, author, Some(found)).await?;
-    Ok(found.0)
-}
-
-async fn query(
-    relay: &mut RelaySession,
-    name: &str,
-    author: PublicKey,
-    confirm: Option<(Uuid, EventId)>,
-) -> Result<(Uuid, EventId), SignerError> {
     let sub = Uuid::new_v4().to_string();
-    let filter = channel_lookup::filter(name, author, confirm.map(|(id, _)| id));
+    let filter = channel_lookup::filter(name, author);
     relay
         .request(&sub, vec![serde_json::json!(filter)])
         .await
@@ -221,14 +208,8 @@ async fn query(
             } if subscription_id == sub => {
                 let id = verified_channel(&event, name, author)
                     .ok_or_else(|| SignerError::Unavailable("invalid channel metadata".into()))?;
-                let current = (id, event.id);
-                if confirm.is_some_and(|expected| expected != current) {
-                    return Err(SignerError::Unavailable(
-                        "channel changed during lookup".into(),
-                    ));
-                }
-                if let Some((previous, _)) = found {
-                    if confirm.is_none() && id != previous {
+                if let Some(previous) = found.replace(id) {
+                    if id != previous {
                         return Err(SignerError::Unconfigured(
                             "channel name is ambiguous".into(),
                         ));
@@ -237,7 +218,6 @@ async fn query(
                         "duplicate channel metadata".into(),
                     ));
                 }
-                found = Some(current);
             }
             RelayMessage::Eose { subscription_id } if subscription_id == sub => {
                 // A relay predating the extension can simply match no events.
@@ -248,7 +228,7 @@ async fn query(
                 subscription_id,
                 message,
             } if subscription_id == sub => {
-                if confirm.is_none() && found.is_none() {
+                if found.is_none() {
                     match message.as_str() {
                         NOT_FOUND => {
                             return Err(SignerError::Unconfigured("channel name not found".into()))
@@ -291,30 +271,18 @@ mod metadata_tests {
     use super::*;
     use nostr::{EventBuilder, Keys, Kind, Tag};
 
-    fn metadata(name: &str, kind: &str, flags: &[&[&str]]) -> (Event, Uuid) {
-        let id = Uuid::new_v4();
-        let mut tags = vec![
-            Tag::identifier(id.to_string()),
-            Tag::parse(["name", name]).unwrap(),
-            Tag::parse(["t", kind]).unwrap(),
-        ];
-        tags.extend(
-            flags
-                .iter()
-                .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
-        );
-        (
-            EventBuilder::new(Kind::Custom(39000), "")
-                .tags(tags)
-                .sign_with_keys(&Keys::generate())
-                .unwrap(),
-            id,
-        )
-    }
-
     #[test]
     fn requires_expected_signer_and_valid_signature() {
-        let (mut event, id) = metadata("ops", "stream", &[&["public"]]);
+        let id = Uuid::new_v4();
+        let mut event = EventBuilder::new(Kind::Custom(39000), "")
+            .tags([
+                Tag::identifier(id.to_string()),
+                Tag::parse(["name", "ops"]).unwrap(),
+                Tag::parse(["t", "stream"]).unwrap(),
+                Tag::parse(["public"]).unwrap(),
+            ])
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
         let author = event.pubkey;
         assert_eq!(verified_channel(&event, "ops", author), Some(id));
         assert_eq!(
@@ -323,29 +291,5 @@ mod metadata_tests {
         );
         event.content.push('!');
         assert_eq!(verified_channel(&event, "ops", author), None);
-    }
-
-    #[test]
-    fn only_active_listed_public_streams_and_forums_match() {
-        for kind in ["stream", "forum"] {
-            let (event, id) = metadata("Operations", kind, &[&["public"]]);
-            assert_eq!(listed_channel_id(&event, "operations"), Some(id));
-            assert_eq!(listed_channel_id(&event, "different"), None);
-        }
-        for (kind, flags) in [
-            ("group", vec![&["public"][..]]),
-            ("stream", vec![&["private"][..]]),
-            ("stream", vec![&["public"][..], &["closed"][..]]),
-            ("stream", vec![&["public"][..], &["unlisted"][..]]),
-            ("stream", vec![&["public"][..], &["archived", "true"][..]]),
-            ("stream", vec![&["public"][..], &["private"][..]]),
-            ("stream", vec![&["public"][..], &["name", "other"][..]]),
-            ("stream", vec![&["public"][..], &["d", "other"][..]]),
-        ] {
-            assert_eq!(
-                listed_channel_id(&metadata("ops", kind, &flags).0, "ops"),
-                None
-            );
-        }
     }
 }

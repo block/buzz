@@ -251,8 +251,7 @@ accept this one-shot WebSocket REQ after authentication.
 Send exactly one filter in this form. The `#t` marker together with `#n`
 selects this query mode. The values are query parameters and need not occur
 on the event. Use one name (1–255 characters, no NUL, no display prefix).
-Matching ignores ASCII case and treats wildcards literally. To confirm a
-previous match, add `"#d":["<channel UUID>"]` to the same filter.
+Matching ignores ASCII case and treats wildcards literally.
 
 The relay checks the connection's community, read permission and token scope.
 Only listed, undeleted, unarchived public streams and forums without the

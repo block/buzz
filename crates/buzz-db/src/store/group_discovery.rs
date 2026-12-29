@@ -180,8 +180,12 @@ impl Db {
         )
         .await?;
         // Keep the partial predicate of idx_channels_listed_name literal.
-        // Probe idx_events_addressable only for that channel. The second
-        // row lets an installation missing the unique index fail closed.
+        // Probe idx_events_addressable only for that channel, bounded by its
+        // creation time (with the same 1h clock slack as missing_kind_probe!)
+        // so PostgreSQL prunes monthly events partitions. Order newest-first
+        // matching NIP-16 / replaceable.rs in case historical data holds two
+        // live rows. The outer LIMIT 2 lets an installation missing the unique
+        // index fail closed.
         let rows = sqlx::query(
             "SELECT ch.name, e.id, e.pubkey, e.created_at, e.kind, e.tags, e.content,
                     e.sig, e.received_at, e.channel_id
@@ -191,7 +195,9 @@ impl Db {
                  FROM events
                  WHERE community_id = $1 AND channel_id = ch.id AND kind = 39000
                    AND pubkey = $3 AND deleted_at IS NULL
-                 LIMIT 2
+                   AND created_at >= ch.created_at - INTERVAL '1 hour'
+                 ORDER BY created_at DESC, id ASC
+                 LIMIT 1
              ) e ON true
              WHERE ch.community_id = $1 AND lower(ch.name) = lower($2)
                AND ch.visibility = 'open' AND NOT ch.unlisted
@@ -206,21 +212,26 @@ impl Db {
         .bind(allowed)
         .fetch_all(&mut *conn)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let pending = || crate::DbError::InvalidData("channel metadata unavailable".into());
-                let channel: Option<Uuid> = row.try_get("channel_id")?;
-                let id = channel.ok_or_else(pending)?;
-                let stored_name: String = row.try_get("name")?;
-                let stored = crate::event::row_to_stored_event(row)?.ok_or_else(pending)?;
-                if buzz_core::channel_lookup::listed_channel_id(&stored.event, &stored_name)
-                    != Some(id)
-                {
-                    return Err(pending());
-                }
-                Ok(stored)
-            })
-            .collect()
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            let stored_name: String = row.try_get("name")?;
+            // PostgreSQL lower() may fold non-ASCII characters; protocol
+            // matching ignores ASCII case only.
+            if !stored_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            let pending = || crate::DbError::InvalidData("channel metadata unavailable".into());
+            let id = row
+                .try_get::<Option<Uuid>, _>("channel_id")?
+                .ok_or_else(pending)?;
+            let stored = crate::event::row_to_stored_event(row)?.ok_or_else(pending)?;
+            if buzz_core::channel_lookup::listed_channel_id(&stored.event, &stored_name) != Some(id)
+            {
+                return Err(pending());
+            }
+            events.push(stored);
+        }
+        Ok(events)
     }
 
     /// Whether a live channel lacks any of its relay-signed discovery events.

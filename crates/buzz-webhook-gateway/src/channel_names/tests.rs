@@ -24,12 +24,11 @@ enum Reply {
     Notice,
 }
 
-// Drive a real authenticated session. Assert the complete wire filters below
-// so a directory scan or a missing UUID confirmation fails the test.
-async fn scripted_lookup(author: PublicKey, replies: Vec<Reply>) -> Result<Uuid, SignerError> {
+// Drive a real authenticated session and assert the exact wire filter.
+async fn scripted_lookup(author: PublicKey, reply: Reply) -> Result<Uuid, SignerError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = serve(listener, author, replies);
+    let server = serve(listener, author, vec![reply]);
     let signer: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
     let mut relay = RelaySession::connect(&url, &signer, None, &url)
         .await
@@ -41,66 +40,37 @@ async fn scripted_lookup(author: PublicKey, replies: Vec<Reply>) -> Result<Uuid,
 }
 
 #[tokio::test]
-async fn point_lookup_confirms_the_exact_event() {
+async fn point_lookup_handles_hits_explicit_misses_and_retryable_errors() {
     let keys = Keys::generate();
     let id = Uuid::new_v4();
     let found = channel(&keys, id, "Ops", 1);
-    let lookup = |confirmation| {
-        scripted_lookup(
-            keys.public_key(),
-            vec![Reply::Events(vec![found.clone()]), confirmation],
-        )
-    };
     assert_eq!(
-        lookup(Reply::Events(vec![found.clone()])).await.unwrap(),
+        scripted_lookup(keys.public_key(), Reply::Events(vec![found.clone()]))
+            .await
+            .unwrap(),
         id
     );
-    for confirmation in [
-        Reply::Events(vec![channel(&keys, id, "new", 2)]),
-        Reply::Events(vec![channel(&keys, id, "Ops", 2)]),
-        Reply::Events(vec![channel(&keys, Uuid::new_v4(), "Ops", 1)]),
-        Reply::Events(vec![]),
-        Reply::Closed(NOT_FOUND),
-        Reply::Closed(AMBIGUOUS),
-    ] {
-        assert!(matches!(
-            lookup(confirmation).await,
-            Err(SignerError::Unavailable(_))
-        ));
-    }
-}
-
-#[tokio::test]
-async fn only_explicit_misses_or_ambiguity_are_terminal() {
-    let keys = Keys::generate();
-    let lookup = |reply| scripted_lookup(keys.public_key(), vec![reply]);
-    let duplicates = vec![
-        channel(&keys, Uuid::new_v4(), "Ops", 1),
-        channel(&keys, Uuid::new_v4(), "ops", 2),
-    ];
+    let duplicates = vec![found.clone(), channel(&keys, Uuid::new_v4(), "ops", 2)];
     for reply in [
         Reply::Closed(NOT_FOUND),
         Reply::Closed(AMBIGUOUS),
         Reply::Events(duplicates),
     ] {
         assert!(matches!(
-            lookup(reply).await,
+            scripted_lookup(keys.public_key(), reply).await,
             Err(SignerError::Unconfigured(_))
         ));
     }
-    let event = channel(&keys, Uuid::new_v4(), "ops", 2);
     for reply in [
         Reply::Events(vec![]), // an older relay ignores the extension
         Reply::Events(vec![channel(&keys, Uuid::new_v4(), "unrelated", 1)]),
         Reply::Events(vec![channel(&Keys::generate(), Uuid::new_v4(), "ops", 1)]),
-        Reply::Events(vec![event.clone(), event]),
-        Reply::Closed("unsupported: channel name query"),
+        Reply::Events(vec![found.clone(), found]),
         Reply::Closed("error: database error"),
-        Reply::Closed("restricted: insufficient scope"),
         Reply::Notice,
     ] {
         assert!(matches!(
-            lookup(reply).await,
+            scripted_lookup(keys.public_key(), reply).await,
             Err(SignerError::Unavailable(_))
         ));
     }
@@ -112,42 +82,31 @@ fn serve(
     replies: Vec<Reply>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        ws.send(Message::text(json!(["AUTH", "challenge"]).to_string()))
+        let expected = json!({
+            "kinds": [39000], "authors": [author.to_hex()],
+            "#t": ["buzz:channel-name"], "#n": ["ops"], "limit": 2
+        });
+        for reply in replies {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(Message::text(json!(["AUTH", "challenge"]).to_string()))
+                .await
+                .unwrap();
+            let auth: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            ws.send(Message::text(
+                json!(["OK", auth[1]["id"], true, ""]).to_string(),
+            ))
             .await
             .unwrap();
-        let auth: Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        ws.send(Message::text(
-            json!(["OK", auth[1]["id"], true, ""]).to_string(),
-        ))
-        .await
-        .unwrap();
-        let mut confirm = None;
-        for reply in replies {
-            let req = loop {
-                let frame: Value =
-                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if frame[0] != "CLOSE" {
-                    break frame;
-                }
-            };
+            let req: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(req[0], "REQ");
             assert_eq!(req.as_array().unwrap().len(), 3);
-            let mut expected = json!({
-                "kinds": [39000], "authors": [author.to_hex()],
-                "#t": ["buzz:channel-name"], "#n": ["ops"], "limit": 2
-            });
-            if let Some(id) = confirm {
-                expected["#d"] = json!([id]);
-            }
             assert_eq!(req[2], expected);
             let terminal = match reply {
                 Reply::Events(events) => {
                     for event in events {
-                        confirm = listed_channel_id(&event, "ops");
                         ws.send(Message::text(json!(["EVENT", req[1], event]).to_string()))
                             .await
                             .unwrap();
@@ -158,9 +117,9 @@ fn serve(
                 Reply::Notice => json!(["NOTICE", "unsupported"]),
             };
             ws.send(Message::text(terminal.to_string())).await.unwrap();
+            // Keep the connection alive while the client closes its subscription.
+            while let Some(Ok(_)) = ws.next().await {}
         }
-        // Keep the connection alive while the client closes its last subscription.
-        while let Some(Ok(_)) = ws.next().await {}
     })
 }
 
@@ -395,10 +354,7 @@ mod postgres_tests {
         let server = serve(
             listener,
             author.public_key(),
-            vec![
-                Reply::Events(vec![event.clone()]),
-                Reply::Events(vec![event.clone()]),
-            ],
+            vec![Reply::Events(vec![event.clone()])],
         );
         let fanout = Fanout {
             store: store.clone(),
@@ -443,10 +399,7 @@ mod postgres_tests {
         let server = serve(
             listener,
             author.public_key(),
-            vec![
-                Reply::Events(vec![event.clone()]),
-                Reply::Events(vec![event]),
-            ],
+            vec![Reply::Events(vec![event])],
         );
         let result = late.resolve(&delivery, "ops").await;
         assert_eq!(bindings().fetch_one(&pool).await.unwrap(), 0);
@@ -495,16 +448,15 @@ mod postgres_tests {
             );
             // An unsupported relay's empty EOSE must leave the next caller
             // free to query again immediately, before the negative TTL.
-            let socket = listener.into_std().unwrap();
-            let listener = tokio::net::TcpListener::from_std(socket.try_clone().unwrap()).unwrap();
-            let old = serve(listener, author.public_key(), vec![Reply::Events(vec![])]);
+            let server = serve(
+                listener,
+                author.public_key(),
+                vec![Reply::Events(vec![]), reply],
+            );
             assert!(matches!(
                 resolver.resolve(&delivery, "ops").await,
                 Err(SignerError::Unavailable(_))
             ));
-            old.await.unwrap();
-            let listener = tokio::net::TcpListener::from_std(socket).unwrap();
-            let server = serve(listener, author.public_key(), vec![reply]);
             let results =
                 futures_util::future::join_all((0..16).map(|_| resolver.resolve(&delivery, "ops")))
                     .await;

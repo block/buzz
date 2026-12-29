@@ -442,11 +442,11 @@ Missing or ambiguous names fail during processing after intake. Check the
 delivery timeline. The intake acknowledgement alone does not prove delivery.
 
 On a cold miss the gateway requests signed metadata by name and verifies the
-relay signature, name and visibility. A second point query confirms the same
-UUID and event ID before saving the binding. Later sends use that UUID for the same
-community, integration, agent and normalized name, even after a rename
-or reuse of the old name. The normal membership and posting checks still
-apply. To target the replacement explicitly, supply its UUID. The gateway never
+relay signature, name and visibility before saving the binding. Later sends use
+that UUID for the same community, integration, agent and normalized name, even
+after a rename or reuse of the old name. The normal membership and posting
+checks still apply. To target the replacement explicitly, supply its UUID. The
+gateway never
 automatically redirects alerts to a new channel with the same name.
 
 For a name-only sender, verify the replacement UUID and posting permissions
@@ -474,8 +474,8 @@ requests for the same new name share a successful lookup in that process.
 A cache miss checks PostgreSQL first. Each process remembers up to 64
 recent missing or ambiguous names for five seconds. During that window a
 newly created channel may still appear missing. The gateway retries transient
-failures, including an older relay's empty response, missing or stale signed
-metadata and changes during confirmation, without caching them.
+failures, including an older relay's empty response and missing or stale signed
+metadata, without caching them.
 
 Each lookup has eight seconds, including time waiting for other lookups.
 No check makes the read and a concurrent rename atomic.

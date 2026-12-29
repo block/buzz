@@ -22,7 +22,7 @@ pub(super) async fn handle(
     access: &mut ReadLog,
 ) {
     let author = state.relay_keypair.public_key();
-    let Some((name, confirm)) = parse(filters, author) else {
+    let Some(name) = parse(filters, author) else {
         access.deny("invalid_channel_name_query");
         close_if_owner(sub, owner, Some("invalid: channel name query"), conn, state).await;
         return;
@@ -68,22 +68,11 @@ pub(super) async fn handle(
                 return Some(NOT_FOUND);
             }
             [event] => event,
-            [a, b] if a.channel_id == b.channel_id => {
-                access.error("duplicate_channel_metadata");
-                return Some(super::DATABASE_ERROR_CLOSED);
-            }
             _ => {
                 access.error("ambiguous_channel_name");
                 return Some(AMBIGUOUS);
             }
         };
-        // The database's lower() may also fold non-ASCII characters.
-        if confirm.is_some_and(|id| Some(id) != event.channel_id)
-            || buzz_core::channel_lookup::listed_channel_id(&event.event, name) != event.channel_id
-        {
-            access.served();
-            return Some(NOT_FOUND);
-        }
         if send_if_owner(sub, owner, RelayMessage::event(sub, &event.event), conn).await {
             access.queued_one();
             if send_if_owner(sub, owner, RelayMessage::eose(sub), conn).await {

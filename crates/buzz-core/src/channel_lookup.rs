@@ -15,18 +15,14 @@ pub const NOT_FOUND: &str = "not-found: no matching listed channel";
 pub const AMBIGUOUS: &str = "invalid: ambiguous listed channel name";
 const MARKER: &str = "buzz:channel-name";
 
-/// Look up one exact name, optionally confirming a previously returned UUID.
-pub fn filter(name: &str, author: PublicKey, confirm: Option<Uuid>) -> Filter {
-    let filter = Filter::new()
+/// Look up one exact listed channel name.
+pub fn filter(name: &str, author: PublicKey) -> Filter {
+    Filter::new()
         .kind(Kind::Custom(KIND_NIP29_GROUP_METADATA as u16))
         .author(author)
         .hashtag(MARKER)
         .custom_tag(SingleLetterTag::lowercase(Alphabet::N), name)
-        .limit(2);
-    match confirm {
-        Some(id) => filter.identifier(id.to_string()),
-        None => filter,
-    }
+        .limit(2)
 }
 
 /// Recognize the reserved marker even on mixed or otherwise invalid requests.
@@ -43,22 +39,16 @@ pub fn has_marker(filter: &Filter) -> bool {
 
 /// Only accept the exact query we know how to serve, including the relay key.
 /// Never silently discard another predicate or widen the query.
-pub fn parse(filters: &[Filter], author: PublicKey) -> Option<(&str, Option<Uuid>)> {
+pub fn parse(filters: &[Filter], author: PublicKey) -> Option<&str> {
     let [request] = filters else { return None };
-    let first = |letter| {
-        request
-            .generic_tags
-            .get(&SingleLetterTag::lowercase(letter))?
-            .first()
-    };
-    let name = first(Alphabet::N)?;
+    let name = request
+        .generic_tags
+        .get(&SingleLetterTag::lowercase(Alphabet::N))?
+        .first()?;
     if name.is_empty() || name.contains('\0') || name.chars().count() > MAX_CHANNEL_NAME_CHARS {
         return None;
     }
-    let confirm = first(Alphabet::D)
-        .and_then(|id| id.parse().ok())
-        .filter(|id: &Uuid| !id.is_nil());
-    (*request == filter(name, author, confirm)).then_some((name, confirm))
+    (*request == filter(name, author)).then_some(name.as_str())
 }
 
 /// Check the identity and visibility in kind:39000 independently of the
@@ -93,25 +83,43 @@ pub fn listed_channel_id(event: &Event, name: &str) -> Option<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nostr::{EventBuilder, Keys, Tag};
+
+    fn metadata(name: &str, kind: &str, flags: &[&[&str]]) -> (Event, Uuid) {
+        let id = Uuid::new_v4();
+        let mut tags = vec![
+            Tag::identifier(id.to_string()),
+            Tag::parse(["name", name]).unwrap(),
+            Tag::parse(["t", kind]).unwrap(),
+        ];
+        tags.extend(
+            flags
+                .iter()
+                .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+        );
+        (
+            EventBuilder::new(Kind::Custom(KIND_NIP29_GROUP_METADATA as u16), "")
+                .tags(tags)
+                .sign_with_keys(&Keys::generate())
+                .unwrap(),
+            id,
+        )
+    }
 
     #[test]
     fn channel_name_lookup_requires_one_exact_filter_for_this_relay() {
-        let author = nostr::Keys::generate().public_key();
-        let good = filter("ops", author, None);
+        let author = Keys::generate().public_key();
+        let good = filter("ops", author);
         assert!(!has_marker(&Filter::new().hashtag(MARKER)));
         assert!(has_marker(&good));
-        assert_eq!(
-            parse(std::slice::from_ref(&good), author),
-            Some(("ops", None))
-        );
+        assert_eq!(parse(std::slice::from_ref(&good), author), Some("ops"));
         assert!(parse(&[good.clone(), Filter::new()], author).is_none());
         for bad in [
-            filter("ops", nostr::Keys::generate().public_key(), None),
-            filter("", author, None),
-            filter("bad\0name", author, None),
-            filter(&"é".repeat(MAX_CHANNEL_NAME_CHARS + 1), author, None),
-            filter("ops", author, Some(Uuid::nil())),
-            good.clone().identifier("not-a-uuid"),
+            filter("ops", Keys::generate().public_key()),
+            filter("", author),
+            filter("bad\0name", author),
+            filter(&"é".repeat(MAX_CHANNEL_NAME_CHARS + 1), author),
+            good.clone().identifier(Uuid::new_v4().to_string()),
             good.clone().hashtag("system"),
             good.clone()
                 .custom_tag(SingleLetterTag::lowercase(Alphabet::N), "other"),
@@ -121,6 +129,30 @@ mod tests {
         ] {
             assert!(has_marker(&bad));
             assert!(parse(&[bad], author).is_none());
+        }
+    }
+
+    #[test]
+    fn only_active_listed_public_streams_and_forums_match() {
+        for kind in ["stream", "forum"] {
+            let (event, id) = metadata("Operations", kind, &[&["public"]]);
+            assert_eq!(listed_channel_id(&event, "operations"), Some(id));
+            assert_eq!(listed_channel_id(&event, "different"), None);
+        }
+        for (kind, flags) in [
+            ("group", vec![&["public"][..]]),
+            ("stream", vec![&["private"][..]]),
+            ("stream", vec![&["public"][..], &["closed"][..]]),
+            ("stream", vec![&["public"][..], &["unlisted"][..]]),
+            ("stream", vec![&["public"][..], &["archived", "true"][..]]),
+            ("stream", vec![&["public"][..], &["private"][..]]),
+            ("stream", vec![&["public"][..], &["name", "other"][..]]),
+            ("stream", vec![&["public"][..], &["d", "other"][..]]),
+        ] {
+            assert_eq!(
+                listed_channel_id(&metadata("ops", kind, &flags).0, "ops"),
+                None
+            );
         }
     }
 }
