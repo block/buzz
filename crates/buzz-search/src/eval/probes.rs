@@ -29,6 +29,11 @@ pub enum Shape {
     Rare2,
     /// The three rarest words.
     Rare3,
+    /// The words of `rare2` in prefix mode, which the app uses for most
+    /// searches: the last one may be the start of a longer word.
+    Prefix2,
+    /// The words of `rare3`, searched for the same way.
+    Prefix3,
     /// The two rarest words, the last one half typed.
     Partial,
     /// The rarest word, half typed.
@@ -43,9 +48,11 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape, in report order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Rare2,
         Self::Rare3,
+        Self::Prefix2,
+        Self::Prefix3,
         Self::Partial,
         Self::Partial1,
         Self::Accent,
@@ -58,6 +65,8 @@ impl Shape {
         match self {
             Self::Rare2 => "rare2",
             Self::Rare3 => "rare3",
+            Self::Prefix2 => "prefix2",
+            Self::Prefix3 => "prefix3",
             Self::Partial => "partial",
             Self::Partial1 => "partial1",
             Self::Accent => "accent",
@@ -69,8 +78,10 @@ impl Shape {
     /// The search mode its queries run in.
     pub fn mode(self) -> SearchMode {
         match self {
-            Self::Partial | Self::Partial1 => SearchMode::Prefix,
-            _ => SearchMode::FullText,
+            Self::Prefix2 | Self::Prefix3 | Self::Partial | Self::Partial1 => SearchMode::Prefix,
+            Self::Rare2 | Self::Rare3 | Self::Accent | Self::Stem | Self::Url => {
+                SearchMode::FullText
+            }
         }
     }
 }
@@ -183,8 +194,8 @@ pub(super) fn select(shape: Shape, text: &str, rarity: &Rarity) -> Option<Select
         Some(vec![chosen.position, next.position])
     };
     let positions = match shape {
-        Shape::Rare2 | Shape::Partial => first(2),
-        Shape::Rare3 => first(3),
+        Shape::Rare2 | Shape::Prefix2 | Shape::Partial => first(2),
+        Shape::Rare3 | Shape::Prefix3 => first(3),
         Shape::Partial1 => rarest
             .iter()
             .find(|word| word.text.chars().count() >= MIN_CUT_WORD_CHARS)
@@ -220,7 +231,7 @@ pub(super) fn query(shape: Shape, selector: &Selector, text: &str) -> Option<Str
 
 fn word_query(shape: Shape, positions: &[u32], words: &[Word]) -> Option<String> {
     let expected = match shape {
-        Shape::Rare3 => 3,
+        Shape::Rare3 | Shape::Prefix3 => 3,
         Shape::Partial1 => 1,
         _ => 2,
     };
@@ -362,6 +373,12 @@ mod tests {
             built(Shape::Rare3, text, &rarity).as_deref(),
             Some("flaky osprey tonight")
         );
+        for (prefix, rare) in [
+            (Shape::Prefix2, Shape::Rare2),
+            (Shape::Prefix3, Shape::Rare3),
+        ] {
+            assert_eq!(built(prefix, text, &rarity), built(rare, text, &rarity));
+        }
     }
 
     #[test]

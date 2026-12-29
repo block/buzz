@@ -36,7 +36,7 @@ buzz-admin search-eval probe --report probe.json > after.json
 buzz-admin search-eval invariants > invariants.json
 ```
 
-A probe run makes up to 350 searches per engine, one at a time. It leaves out
+A probe run makes up to 450 searches per engine, one at a time. It leaves out
 messages younger than an hour (`--min-age-secs`), so OpenSearch's indexing
 delay doesn't count against it. A search that fails, or whose hits can't be
 read, is tried once more. If it fails again, its probe is left out of the
@@ -62,11 +62,17 @@ nearer to the top that message ranks.
 | --- | --- | --- |
 | `rare2` | The message's two rarest words | Both engines find it |
 | `rare3` | Its three rarest words | Both engines find it |
+| `prefix2` | The words of `rare2`, in `prefix` mode | Both engines find it |
+| `prefix3` | The words of `rare3`, in `prefix` mode | Both engines find it |
 | `url` | A link's host and longest path segment | Postgres finds it only if the message also holds the segment outside the link |
 | `accent` | A word without its accents, and another word | Postgres can't find it |
 | `stem` | The singular of a plural, and another word | Postgres can't find it |
 | `partial` | The two rarest words, the last one half typed | OpenSearch may miss it |
 | `partial1` | The rarest word, half typed | OpenSearch can't find it |
+
+The app searches in `prefix` mode, in which the last word may be the start of a
+longer one, unless the search has quotes or excludes a word. `prefix2`, `prefix3`,
+`partial` and `partial1` run in that mode, and the others in `fulltext`.
 
 Words joined to others, such as `search/index.rs` or `a.b.c`, are never used
 as query words. Postgres stores them as one word, so it would always miss. Nor

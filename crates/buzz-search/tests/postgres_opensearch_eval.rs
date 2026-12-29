@@ -310,7 +310,7 @@ async fn each_shape_ranks_as_its_engine_can() {
         scores(&report, Engine::Postgres),
         scores(&report, Engine::OpenSearch),
     );
-    for shape in [Shape::Rare2, Shape::Rare3] {
+    for shape in [Shape::Rare2, Shape::Rare3, Shape::Prefix2, Shape::Prefix3] {
         assert_eq!(postgres[&shape], (1.0, 1.0), "postgres {shape:?}");
         assert_eq!(opensearch[&shape], (1.0, 1.0), "opensearch {shape:?}");
     }
@@ -330,6 +330,42 @@ async fn each_shape_ranks_as_its_engine_can() {
         assert!(!saved.contains(text), "the report holds {text:?}");
     }
 
+    world.close().await;
+}
+
+/// The other message ends in a longer word than the target. Only a search in
+/// prefix mode returns it: Postgres takes the last word as the start of a
+/// longer one, and OpenSearch makes it optional.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn whole_words_are_searched_in_prefix_mode_too() {
+    let world = World::new().await;
+    let target = "tamsin marlowbrook quarryfield";
+    let target = world.post(&world.person, world.channel, target, DAY).await;
+    let longer = "tamsin marlowbrook quarryfieldworks";
+    world
+        .post(&world.person, world.channel, longer, 2 * DAY)
+        .await;
+    world.index_all().await;
+
+    let report = world.probe(ProbeSource::Sample).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    for (shape, hits) in [
+        (Shape::Rare2, 1),
+        (Shape::Rare3, 1),
+        (Shape::Prefix2, 2),
+        (Shape::Prefix3, 2),
+    ] {
+        let mut results = report.results.iter();
+        let result = results
+            .find(|result| result.probe.shape == shape && result.probe.event_id.0 == target)
+            .expect("a probe of the target");
+        for engine in BOTH {
+            let rank = &result.ranks[&engine];
+            assert!(rank.rank.is_some(), "{engine:?} misses {shape:?}");
+            assert_eq!(rank.top10.hits, hits, "{engine:?} {shape:?}");
+        }
+    }
     world.close().await;
 }
 

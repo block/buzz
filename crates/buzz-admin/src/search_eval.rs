@@ -22,7 +22,7 @@ pub enum SearchEvalCommand {
         #[command(flatten)]
         target: Target,
         /// Most probes to run, shared evenly between the query shapes.
-        #[arg(long, default_value_t = 350)]
+        #[arg(long, default_value_t = 450)]
         probes: usize,
         /// Messages to count how rare each word is over.
         #[arg(long, default_value_t = 5_000)]

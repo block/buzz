@@ -18,8 +18,8 @@ pub const REPORT_VERSION: u32 = 1;
 /// message also holds it elsewhere, so a win on them says little of ranking.
 pub(super) const CLEAR_WIN_SHAPES: [Shape; 2] = [Shape::Rare2, Shape::Rare3];
 
-/// Every shape but the half-typed words: links, and the two that need accents
-/// or word endings folded, too.
+/// The whole-word shapes in full-text mode: links, and the two that need
+/// accents or word endings folded, too.
 const FULL_SHAPES: [Shape; 5] = [
     Shape::Rare2,
     Shape::Rare3,

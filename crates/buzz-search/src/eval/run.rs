@@ -40,10 +40,10 @@ pub struct ProbeOptions {
 }
 
 impl ProbeOptions {
-    /// The usual run: up to 350 probes over a corpus of 5,000 messages.
+    /// The usual run: up to 450 probes over a corpus of 5,000 messages.
     pub fn new(seed: u64, now: i64) -> Self {
         Self {
-            probes: 350,
+            probes: 450,
             corpus: 5_000,
             seed,
             now,
