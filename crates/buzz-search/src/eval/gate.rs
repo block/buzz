@@ -73,7 +73,8 @@ pub struct GateInput<'a> {
 }
 
 impl GateInput<'_> {
-    /// The usual shapes OpenSearch must win on: `rare2` and `rare3`.
+    /// The usual shapes OpenSearch must win on: `rare2`, `rare3`, `prefix2`
+    /// and `prefix3`.
     pub fn default_clear_win_shapes() -> &'static [Shape] {
         &CLEAR_WIN_SHAPES
     }
@@ -141,10 +142,11 @@ pub struct GateReport {
     pub shapes: Vec<MergedScores>,
     /// Scores over every shape but the half-typed words. In no gate.
     pub full_mean: MergedScores,
-    /// Scores over `rare2`, `rare3` and `url`. In no gate.
+    /// Scores over `rare2`, `rare3`, `prefix2`, `prefix3` and `url`. In no
+    /// gate.
     pub gated_mean_with_url: MergedScores,
-    /// The picks the side-by-side gate counts: those of `rare2`, `rare3` and
-    /// `url`.
+    /// The picks the side-by-side gate counts: those of `rare2`, `rare3`,
+    /// `prefix2`, `prefix3` and `url`.
     pub picks: Option<Picks>,
 }
 
@@ -315,7 +317,8 @@ fn check(input: &GateInput<'_>) -> Result<Uuid, EvalError> {
             .iter()
             .all(|shape| SIDE_BY_SIDE_SHAPES.contains(shape))
     {
-        return invalid("a clear win counts rare2, rare3 and url only, each once");
+        let names = SIDE_BY_SIDE_SHAPES.map(Shape::label).join(", ");
+        return invalid(&format!("a clear win counts only {names}, each once"));
     }
     Ok(community)
 }
@@ -755,10 +758,31 @@ mod tests {
         });
         let report = trial.report();
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
-        assert_eq!(report.clear_win.shapes, [Shape::Rare2, Shape::Rare3]);
+        assert_eq!(report.clear_win.shapes, CLEAR_WIN_SHAPES);
         // They are reported beside it.
         assert!(report.gated_mean_with_url.paired.unwrap().mrr.low > 0.0);
         assert!(report.full_mean.paired.unwrap().mrr.low > 0.0);
+    }
+
+    #[test]
+    fn a_loss_in_prefix_mode_undoes_a_win_in_full_text_mode() {
+        let mut trial = Trial::new(|shape, n| match shape {
+            Shape::Prefix2 | Shape::Prefix3 => (Some(1), Some(10)),
+            _ => clear_win(shape, n),
+        });
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        assert_eq!(trial.verdict(Gate::NoShapeWorse), Outcome::Fail);
+        trial.clear_win_shapes = &[Shape::Rare2, Shape::Rare3];
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Pass);
+
+        // Nor do reports without the prefix shapes say anything of them.
+        let mut trial = Trial::new(clear_win);
+        for report in &mut trial.probes {
+            let prefix = [Shape::Prefix2, Shape::Prefix3];
+            report.results.retain(|r| !prefix.contains(&r.probe.shape));
+        }
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Inconclusive);
+        assert_eq!(trial.verdict(Gate::NoShapeWorse), Outcome::Inconclusive);
     }
 
     #[test]
@@ -772,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn links_change_the_side_by_side_and_accents_and_stems_do_not() {
+    fn links_and_prefix_mode_change_the_side_by_side_and_accents_and_stems_do_not() {
         // The verdict on some picks for OpenSearch and for Postgres, after one
         // of them takes 60 more of one shape.
         let after = |shape, counted: (usize, usize), pick| {
@@ -788,9 +812,10 @@ mod tests {
             let few = after(shape, (20, 0), Pick::OpenSearch);
             assert_eq!(few, Outcome::Inconclusive);
         }
-        let links = Shape::Url;
-        assert_eq!(after(links, (21, 9), Pick::Postgres), Outcome::Fail);
-        assert_eq!(after(links, (9, 21), Pick::OpenSearch), Outcome::Pass);
+        for shape in [Shape::Url, Shape::Prefix2, Shape::Prefix3] {
+            assert_eq!(after(shape, (21, 9), Pick::Postgres), Outcome::Fail);
+            assert_eq!(after(shape, (9, 21), Pick::OpenSearch), Outcome::Pass);
+        }
     }
 
     #[test]
@@ -903,6 +928,7 @@ mod tests {
         let of_trial = |trial: &mut Trial, failed| trial.probes[2].failed.push(failed);
         let of_baseline = |trial: &mut Trial, failed| trial.baseline.failed.push(failed);
         assert_eq!(spoiled(of_trial, Shape::Url), Outcome::Inconclusive);
+        assert_eq!(spoiled(of_trial, Shape::Prefix2), Outcome::Inconclusive);
         assert_eq!(spoiled(of_baseline, Shape::Url), Outcome::Inconclusive);
         // In no gate, so it is missing from none.
         assert_eq!(spoiled(of_trial, Shape::Partial1), Outcome::Pass);
@@ -941,12 +967,17 @@ mod tests {
         assert_eq!(pilot, Outcome::Inconclusive);
         let other = side_by_side(|judgments| judgments.judged[0].probe.event_id.0 = [255; 32]);
         assert_eq!(other, Outcome::Inconclusive);
-        // Asked for, but every link was skipped.
+        // Asked for, but every search of one shape was skipped.
         let no_links = side_by_side(|judgments| {
             judgments.judged.retain(|j| j.probe.shape != Shape::Url);
             judgments.comparisons = judgments.judged.len();
         });
         assert_eq!(no_links, Outcome::Inconclusive);
+        let no_prefix = side_by_side(|judgments| {
+            judgments.judged.retain(|j| j.probe.shape != Shape::Prefix3);
+            judgments.comparisons = judgments.judged.len();
+        });
+        assert_eq!(no_prefix, Outcome::Inconclusive);
     }
 
     #[test]
@@ -967,9 +998,10 @@ mod tests {
     fn scores_on_a_limit_are_on_its_right_side() {
         // 95 of 100 on each of three shapes, whose mean is just below 0.95 in
         // floating point.
+        const THREE: &[Shape] = &[Shape::Rare2, Shape::Rare3, Shape::Url];
         let found = |n: u8, of: u8, rank| (n < of).then_some(rank);
         let mut trial = Trial::new(|_, n| (found(n, 95, 10), found(n, 95, 1)));
-        trial.clear_win_shapes = &SIDE_BY_SIDE_SHAPES;
+        trial.clear_win_shapes = THREE;
         assert_eq!(trial.report().verdict, Outcome::Pass);
         // One shape gains 15 points, so the three gain 5 on average.
         let mut trial = Trial::new(|shape, n| match shape {
@@ -977,7 +1009,7 @@ mod tests {
             _ => (found(n, 40, 1), found(n, 40, 1)),
         });
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
-        trial.clear_win_shapes = &SIDE_BY_SIDE_SHAPES;
+        trial.clear_win_shapes = THREE;
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Pass);
         trial.thresholds.margin_top3 = Some(0.051);
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);

@@ -101,8 +101,8 @@ For each shape and engine, the report gives:
 When both engines ran, `paired` gives OpenSearch minus Postgres with a 95%
 interval. Three means follow, each giving its shapes the same weight:
 
-- `gated_mean`: `rare2` and `rare3`. This is the one to decide on, since it
-  compares ranking alone
+- `gated_mean`: `rare2`, `rare3`, `prefix2` and `prefix3`. This is the one to
+  decide on, since it compares ranking alone, in both search modes
 - `gated_mean_with_url`: the same with `url`. Postgres stores a link's path as
   one word and so misses nearly every `url` probe
 - `full_mean`: the same with `url`, `accent` and `stem`. Postgres can't answer
@@ -165,15 +165,16 @@ buzz-admin search-eval side-by-side probe.json \
 - Two equal lists are recorded as a tie without asking.
 
 In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
-out, with its 95% interval. It covers `rare2`, `rare3` and `url`, the shapes
-whose picks the [verdict](#reach-a-verdict) counts. That is one more than in a
-probe report's `gated_mean`, which leaves out `url`. `gated_with_folding` adds
-`accent` and `stem`, which Postgres can't answer whatever its ranking, and
-`shapes` gives each shape on its own.
+out, with its 95% interval. It covers `rare2`, `rare3`, `prefix2`, `prefix3`
+and `url`, the shapes whose picks the [verdict](#reach-a-verdict) counts. That
+is one more than in a probe report's `gated_mean`, which leaves out `url`.
+`gated_with_folding` adds `accent` and `stem`, which Postgres can't answer
+whatever its ranking, and `shapes` gives each shape on its own.
 
-The verdict needs 30 counted picks that weren't ties. Two comparisons in five
+The verdict needs 30 counted picks that weren't ties. Two comparisons in seven
 are of `accent` and `stem`, and rare words often give equal lists, so ask for
-many more than 30. To judge only what counts, add `--shapes rare2,rare3,url`.
+many more than 30. To judge only what counts, add
+`--shapes rare2,rare3,prefix2,prefix3,url`.
 
 ## Reach a verdict
 
@@ -194,19 +195,20 @@ are `inconclusive`. All are between 0 and 1, so `0.05` is five points of `mrr`
 or five in a hundred messages. The baseline is a `--postgres-only` report. Give
 one probe report a day: if you ran one again, leave the first run out.
 
-OpenSearch has to win on the mean of `rare2` and `rare3`. `url` is left out
-because Postgres misses nearly every one by the way it stores links, so a win
-there says little about ranking. It still counts in `no_shape_worse` and
-`side_by_side`. `--clear-win-shapes` changes the shapes in that mean. If you
-need it, fix it with the margins.
+OpenSearch has to win on the mean of `rare2`, `rare3`, `prefix2` and `prefix3`.
+Each counts the same, so a loss in prefix mode, which the app uses, weighs
+against a win in full-text mode. `url` is left out because Postgres misses nearly
+every one by the way it stores links, so a win there says little about ranking.
+It still counts in `no_shape_worse` and `side_by_side`. `--clear-win-shapes`
+changes the shapes in that mean. If you need it, fix it with the margins.
 
 | Gate | Passes when |
 | --- | --- |
 | `source` | There are reports from 7 different days, all later than the baseline. Neither they nor the baseline have failed searches |
 | `invariants` | Every invariants report is later than the baseline, and from the first probe report's day or later. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained |
-| `clear_win` | Over `rare2` and `rare3`, or the `--clear-win-shapes` given, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages |
+| `clear_win` | Over `rare2`, `rare3`, `prefix2` and `prefix3`, or the `--clear-win-shapes` given, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages |
 | `no_shape_worse` | For each shape but `partial` and `partial1`, no interval goes further below zero than the tolerance. Each shape needs 100 different messages |
-| `side_by_side` | The judgments are of one of the probe reports, and `rare2`, `rare3` and `url` were each judged. Every comparison is judged. Of the picks of those three shapes, at least 30 weren't ties, and the win rate's interval is above one half |
+| `side_by_side` | The judgments are of one of the probe reports, and `rare2`, `rare3`, `prefix2`, `prefix3` and `url` were each judged. Every comparison is judged. Of the picks of those five shapes, at least 30 weren't ties, and the win rate's interval is above one half |
 
 `partial` and `partial1` count in no gate. The verdict is `fail` if a gate
 fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says

@@ -13,20 +13,30 @@ use super::{Engine, EvalError};
 /// Version of the report format. A reader refuses another version.
 pub const REPORT_VERSION: u32 = 1;
 
-/// The shapes OpenSearch has to win on. Links are not among them: Postgres
+/// The shapes OpenSearch has to win on: whole words, in full-text mode and in
+/// prefix mode, which the app uses. Links are not among them: Postgres
 /// stores a link's path as one word and finds a segment of it only where the
 /// message also holds it elsewhere, so a win on them says little of ranking.
-pub(super) const CLEAR_WIN_SHAPES: [Shape; 2] = [Shape::Rare2, Shape::Rare3];
+pub(super) const CLEAR_WIN_SHAPES: [Shape; 4] =
+    [Shape::Rare2, Shape::Rare3, Shape::Prefix2, Shape::Prefix3];
 
 /// The shapes whose picks count in the side-by-side. Links are among them
 /// because people search for them.
-pub(super) const SIDE_BY_SIDE_SHAPES: [Shape; 3] = [Shape::Rare2, Shape::Rare3, Shape::Url];
+pub(super) const SIDE_BY_SIDE_SHAPES: [Shape; 5] = [
+    Shape::Rare2,
+    Shape::Rare3,
+    Shape::Prefix2,
+    Shape::Prefix3,
+    Shape::Url,
+];
 
 /// Every shape but the half-typed words: links, and the two that need accents
 /// or word endings folded, too.
-pub(super) const FULL_SHAPES: [Shape; 5] = [
+pub(super) const FULL_SHAPES: [Shape; 7] = [
     Shape::Rare2,
     Shape::Rare3,
+    Shape::Prefix2,
+    Shape::Prefix3,
     Shape::Url,
     Shape::Accent,
     Shape::Stem,
@@ -251,7 +261,8 @@ pub struct ProbeReport {
     pub dropped: Dropped,
     /// Probes left out because a search failed.
     pub failed: Vec<FailedSearch>,
-    /// The mean the switch decision rests on: `rare2` and `rare3`.
+    /// The mean the switch decision rests on: `rare2`, `rare3`, `prefix2` and
+    /// `prefix3`.
     pub gated_mean: MeanReport,
     /// The same with `url`, which Postgres can seldom answer: a win here may
     /// be that alone.
@@ -581,13 +592,16 @@ pub(super) mod tests {
             result(5, Shape::Stem, None, Some(1)),
             result(6, Shape::Partial, Some(1), None),
             result(7, Shape::Partial1, Some(1), None),
+            result(8, Shape::Prefix2, Some(1), Some(1)),
+            result(9, Shape::Prefix3, Some(1), Some(1)),
         ];
         let all = report(results.clone());
         assert_eq!(all.gated_mean.paired.unwrap().mrr.mean, 0.0);
         let with_url = all.gated_mean_with_url.paired.unwrap().mrr.mean;
-        assert!((with_url - 1.0 / 3.0).abs() < 1e-9);
+        assert!((with_url - 1.0 / 5.0).abs() < 1e-9);
         let full = all.full_mean.paired.unwrap();
-        assert_eq!((full.mrr.mean, full.worse), (0.6, 0));
+        assert!((full.mrr.mean - 3.0 / 7.0).abs() < 1e-9);
+        assert_eq!(full.worse, 0);
 
         // A shape without probes leaves its means empty rather than resting
         // them on the others.
@@ -596,6 +610,13 @@ pub(super) mod tests {
         assert!(missing.gated_mean_with_url.paired.is_none());
         assert!(missing.gated_mean_with_url.engines.is_empty());
         assert!(missing.gated_mean.paired.is_some());
+
+        // Prefix mode, which the app uses, is in every mean.
+        let mut lost = all.results;
+        lost[7].ranks = result(8, Shape::Prefix2, Some(1), None).ranks;
+        let lost = report(lost);
+        assert_eq!(lost.gated_mean.paired.unwrap().mrr.mean, -0.25);
+        assert_eq!(lost.gated_mean_with_url.paired.unwrap().mrr.mean, 0.0);
     }
 
     #[test]

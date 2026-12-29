@@ -440,7 +440,8 @@ pub struct JudgingSummary {
     pub judged: usize,
     /// Those not shown, by reason.
     pub skipped: BTreeMap<SkipReason, usize>,
-    /// The picks the switch decision counts: over `rare2`, `rare3` and `url`.
+    /// The picks the switch decision counts: over `rare2`, `rare3`,
+    /// `prefix2`, `prefix3` and `url`.
     pub gated: Picks,
     /// The same with `accent` and `stem`, which Postgres can't answer by
     /// design.
@@ -576,7 +577,7 @@ mod tests {
 
     fn session(shapes: &[Shape], comparisons: usize) -> (ProbeReport, Judgments) {
         let mut results = Vec::new();
-        for (n, shape) in Shape::ALL.into_iter().cycle().take(70).enumerate() {
+        for (n, shape) in Shape::ALL.into_iter().cycle().take(90).enumerate() {
             results.push(result(n as u8, shape, Some(1), Some(1)));
         }
         let report = report(results);
@@ -649,13 +650,15 @@ mod tests {
             judgment(4, Shape::Stem, Pick::OpenSearch),
             judgment(5, Shape::Accent, Pick::OpenSearch),
             judgment(6, Shape::Partial1, Pick::Postgres),
+            judgment(7, Shape::Prefix2, Pick::OpenSearch),
+            judgment(8, Shape::Prefix3, Pick::Postgres),
         ];
         let summary = session.summary();
-        assert_eq!(summary.gated.decisive(), 2);
-        assert_eq!((summary.gated.opensearch, summary.gated.ties), (1, 1));
+        assert_eq!(summary.gated.decisive(), 4);
+        assert_eq!((summary.gated.opensearch, summary.gated.ties), (2, 1));
         assert_eq!(summary.gated.win_rate.unwrap().rate, 0.5);
         let with_folding = summary.gated_with_folding;
-        assert_eq!((with_folding.opensearch, with_folding.postgres), (3, 1));
+        assert_eq!((with_folding.opensearch, with_folding.postgres), (4, 2));
         assert_eq!(summary.shapes[&Shape::Partial1].postgres, 1);
         assert_eq!(summary.graded, 0);
     }
