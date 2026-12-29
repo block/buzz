@@ -587,8 +587,28 @@ async fn backfill(
     let value = value.ok_or_else(|| {
         CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))
     })?;
-    conclude_backfill(status, &value, request_id)?;
-    print(value)
+    let (shown, concluded) = backfill_report(status, value, request_id);
+    if let Some(value) = shown {
+        print(value)?;
+    }
+    concluded
+}
+
+/// What a backfill answer prints and how the command ends. A control answer
+/// whose request ID matches carries the backfill's current state, so it prints
+/// on every outcome, conflicts and failed validations included.
+fn backfill_report(
+    status: StatusCode,
+    value: Value,
+    request_id: Option<Uuid>,
+) -> (Option<Value>, Result<(), CliError>) {
+    let concluded = conclude_backfill(status, &value, request_id);
+    let shown = match &concluded {
+        Ok(()) => true,
+        Err(CliError::DeliveryUnknown(_)) => false,
+        Err(_) => request_id.is_some(),
+    };
+    (shown.then_some(value), concluded)
 }
 
 /// Print a propose or approve answer. Executed is not successful: an
