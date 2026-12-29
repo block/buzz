@@ -401,7 +401,13 @@ async fn nip34_visibility_follows_current_binding() {
         .remove_member(channel_scope, &reader_bytes, &owner_bytes)
         .await
         .unwrap();
-    super::event::deliver_pubsub_event(&state, tenant.community(), &stored_issue).await;
+    super::event::deliver_pubsub_event(
+        &state,
+        tenant.community(),
+        &stored_issue,
+        crate::subscription::FanoutRoute::Channel,
+    )
+    .await;
     assert!(reader_rx.try_recv().is_err());
     expect_delivery(&mut owner_rx, &issue);
     assert!(req_event_ids(&state, &tenant, &reader, filter.clone())
@@ -588,7 +594,13 @@ async fn assert_metadata_audience(
     super::event::fan_out_event_to_local_subscribers(state, tenant.community(), &stored).await;
     expect_delivery(&mut member_rx, event);
     assert!(outsider_rx.try_recv().is_err());
-    super::event::deliver_pubsub_event(state, tenant.community(), &stored).await;
+    super::event::deliver_pubsub_event(
+        state,
+        tenant.community(),
+        &stored,
+        crate::subscription::FanoutRoute::Channel,
+    )
+    .await;
     expect_delivery(&mut member_rx, event);
     assert!(outsider_rx.try_recv().is_err());
 }
@@ -695,7 +707,13 @@ async fn nip34_patch_series_inherits_repository_audience() {
     super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
     expect_delivery(&mut member_live, &ordinary);
     expect_delivery(&mut outsider_live, &ordinary);
-    super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+    super::event::deliver_pubsub_event(
+        &state,
+        tenant.community(),
+        &stored,
+        crate::subscription::FanoutRoute::Channel,
+    )
+    .await;
     expect_delivery(&mut member_live, &ordinary);
     expect_delivery(&mut outsider_live, &ordinary);
 
@@ -766,7 +784,13 @@ async fn nip34_mixed_ancestry_waits_for_parents_and_retains_tombstones() {
     publish(&state, &tenant, &member, &tip).await;
     let stored = StoredEvent::new(tip.clone(), None);
     super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
-    super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+    super::event::deliver_pubsub_event(
+        &state,
+        tenant.community(),
+        &stored,
+        crate::subscription::FanoutRoute::Channel,
+    )
+    .await;
     for (reader, live) in [(&member, &mut member_live), (&outsider, &mut outsider_live)] {
         let filter = json!({"ids": [tip.id.to_hex()]});
         assert!(
@@ -786,7 +810,13 @@ async fn nip34_mixed_ancestry_waits_for_parents_and_retains_tombstones() {
         publish(&state, &tenant, &member, ancestor).await;
         super::event::fan_out_event_to_local_subscribers(&state, tenant.community(), &stored).await;
         assert!(outsider_live.try_recv().is_err());
-        super::event::deliver_pubsub_event(&state, tenant.community(), &stored).await;
+        super::event::deliver_pubsub_event(
+            &state,
+            tenant.community(),
+            &stored,
+            crate::subscription::FanoutRoute::Channel,
+        )
+        .await;
         assert!(outsider_live.try_recv().is_err());
     }
     assert_metadata_audience(

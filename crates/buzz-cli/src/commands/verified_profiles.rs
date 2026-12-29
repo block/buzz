@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use futures_util::{StreamExt, TryStreamExt};
 use nostr::Event;
 use serde_json::{json, Value};
 
@@ -19,6 +20,8 @@ const KIND: u16 = buzz_core::kind::KIND_VERIFIED_PROFILE as u16;
 
 /// Subjects per query, keeping each REQ inside relay filter limits.
 const SUBJECTS_PER_QUERY: usize = 128;
+/// Relay reads a lookup keeps in flight at once.
+pub(crate) const READS_IN_FLIGHT: usize = 4;
 
 /// A verified name as the relay last published it. Historical: it records the
 /// issuer's name-to-key assertion at `verified_at`, never current access.
@@ -64,6 +67,9 @@ pub(crate) struct Authority {
 /// authoritative absence.
 pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliError> {
     let malformed = |what: &str| CliError::Other(format!("relay info document: {what}"));
+    let info = info
+        .as_object()
+        .ok_or_else(|| malformed("not a JSON object"))?;
     let Some(federated) = info.get("federated_identity") else {
         return Ok(None);
     };
@@ -87,13 +93,18 @@ pub(crate) fn parse_discovery(info: &Value) -> Result<Option<Authority>, CliErro
 }
 
 /// The key that signs this community's verified profiles, if it advertises any.
+///
+/// A relay that answers 404 serves no NIP-11 document and advertises nothing,
+/// so its people have kind:0 names only. Any other failure, or a body that is
+/// not a JSON object, is an error: it may hide an advertisement.
 pub(crate) async fn discover_authority(client: &BuzzClient) -> Result<Option<Authority>, CliError> {
-    let raw = client
-        .get_public("/")
-        .await
-        .map_err(|e| CliError::Other(format!("failed to fetch relay info document: {e}")))?;
+    let raw = match client.get_public("/").await {
+        Ok(raw) => raw,
+        Err(CliError::Relay { status: 404, .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let info: Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("relay info document is not valid JSON: {e}")))?;
+        .map_err(|e| CliError::Other(format!("relay info document is not JSON: {e}")))?;
     parse_discovery(&info)
 }
 
@@ -107,18 +118,25 @@ pub(crate) async fn fetch_verified_profiles(
     let mut subjects: Vec<String> = pubkeys.iter().map(|p| p.to_ascii_lowercase()).collect();
     subjects.sort();
     subjects.dedup();
+    let pages = futures_util::stream::iter(subjects.chunks(SUBJECTS_PER_QUERY))
+        .map(|chunk| async move {
+            let filter = json!({
+                "kinds": [KIND],
+                "authors": [authority],
+                "#d": chunk,
+                "limit": chunk.len(),
+            });
+            let raw = client.query(&filter).await?;
+            let events: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
+                CliError::Other(format!("failed to parse verified profile response: {e}"))
+            })?;
+            Ok::<_, CliError>((chunk, events))
+        })
+        .buffer_unordered(READS_IN_FLIGHT)
+        .try_collect::<Vec<_>>()
+        .await?;
     let mut verified = HashMap::new();
-    for chunk in subjects.chunks(SUBJECTS_PER_QUERY) {
-        let filter = json!({
-            "kinds": [KIND],
-            "authors": [authority],
-            "#d": chunk,
-            "limit": chunk.len(),
-        });
-        let raw = client.query(&filter).await?;
-        let events: Vec<Value> = serde_json::from_str(&raw).map_err(|e| {
-            CliError::Other(format!("failed to parse verified profile response: {e}"))
-        })?;
+    for (chunk, events) in pages {
         verified.extend(
             verified_profiles_from_events(&events, authority)
                 .into_iter()
@@ -324,6 +342,10 @@ mod tests {
             json!({"federated_identity": {"public_profile": {"kind": 30382}}}),
             json!({"self": "nothex", "federated_identity": {"public_profile": {"kind": 30382}}}),
             json!({"self": key, "federated_identity": "on"}),
+            json!(null),
+            json!([]),
+            json!("ok"),
+            json!(123),
         ] {
             assert!(parse_discovery(&bad).is_err(), "{bad}");
         }
@@ -498,5 +520,49 @@ mod tests {
         let upper = Keys::generate().public_key().to_hex().to_uppercase();
         let event = sign(&relay, 30382, "", &tag_pairs(&upper, &[]), AT);
         assert!(verified_profiles_from_events(&[event], &authority).is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_treats_only_a_missing_document_as_no_verified_profiles() {
+        use axum::http::StatusCode;
+        for (status, body, missing) in [
+            (404, "not found", true),
+            (200, "<html>hi</html>", false),
+            (403, "forbidden", false),
+            (405, "method not allowed", false),
+            (406, "not acceptable", false),
+            (410, "gone", false),
+            (200, "[]", false),
+            (200, "null", false),
+            (200, "\"ok\"", false),
+            (200, "123", false),
+            (200, "{}", true),
+            (429, "slow down", false),
+            (500, "oops", false),
+        ] {
+            let app = axum::Router::new().route(
+                "/",
+                axum::routing::get(
+                    move || async move { (StatusCode::from_u16(status).unwrap(), body) },
+                ),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = BuzzClient::new(
+                format!("http://{addr}"),
+                crate::credentials::Credentials::from_keys(Keys::generate()),
+            )
+            .unwrap();
+            let found = discover_authority(&client).await;
+            if missing {
+                assert!(found.unwrap().is_none(), "{status} {body}");
+            } else {
+                // Only a rate limit is worth retrying.
+                let error = found.unwrap_err();
+                let retryable = crate::error::is_retryable_error(&error);
+                assert_eq!(retryable, status == 429, "{status} {body}: {error}");
+            }
+        }
     }
 }

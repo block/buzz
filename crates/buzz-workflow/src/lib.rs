@@ -1143,8 +1143,10 @@ fn event_is_reply(event: &nostr::Event) -> bool {
 ///
 /// Rules:
 /// - not a member ⇒ deny, always;
-/// - a role that cannot write (`guest`, or a role this build does not
-///   know) ⇒ deny: a run acts as its owner, and a guest cannot write;
+/// - a role that cannot write the channel (`guest`, `writer`, or a role this
+///   build does not know) ⇒ deny: a run acts as its owner, and neither a guest
+///   nor a writer may; a run also reads the channel's events, which a writer
+///   may not;
 /// - member or bot ⇒ allowed for ordinary definitions;
 /// - elevated definitions ⇒ only `owner` / `admin` roles.
 fn owner_authority_allows(role: Option<&str>, needs_elevated: bool) -> bool {
@@ -1154,7 +1156,7 @@ fn owner_authority_allows(role: Option<&str>, needs_elevated: bool) -> bool {
     if needs_elevated {
         role.is_elevated()
     } else {
-        role.can_post()
+        role.can_write_channel()
     }
 }
 
@@ -2002,6 +2004,7 @@ steps:
         for elevated in [false, true] {
             assert!(!owner_authority_allows(None, elevated));
             assert!(!owner_authority_allows(Some("guest"), elevated));
+            assert!(!owner_authority_allows(Some("writer"), elevated));
             assert!(!owner_authority_allows(Some("superuser"), elevated));
         }
     }

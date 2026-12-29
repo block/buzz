@@ -1630,6 +1630,7 @@ async fn fan_out_from_another_pod(f: &Fixture, channel: Uuid, name: &str) -> Str
         buzz_pubsub::ChannelEvent {
             community_id: f.tenant.community(),
             topic: buzz_pubsub::EventTopic::Channel(channel),
+            channel_id: Some(channel),
             event,
         },
     )

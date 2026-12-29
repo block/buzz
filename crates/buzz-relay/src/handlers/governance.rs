@@ -34,7 +34,9 @@ async fn link_nip_oa_owner(
     if let Some(owner) = owner {
         match link_agent_owner(state, tenant, &event.pubkey, &owner).await {
             OwnerLink::Linked => {}
-            OwnerLink::Conflict => return Err(IngestError::AuthFailed(OWNER_MISMATCH.into())),
+            OwnerLink::Conflict | OwnerLink::Revoked => {
+                return Err(IngestError::AuthFailed(OWNER_MISMATCH.into()))
+            }
             OwnerLink::Unavailable => {
                 return Err(IngestError::Internal(
                     "error: owner link unavailable".into(),

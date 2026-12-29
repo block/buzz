@@ -11,9 +11,8 @@ name: Docker image
 # GitHub-hosted runners.
 #
 # Versioning: the relay is versioned via its own `relay-v*` tags (see
-# `just release-relay`). Agent `sprig-v*` tags do NOT publish this image —
-# only `relay-v*` does, so the relay image version tracks
-# crates/buzz-relay/Cargo.toml.
+# `just release-relay`). Only `relay-v*` tags publish this image, so the
+# relay image version tracks crates/buzz-relay/Cargo.toml.
 #
 # Triggers:
 #   - push to main           → :main + :sha-<7> + :main-<commit UTC>-<7>

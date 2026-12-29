@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -42,6 +42,11 @@ hostname, such as `hooks.example.org`, and route webhook POSTs there to the
 gateway. Intake requires that Host, and the owner API advertises it in
 `delivery_url` with `BUZZ_WEBHOOK_PUBLIC_SCHEME` (HTTPS by default). When the
 setting is absent, intake and delivery URLs use the integration's community host.
+Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
+`{"internal":"internal-hooks.example.org"}` to override the hostname for a
+provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, or `internal`). That provider's integrations
+accept deliveries only on its override; other providers continue to use the
+shared hostname or community host. Route each configured hostname to the gateway.
 
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
@@ -56,7 +61,10 @@ establish individual ownership.
 
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
-`provider`, and `delivery_url`, plus a `next` UUID or `null`. Pass the UUID as `?after=…` on the next
+`provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
+includes delivery mode, group action and the four CEL expressions. It contains no
+signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
+configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
 To delete one, sign an empty-body
 `POST /v1/integrations/{id}/delete`. The gateway removes the configuration and
@@ -86,7 +94,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -112,6 +120,42 @@ binding. Direct user configuration currently supports individually owned agents.
 Each registration binds the source agent’s `agent_pubkey` to the individual’s `owner_pubkey`.
 Configure clients with the gateway’s external HTTPS origin. Use the same origin
 when signing requests to the owner API.
+
+An agent that no individual owns, such as one run for a whole team, can be
+registered by an operator-listed admin. Set `BUZZ_WEBHOOK_SHARED_SOURCES` to a JSON
+map from community relay hosts, as they appear in `BUZZ_WEBHOOK_MANAGEMENT_ORIGINS`,
+to the shared agents and the admins allowed to register them, for example
+`{"community.example.org":{"agents":["<agent hex or npub>"],"admins":["<admin hex or npub>"]}}`.
+The agent must still sign its current profile with `["t","buzz:integration-source"]`,
+but the profile needs no `auth` tag. A shared agent gets one registration in
+total, because each agent binds to a single integration, so the gateway refuses
+to start if the setting lists an agent under more than one host. The admin who
+creates the registration is recorded as its owner, so only that admin can list,
+edit or delete it, and another listed admin's create gets a 409. If that admin is
+removed from the setting, any admin still listed for the agent can edit, rotate or
+delete the registration, and an edit makes them its recorded owner. The
+registration doesn't appear in their list until then, so they take its id from the
+webhook URL, `/v1/webhooks/<id>`. Deliveries continue until the registration is
+deleted. If the agent's profile also has an `auth` tag, its NIP-OA owner can take
+the registration over from an admin, but not the other way round. This allowlist
+is a stopgap until the gateway can check the agent's admins on the relay.
+
+For custody-backed relays behind an encrypted private transport, set
+`BUZZ_WEBHOOK_RELAY_WS_CONNECT_ADDR` to its trusted endpoint, such as
+`relay.internal.example.org:80`. The gateway uses plaintext WebSockets to
+that endpoint and keeps the public community URL for the Host header,
+identity assertion and NIP-42 proof. The private transport must encrypt
+and authenticate the connection between workloads.
+
+The public intake route has a per-process fail-fast limit on requests doing
+store work (`BUZZ_WEBHOOK_INTAKE_CONCURRENCY`, default 32, maximum 1024), taken
+once the body is read so a slow upload holds no slot, and a whole-request deadline
+(`BUZZ_WEBHOOK_INTAKE_TIMEOUT_MS`, default 10000, range 1000–120000).
+Saturation and deadline expiry return HTTP 503 so senders can retry. Confirm
+sender retry budgets before deployment. Verified delivery attempts share a
+fixed one-minute quota per integration across gateway replicas
+(`BUZZ_WEBHOOK_RATE_LIMIT_PER_MIN`, default 600); duplicate attempts count.
+Configure the same quota on every replica.
 
 ## Run it locally
 
@@ -271,8 +315,21 @@ For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `{"destination_channel_id":"d14c01c8-aa35-4e30-8c73-85ffe089f35a","message":"Build passed"}`
 queues one message with that channel's `h` tag. Subscriptions are ignored in
 this mode. A missing value, non-string, malformed UUID or nil UUID fails the
-delivery and records the error in its timeline. The relay checks posting
-permission when the gateway submits the message.
+delivery and records the error in its timeline. Before posting, the gateway
+checks whether the registered agent belongs to that channel. If absent, it
+submits a signed NIP-29 join request (kind 9021) as the agent. The relay's
+ordinary self-join and posting rules apply. A private channel therefore needs
+to invite the agent first.
+
+The gateway checks the relay's published kind-39002 roster before sending the post.
+The relay updates that roster separately from its membership table, so it can lag
+a join or removal. A private-channel self-join refusal retries within the delivery
+budget to allow an invitation to appear in the roster. Other explicit join refusals
+fail the message. A lost join
+acknowledgment or an unavailable roster read retries through the outbox with
+the same join timestamp. If the relay accepts the join and the agent is
+still absent, the next attempt uses a fresh join timestamp so the relay can
+apply the membership write. The post retains its own signing timestamp.
 
 Caller-selected routing requires a source-agent registration. In both routing modes,
 a registered integration publishes with its bound agent’s key. The person who
@@ -294,8 +351,15 @@ The gateway sends JSON POST requests relative to the configured directory:
 | Path | Request | Response |
 | --- | --- | --- |
 | `sign-message` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at`, and `post: {content, operation_id}` | `post: {event_id, event_json}` where `event_json` is the serialized signed event |
+| `sign-join` | `agent_pubkey`, `channel_id`, Unix-seconds `created_at` | `event_id` and `event_json` for the signed NIP-29 join request |
 | `relay-assertion` | `agent_pubkey`, `community_url` (canonical WebSocket origin) | `assertion` containing the agent's NIP-FI bearer token |
 | `sign-relay-auth` | `agent_pubkey`, `community_url`, `challenge` | `event_id` and `event_json` for the signed NIP-42 challenge |
+
+For a missing membership, the gateway calls `sign-join`. The signed event must
+be an empty kind 9021 with the requested `created_at` and exactly one `h` tag
+naming the requested channel. A repeated request for the same agent, channel
+and timestamp must produce the same event ID. Remote custodians need this
+endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
@@ -354,6 +418,68 @@ message expression failed, is counted as failed; its error is in
 docker exec buzz-postgres psql -U buzz -d buzz_gateway \
   -c "SELECT subscription_id, state, attempts, content, last_error FROM webhook_gateway_messages"
 ```
+
+## Experimental channel-name fallback
+
+Upgrade all community relays first. Check that each relay advertises
+`buzz-channel-name` in NIP-11 `supported_extensions` and serves the
+[listed channel lookup](../../NOSTR.md#listed-channel-lookup).
+Run the gateway migrations before starting the new binary. To enable the
+fallback for one signed `internal` integration, set both
+`BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
+`BUZZ_WEBHOOK_CHANNEL_NAMES_RELAY_PUBKEY` (trusted relay public key).
+Check the key against the community relay’s NIP-11 `self` at setup and
+on key rotation. Leave both unset to disable the feature. Existing bindings
+remain in PostgreSQL when disabled.
+
+Use `caller_selects_channel` with `channel_expr` set to `payload.channel_id`.
+A present `channel_id` always takes precedence. An invalid one fails delivery.
+Only if absent does the gateway use a string `channel_name`, such as
+`"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
+match must be a unique, visible, listed, active public stream or forum.
+Channels with admin-only adds carry the NIP-29 `closed` flag and are excluded.
+Missing or ambiguous names fail during processing after intake. Check the
+delivery timeline. The intake acknowledgement alone does not prove delivery.
+
+On a cold miss the gateway requests signed metadata by name and verifies the
+relay signature, name and visibility before saving the binding. Later sends use
+that UUID for the same community, integration, agent and normalized name, even
+after a rename or reuse of the old name. The normal membership and posting
+checks still apply. To target the replacement explicitly, supply its UUID. The
+gateway never
+automatically redirects alerts to a new channel with the same name.
+
+For a name-only sender, verify the replacement UUID and posting permissions
+first. Pause the sender, drain pending deliveries and stop every gateway
+process for this deployment to clear in-memory bindings. In the gateway
+database, remove only the old binding using these parameters in order:
+community host, integration UUID, agent public key (hex), normalized name
+and old channel UUID.
+
+```sql
+DELETE FROM webhook_gateway_channel_name_bindings
+WHERE community_host = $1 AND integration_id = $2 AND agent = $3
+  AND channel_name = $4 AND channel_id = $5
+RETURNING channel_id;
+```
+
+Verify that exactly the old UUID was returned. Restart all gateway processes
+and send one test delivery. Confirm the saved UUID and the destination
+before resuming traffic.
+
+Only enable this for a trusted sender that authorizes the requested
+destination. A name is a routing hint, not an authorization check.
+The gateway keeps up to 1,024 positive bindings per process. Concurrent
+requests for the same new name share a successful lookup in that process.
+A cache miss checks PostgreSQL first. Each process remembers up to 64
+recent missing or ambiguous names for five seconds. During that window a
+newly created channel may still appear missing. The gateway retries transient
+failures, including an older relay's empty response and missing or stale signed
+metadata, without caching them.
+
+Each lookup has eight seconds, including time waiting for other lookups.
+No check makes the read and a concurrent rename atomic.
+Use a UUID for sensitive destinations or when a precise binding is required.
 
 ## Channel-owned subscriptions
 
@@ -464,12 +590,41 @@ its record, including other community members in an open channel.
 
 ### Other providers
 
+Buildkite integrations use `"provider":"buildkite"` with the webhook token as
+the integration secret and HMAC signature mode enabled. Select `build.finished`
+on the Buildkite notification and limit its pipelines there. The gateway verifies
+`X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
+requests, and deduplicates identical signed bodies. Filters and message expressions
+can use `event.type`, `payload.pipeline`, and `payload.build`.
+Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
+and appear as failed deliveries in Buildkite's log.
+
+LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
+signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw
+`X-LD-Signature` HMAC-SHA256 hex digest and rejects unsigned deliveries. It
+accepts only change-history entries with `kind` equal to `flag`, uses their
+authenticated `_id` for deduplication, and sets `event.type` to `flag`. Other
+entry kinds return `400 invalid_delivery`. LaunchDarkly does not sign a dispatch timestamp;
+deduplication is limited to the gateway's delivery retention window.
+
+Choose fields carefully: flag targeting rules and change descriptions may contain
+sensitive data. For a non-sensitive flag name, a subscription filter
+`event.type == "flag"` and message expression `"Flag changed: " + payload.name`
+post only the name. Confirm that field is appropriate for the destination channel.
+See [LaunchDarkly webhook documentation](https://launchdarkly.com/docs/home/integrations/webhooks)
+for the signing and payload contract.
+
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
-Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+Internal services use `"provider":"internal"`. Use the delivery URL as issued.
+The integration ID must be a lowercase, hyphenated UUID with no percent escapes
+so path-based access rules and the gateway agree on the URL. Other spellings
+of the same ID return 404.
+
+Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
 the header can carry up to eight comma-separated `v1=<hex>` signatures.
 
@@ -484,8 +639,14 @@ under `payload`, for example `payload.result`. The gateway sets `event.type` to
 
 ## Limits
 
-- **Channel-owned subscriptions:** a posting identity must have fewer than 1,000
-  channel memberships; reaching the limit prevents subscription sync.
+- **Channel-owned subscriptions** page through 1,000 memberships at a time.
+  When the first page is full, the gateway repeats the scan using the relay's
+  `until` and `before_id` cursors. It retries if the two channel sets differ.
+  Each live rule watch covers up to 250 channels. A shared custodian socket
+  reserves one of its 64 slots for membership changes and one for delivery
+  checks and recovery. That leaves 62 rule watches for **15,500 channels**.
+  Above this limit, the gateway retries the entire sync and keeps channel-owned
+  rules unavailable for that identity until its membership count drops.
 
 - **Local-key mode** uses one identity and sends NIP-98 proofs on relay HTTP
   requests. Communities enforcing NIP-FI require the remote signer with agent assertions.

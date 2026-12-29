@@ -184,6 +184,9 @@ pub struct NewEntityStage {
     pub community: Option<Uuid>,
     /// Saved handler arguments.
     pub inputs: serde_json::Value,
+    /// Operator warning saved with the stage when it is created, so it is shown
+    /// before the stage runs and kept after it completes.
+    pub warning: Option<serde_json::Value>,
 }
 
 /// A workflow decision applied while the request's database lock is held.
@@ -362,7 +365,10 @@ async fn insert_stage(
     previous: Option<Uuid>,
     stage: NewEntityStage,
 ) -> Result<EntityStage> {
-    let metadata = serde_json::json!({"inputs": stage.inputs, "previous_stage_id": previous});
+    let mut metadata = serde_json::json!({"inputs": stage.inputs, "previous_stage_id": previous});
+    if let Some(warning) = stage.warning {
+        metadata["warning"] = warning;
+    }
     Ok(sqlx::query_as(
         "INSERT INTO entity_deletion_stage_history (request_id, target_community_id, stage, metadata_json)
          VALUES ($1, $2, $3, $4)

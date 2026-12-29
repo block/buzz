@@ -23,7 +23,9 @@ use crate::channel_subscriptions::{ChannelSubscriptions, RuleSet, SubscriptionSo
 use crate::filter::{
     compile_message_data_expr, compile_message_expr, Budget, CompileError, Delivery, EvalError,
 };
-use crate::metrics::{record_fanout, record_fanout_failure, FanoutResult};
+use crate::metrics::{
+    record_fanout, record_fanout_failure, record_queue_age, FanoutResult, QueueStage,
+};
 use crate::signer::SignerError;
 use crate::store::{
     storable, ClaimedDelivery, DeliveryMode, FanoutCommit, FanoutOutcome, MessageGroup, NewMessage,
@@ -65,7 +67,11 @@ struct Rendered {
 
 /// Evaluate one delivery against the channels' `rules`, or resolve the
 /// destination its integration selects when there are none.
-fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
+fn evaluate(
+    delivery: &ClaimedDelivery,
+    rules: Option<&RuleSet>,
+    channel_override: Option<uuid::Uuid>,
+) -> Evaluation {
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&delivery.body) else {
         return Evaluation::Settled(FanoutOutcome::Failed(
             "stored payload is not JSON".to_owned(),
@@ -74,7 +80,7 @@ fn evaluate(delivery: &ClaimedDelivery, rules: Option<&RuleSet>) -> Evaluation {
     let input = Delivery::new(delivery.provider.as_str(), &delivery.event_type, &payload);
     let outcome = match rules {
         Some(rules) => fanned(delivery, &input, rules),
-        None => directed(delivery, &input),
+        None => directed(delivery, &input, channel_override),
     };
     match outcome {
         Ok(outcome) => Evaluation::Settled(outcome),
@@ -126,7 +132,11 @@ fn fanned(
 }
 
 /// The one message for the channel that `channel_expr` selects.
-fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcome, EvalError> {
+fn directed(
+    delivery: &ClaimedDelivery,
+    input: &Delivery,
+    channel_override: Option<uuid::Uuid>,
+) -> Result<FanoutOutcome, EvalError> {
     let failed = |error: &str| EvalError::Failed(error.to_owned());
     let author = delivery
         .source_agent
@@ -137,10 +147,12 @@ fn directed(delivery: &ClaimedDelivery, input: &Delivery) -> Result<FanoutOutcom
         .channel_expr
         .as_deref()
         .ok_or_else(|| failed("missing channel_expr"))?;
-    let channel = uuid::Uuid::parse_str(&render(source, input)?)
-        .ok()
-        .filter(|id| !id.is_nil())
-        .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
+    let channel = match channel_override {
+        Some(id) => Some(id),
+        None => uuid::Uuid::parse_str(&render(source, input)?).ok(),
+    }
+    .filter(|id| !id.is_nil())
+    .ok_or_else(|| failed("channel_expr must return a non-nil channel UUID"))?;
     let message = message_for(delivery, input)?;
     Ok(FanoutOutcome::Directed {
         author,
@@ -229,6 +241,7 @@ pub struct Fanout {
     pub(crate) store: Arc<dyn Store>,
     /// The channels' current subscription rules.
     pub(crate) subscriptions: Arc<dyn SubscriptionSource>,
+    pub(crate) channel_names: Option<Arc<crate::channel_names::ChannelNames>>,
     /// Deliveries claimed and evaluated per poll.
     pub(crate) concurrency: usize,
     /// How long after receipt a delivery keeps retrying before it fails.
@@ -249,10 +262,17 @@ impl Fanout {
         Self {
             store,
             subscriptions,
+            channel_names: None,
             concurrency,
             retry_max_age,
             now: Utc::now,
         }
+    }
+
+    /// Enable the local channel-name pilot.
+    pub fn with_channel_names(mut self, names: Arc<crate::channel_names::ChannelNames>) -> Self {
+        self.channel_names = Some(names);
+        self
     }
 
     /// Claim one batch and fan it out. Returns how many deliveries were claimed.
@@ -267,10 +287,18 @@ impl Fanout {
         for delivery in batch {
             let store = Arc::clone(&self.store);
             let subscriptions = Arc::clone(&self.subscriptions);
+            let channel_names = self.channel_names.clone();
             let retry_max_age = self.retry_max_age;
             let now_fn = self.now;
             tasks.spawn(async move {
-                let fanned = fan_out(&*store, delivery, retry_max_age, now_fn, &*subscriptions);
+                let fanned = fan_out(
+                    &*store,
+                    delivery,
+                    retry_max_age,
+                    now_fn,
+                    &*subscriptions,
+                    channel_names.as_deref(),
+                );
                 if let Err(error) = fanned.await {
                     record_fanout_failure();
                     tracing::warn!(%error, "webhook gateway fan-out could not reach the store");
@@ -297,6 +325,7 @@ async fn fan_out(
     retry_max_age: Duration,
     now: fn() -> DateTime<Utc>,
     subscriptions: &dyn SubscriptionSource,
+    channel_names: Option<&crate::channel_names::ChannelNames>,
 ) -> Result<(), StoreError> {
     let (integration_id, delivery_id, received_at, attempts) = (
         delivery.integration_id,
@@ -304,7 +333,7 @@ async fn fan_out(
         delivery.received_at,
         delivery.attempts,
     );
-    let outcome = match evaluate_delivery(delivery, subscriptions).await {
+    let outcome = match evaluate_delivery(delivery, subscriptions, channel_names).await {
         Evaluation::Settled(outcome) => outcome,
         Evaluation::Retry(error) if budget_spent(received_at, retry_max_age, now()) => {
             FanoutOutcome::Failed(format!("retry budget exhausted: {error}"))
@@ -312,6 +341,12 @@ async fn fan_out(
         Evaluation::Retry(error) => {
             // Leave the row leased; it returns when the lease ends.
             record_fanout(FanoutResult::Retry);
+            record_queue_age(
+                QueueStage::Fanout,
+                FanoutResult::Retry.label(),
+                received_at,
+                now(),
+            );
             tracing::warn!(%error, "webhook gateway fan-out deferred");
             return Ok(());
         }
@@ -323,11 +358,15 @@ async fn fan_out(
         FanoutOutcome::Directed { .. } => FanoutResult::Fanned(1),
         FanoutOutcome::Failed(_) => FanoutResult::Failed,
     };
+    let settled_at = now();
     match store
-        .complete_fanout(integration_id, &delivery_id, attempts, outcome, now())
+        .complete_fanout(integration_id, &delivery_id, attempts, outcome, settled_at)
         .await?
     {
-        FanoutCommit::Settled => record_fanout(result),
+        FanoutCommit::Settled => {
+            record_fanout(result);
+            record_queue_age(QueueStage::Fanout, result.label(), received_at, settled_at);
+        }
         FanoutCommit::Lost => {}
     }
     Ok(())
@@ -339,7 +378,28 @@ async fn fan_out(
 async fn evaluate_delivery(
     delivery: ClaimedDelivery,
     subscriptions: &dyn SubscriptionSource,
+    channel_names: Option<&crate::channel_names::ChannelNames>,
 ) -> Evaluation {
+    let mut channel_override = None;
+    if let Some(names) = channel_names {
+        match fallback_name(&delivery, names.integration) {
+            Ok(Some(name)) => match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                names.resolve(&delivery, &name),
+            )
+            .await
+            .unwrap_or_else(|_| Err(SignerError::Unavailable("channel lookup timed out".into())))
+            {
+                Ok(id) => channel_override = Some(id),
+                Err(SignerError::Unavailable(error)) => return Evaluation::Retry(error),
+                Err(SignerError::Unconfigured(error)) => {
+                    return Evaluation::Settled(FanoutOutcome::Failed(error))
+                }
+            },
+            Ok(None) => {}
+            Err(error) => return Evaluation::Settled(FanoutOutcome::Failed(error)),
+        }
+    }
     let snapshot = match delivery.config.delivery_mode {
         DeliveryMode::CallerSelectsChannel => None,
         DeliveryMode::ChannelSubscriptions => match subscriptions
@@ -360,12 +420,42 @@ async fn evaluate_delivery(
     let rules = snapshot
         .as_ref()
         .map(|snapshot| Arc::clone(&snapshot.rules));
-    let evaluation =
-        tokio::task::spawn_blocking(move || evaluate(&delivery, rules.as_deref())).await;
+    let evaluation = tokio::task::spawn_blocking(move || {
+        evaluate(&delivery, rules.as_deref(), channel_override)
+    })
+    .await;
     if snapshot.is_some_and(|snapshot| !snapshot.is_current()) {
         return Evaluation::Retry("channel subscriptions changed during fan-out".into());
     }
     evaluation.unwrap_or_else(|e| Evaluation::Retry(format!("evaluator task failed: {e}")))
+}
+
+fn fallback_name(
+    delivery: &ClaimedDelivery,
+    integration: uuid::Uuid,
+) -> Result<Option<String>, String> {
+    if delivery.provider != crate::store::Provider::Internal
+        || integration != delivery.integration_id
+        || delivery.config.delivery_mode != DeliveryMode::CallerSelectsChannel
+        || delivery.config.expressions.channel_expr.as_deref() != Some("payload.channel_id")
+    {
+        return Ok(None);
+    }
+    let Ok(serde_json::Value::Object(payload)) = serde_json::from_slice(&delivery.body) else {
+        return Ok(None);
+    };
+    if payload.contains_key("channel_id") {
+        return Ok(None);
+    }
+    payload
+        .get("channel_name")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "channel_name must be a string".to_owned())
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -430,6 +520,36 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn name_fallback_requires_pilot_and_absent_id() {
+        let store = MemoryStore::default();
+        let id = integration(&store, None, None).await;
+        deliver(&store, id, "fallback", br##"{"channel_name":"#Ops"}"##).await;
+        let mut delivery = store
+            .claim_due(t0(), CLAIM_LEASE, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        delivery.provider = Provider::Internal;
+        delivery.config.delivery_mode = DeliveryMode::CallerSelectsChannel;
+        delivery.config.expressions.channel_expr = Some("payload.channel_id".into());
+        assert_eq!(fallback_name(&delivery, id), Ok(Some("#Ops".into())));
+        assert_eq!(fallback_name(&delivery, Uuid::new_v4()), Ok(None));
+        delivery.body = br#"{"channel_id":"bad","channel_name":"ops"}"#.to_vec();
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.body = br#"{"channel_id":null,"channel_name":"ops"}"#.to_vec();
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.body = br#"{"channel_name":"ops"}"#.to_vec();
+        delivery.provider = Provider::Github;
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.provider = Provider::Internal;
+        delivery.config.expressions.channel_expr = Some("payload.other".into());
+        assert_eq!(fallback_name(&delivery, id), Ok(None));
+        delivery.config.expressions.channel_expr = Some("payload.channel_id".into());
+        delivery.body = br#"{"channel_name":123}"#.to_vec();
+        assert!(fallback_name(&delivery, id).is_err());
+    }
+
     #[test]
     fn only_a_parser_that_could_not_start_is_retried() {
         assert!(matches!(
@@ -492,7 +612,7 @@ mod tests {
         }
 
         let Evaluation::Settled(FanoutOutcome::Fanned { messages }) =
-            evaluate_delivery(delivery, &subscriptions).await
+            evaluate_delivery(delivery, &subscriptions, None).await
         else {
             panic!("expected a fanned delivery");
         };
@@ -528,6 +648,82 @@ mod tests {
                 subscription_id,
             };
             assert_eq!(store.message(&key).unwrap().channel_id, channel_id);
+        }
+    }
+
+    /// A subscription source whose relay session is not ready yet.
+    struct NotReady;
+
+    #[async_trait::async_trait]
+    impl SubscriptionSource for NotReady {
+        async fn snapshot(
+            &self,
+            _: &str,
+            _: Uuid,
+            _: Option<nostr::PublicKey>,
+        ) -> Result<crate::channel_subscriptions::Snapshot, SignerError> {
+            Err(SignerError::Unavailable("not ready".into()))
+        }
+    }
+
+    fn queue_age(scrape: &str, outcome: &str, series: &str) -> Option<f64> {
+        let name = format!(
+            r#"webhook_gateway_queue_age_seconds_{series}{{stage="fanout",outcome="{outcome}"}} "#
+        );
+        scrape
+            .lines()
+            .find_map(|line| line.strip_prefix(name.as_str()))
+            .and_then(|value| value.parse().ok())
+    }
+
+    #[tokio::test]
+    async fn each_retry_and_settlement_records_how_long_the_delivery_waited() {
+        fn five_seconds_later() -> DateTime<Utc> {
+            t0() + Duration::seconds(5)
+        }
+        fn after_the_lease() -> DateTime<Utc> {
+            t0() + Duration::seconds(80)
+        }
+        let store = Arc::new(MemoryStore::default());
+        let id = integration(&store, None, None).await;
+        let mut subscriptions = TestSubscriptions::default();
+        subscriptions
+            .add(
+                id,
+                nostr::Keys::generate().public_key(),
+                Uuid::new_v4(),
+                "true",
+            )
+            .await;
+        deliver(&store, id, "d-1", br#"{"action":"opened"}"#).await;
+        let (recorder, handle) = crate::metrics::test_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+
+        let deferred = Fanout {
+            store: store.clone(),
+            subscriptions: Arc::new(NotReady),
+            channel_names: None,
+            concurrency: 1,
+            retry_max_age: Duration::hours(24),
+            now: five_seconds_later,
+        };
+        assert_eq!(deferred.run_once().await.unwrap(), 1);
+        let settled = Fanout {
+            subscriptions: Arc::new(subscriptions),
+            now: after_the_lease,
+            ..deferred
+        };
+        assert_eq!(settled.run_once().await.unwrap(), 1);
+
+        // The webhook arrived at t0: the retry came 5 s later, the fan-out 80 s.
+        let scrape = handle.render();
+        for (outcome, seconds) in [("retry", 5.0), ("fanned", 80.0)] {
+            assert_eq!(
+                queue_age(&scrape, outcome, "sum"),
+                Some(seconds),
+                "{scrape}"
+            );
+            assert_eq!(queue_age(&scrape, outcome, "count"), Some(1.0), "{scrape}");
         }
     }
 
@@ -583,6 +779,7 @@ mod tests {
         let fanout = Fanout {
             store: store.clone(),
             subscriptions: Arc::new(subscriptions),
+            channel_names: None,
             concurrency: 8,
             retry_max_age: Duration::hours(24),
             now: one_second_later,

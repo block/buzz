@@ -73,7 +73,8 @@ Members are assigned deterministically by global index, so every shard and
   messages, its mentions, typing, and ten peers' presence. On connect it
   fetches `history_limit` messages per channel. Then it sends presence
   heartbeats, typing indicators, messages (some as replies into seeded deep
-  threads) and reactions on Poisson schedules.
+  threads), reactions, and optional edits (`edits_per_hour`), deletions
+  (`deletes_per_hour`), and NIP-50 searches (`[search]`) on Poisson schedules.
 - **Agent**: authenticates with a NIP-OA tag from its owner, polls HTTP
   `/query` (channel window plus mentions), posts messages through HTTP
   `/events`, and sends encrypted kind:24200 observer frames to its owner.
@@ -293,6 +294,150 @@ under way.
 
 The app also establishes the channel subscriptions when a tick's replacement
 reaches its EOSE; the generator does not model that.
+
+## Corpus and search workloads
+
+By default, seeded and live messages use short synthetic tokens
+(`corpus.mode = "legacy"`). To benchmark full-text search backends with
+realistic term frequencies, message lengths, and timestamp distributions, enable
+`[corpus]` and `[search]`:
+
+- **`[corpus]`**
+  - `mode = "zipf"`: deterministic SplitMix64 Zipf-weighted English + technical
+    vocabulary (hot, medium, rare tiers plus embedded URLs, filenames, ticket
+    IDs, and code identifiers). Live messages keep the `lg:<micros>` prefix so
+    `deliver` latency tracking continues to work.
+  - `seed_span_secs` (default `0`, max `840`): spreads HTTP-seeded `created_at`
+    timestamps uniformly back from now within the relay's ±900 s live ingest
+    timestamp window.
+  - `bulk_seed_span_days` (default `0`): multi-month historical timestamp span
+    used by `buzz-loadgen bulk-seed` (e.g. `365` days), bypassing live ingest
+    drift checks so `since` and `newest` filters slice realistic history.
+  - `agent_share` (default `0.70`): fraction of seeded messages generated with
+    the long agent length profile.
+  - `avg_bytes` (default `0`): optional target average message size in bytes
+    for `mode = "zipf"` (e.g. `1580` for ~1.5–1.6 KiB messages; `0` keeps the
+    default 8–25 / 150–350 word ranges).
+- **`[human]` and `[agent]` live mutations**
+  - `edits_per_hour` (default `0`): publishes kind:40003 edits
+    (`publish_edit_ok`) targeting the client's most recent sent message to
+    exercise live search index updates.
+  - `deletes_per_hour` (default `0`): publishes kind:5 deletions
+    (`publish_delete_ok`) targeting the client's most recent sent message to
+    exercise live search index removals.
+  - Human reactions are reported under `publish_reaction_ok` (separate from
+    `publish_message_ok`), and duplicate reactions on reused fixtures are
+    treated as idempotent.
+- **`[search]`**
+  - `queries_per_hour` (default `0`): Poisson rate of search queries per
+    connected human.
+  - `wide_scope_min_channels` (default `100`): minimum channel membership count
+    required for a client to draw `wide_scope` queries (no `#h` filter).
+  - `[search.weights]`: relative weights across 11 independently reported ops:
+    `search_single_word`, `search_multi_word`, `search_in_channel`,
+    `search_by_author`, `search_newest`, `search_entity`, `search_zero_hit`,
+    `search_wide_scope`, `search_page2`, `search_ws_req`, and
+    `search_filter_only`.
+  - `[search.visibility]`: optional end-to-end visibility lag probe (runs on
+    shard 0 while `probes_per_minute > 0`). Publishes a unique `kind:9` message
+    (`search_visibility_publish`), optionally edits it with `kind:40003`
+    (`search_visibility_edit` when `check_edits = true`, which requires an
+    OpenSearch-backed relay because Postgres FTS does not reindex `kind:40003`
+    edits into `kind:9` full-text; set `check_edits = false` for Postgres-only
+    runs), and deletes it with `kind:5` (`search_visibility_delete`), polling
+    `/query` every `poll_interval_secs` up to `timeout_secs`. Judged against
+    `abort.max_visibility_p95_ms` (default `120000.0` ms = 2 minutes) instead
+    of request latency ceilings.
+
+Every Find-a-message query targets `kinds = [9, 40002, 40008]` (a subset of
+`EDIT_GOVERNED_KINDS`) and avoids web-search syntax (`"phrase"`, `-word`, `or`)
+so it exercises Postgres FTS at `backend=0` and OpenSearch at `backend=2`
+without being skipped. `search_filter_only` is a textless regression category
+for `authors`/`#h`/`since` index queries.
+
+### Search A/B testing (`backend=0` vs `backend=2`)
+
+For a local smoke comparison using `perf/scenarios/local-search.toml`:
+
+```sh
+# 1. Start the relay with OpenSearch enabled (`just search=1 relay`) at backend=0
+BUZZ_FEATURE_FLAGS_PROVIDER=environment \
+  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=0 \
+  just search=1 relay
+
+# 2. Seed once and benchmark Postgres FTS
+cargo run -p buzz-test-client --bin buzz-loadgen -- seed perf/scenarios/local-search.toml
+cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-pg.json
+
+# 3. Restart the relay at backend=2 and benchmark OpenSearch on the same fixture
+BUZZ_FEATURE_FLAGS_PROVIDER=environment \
+  BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND=2 \
+  just search=1 relay
+cargo run -p buzz-test-client --bin buzz-loadgen -- run perf/scenarios/local-search.toml --report /tmp/search-os.json
+```
+
+When running at `backend=2`, verify on the relay's `/metrics` endpoint that
+`buzz_search_opensearch_skipped_total` stays `0` (confirming none of the
+Find-a-message queries fell back to Postgres) and compare per-op `p50_ms`,
+`p90_ms`, `p95_ms`, and `p99_ms` between the two JSON reports.
+
+For large-scale A/B testing on a dedicated Linux load-test host, use
+`perf/scenarios/search-ab.toml` (~650k seeded messages across 1,200 private
+channels with 500- and 1,000-channel power-user tiers and a 3,000 ms p99 abort
+ceiling). Install OpenSearch 3.7.0 natively alongside Postgres 16 with
+dedicated CPU pinning and a raised JVM heap (well above the local dev
+512 MiB / 1 GiB cap) so container or memory limits do not skew the comparison.
+
+### Large-corpus bulk seeding and staging profile
+
+HTTP `/events` seeding tops out around ~1–2k posts/s and is bounded by the
+relay's ±900 s live ingest timestamp window. To populate multi-million document
+staging indices with months of historical timestamps, use `bulk-seed`, which
+provisions communities, channels, and memberships via HTTP (unless
+`--skip-setup` is given) and streams batched, idempotent PostgreSQL `COPY` SQL
+in constant memory:
+
+```sh
+# 1. Provision structure and bulk-load messages into Postgres
+#    Pass --community-id <UUID> when the scenario's http_url host (e.g. a
+#    port-forwarded localhost) differs from the community's configured `host`
+#    column; unmatched hosts fail the batch via ON_ERROR_STOP instead of
+#    falling back to another community.
+cargo run --release -p buzz-test-client --bin buzz-loadgen -- \
+  bulk-seed perf/scenarios/staging-search.toml --fast-sig \
+  | psql "$DATABASE_URL"
+
+# 2. Backfill OpenSearch from Postgres (see docs/opensearch-search-deployment.md#replacing-the-index)
+#    Look up the active generation <N>, schedule its replacement, and wait until
+#    `buzz-admin search-index list` reports `"created": true` and
+#    `"backfill_remaining": 0` (and the active search_outbox has drained).
+buzz-admin search-index list
+buzz-admin search-index replace --active <N>
+buzz-admin search-index list
+
+# 3. Drive 20 searches/s + 120 searchable writes/s with visibility lag probes
+#    Raise file-descriptor limits (e.g. `ulimit -n 65536`) before high-client
+#    runs (>1,000 concurrent WebSocket connections).
+cargo run --release -p buzz-test-client --bin buzz-loadgen -- \
+  run perf/scenarios/staging-search.toml --report /tmp/staging-search.json
+```
+
+`bulk-seed` populates `events` and `thread_metadata` (reply/descendant counters)
+directly and skips `channel_heads`, `thread_heads`, `event_mentions`, and
+`search_outbox` — sufficient for search and thread-hydration benchmarks after
+`buzz-admin search-index replace`, though unread/activity head counts are not
+populated. Use `--fast-sig` only on dedicated load-test databases that real
+signature-verifying clients do not read.
+
+`perf/scenarios/staging-search.toml` models 3,500 private channels (with
+500-, 1,000-, and 3,000-channel power-user tiers), ~1.5–1.6 KiB average Zipf
+messages spread over 365 days, a 1.4× agent-to-human new-message share with
+~55% agent `kind:40003` edit rate, 27% zero-hit searches, end-to-end
+publish/edit/delete visibility lag probes, an 800 ms relay p95 budget
+(`abort.max_p95_ms = 800.0`), and a 2-minute visibility lag p95 ceiling
+(`abort.max_visibility_p95_ms = 120000.0`). Raise
+`shape.history_messages_per_channel` from `3000` (10.5M docs) up to `50000`
+(~175M docs) for full year-scale disk-backed OpenSearch testing.
 
 ## Sharding
 

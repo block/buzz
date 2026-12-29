@@ -427,25 +427,37 @@ async fn workflow_deletion_removes_children_without_cascades() {
     .execute(&db.pool)
     .await
     .expect("scheduled claim linked to run");
-    // One approval hangs off the workflow; the other names a different
+    // One approval hangs off the workflow. The other names a different
     // workflow but this workflow's run, so only the run_id branch reaches it.
-    for (token, workflow_id) in [("workflow-approval", id), ("run-approval", other)] {
-        crate::workflow::create_approval(
-            &db.pool,
-            community,
-            crate::workflow::CreateApprovalParams {
-                token,
-                workflow_id,
-                run_id,
-                step_id: "gate",
-                step_index: 0,
-                approver_spec: "@anyone",
-                expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
-            },
-        )
-        .await
-        .expect("approval");
-    }
+    // `create_approval` now refuses that pair, so insert it as a row written
+    // before the check.
+    crate::workflow::create_approval(
+        &db.pool,
+        community,
+        crate::workflow::CreateApprovalParams {
+            token: "workflow-approval",
+            workflow_id: id,
+            run_id,
+            step_id: "gate",
+            step_index: 0,
+            approver_spec: "@anyone",
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        },
+    )
+    .await
+    .expect("approval");
+    sqlx::query(
+        "INSERT INTO workflow_approvals (community_id, token, workflow_id, run_id, step_id, \
+         step_index, approver_spec, status, expires_at) \
+         VALUES ($1, $2, $3, $4, 'gate', 0, '@anyone', 'pending', NOW() + INTERVAL '1 hour')",
+    )
+    .bind(community.as_uuid())
+    .bind(Uuid::new_v4().as_bytes().to_vec())
+    .bind(other)
+    .bind(run_id)
+    .execute(&db.pool)
+    .await
+    .expect("cross-workflow approval written before the check");
 
     let outcome = db
         .delete_workflow_by_coordinate(Scope::Community(community), &owner, &d_tag, now as i64)
@@ -553,9 +565,12 @@ async fn workflow_deletion_waits_for_and_removes_concurrent_cross_workflow_appro
     crate::store::reference_check::require_workflow(&mut inserter, community, other)
         .await
         .expect("lock workflow as the approval writer does");
-    crate::store::reference_check::require_workflow_run(&mut inserter, community, run_id)
+    // The approval writer now refuses a run of another workflow. A row like
+    // this can still exist from before that check, so lock the run the way
+    // that older writer did.
+    crate::store::reference_check::require_workflow_run(&mut inserter, community, id, run_id)
         .await
-        .expect("lock run as the approval writer does");
+        .expect("lock run as the older approval writer did");
     sqlx::query(
         "INSERT INTO workflow_approvals (community_id, token, workflow_id, run_id, step_id, \
          step_index, approver_spec, status, expires_at) \
@@ -823,9 +838,13 @@ async fn run_create_waits_for_workflow_delete_and_leaves_no_orphan_run() {
     );
 }
 
-/// An approval racing the delete of the workflow it names, or of the run it
-/// names under another workflow, waits on that parent's lock and then fails.
-async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_workflow: bool) {
+/// An approval racing its workflow's delete waits for the delete and is
+/// rejected. A cross-workflow approval no longer reaches this race:
+/// `create_approval` refuses a run of another workflow up front
+/// (`create_approval_rejects_missing_workflow_or_run_without_foreign_keys`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn approval_create_waits_for_workflow_delete_and_leaves_no_orphan_approval() {
     let (db, community) = setup().await;
     let keys = Keys::generate();
     let now = Timestamp::now().as_secs();
@@ -843,10 +862,6 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
     )
     .await
     .expect("run");
-    // Either the approval names the workflow being deleted, or it names the
-    // surviving workflow and only its run belongs to the deleted one.
-    let approval_workflow = if names_deleted_workflow { id } else { other };
-
     let holder = begin_delete_holding_locks(&db, community, id).await;
     let approved = write_while_delete_holds_locks(&db, holder, id, move |writer| {
         Box::pin(async move {
@@ -855,7 +870,7 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
                     Scope::Community(community),
                     crate::workflow::CreateApprovalParams {
                         token: "racing-approval",
-                        workflow_id: approval_workflow,
+                        workflow_id: id,
                         run_id,
                         step_id: "gate",
                         step_index: 0,
@@ -878,16 +893,4 @@ async fn approval_waits_for_delete_and_leaves_no_orphan_approval(names_deleted_w
         "no orphan approval may survive the delete"
     );
     assert!(get_workflow(&db.pool, community, other).await.is_ok());
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn approval_create_waits_for_workflow_delete_and_leaves_no_orphan_approval() {
-    approval_waits_for_delete_and_leaves_no_orphan_approval(true).await;
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn cross_workflow_approval_create_waits_for_run_delete_and_leaves_no_orphan_approval() {
-    approval_waits_for_delete_and_leaves_no_orphan_approval(false).await;
 }

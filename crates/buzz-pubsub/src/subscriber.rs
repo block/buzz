@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use nostr::JsonUtil;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 
 use crate::keepalive::Keepalive;
@@ -28,14 +27,17 @@ pub(crate) enum SubscriptionCommand {
     Subscribe(EventTopicKey),
     /// Unsubscribe only if the desired refcount is still zero when processed.
     UnsubscribeIfIdle(EventTopicKey),
-    /// Subscribe if needed, then answer with the link epoch on which the
-    /// server has confirmed the subscription.
-    Confirm(EventTopicKey, oneshot::Sender<u64>),
+    /// Subscribe if needed, then answer `Some` link epoch on which the server
+    /// has confirmed the subscription. A topic nobody retains any more is not
+    /// subscribed, and is answered `None`: its last release may already have
+    /// unsubscribed it, and a subscription nobody wants would never be
+    /// released.
+    Confirm(EventTopicKey, oneshot::Sender<Option<u64>>),
 }
 
 /// Record a possible loss of messages: the epoch advances, so every reader
 /// that started on the old epoch can tell.
-fn mark_loss(link: &watch::Sender<LinkState>, up: bool) {
+pub(crate) fn mark_loss(link: &watch::Sender<LinkState>, up: bool) {
     link.send_modify(|state| {
         state.epoch += 1;
         state.up = up;
@@ -150,12 +152,16 @@ async fn connect_and_subscribe(
                         }
                     }
                     SubscriptionCommand::Confirm(topic, reply) => {
+                        if desired_refcount(&desired_topics, topic).await == 0 {
+                            let _ = reply.send(None);
+                            continue;
+                        }
                         let channel = topic.redis_channel();
                         if !active_topics.contains(&channel) {
                             keepalive.bounded(sink.subscribe(&channel)).await?;
                             active_topics.insert(channel);
                         }
-                        let _ = reply.send(link.borrow().epoch);
+                        let _ = reply.send(Some(link.borrow().epoch));
                     }
                     SubscriptionCommand::UnsubscribeIfIdle(topic) => {
                         if desired_refcount(&desired_topics, topic).await == 0 {
@@ -191,18 +197,20 @@ async fn connect_and_subscribe(
                     }
                 };
 
-                let event = match nostr::Event::from_json(&payload) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!("Failed to deserialize event from pub/sub: {e}");
-                        mark_loss(link, true);
-                        continue;
-                    }
-                };
+                let (event, channel_id) =
+                    match crate::addressed::decode_payload(topic_key.topic, &payload) {
+                        Ok(decoded) => decoded,
+                        Err(e) => {
+                            tracing::warn!("Failed to deserialize event from pub/sub: {e}");
+                            mark_loss(link, true);
+                            continue;
+                        }
+                    };
 
                 let channel_event = ChannelEvent {
                     community_id: topic_key.community_id,
                     topic: topic_key.topic,
+                    channel_id,
                     event,
                 };
 
@@ -282,10 +290,23 @@ mod tests {
             let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
             let changed = Notify::new();
             let (link, _link_rx) = watch::channel(LinkState::default());
-            let sub =
-                connect_and_subscribe(&fake.url, &tx, desired, &mut cmd_rx, &changed, &link, FAST);
+            let sub = connect_and_subscribe(
+                &fake.url,
+                &tx,
+                desired.clone(),
+                &mut cmd_rx,
+                &changed,
+                &link,
+                FAST,
+            );
             tokio::pin!(sub);
 
+            // Let the connection come up, then retain the topic (so the
+            // confirmation is for a wanted topic) and stall SUBSCRIBE.
+            tokio::time::timeout(Duration::from_millis(300), &mut sub)
+                .await
+                .expect_err("the connection stays up");
+            desired.lock().await.insert(topic(1), 1);
             fake.hold_subscribe.store(true, Ordering::SeqCst);
             let (reply_tx, reply_rx) = oneshot::channel();
             cmd_tx
@@ -305,6 +326,61 @@ mod tests {
             tokio::time::timeout(BOUND, fake.closed.notified())
                 .await
                 .expect("old socket must be closed");
+        }
+
+        /// A confirmation that the subscriber handles after the topic's last
+        /// release is answered "not live" and does not subscribe: the release's
+        /// debounced unsubscribe may already have run, and a subscription
+        /// nobody retains would never be released. Redis holds its SUBSCRIBE
+        /// replies here, so a subscribe would end the connection instead of
+        /// answering.
+        ///
+        /// Mutation: drop the refcount check in the `Confirm` arm → the
+        /// subscriber subscribes, stalls, and the reply is dropped (RED).
+        #[tokio::test]
+        async fn confirmation_after_the_last_release_is_not_live_and_not_subscribed() {
+            let fake = FakeRedis::start().await;
+            let (tx, _rx) = broadcast::channel(8);
+            let desired = DesiredTopics::default();
+            let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+            let changed = Notify::new();
+            let (link, _link_rx) = watch::channel(LinkState::default());
+            let sub = connect_and_subscribe(
+                &fake.url,
+                &tx,
+                desired.clone(),
+                &mut cmd_rx,
+                &changed,
+                &link,
+                FAST,
+            );
+            tokio::pin!(sub);
+            fake.hold_subscribe.store(true, Ordering::SeqCst);
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_tx
+                .send(SubscriptionCommand::Confirm(topic(1), reply_tx))
+                .await
+                .unwrap();
+            let answer = tokio::select! {
+                answer = reply_rx => answer,
+                ended = &mut sub => panic!("the connection ended: {ended:?}"),
+            };
+            assert_eq!(answer, Ok(None), "an unretained topic is not live");
+
+            // Control: the same request for a retained topic is subscribed (and
+            // so stalls here, ending the connection).
+            desired.lock().await.insert(topic(1), 1);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            cmd_tx
+                .send(SubscriptionCommand::Confirm(topic(1), reply_tx))
+                .await
+                .unwrap();
+            let ended = tokio::time::timeout(BOUND, &mut sub)
+                .await
+                .expect("a retained topic's stalled SUBSCRIBE ends the connection");
+            assert!(ended.is_err());
+            assert!(reply_rx.await.is_err());
         }
 
         #[tokio::test]

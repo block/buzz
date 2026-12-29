@@ -126,60 +126,38 @@ async fn sync_rejoin_replays_old_heads_without_resetting_on_task_edits() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn sync_ignores_unchanged_visibility_and_resets_on_ttl_changes() {
+async fn sync_excludes_ttl_channels_and_preserves_other_changes() {
     let _guard = SERIAL.lock().await;
     let f = fixture().await;
     let permanent_id = Uuid::new_v4();
     let permanent = f.revision(permanent_id, "create", None);
     accept(&f, &permanent).await;
     let first = sync(&f, None).await;
-    buzz_db::channel::update_channel(
-        &f.pool,
-        f.community,
-        f.home,
-        buzz_db::channel::ChannelUpdate {
-            visibility: Some("open".into()),
-            name: Some("renamed".into()),
-            ..Default::default()
-        },
-        &f.owner.public_key().to_bytes(),
-    )
-    .await
-    .unwrap();
+    let rename = buzz_db::channel::ChannelUpdate {
+        visibility: Some("open".into()),
+        name: Some("renamed".into()),
+        ..Default::default()
+    };
+    update(&f, f.home, rename).await;
     let renamed = sync(&f, Some(&first["checkpoint"])).await;
-    assert!(renamed["checkpoint"].is_string());
-    buzz_db::channel::update_channel(
-        &f.pool,
-        f.community,
-        f.private,
-        buzz_db::channel::ChannelUpdate {
-            ttl_seconds: Some(Some(3600)),
-            ..Default::default()
-        },
-        &f.owner.public_key().to_bytes(),
-    )
-    .await
-    .unwrap();
-    let (status, reset) = f
-        .request(
-            "/query",
-            json!([{"artifact":"incremental","query":query(),"checkpoint":renamed["checkpoint"]}]),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reset["reason"], "policy_changed");
-    let next = sync(&f, None).await;
-    assert!(next["checkpoint"].is_string());
+    assert_eq!(renamed["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert_eq!(renamed["changes"].as_array().unwrap().len(), 1);
+    let expire = buzz_db::channel::ChannelUpdate {
+        ttl_seconds: Some(Some(3600)),
+        ..Default::default()
+    };
+    update(&f, f.private, expire).await;
+    let next = sync(&f, Some(&renamed["checkpoint"])).await;
+    let removed = json!({"type":"removeChannel","channelId":f.private});
+    assert_eq!(next["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert_eq!(next["changes"][1], removed);
     let expiring_id = Uuid::new_v4();
     let expiring = f.revision_as(&f.owner, f.private, expiring_id, "create", None);
     accept(&f, &expiring).await;
-    for checkpoint in [None, Some(&next["checkpoint"])] {
-        let page = sync(&f, checkpoint).await;
-        assert_eq!(page["changes"].as_array().unwrap().len(), 1);
-        assert_eq!(page["changes"][0]["artifactId"], permanent_id.to_string());
-        assert_eq!(page["changes"][0]["type"], "upsert");
-        assert!(page["checkpoint"].is_string());
-    }
+    let page = sync(&f, None).await;
+    assert_eq!(page["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(page["changes"][0]["event"]["id"], permanent.id.to_hex());
+    assert!(page["checkpoint"].is_string());
     let (status, current) = f
         .request(
             "/query",
@@ -195,32 +173,18 @@ async fn sync_ignores_unchanged_visibility_and_resets_on_ttl_changes() {
         current["changes"][1],
         json!({"type":"remove","artifactId":expiring_id})
     );
-    let (status, named) = f
-        .request(
-            "/query",
-            json!([{
-                "artifact":"incremental","query":{"artifact":"current","#h":[f.private]}
-            }]),
-        )
-        .await;
-    assert!(status.is_success(), "{status}: {named}");
+    let named = json!({"artifact":"current","#h":[f.private]});
+    let named = incremental(&f, &f.owner, named, None).await;
     assert_eq!(named["changes"], json!([]));
     let moved = f.revision_as(&f.owner, f.private, permanent_id, "move", Some(&permanent));
     accept(&f, &moved).await;
     let delta = sync(&f, Some(&next["checkpoint"])).await;
     assert_eq!(
         delta["changes"],
-        json!([{"type":"remove","artifactId":permanent_id}])
+        json!([removed, {"type":"remove","artifactId":permanent_id}])
     );
-    let (status, scoped) = f
-        .request(
-            "/query",
-            json!([{
-                "artifact":"incremental","query":{"artifact":"current","#h":[f.home]},
-            }]),
-        )
-        .await;
-    assert!(status.is_success(), "{status}: {scoped}");
+    let scoped = json!({"artifact":"current","#h":[f.home]});
+    let scoped = incremental(&f, &f.owner, scoped, None).await;
     assert_eq!(scoped["changes"], json!([]));
 }
 
@@ -304,20 +268,14 @@ async fn sync_http_reads_and_capability_are_available() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn incremental_resets_when_a_move_source_loses_access() {
+async fn incremental_continues_when_a_move_source_loses_access() {
     let _guard = SERIAL.lock().await;
     for delete_channel in [false, true] {
         let f = fixture().await;
         let id = Uuid::new_v4();
         let first = f.revision(id, "create", None);
         accept(&f, &first).await;
-        let (_, read) = f
-            .request_as(
-                &f.peer,
-                "/query",
-                json!([{"artifact":"incremental","query":query()}]),
-            )
-            .await;
+        let read = incremental(&f, &f.peer, query(), None).await;
         let moved = f.revision_as(&f.owner, f.private, id, "move", Some(&first));
         accept(&f, &moved).await;
         let heads: i64 = sqlx::query_scalar(
@@ -336,29 +294,17 @@ async fn incremental_resets_when_a_move_source_loses_access() {
                     .unwrap()
             );
         } else {
-            buzz_db::channel::update_channel(
-                &f.pool,
-                f.community,
-                f.home,
-                buzz_db::channel::ChannelUpdate {
-                    visibility: Some("private".into()),
-                    ..Default::default()
-                },
-                &f.owner.public_key().to_bytes(),
-            )
-            .await
-            .unwrap();
+            let private = buzz_db::channel::ChannelUpdate {
+                visibility: Some("private".into()),
+                ..Default::default()
+            };
+            update(&f, f.home, private).await;
         }
-        let (status, delta) = f
-            .request_as(
-                &f.peer,
-                "/query",
-                json!([{"artifact":"incremental","query":query(),"checkpoint":read["checkpoint"]}]),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(delta["reason"], "policy_changed");
-        assert!(!delta.to_string().contains(&f.home.to_string()));
+        let delta = incremental(&f, &f.peer, query(), Some(&read["checkpoint"])).await;
+        assert_eq!(
+            delta["changes"],
+            json!([{"type":"removeChannel","channelId":f.home}])
+        );
         let (status, current) = f
             .request_as(
                 &f.peer,
@@ -461,6 +407,9 @@ async fn incremental_unlisted_channels_require_membership_or_named_scope() {
     let id = Uuid::new_v4();
     let event = f.revision(id, "create", None);
     accept(&f, &event).await;
+    let named = json!({"artifact":"current","#type":["buzz.task"],"#h":[f.home]});
+    let named_start = incremental(&f, &f.peer, named.clone(), None).await;
+    let owner_start = sync(&f, None).await;
     let (_, before) = f
         .request_as(
             &f.peer,
@@ -481,15 +430,25 @@ async fn incremental_unlisted_channels_require_membership_or_named_scope() {
     )
     .await
     .unwrap();
-    let (status, reset) = f
+    let (status, unlisted) = f
         .request_as(
             &f.peer,
             "/query",
             json!([{"artifact":"incremental","query":query(),"checkpoint":before["checkpoint"]}]),
         )
         .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(reset["reason"], "policy_changed");
+    assert!(status.is_success(), "{status}: {unlisted}");
+    assert_eq!(
+        unlisted["changes"],
+        json!([{"type":"removeChannel","channelId":f.home}])
+    );
+    for delta in [
+        incremental(&f, &f.peer, named, Some(&named_start["checkpoint"])).await,
+        sync(&f, Some(&owner_start["checkpoint"])).await,
+    ] {
+        assert_eq!(delta["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["changes"][0]["event"]["id"], event.id.to_hex());
+    }
     for (scope, visible) in [
         (query(), false),
         (
@@ -532,13 +491,14 @@ async fn incremental_unlisted_channels_require_membership_or_named_scope() {
     )
     .await
     .unwrap();
-    let (_, listed) = f
+    let (status, listed) = f
         .request_as(
             &f.peer,
             "/query",
-            json!([{"artifact":"incremental","query":query()}]),
+            json!([{"artifact":"incremental","query":query(),"checkpoint":unlisted["checkpoint"]}]),
         )
         .await;
+    assert!(status.is_success(), "{status}: {listed}");
     assert_eq!(listed["changes"][0]["event"]["id"], event.id.to_hex());
 }
 

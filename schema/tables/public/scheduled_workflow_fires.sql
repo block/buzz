@@ -13,6 +13,7 @@
 CREATE TABLE scheduled_workflow_fires (
     community_id    UUID NOT NULL,
     workflow_id     UUID NOT NULL,
+    channel_id      UUID,
     scheduled_for   TIMESTAMPTZ NOT NULL,
     claimed_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     workflow_run_id UUID,

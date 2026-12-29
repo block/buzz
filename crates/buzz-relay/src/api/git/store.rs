@@ -291,7 +291,10 @@ impl GitStore {
             Ok(resp) if (200..300).contains(&resp.status_code()) => Ok(key),
             // 412 on a content-addressed key means the key already holds the
             // same bytes (by construction — the key is the digest). A1 is
-            // preserved without a defensive GET.
+            // preserved without a defensive GET. Note: 409
+            // ConditionalRequestConflict is intentionally NOT swallowed here —
+            // unlike 412, it means a racing upload is still in flight and may
+            // not commit, so returning Ok(key) could leave a dangling reference.
             Err(S3Error::HttpFailWithBody(412, _)) => Ok(key),
             Ok(resp) => Err(StoreError::Backend(S3Error::HttpFailWithBody(
                 resp.status_code(),
@@ -531,11 +534,21 @@ impl GitStore {
         Self::classify_cas(result)
     }
 
+    /// Whether an S3 HTTP error represents a lost conditional write race.
+    ///
+    /// S3 returns `412 PreconditionFailed` when the precondition does not match
+    /// the committed object, and `409 ConditionalRequestConflict` when two
+    /// concurrent conditional writes collide in flight on the same key. Other
+    /// `409` responses (such as `OperationAborted`) are genuine backend errors.
+    fn is_conditional_conflict(status: u16, body: &str) -> bool {
+        status == 412 || (status == 409 && body.contains("<Code>ConditionalRequestConflict</Code>"))
+    }
+
     /// Map a rust-s3 PUT outcome to a `CasOutcome`.
     ///
-    /// 412 → `LostRace`. 2xx → `Won(etag)` (etag read from response headers,
-    /// empty if missing — callers must tolerate empty etag and re-HEAD if they
-    /// need it strictly). Everything else bubbles as `StoreError::Backend`.
+    /// 412 or 409 `ConditionalRequestConflict` → `LostRace`. 2xx → `Won(etag)`
+    /// (etag read from response headers). Everything else bubbles as
+    /// `StoreError::Backend`.
     fn classify_cas(
         result: Result<s3::request::ResponseData, S3Error>,
     ) -> Result<CasOutcome, StoreError> {
@@ -561,7 +574,11 @@ impl GitStore {
                     })?;
                 Ok(CasOutcome::Won(ETag(etag)))
             }
-            Err(S3Error::HttpFailWithBody(412, _)) => Ok(CasOutcome::LostRace),
+            Err(S3Error::HttpFailWithBody(code, body))
+                if Self::is_conditional_conflict(code, &body) =>
+            {
+                Ok(CasOutcome::LostRace)
+            }
             Ok(resp) => Err(StoreError::Backend(S3Error::HttpFailWithBody(
                 resp.status_code(),
                 "unexpected status".into(),
@@ -808,22 +825,23 @@ impl GitStore {
             }
             let results = futures_util::future::join_all(tasks).await;
             // Drop-and-floor: same classification rule as Phase 2. Drop
-            // unknown outcomes (socket/send failure or 5xx); count 2xx + 412
-            // as the classified observers. Any
-            // other status or any non-transport `StoreError` is a real
-            // conformance signal and fails closed.
+            // unknown outcomes (socket/send failure or 5xx); count 2xx +
+            // conditional conflicts (412 or 409 ConditionalRequestConflict)
+            // as the classified observers. Any other status or any
+            // non-transport `StoreError` is a real conformance signal and
+            // fails closed.
             let mut classified = 0usize;
             let mut twos = 0usize;
-            let mut twelves = 0usize;
+            let mut conflicts = 0usize;
             for (i, r) in results.into_iter().enumerate() {
                 match r {
                     Ok(200..=299) => {
                         classified += 1;
                         twos += 1;
                     }
-                    Ok(412) => {
+                    Ok(412 | 409) => {
                         classified += 1;
-                        twelves += 1;
+                        conflicts += 1;
                     }
                     Ok(code) => {
                         return Err(ProbeFailure {
@@ -868,17 +886,18 @@ impl GitStore {
                 }
                 .into());
             }
-            // Create-only contract: exactly 1×2xx + (classified − 1)×412
-            // *among observers*. The previous fixed `race_width − 1` would
-            // false-positive on any transport drop; this expression honors
-            // the drop-and-floor invariant.
-            if twos != 1 || twelves != classified - 1 {
+            // Create-only contract: exactly 1×2xx + (classified − 1)×conflict
+            // (412 or 409 ConditionalRequestConflict) *among observers*. The
+            // previous fixed `race_width − 1` would false-positive on any
+            // transport drop; this expression honors the drop-and-floor
+            // invariant.
+            if twos != 1 || conflicts != classified - 1 {
                 return Err(ProbeFailure {
                     phase: "if_none_match_race",
                     round,
                     key,
                     reason: format!(
-                        "expected 1×2xx + {}×412 among {classified} classified observers, got {twos}×2xx + {twelves}×412",
+                        "expected 1×2xx + {}×conflict among {classified} classified observers, got {twos}×2xx + {conflicts}×conflict",
                         classified - 1
                     ),
                 }
@@ -956,8 +975,10 @@ impl GitStore {
     }
 
     /// Raw create-only PUT exposed for the probe's race-counting phase, where
-    /// we need to *see* 412 outcomes rather than swallow them as idempotent.
-    /// Returns the HTTP status code on success-or-412; bubbles other errors.
+    /// we need to *see* conflict outcomes rather than swallow them as
+    /// idempotent. Returns the HTTP status code on 2xx or a conditional
+    /// conflict (`412` or `409 ConditionalRequestConflict`); bubbles other
+    /// errors.
     async fn put_immutable_raw(&self, key: &str, bytes: &[u8]) -> Result<u16, StoreError> {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
@@ -972,7 +993,11 @@ impl GitStore {
             .await
         {
             Ok(resp) => Ok(resp.status_code()),
-            Err(S3Error::HttpFailWithBody(412, _)) => Ok(412),
+            Err(S3Error::HttpFailWithBody(code, body))
+                if Self::is_conditional_conflict(code, &body) =>
+            {
+                Ok(code)
+            }
             Err(e) => Err(StoreError::Backend(e)),
         }
     }
@@ -1002,6 +1027,24 @@ mod tests {
     fn classify_cas_412_is_lost_race() {
         let r = Err(S3Error::HttpFailWithBody(412, "PreconditionFailed".into()));
         assert_eq!(GitStore::classify_cas(r).unwrap(), CasOutcome::LostRace);
+    }
+
+    #[test]
+    fn classify_cas_409_conditional_request_conflict_is_lost_race() {
+        let body = "<Error><Code>ConditionalRequestConflict</Code>\
+                    <Message>A conflicting operation occurred. Try again.</Message></Error>";
+        let r = Err(S3Error::HttpFailWithBody(409, body.into()));
+        assert_eq!(GitStore::classify_cas(r).unwrap(), CasOutcome::LostRace);
+    }
+
+    #[test]
+    fn classify_cas_other_409_bubbles() {
+        let body = "<Error><Code>OperationAborted</Code></Error>";
+        let r = Err(S3Error::HttpFailWithBody(409, body.into()));
+        assert!(matches!(
+            GitStore::classify_cas(r),
+            Err(StoreError::Backend(S3Error::HttpFailWithBody(409, _)))
+        ));
     }
 
     /// Regression: an S3 `500 InternalError` on one probe racer killed relay
@@ -1103,12 +1146,11 @@ mod tests {
 mod fault_probe {
     //! `run_conformance_probe` against an in-process S3 fake that injects
     //! racer faults at the HTTP boundary, so the responses go through
-    //! rust-s3's real `fail-on-err` mapping and retry before the race phases
-    //! classify them.
+    //! rust-s3's real `fail-on-err` mapping before the race phases classify
+    //! them.
 
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
 
     use axum::extract::State;
     use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -1127,26 +1169,26 @@ mod fault_probe {
         /// Every racer PUT once the winner has created the object, leaving
         /// the winner as the only classified observer.
         AllButWinner(u16),
-        /// The first PUT of each burst. Phase-3 racers send identical bytes,
-        /// so the fake can't single one out. rust-s3 retries every non-2xx
-        /// once after 1s, so the faulted slot recurs in the retry burst, and
-        /// the net effect is exactly one racer ending on this status.
-        FirstOfBurst(u16),
+        /// The first racer PUT. Phase-3 racers send identical bytes, so the
+        /// fake picks by arrival order.
+        First(u16),
     }
 
     #[derive(Clone)]
     struct Faults {
         /// `if_match_race` racer indices answered with `if_match_status`.
-        /// Their bodies carry `racer=<i>`, so the fault survives the retry.
+        /// Their bodies carry `racer=<i>`, which is how the fake finds them.
         if_match_racers: Vec<usize>,
         if_match_status: u16,
         /// A non-linearizable backend: a faulted `if_match_race` PUT whose
         /// `If-Match` is already stale is committed anyway before the fault
         /// status goes out. A faulted PUT whose `If-Match` still matches is
-        /// answered without mutating, so rust-s3's retry 1s later is the one
-        /// that lands, after the round's real winner.
+        /// answered without mutating and committed late, right after the
+        /// round's real winner.
         if_match_stale_commit: bool,
         inm: InmFault,
+        /// Optional S3 XML `<Code>` placed in injected fault bodies.
+        fault_error_code: Option<&'static str>,
     }
 
     #[derive(Default)]
@@ -1154,7 +1196,8 @@ mod fault_probe {
         /// key → (body, ETag)
         objects: HashMap<String, (Bytes, String)>,
         versions: u64,
-        last_inm_put: HashMap<String, Instant>,
+        inm_seen: HashSet<String>,
+        late: Option<(String, Bytes)>,
     }
 
     struct Fake {
@@ -1163,8 +1206,13 @@ mod fault_probe {
     }
 
     fn status(code: u16) -> Response {
-        let code = StatusCode::from_u16(code).expect("valid status");
-        (code, format!("<Error><Code>{code}</Code></Error>")).into_response()
+        status_with_code(code, None)
+    }
+
+    fn status_with_code(code: u16, error_code: Option<&str>) -> Response {
+        let status = StatusCode::from_u16(code).expect("valid status");
+        let xml_code = error_code.map_or_else(|| status.to_string(), str::to_owned);
+        (status, format!("<Error><Code>{xml_code}</Code></Error>")).into_response()
     }
 
     impl Fake {
@@ -1179,16 +1227,12 @@ mod fault_probe {
                 return hit.then_some(self.faults.if_match_status);
             }
             if key.starts_with("probe/inm-race/") {
-                let now = Instant::now();
-                let new_burst = st
-                    .last_inm_put
-                    .insert(key.to_string(), now)
-                    .is_none_or(|prev| now - prev > Duration::from_millis(500));
+                let first = st.inm_seen.insert(key.to_string());
                 return match self.faults.inm {
                     InmFault::None => None,
                     InmFault::All(code) => Some(code),
                     InmFault::AllButWinner(code) => st.objects.contains_key(key).then_some(code),
-                    InmFault::FirstOfBurst(code) => new_burst.then_some(code),
+                    InmFault::First(code) => first.then_some(code),
                 };
             }
             None
@@ -1198,6 +1242,24 @@ mod fault_probe {
             st.versions += 1;
             let etag = format!("\"v{}\"", st.versions);
             st.objects.insert(key, (body, etag.clone()));
+            etag
+        }
+
+        /// A stale write lands now; one that still matches lands after the
+        /// next winner.
+        fn stale_write(st: &mut Objects, key: String, body: Bytes, stale: bool) {
+            if stale {
+                Self::commit(st, key, body);
+            } else {
+                st.late = Some((key, body));
+            }
+        }
+
+        fn commit_winner(st: &mut Objects, key: String, body: Bytes) -> String {
+            let etag = Self::commit(st, key, body);
+            if let Some((key, body)) = st.late.take() {
+                Self::commit(st, key, body);
+            }
             etag
         }
 
@@ -1223,15 +1285,15 @@ mod fault_probe {
                         _ => false,
                     };
                     if let Some(code) = self.fault(&key, &body, &mut st) {
-                        if self.faults.if_match_stale_commit && precondition_failed {
-                            Self::commit(&mut st, key, body);
+                        if self.faults.if_match_stale_commit {
+                            Self::stale_write(&mut st, key, body, precondition_failed);
                         }
-                        return status(code);
+                        return status_with_code(code, self.faults.fault_error_code);
                     }
                     if precondition_failed {
                         return status(412);
                     }
-                    let etag = Self::commit(&mut st, key, body);
+                    let etag = Self::commit_winner(&mut st, key, body);
                     ([("etag", etag)], "").into_response()
                 }
                 _ => status(405),
@@ -1287,6 +1349,7 @@ mod fault_probe {
             if_match_status: 500,
             if_match_stale_commit: false,
             inm: InmFault::None,
+            fault_error_code: None,
         }
     }
 
@@ -1322,7 +1385,7 @@ mod fault_probe {
             (
                 "if_none_match_race",
                 Faults {
-                    inm: InmFault::FirstOfBurst(500),
+                    inm: InmFault::First(500),
                     ..clean()
                 },
             ),
@@ -1392,7 +1455,42 @@ mod fault_probe {
         };
         assert_probe_failure(run(if_match).await, "if_match_race", "racer 0");
         let inm = Faults {
-            inm: InmFault::FirstOfBurst(403),
+            inm: InmFault::First(403),
+            ..clean()
+        };
+        assert_probe_failure(run(inm).await, "if_none_match_race", "backend error");
+    }
+
+    /// Regression: AWS S3 returns `409 ConditionalRequestConflict` (rather than
+    /// `412 PreconditionFailed`) when concurrent conditional PUTs collide in
+    /// flight. Both race phases must classify it as a lost race without
+    /// treating it as a transport drop or failing startup.
+    #[tokio::test]
+    async fn conditional_request_conflict_409_is_classified_as_lost_race() {
+        let report = run(Faults {
+            if_match_racers: vec![0],
+            if_match_status: 409,
+            inm: InmFault::First(409),
+            fault_error_code: Some("ConditionalRequestConflict"),
+            ..clean()
+        })
+        .await
+        .expect("409 ConditionalRequestConflict must classify as lost race");
+        assert_eq!(report.transport_drops, 0);
+    }
+
+    #[tokio::test]
+    async fn non_conditional_409_racer_fails_closed() {
+        let if_match = Faults {
+            if_match_racers: vec![0],
+            if_match_status: 409,
+            fault_error_code: Some("OperationAborted"),
+            ..clean()
+        };
+        assert_probe_failure(run(if_match).await, "if_match_race", "racer 0");
+        let inm = Faults {
+            inm: InmFault::First(409),
+            fault_error_code: Some("OperationAborted"),
             ..clean()
         };
         assert_probe_failure(run(inm).await, "if_none_match_race", "backend error");

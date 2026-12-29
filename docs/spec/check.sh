@@ -2,7 +2,7 @@
 # Model-checks the Git-on-object-storage protocol (docs/git-on-object-storage.md),
 # the governance of Git repositories (GitGovernance.tla), how a governed push
 # lands (GitGovernanceLand.tla), and that the landing refines both
-# (MCGitGovernanceLand.tla).
+# (MCGitGovernanceLand.tla). Also checks NIP-FI virtual issuer policy.
 #
 #   docs/spec/check.sh            run the whole suite
 #   docs/spec/check.sh NAME...    run only the named checks; a name that is
@@ -26,7 +26,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Reject names that are not checks before doing any work.  Otherwise a
 # misspelled name selects nothing and the run reports success without having
 # checked anything.  The names are read from the `check` lines of this file.
-known=$({ echo refdb; sed -nE 's/^[glm]?check +([a-z0-9-]+) .*/\1/p' "$here/$(basename "$0")"; })
+known=$({ echo refdb; sed -nE 's/^[fglm]?check +([a-z0-9-]+) .*/\1/p' "$here/$(basename "$0")"; })
 for name in "$@"; do
   if ! printf '%s\n' "$known" | grep -qxF -- "$name"; then
     echo "error: unknown check '$name'" >&2
@@ -405,6 +405,90 @@ mcheck refines-blind-swap           GovRefined   's/Faults = {}/Faults = {"blind
 mcheck refines-blind-swap-refdb     RefDBRefined 's/Faults = {}/Faults = {"blind-swap"}/'
 mcheck refines-publish-after-expiry GovNeverPublishesAfterExpiry
 mcheck refines-aborts               GovNeverAborts
+
+# fcheck NAME EXPECT [FAULT] [MODULE]
+fcheck() {
+  local name=$1 expect=$2 cfg="$out/$1.cfg" result start
+  local module=${4:-NipFi}
+  wanted "$name" || return 0
+  if [ "$expect" = pass ]; then
+    cp "$module.cfg" "$cfg"
+  else
+    sed -e '/^INVARIANT /d' -e "s/\"none\"/\"${3:-none}\"/" "$module.cfg" >"$cfg"
+    echo "INVARIANT $expect" >>"$cfg"
+  fi
+  start=$(date +%s)
+  result=$(tlc "$name" "$module.tla" "$cfg")
+  report "$name" "$expect" "${result% *}" "${result#* }" $(( $(date +%s) - start ))
+}
+
+echo
+echo "NIP-FI virtual issuer"
+fcheck fi-policy     pass
+fcheck fi-operator-edit AuthoritySeparated operator-edit
+fcheck fi-member-edit AuthoritySeparated member-edit
+fcheck fi-disabled-edit AuthoritySeparated disabled-edit
+fcheck fi-community-switch AuthoritySeparated community-switch
+fcheck fi-disabled-admit CommunityBound disabled-admit
+fcheck fi-disabled-entry NoDisabledEntry
+fcheck fi-disabled-live LiveTrustCurrent disabled-live
+fcheck fi-disabled-release DeferredTrustCurrent disabled-release
+fcheck fi-live-switch LiveTrustCurrent live-switch
+fcheck fi-enqueue-switch LiveTrustCurrent enqueue-switch
+fcheck fi-release-switch DeferredTrustCurrent release-switch
+fcheck fi-read-admit StateAvailable unavailable
+fcheck fi-read-live StateAvailable unavailable-live
+fcheck fi-read-release StateAvailable unavailable-release
+fcheck fi-link-release NoReleaseAfterLink
+fcheck fi-replay     AuthoritySeparated replay
+fcheck fi-owner-self SelfTrusted owner-conflict
+fcheck fi-owner-agent DelegationTrusted owner-conflict
+fcheck fi-owner-ok   NoMatchingOwner
+fcheck fi-owner-link LiveTrustCurrent late-link
+fcheck fi-pairing    SelfTrusted pairing
+fcheck fi-client     SelfTrusted           client
+fcheck fi-owner      DelegationTrusted     owner
+fcheck fi-oa         DelegationTrusted     oa
+fcheck fi-audience   CommunityBound        audience
+fcheck fi-cross      CommunityBound        borrow
+fcheck fi-membership MembershipIndependent grant
+fcheck fi-live       LiveTrustCurrent      cached
+fcheck fi-live-regrant LiveTrustCurrent    live-regrant
+fcheck fi-expired    LiveTrustCurrent      expired
+fcheck fi-deferred   DeferredTrustCurrent  snapshot
+fcheck fi-self-ok    NoSelf
+fcheck fi-agent-ok   NoAgent
+fcheck fi-removal    NoRemoval
+fcheck fi-after-expiry NoExecutionAfterExpiry
+fcheck fi-regrant-ok   NoRegrant
+fcheck fi-regrant      DeferredTrustCurrent  regrant
+fcheck fi-permissions  MembershipIndependent permissions
+
+fcheck fi-compat pass none NipFiCompatibility
+fcheck fi-mixed Independent neighbor NipFiCompatibility
+fcheck fi-fallback-empty OrdinaryResult fallback-empty NipFiCompatibility
+fcheck fi-force-empty OrdinaryAdmission force-empty NipFiCompatibility
+fcheck fi-ignore-scheme ExplicitResult ignore-scheme NipFiCompatibility
+fcheck fi-repair Repair skip-repair NipFiCompatibility
+fcheck fi-empty-missing NoMissingChange fallback-empty NipFiCompatibility
+fcheck fi-empty-bearer NoBearerChange fallback-empty NipFiCompatibility
+fcheck fi-off-explicit NoOffChange none NipFiCompatibility
+fcheck fi-shadow-explicit NoShadowChange none NipFiCompatibility
+fcheck fi-disabled-explicit NoUnmappedChange none NipFiCompatibility
+fcheck fi-mapped-virtual NoNewIssuer none NipFiCompatibility
+fcheck fi-unmapped-virtual NoVirtualOnly none NipFiCompatibility
+
+fcheck fi-disconnect pass none NipFiDisconnect
+fcheck fi-close-owner ScopedDisconnect owner NipFiDisconnect
+fcheck fi-close-audio ScopedDisconnect audio NipFiDisconnect
+fcheck fi-close-issuer ScopedDisconnect issuer NipFiDisconnect
+fcheck fi-close-generation ScopedDisconnect generation NipFiDisconnect
+fcheck fi-close-through ScopedDisconnect through NipFiDisconnect
+fcheck fi-close-exact ScopedDisconnect exact NipFiDisconnect
+fcheck fi-open-socket ImmediateRevocation open NipFiDisconnect
+fcheck fi-peer-cache ImmediateRevocation cache NipFiDisconnect
+fcheck fi-old-schedule ImmediateRevocation schedule NipFiDisconnect
+fcheck fi-delayed-scan NoDelayedScan none NipFiDisconnect
 
 echo
 if [ "$failures" -ne 0 ]; then

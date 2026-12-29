@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::time::timeout;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(45);
-const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One authenticated connection; the caller owns reconnect and message routing.
 pub struct RelaySession {
@@ -59,6 +59,14 @@ impl RelaySession {
         Ok(Self {
             transport: Transport::Local(Box::new(connection)),
         })
+    }
+
+    /// Keep one shared route available for membership checks and delivery recovery.
+    pub(crate) fn live_subscription_limit(&self) -> usize {
+        match self.transport {
+            Transport::Local(_) => 1_024,
+            Transport::Remote(_) => shared::CAPACITY - 1,
+        }
     }
 
     /// Send a subscription with raw Nostr filter objects.

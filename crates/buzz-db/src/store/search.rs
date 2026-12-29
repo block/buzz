@@ -229,18 +229,19 @@ impl SearchStore {
 /// `Channels(vec![])` emits `channel_id = ANY('{}')` which Postgres
 /// evaluates as false-for-all-rows (zero hits), and
 /// `ChannelsOrChannelLess(vec![])` emits `(channel_id = ANY('{}') OR
-/// channel_id IS NULL)` which is equivalent to `ChannelLessOnly`.
+/// <channel-less>)` which is equivalent to `ChannelLessOnly`. A channel-less
+/// row stores `channel_id` NULL or [`HOME_CHANNEL_ID`](crate::HOME_CHANNEL_ID).
 #[derive(Debug, Clone)]
 pub enum ChannelScope {
     /// No channel constraint. Matches every event in the community.
     Any,
-    /// Restrict to `channel_id IS NULL` events only — what the legacy
+    /// Restrict to channel-less events only — what the legacy
     /// Typesense `channel_id:=__global__` sentinel meant.
     ChannelLessOnly,
     /// Restrict to events whose `channel_id` is in this list.
     Channels(Vec<Uuid>),
     /// Restrict to events whose `channel_id` is in this list, OR are
-    /// channel-less (`channel_id IS NULL`).
+    /// channel-less.
     ChannelsOrChannelLess(Vec<Uuid>),
 }
 
@@ -296,6 +297,27 @@ pub struct AuthorFilter {
     pub relay: [u8; 32],
 }
 
+/// Content or attachment facet required on a searched message (`search_has`).
+///
+/// Supported on OpenSearch only (`buzz-search-has`). Multiple entries in
+/// [`SearchQuery::has`] are ANDed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchHas {
+    /// External HTTP(S) URL (excluding Buzz `/media/` attachments) or a
+    /// `buzz://message?...` / `buzz://repo?...` cross-link.
+    Link,
+    /// Image or video attachment (`image` OR `video`).
+    Media,
+    /// Image attachment (`imeta` with `m image/*`).
+    Image,
+    /// Video attachment (`imeta` with `m video/*`).
+    Video,
+    /// Generic non-image, non-video file attachment (`imeta`).
+    File,
+    /// Fenced code block (```` ``` ```` or `~~~` at line start).
+    Code,
+}
+
 /// A community-scoped FTS query.
 ///
 /// The community is REQUIRED at the type level — there is no construction path
@@ -305,8 +327,9 @@ pub struct AuthorFilter {
 pub struct SearchQuery {
     /// Server-resolved community. Required.
     pub community: CommunityId,
-    /// NIP-50 search text. Empty string is rejected by `search()` early
-    /// (no hits, no SQL roundtrip).
+    /// NIP-50 search text. Empty string is rejected by Postgres `search()`
+    /// early (no hits, no SQL roundtrip); on OpenSearch it is allowed when
+    /// [`Self::has`] is non-empty.
     pub q: String,
     /// How to scope hits by channel. See [`ChannelScope`] — the four variants
     /// are 1-to-1 with the legacy `(accessible_channels, include_global)`
@@ -331,6 +354,8 @@ pub struct SearchQuery {
     pub sort: SearchSort,
     /// Keep only one kind of author. None = every author.
     pub from: Option<AuthorFilter>,
+    /// Require every listed content or attachment facet (ANDed). OpenSearch only.
+    pub has: Vec<SearchHas>,
 }
 
 /// A single FTS hit. The relay refetches the canonical `StoredEvent` and
@@ -651,7 +676,7 @@ pub(crate) async fn search(
             // No channel constraint.
         }
         ChannelScope::ChannelLessOnly => {
-            qb.push(" AND channel_id IS NULL");
+            qb.push(" AND ").push(crate::channel_less_sql("channel_id"));
         }
         ChannelScope::Channels(ids) => {
             qb.push(" AND channel_id = ANY(");
@@ -661,7 +686,9 @@ pub(crate) async fn search(
         ChannelScope::ChannelsOrChannelLess(ids) => {
             qb.push(" AND (channel_id = ANY(");
             qb.push_bind(ids.clone());
-            qb.push(") OR channel_id IS NULL)");
+            qb.push(") OR ")
+                .push(crate::channel_less_sql("channel_id"))
+                .push(")");
         }
     }
 
@@ -756,7 +783,7 @@ pub(crate) async fn search(
             event_id: id,
             kind: row.try_get("kind")?,
             pubkey,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at_s")?,
             rank: row.try_get("rank")?,
         });
@@ -814,7 +841,8 @@ pub(crate) async fn search_profile_names(
     qb.push(" WHERE e.community_id = ");
     qb.push_bind(*community.as_uuid());
     qb.push(
-        " AND e.kind = 0 AND e.channel_id IS NULL AND e.deleted_at IS NULL \
+        " AND e.kind = 0 AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) \
+         AND e.deleted_at IS NULL \
          AND e.search_tsv @@ search_query.query \
          AND names.tsv @@ search_query.query",
     );
@@ -850,7 +878,7 @@ pub(crate) async fn search_profile_names(
              AND e.kind = 30382 AND e.pubkey = ",
         );
         qb.push_bind(author.to_vec());
-        qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
+        qb.push(" AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND e.deleted_at IS NULL)");
     }
     qb.push(
         // Each person ranks by their single best match, not by mixing sources.
@@ -872,7 +900,7 @@ pub(crate) async fn search_profile_names(
     qb.push_bind(*community.as_uuid());
     qb.push(
         " AND pubkey = people.person AND kind = 0 \
-         AND channel_id IS NULL AND deleted_at IS NULL \
+         AND (channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND deleted_at IS NULL \
          ORDER BY created_at DESC, id LIMIT 1)",
     );
     if let Some(author) = verified_by {
@@ -886,7 +914,7 @@ pub(crate) async fn search_profile_names(
         qb.push_bind(*community.as_uuid());
         qb.push(" AND h.pubkey = encode(people.person, 'hex') AND e.kind = 30382 AND e.pubkey = ");
         qb.push_bind(author.to_vec());
-        qb.push(" AND e.channel_id IS NULL AND e.deleted_at IS NULL)");
+        qb.push(" AND (e.channel_id IS NULL OR e.channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND e.deleted_at IS NULL)");
     }
     qb.push(
         ") AS ev ORDER BY people.tier, people.rank DESC, people.created_at DESC, \
@@ -908,7 +936,7 @@ pub(crate) async fn search_profile_names(
             event_id: id,
             kind: row.try_get("kind")?,
             pubkey,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
             created_at: row.try_get("created_at_s")?,
             rank: row.try_get("rank")?,
         });

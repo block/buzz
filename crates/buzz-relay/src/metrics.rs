@@ -145,6 +145,12 @@ const GIT_DURATION_BUCKETS_S: [f64; 13] = [
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
+/// Media build buckets: thumbnails and medium take tens to hundreds of
+/// milliseconds, and an animated emoji up to a few seconds.
+const MEDIA_BUILD_BUCKETS_S: [f64; 12] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0,
+];
+
 /// Mesh dial and reconcile-pass buckets. A pass dials peers serially, so a
 /// large or stale peer table can stretch it to minutes; the default
 /// five-second ceiling would hide exactly the stall these exist to show.
@@ -173,8 +179,33 @@ const SEARCH_DURATION_BUCKETS_S: [f64; 12] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 2.0, 5.0, 10.0,
 ];
 
+/// Seconds buckets for message-to-search visibility, dense from one second
+/// to the two-minute alert target and up to the five-minute probe deadline
+/// (a probe that gives up records at least that), with one edge past it.
+const SEARCH_VISIBILITY_BUCKETS_S: [f64; 16] = [
+    0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 600.0,
+];
+
 /// Ratio buckets for the shadow search's top-hit overlap.
 const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
+/// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
+/// one, rendered integration text, and the relay's default frame limit.
+/// The histogram counts accepted submissions, the same set as
+/// `buzz_events_stored_total`. A resent event that is already stored is
+/// accepted as a duplicate and records again, so the sum is accepted
+/// submission volume, not unique bytes stored.
+const EVENT_PAYLOAD_BYTES_BUCKETS: [f64; 9] = [
+    256.0,
+    1024.0,
+    4.0 * 1024.0,
+    16.0 * 1024.0,
+    64.0 * 1024.0,
+    128.0 * 1024.0,
+    256.0 * 1024.0,
+    512.0 * 1024.0,
+    1024.0 * 1024.0,
+];
 
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
@@ -196,6 +227,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_duration_seconds".to_owned()),
             &SEARCH_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(buzz_search::indexer::VISIBILITY_HISTOGRAM.to_owned()),
+            &SEARCH_VISIBILITY_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_search_shadow_overlap_ratio".to_owned()),
@@ -224,6 +259,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_readiness_check_duration_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_media_build_seconds".to_owned()),
+            &MEDIA_BUILD_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_redis_ping_seconds".to_owned()),
@@ -277,6 +316,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_fanout_recipients".to_owned()),
             &FANOUT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_event_payload_bytes".to_owned()),
+            &EVENT_PAYLOAD_BYTES_BUCKETS,
         )?;
     Ok(builder)
 }
@@ -336,13 +379,23 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_community_admission_metrics();
     describe_db_pool_metrics();
     describe_redis_metrics();
+    describe_media_metrics();
     describe_auth_metrics();
     describe_ws_read_metrics();
+    metrics::describe_counter!(
+        "buzz_read_state_signals_total",
+        "Read-state signals by outcome: sent to a person's connections, failed to reach the other nodes, or coalesced into one already about to be sent"
+    );
+    metrics::describe_counter!(
+        DEPRECATED_REQUESTS_METRIC,
+        "Requests to HTTP endpoints listed in docs/deprecations.md, by endpoint, whether answered or refused"
+    );
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
     initialize_ws_read_metric_series();
     initialize_partition_audit_metric_series();
+    initialize_deprecated_request_series();
     tokio::spawn(exporter);
     Ok(())
 }
@@ -405,6 +458,23 @@ pub(crate) fn describe_redis_metrics() {
     metrics::describe_counter!(
         "buzz_redis_ping_failures_total",
         "Periodic PINGs on the shared Redis command connection that failed or timed out"
+    );
+}
+
+/// Register the media upload, read and build metrics.
+pub(crate) fn describe_media_metrics() {
+    metrics::describe_counter!(
+        "buzz_media_upload_usage_total",
+        "Accepted image uploads by the usage their auth event names"
+    );
+    metrics::describe_counter!(
+        "buzz_media_reads_total",
+        "Media GET and HEAD requests by variant and how they were answered"
+    );
+    metrics::describe_histogram!(
+        "buzz_media_build_seconds",
+        metrics::Unit::Seconds,
+        "Wall time to produce and store media, by build: the upload pass or a variant built on request"
     );
 }
 
@@ -483,7 +553,7 @@ pub(crate) fn describe_db_pool_metrics() {
     );
     metrics::describe_counter!(
         "buzz_db_pool_lifetime_retired_total",
-        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit)"
+        "Postgres pool connections closed on release at their jittered lifetime retirement point, by pool role (writer, reader, audit, search_indexer)"
     );
 }
 
@@ -499,6 +569,9 @@ pub struct DbPoolMetricsInput {
     pub search: buzz_db::DbPoolStats,
     /// Optional dedicated primary search pool utilization.
     pub search_primary: Option<buzz_db::DbPoolStats>,
+    /// Optional search indexer pool utilization (configured with OpenSearch;
+    /// empty unless this relay holds the indexer lease).
+    pub search_indexer: Option<buzz_db::DbPoolStats>,
 }
 
 /// Record fixed-cardinality utilization for every physical Postgres pool role.
@@ -514,8 +587,16 @@ pub fn record_db_pool_metrics(input: DbPoolMetricsInput) {
         audit,
         search,
         search_primary,
+        search_indexer,
     } = input;
-    let pools = [Some(writer), reader, audit, Some(search), search_primary];
+    let pools = [
+        Some(writer),
+        reader,
+        audit,
+        Some(search),
+        search_primary,
+        search_indexer,
+    ];
     for (role, stats) in buzz_db::DbPoolRole::ALL.into_iter().zip(pools) {
         let role = role.as_str();
         let configured = stats.is_some();
@@ -796,6 +877,41 @@ pub(crate) fn record_ws_read_finished(
 pub(crate) fn initialize_partition_audit_metric_series() {
     buzz_db::partition::initialize_audit_metric_series();
     metrics::counter!("buzz_partition_audit_failures_total").increment(0);
+}
+
+const DEPRECATED_REQUESTS_METRIC: &str = "buzz_deprecated_requests_total";
+
+/// An HTTP endpoint that `docs/deprecations.md` lists for removal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeprecatedEndpoint {
+    /// `GET /api/admin/v1/probe`, replaced by NIP-SR.
+    AdminProbe,
+}
+
+impl DeprecatedEndpoint {
+    const ALL: [Self; 1] = [Self::AdminProbe];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminProbe => "admin_probe",
+        }
+    }
+}
+
+/// Count one request to an endpoint that is due for removal.
+pub(crate) fn record_deprecated_request(endpoint: DeprecatedEndpoint) {
+    add_deprecated_requests(endpoint, 1);
+}
+
+/// Export zeros at boot, so "no requests" differs from "not measured".
+fn initialize_deprecated_request_series() {
+    for endpoint in DeprecatedEndpoint::ALL {
+        add_deprecated_requests(endpoint, 0);
+    }
+}
+
+fn add_deprecated_requests(endpoint: DeprecatedEndpoint, count: u64) {
+    metrics::counter!(DEPRECATED_REQUESTS_METRIC, "endpoint" => endpoint.as_str()).increment(count);
 }
 
 /// Record one issued NIP-42 challenge after it enters the connection writer.
@@ -1201,6 +1317,34 @@ mod contract_tests {
         );
     }
 
+    /// The shared `_seconds` buckets end at 5 s, which would put every
+    /// visibility sample from a 10-second refresh to a broken index in one
+    /// bucket and leave the two-minute alert with nothing to read.
+    #[test]
+    fn search_visibility_resolves_seconds_to_minutes() {
+        let (recorder, handle) = super::readiness_test_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::histogram!(buzz_search::indexer::VISIBILITY_HISTOGRAM).record(100.0);
+        });
+        let scrape = handle.render();
+        assert_eq!(
+            bucket_edges(&scrape, buzz_search::indexer::VISIBILITY_HISTOGRAM),
+            [
+                "0.5", "1", "2", "5", "10", "15", "20", "30", "45", "60", "90", "120", "180",
+                "240", "300", "600", "+Inf",
+            ],
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_search_visibility_seconds_bucket{le=\"90\"} 0"),
+            "{scrape}"
+        );
+        assert!(
+            scrape.contains("buzz_search_visibility_seconds_bucket{le=\"120\"} 1"),
+            "{scrape}"
+        );
+    }
+
     #[tokio::test]
     async fn redis_ping_probe_counts_an_unreachable_connection_as_a_failure() {
         let (recorder, handle) = super::readiness_test_recorder();
@@ -1263,6 +1407,7 @@ mod contract_tests {
                     max: 10,
                 },
                 search_primary: None,
+                search_indexer: None,
             });
         });
 
@@ -1279,26 +1424,40 @@ mod contract_tests {
             .lines()
             .filter(|line| line.starts_with("buzz_db_pool_configured{"))
             .collect::<Vec<_>>();
-        assert_eq!(connections.len(), 10, "unexpected scrape:\n{scrape}");
-        assert_eq!(max_connections.len(), 5, "unexpected scrape:\n{scrape}");
-        assert_eq!(configured.len(), 5, "unexpected scrape:\n{scrape}");
+        assert_eq!(connections.len(), 12, "unexpected scrape:\n{scrape}");
+        assert_eq!(max_connections.len(), 6, "unexpected scrape:\n{scrape}");
+        assert_eq!(configured.len(), 6, "unexpected scrape:\n{scrape}");
         assert_eq!(
             connections.len() + max_connections.len() + configured.len(),
-            20,
-            "physical pool contract must stay fixed at 20 raw series:\n{scrape}"
+            24,
+            "physical pool contract must stay fixed at 24 raw series:\n{scrape}"
         );
 
         let roles = connections
             .iter()
             .filter_map(|line| {
-                ["writer", "reader", "audit", "search", "search_primary"]
-                    .into_iter()
-                    .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
+                [
+                    "writer",
+                    "reader",
+                    "audit",
+                    "search",
+                    "search_primary",
+                    "search_indexer",
+                ]
+                .into_iter()
+                .find(|role| line.contains(&format!(r#"pool_role="{role}""#)))
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(
             roles,
-            BTreeSet::from(["writer", "reader", "audit", "search", "search_primary"])
+            BTreeSet::from([
+                "writer",
+                "reader",
+                "audit",
+                "search",
+                "search_primary",
+                "search_indexer"
+            ])
         );
         assert!(connections
             .iter()
@@ -1384,6 +1543,7 @@ mod contract_tests {
                     max: 10,
                 },
                 search_primary: None,
+                search_indexer: None,
             });
         });
 
@@ -1429,6 +1589,11 @@ mod contract_tests {
                     idle: 1,
                     max: 2,
                 }),
+                search_indexer: Some(buzz_db::DbPoolStats {
+                    size: 0,
+                    idle: 0,
+                    max: 6,
+                }),
             });
         });
 
@@ -1456,6 +1621,22 @@ mod contract_tests {
                 &[("pool_role", "search_primary")]
             ),
             "2"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_max_connections{",
+                &[("pool_role", "search_indexer")]
+            ),
+            "6"
+        );
+        assert_eq!(
+            sample_value(
+                &scrape,
+                "buzz_db_pool_configured{",
+                &[("pool_role", "search_indexer")]
+            ),
+            "1"
         );
     }
 

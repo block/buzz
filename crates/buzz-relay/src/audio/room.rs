@@ -57,7 +57,7 @@ pub enum PeerCtrl {
 }
 
 /// Audio channel capacity per peer: 8 frames = 160ms at 20ms/frame.
-const AUDIO_CHANNEL_CAPACITY: usize = 8;
+pub(crate) const AUDIO_CHANNEL_CAPACITY: usize = 8;
 /// Control channel capacity per peer: 32 slots — must never drop joined/left
 /// messages, which are state-bearing (they maintain the client's peer_index →
 /// pubkey map). Sized generously: even 30 simultaneous join/leave events fit.

@@ -599,3 +599,77 @@ async fn thread_reply_byte_budget_stops_before_collecting_page() {
     ));
     assert_eq!(budget.rows, 32);
 }
+
+/// Channel-less deletions reach the auxiliary scan when they store the home
+/// id, and decode as channel-less.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn aux_scan_reads_home_deletions() {
+    let (db, community, channel, keys, root) = fixture().await;
+    let deletion = EventBuilder::new(Kind::Custom(5), "")
+        .tags([Tag::parse(["e", &root.id.to_hex()]).unwrap()])
+        .sign_with_keys(&keys)
+        .unwrap();
+    crate::event::insert_event(db.pool(), community, &deletion, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(deletion.id.as_bytes().as_slice())
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let targets = [root.id.to_hex()];
+    let query = AuxQuery {
+        community,
+        targets: &targets,
+        kinds: &[5],
+        accessible: &[channel],
+        cursor: None,
+        since: None,
+    };
+    let page = writer_aux(db.pool(), &query, &mut ScanBudget::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        page.events.iter().map(|e| e.event.id).collect::<Vec<_>>(),
+        [deletion.id]
+    );
+    assert_eq!(page.events[0].channel_id, None);
+}
+
+/// The auxiliary scan is never cached as a prepared statement. After five
+/// runs on one connection Postgres may switch a cached statement to a
+/// generic plan, which skips the `tags` GIN index and scans every
+/// auxiliary-kind event in the accessible channels.
+/// Mutation: drop `.persistent(false)` from `select_aux` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn aux_scan_is_not_cached_as_a_prepared_statement() {
+    let (db, community, channel, _, root) = fixture().await;
+    let targets = [root.id.to_hex()];
+    let query = AuxQuery {
+        community,
+        targets: &targets,
+        kinds: &[7],
+        accessible: &[channel],
+        cursor: None,
+        since: None,
+    };
+    let mut conn = db.pool().acquire().await.unwrap();
+    sqlx::Connection::clear_cached_statements(&mut *conn)
+        .await
+        .unwrap();
+    let mut budget = ScanBudget::default();
+    for _ in 0..6 {
+        select_aux(&mut conn, &query, &mut budget).await.unwrap();
+    }
+    let prepared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1")
+            .bind("%jsonb_array_elements(tags) tag%")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(prepared, 0, "the auxiliary scan must plan with its values");
+}

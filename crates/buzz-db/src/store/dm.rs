@@ -197,7 +197,7 @@ async fn find_dm_in<'e>(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels
         WHERE community_id = $1
           AND participant_hash = $2
@@ -247,6 +247,7 @@ async fn find_opened_dm(
     if by_people {
         return Ok(Some(found));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: HashSet<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -374,6 +375,8 @@ async fn find_or_create_dm(
         format!("Group DM ({})", participants.len())
     };
 
+    // DM ids stay UUIDv4 like channel ids: push leases accept only v4 `#h`
+    // values (see `create_channel`).
     let id = Uuid::new_v4();
 
     // A savepoint, so losing to a concurrent open of the same DM leaves the
@@ -411,17 +414,20 @@ async fn find_or_create_dm(
 
     // Add all participants as members with role='member'.
     for pk in participants {
-        sqlx::query(
-            r#"
+        sqlx::query(concat!(
+        r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member', $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+        "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+        r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+    ))
         .bind(community_id.as_uuid())
         .bind(id)
         .bind(*pk)
@@ -437,7 +443,7 @@ async fn find_or_create_dm(
                created_by, created_at, updated_at, archived_at, deleted_at,
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
-               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds
+               purpose, purpose_set_by, purpose_set_at, labels, join_role, unlisted, auto_join, admin_adds, mentionable, handle
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -478,6 +484,7 @@ pub async fn list_dms_for_user(
 
     // Fetch DM channel IDs where this user is an active member.
     let channel_rows = if let Some(ts) = cursor_ts {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -503,6 +510,7 @@ pub async fn list_dms_for_user(
         .fetch_all(pool)
         .await?
     } else {
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         sqlx::query(
             r#"
             SELECT c.id, c.created_at, c.updated_at
@@ -535,6 +543,7 @@ pub async fn list_dms_for_user(
         let updated_at: DateTime<Utc> = row.try_get("updated_at")?;
 
         // Fetch participants for this DM.
+        // scope-lint: roster: DMs refuse the writer role, so every DM member reads
         let member_rows = sqlx::query(
             r#"
             SELECT cm.pubkey, cm.role::text AS role, u.display_name
@@ -823,18 +832,21 @@ pub async fn grow_dm(
     // have elsewhere.
     check_joining_agents(tx.conn(), community_id, actor, &added, policy).await?;
     for pk in &added {
-        sqlx::query(
+        sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member', $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
                 sync_modified_at = clock_timestamp(),
+                "#,
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 hidden_at = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(*pk)
@@ -908,8 +920,11 @@ pub async fn fork_dm(
     )
     .await?;
     if !created {
+        // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(
-            "UPDATE channel_members SET hidden_at = NULL \
+            "UPDATE channel_members SET hidden_at = NULL, \
+                 unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at \
+                     ELSE clock_timestamp() END \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
         )
         .bind(community_id.as_uuid())
@@ -954,6 +969,7 @@ async fn locked_dm_members(
     {
         return Err(DbError::AccessDenied("DM is archived".to_string()));
     }
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1041,6 +1057,7 @@ pub(crate) async fn release_dm_identity(
     let Some(stored) = stored else {
         return Ok(());
     };
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let members: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT pubkey FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND removed_at IS NULL",
@@ -1114,6 +1131,7 @@ pub async fn hide_dm(
     // visible (see [`lock_dm_for_unhide`]): it lands before or after it.
     crate::channel_members::acquire_channel_membership_lock(tx.conn(), community_id, channel_id)
         .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let result = sqlx::query(
         r#"
         UPDATE channel_members
@@ -1153,10 +1171,12 @@ pub async fn unhide_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     sqlx::query(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL,
+            unhidden_at = CASE WHEN hidden_at IS NULL THEN unhidden_at ELSE clock_timestamp() END
         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL
         "#,
     )
@@ -1190,6 +1210,7 @@ pub async fn lock_dm_for_unhide(
     )
     .await?;
     // A separate statement, so its snapshot is taken after the lock.
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM channel_members \
          WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3 \
@@ -1208,16 +1229,21 @@ pub async fn lock_dm_for_unhide(
 /// cleared, sorted so callers lock them in one order. A new message from
 /// someone else resurfaces a hidden DM, as a re-open does. The rows are
 /// locked in pubkey order, so concurrent messages cannot deadlock on them.
+///
+/// A resurfaced DM counts in its member's `/buzz/v1` totals again, but a
+/// reply moves no row a `since` read looks at, so clearing a hide stamps that
+/// member's own `unhidden_at`.
 pub async fn unhide_dm_for_recipients(
     tx: &mut CommunityTx,
     channel_id: Uuid,
     author: &[u8],
 ) -> Result<Vec<Vec<u8>>> {
     let community_id = tx.community();
+    // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
     let mut unhidden: Vec<Vec<u8>> = sqlx::query_scalar(
         r#"
         UPDATE channel_members
-        SET hidden_at = NULL
+        SET hidden_at = NULL, unhidden_at = clock_timestamp()
         WHERE community_id = $1 AND channel_id = $2 AND pubkey IN (
             SELECT pubkey FROM channel_members
             WHERE community_id = $1 AND channel_id = $2 AND pubkey <> $3
@@ -1272,6 +1298,7 @@ pub async fn lock_dm_visibility(
             .execute(tx.conn()),
     )
     .await?;
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let hidden = sqlx::query_scalar(
         r#"
         SELECT cm.channel_id
@@ -1317,6 +1344,7 @@ pub async fn list_hidden_dms(
     community_id: CommunityId,
     pubkey: &[u8],
 ) -> Result<Vec<Uuid>> {
+    // scope-lint: roster: DMs refuse the writer role, so every DM member reads
     let rows = sqlx::query(
         r#"
         SELECT cm.channel_id
@@ -1377,6 +1405,8 @@ fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<ChannelRecord> {
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
         admin_adds: row.try_get("admin_adds")?,
+        mentionable: row.try_get("mentionable")?,
+        handle: row.try_get("handle")?,
     })
 }
 

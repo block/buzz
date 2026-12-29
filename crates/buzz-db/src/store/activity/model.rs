@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use uuid::Uuid;
@@ -14,6 +16,8 @@ pub const MAX_LIMIT: usize = 500;
 pub const MAX_SINCE_ROWS: usize = 1000;
 /// Largest unread mention total reported.
 pub const MAX_MENTIONS: u32 = 99;
+/// Most unread mentions a `since` read names.
+pub const MAX_UNREAD_MENTIONS: usize = 500;
 /// How far back a `since` marker may reach, and how long a thread in the
 /// default state stays live after the person last engaged with it.
 pub const HORIZON_SECONDS: i64 = 30 * 24 * 60 * 60;
@@ -105,6 +109,30 @@ pub struct Preview {
     pub text: String,
 }
 
+/// Where the person's read position in a scope is: what a client places the
+/// "New messages" line and the opening scroll by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Anchor {
+    /// The read position. `None` only before the account starts.
+    pub read_through: Option<ReadThrough>,
+    /// The message "mark unread from here" named, while the position still
+    /// sits just before it, lowercase hex: the first unread message.
+    pub unread_from: Option<String>,
+}
+
+/// A scope's effective read position: everything in it that arrived after
+/// `at` is unread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadThrough {
+    /// The message whose arrival is the position, lowercase hex. `None` when
+    /// the position is the account's start, "mark unread from here" moved it
+    /// back, or the scope was never marked. It may name a deleted message.
+    pub id: Option<String>,
+    /// The later of the scope's position and the account's start: relay
+    /// arrival, Unix seconds.
+    pub at: i64,
+}
+
 /// One row of the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Row {
@@ -125,8 +153,17 @@ pub struct Row {
     pub preview: Option<Preview>,
     /// Whether the row needs the person's attention.
     pub unread: bool,
-    /// `default` or `muted`.
+    /// `default` or `muted`. A followed thread is `default`.
     pub state: &'static str,
+    /// `followed` on a followed thread, and on a mention in one of its
+    /// replies (not on one in its root message); absent otherwise, so a
+    /// client that predates follows sees nothing new.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow: Option<&'static str>,
+    /// Where the person left off in the row's scope. Conversation and thread
+    /// rows only; a mention row omits both of its fields.
+    #[serde(flatten)]
+    pub anchor: Option<Anchor>,
     /// Arrival in microseconds: the exact sort key, for cursors.
     #[serde(skip)]
     pub sort_at: i64,
@@ -248,6 +285,20 @@ pub struct Query {
     pub select: Select,
 }
 
+/// Whether any thread follow choice changed during a complete `since` read
+/// that included threads: `(after, next]` in the same counter as
+/// `GET /me/follows`'s `after` and `next`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FollowChanges {
+    /// The `since` marker's sequence (exclusive).
+    pub after: i64,
+    /// This read's sequence (inclusive).
+    pub next: i64,
+    /// True when any follow choice changed in `(after, next]` (resets and
+    /// threads with no replies included) or the person joined a channel.
+    pub changed: bool,
+}
+
 /// The result of one read.
 #[derive(Debug, Clone, Default)]
 pub struct Page {
@@ -264,6 +315,24 @@ pub struct Page {
     pub marker: Option<Marker>,
     /// The marker was too old, or too much changed: start over.
     pub reset: bool,
+    /// With a `since` read that may have found a mention read or unread.
+    pub unread_mentions: Option<UnreadMentions>,
+    /// Follow-change summary for a complete `since` read that included
+    /// threads; `None` on pages, resets, or `since` reads without `thread`.
+    pub follow_changes: Option<FollowChanges>,
+}
+
+/// The person's newest unread mentions, those the totals leave out included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnreadMentions {
+    /// Message ids, newest first.
+    pub ids: Vec<String>,
+    /// How far back `ids` reaches, Unix seconds: a mention whose `at` is later
+    /// and that is not named is read.
+    pub after: i64,
+    /// The channels of `ids`, for the membership recheck. Not on the wire.
+    #[serde(skip)]
+    pub channels: BTreeSet<Uuid>,
 }
 
 /// Database facts every query of one read shares.
@@ -274,6 +343,8 @@ pub(super) struct Snapshot {
     pub(super) started_at: Option<DateTime<Utc>>,
     /// The account's change counter.
     pub(super) seq: i64,
+    /// The counter of the account's newest forced reset ([`super::force_reset`]).
+    pub(super) reset_seq: i64,
     /// Database time of the read.
     pub(super) now: DateTime<Utc>,
 }

@@ -380,3 +380,71 @@ async fn skip_failed_reports_each_version_and_resumes_with_later_uploads() {
     assert_eq!(report_rows(), records);
     server.abort();
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn run_limits_overlapping_receipt_reads_and_can_resume_with_another_limit() {
+    use tokio::time::{timeout, Duration};
+
+    let (database, pool) = test_database().await;
+    let community = Uuid::new_v4();
+    create_community(&pool, community).await;
+    let uploader = actor();
+    let (gate, mut reads) = tokio::sync::mpsc::channel(6);
+    let bucket = Arc::new(Mutex::new(Bucket {
+        entries: (1..=6)
+            .map(|i| record(community, i, &format!("{i:064x}"), &uploader, 1))
+            .collect(),
+        receipt_gate: Some(gate),
+        ..Bucket::default()
+    }));
+    let (endpoint, server) = serve_bucket(bucket).await;
+    let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
+    for (args, expected_limit, page_len, examined) in [
+        (
+            vec![
+                "--batch-size",
+                "4",
+                "--max-batches",
+                "1",
+                "--concurrency",
+                "2",
+            ],
+            2,
+            4,
+            4,
+        ),
+        (vec!["--batch-size", "4"], 1, 2, 6),
+    ] {
+        let mut command = vec!["run", id.as_str()];
+        command.extend(args);
+        let run = state(&database, &endpoint, &command);
+        let release_reads = async {
+            for _ in 0..page_len / expected_limit {
+                let mut held = Vec::new();
+                for _ in 0..expected_limit {
+                    held.push(
+                        timeout(Duration::from_secs(10), reads.recv())
+                            .await
+                            .unwrap()
+                            .unwrap(),
+                    );
+                }
+                assert!(
+                    timeout(Duration::from_millis(150), reads.recv())
+                        .await
+                        .is_err(),
+                    "more receipt reads than the configured limit"
+                );
+                for release in held.into_iter().rev() {
+                    release.send(()).unwrap();
+                }
+            }
+        };
+        let (progress, ()) = tokio::join!(run, release_reads);
+        assert_eq!(progress["examined"], examined);
+        assert_eq!(progress["inserted"], examined);
+        assert_eq!(progress["completed"], examined == 6);
+    }
+    server.abort();
+}

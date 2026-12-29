@@ -404,7 +404,7 @@ fn row_to_report(row: sqlx::postgres::PgRow) -> Result<AdminReport> {
             .try_get::<Option<Vec<u8>>, _>("target_author_pubkey")?
             .filter(|key| !key.is_empty())
             .map(hex::encode),
-        channel_id: row.try_get("channel_id")?,
+        channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         report_type: row.try_get("report_type")?,
         note: row.try_get("note")?,
         status: row.try_get("status")?,
@@ -579,7 +579,7 @@ pub async fn get_event_preview(
             content: row.try_get("content")?,
             created_at: row.try_get("created_at")?,
             deleted_at: row.try_get("deleted_at")?,
-            channel_id: row.try_get("channel_id")?,
+            channel_id: crate::channel_from_db(row.try_get("channel_id")?),
         })
     })
     .transpose()
@@ -773,7 +773,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, id, report_event_id, reporter_pubkey,
                 target_kind, target_event_id, report_type
-            ) VALUES ($1, $2, $3, $4, 'event', $5, 'spam')
+            , channel_id) VALUES ($1, $2, $3, $4, 'event', $5, 'spam', '00000000-0000-0000-0000-000000000000'::uuid)
             "#,
         )
         .bind(community_id)
@@ -794,7 +794,7 @@ mod postgres_tests {
             INSERT INTO moderation_reports (
                 community_id, id, report_event_id, reporter_pubkey,
                 target_kind, target_pubkey, report_type
-            ) VALUES ($1, $2, $3, $4, 'pubkey', $5, 'spam')
+            , channel_id) VALUES ($1, $2, $3, $4, 'pubkey', $5, 'spam', '00000000-0000-0000-0000-000000000000'::uuid)
             "#,
         )
         .bind(community_id)

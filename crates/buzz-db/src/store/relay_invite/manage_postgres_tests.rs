@@ -797,10 +797,17 @@ async fn removal_and_ownership_transfer_revoke_issued_invites() {
     );
 
     assert!(matches!(
-        transfer_ownership(&pool, community, &new_owner, &owner, &keys)
-            .await
-            .unwrap()
-            .outcome,
+        transfer_ownership(
+            &pool,
+            community,
+            &new_owner,
+            &owner,
+            &keys,
+            crate::relay_members::MAX_COMMUNITIES_PER_OWNER
+        )
+        .await
+        .unwrap()
+        .outcome,
         crate::relay_members::TransferResult::Transferred { .. }
     ));
     assert!(revoked_at(&pool, community, transferred.invite_id)

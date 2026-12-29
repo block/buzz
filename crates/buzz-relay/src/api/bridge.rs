@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -113,11 +114,11 @@ pub(crate) struct ProvenCaller {
     event_id_bytes: [u8; 32],
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
-    pub(crate) token_owner: Option<nostr::PublicKey>,
+    pub(crate) token_owner: Option<crate::nip_fi_http::TokenOwner>,
     /// The class the verified assertion states (Enforce only).
     pub(crate) issuer: Option<buzz_auth::ActorClass>,
     /// Verified NIP-FI assertion + admission timestamps moved from admission so
-    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    /// `DeferredNipFi` is built lazily for events that need deferred-action fences.
     deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
     /// Set on admission: whether the request proved an agent owner.
@@ -150,7 +151,7 @@ impl ProvenCaller {
         }
     }
 
-    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    /// Build `DeferredNipFi` lazily for deferred-action acceptance.
     pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
         self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
             crate::handlers::ingest::DeferredNipFi::from_assertion(
@@ -158,6 +159,48 @@ impl ProvenCaller {
                 inputs.admitted_at_mono,
                 inputs.admitted_at_storage,
             )
+        })
+    }
+
+    fn deferred_event_admission(
+        &self,
+        kind: u32,
+        auth_tag: Option<&str>,
+    ) -> Option<crate::handlers::ingest::DeferredActionAdmission> {
+        use crate::handlers::ingest::DeferredActionAdmission;
+        use buzz_core::kind::{KIND_AGENT_ROLE_GRANT, KIND_SCHEDULE_INSTRUCTION};
+
+        if kind == KIND_AGENT_ROLE_GRANT {
+            return Some(DeferredActionAdmission {
+                nip_fi: self.deferred_nip_fi(),
+                ..Default::default()
+            });
+        }
+        if kind != KIND_SCHEDULE_INSTRUCTION {
+            return None;
+        }
+
+        // Only schedules need the deferred NIP-OA credential. NIP-FI proof takes
+        // precedence when it verified the admitting request's owner.
+        let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = self.token_owner {
+            (Some(owner.key.to_bytes()), None)
+        } else if let Some(tag) = auth_tag {
+            let owner = super::relay_members::extract_nip_oa_owner(
+                self.pubkey.as_bytes(),
+                Some(tag),
+                self.signed_at,
+            );
+            match owner {
+                Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Some(DeferredActionAdmission {
+            nip_fi: self.deferred_nip_fi(),
+            nip_oa_auth_tag,
+            admitted_owner,
         })
     }
 
@@ -296,7 +339,10 @@ pub(crate) async fn enforce_http_admission(
     tenant: &TenantContext,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.human_api_calls_per_min;
+    let limit = state.feature_flags.for_community(
+        &crate::settings::HUMAN_API_CALLS_PER_MIN,
+        tenant.community(),
+    );
     match crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         tenant,
@@ -931,11 +977,43 @@ fn extract_search_sort(raw: &Value) -> buzz_search::SearchSort {
     }
 }
 
+/// Bridge-only `search_has` extension, advertised as `buzz-search-has` when
+/// OpenSearch with mapping v6+ is serving: keeps messages carrying every
+/// listed content or attachment facet (ANDed). Unknown values are refused with
+/// `400 Bad Request` rather than silently ignored.
+fn extract_search_has(raw: &Value) -> Result<Vec<buzz_search::SearchHas>, &'static str> {
+    let items = match raw.get("search_has") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("search_has must be an array of strings"),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let facet = match item.as_str() {
+            Some("link") => buzz_search::SearchHas::Link,
+            Some("media") => buzz_search::SearchHas::Media,
+            Some("image") => buzz_search::SearchHas::Image,
+            Some("video") => buzz_search::SearchHas::Video,
+            Some("file") => buzz_search::SearchHas::File,
+            Some("code") => buzz_search::SearchHas::Code,
+            _ => {
+                return Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                );
+            }
+        };
+        if !out.contains(&facet) {
+            out.push(facet);
+        }
+    }
+    Ok(out)
+}
+
 /// Bridge-only `search_from` extension, advertised as `buzz-search-from`:
 /// `"people"` keeps messages people wrote, `"agents"` messages agents wrote.
-/// It is refused when unknown or on a filter without search text, which
-/// would otherwise drop it, so a client never gets unfiltered results it
-/// asked to filter.
+/// It is refused when unknown or on a filter without search text (or
+/// `search_has`), which would otherwise drop it, so a client never gets
+/// unfiltered results it asked to filter.
 fn extract_search_from(
     raw: &Value,
     filter: &nostr::Filter,
@@ -946,7 +1024,8 @@ fn extract_search_from(
         Some(Value::String(value)) if value == "agents" => buzz_search::AuthorKind::Agent,
         Some(_) => return Err("search_from must be \"people\" or \"agents\""),
     };
-    if filter.search.as_deref().is_none_or(str::is_empty) {
+    let has_facets = extract_search_has(raw).is_ok_and(|facets| !facets.is_empty());
+    if filter.search.as_deref().is_none_or(str::is_empty) && !has_facets {
         return Err("search_from needs search text");
     }
     Ok(Some(kind))
@@ -1576,6 +1655,12 @@ async fn submit_event_authed(
         };
     }
 
+    if let Err(message) = crate::admission::migration::validate_kind(&event) {
+        return SubmitOutcome::Err {
+            response: api_error(StatusCode::BAD_REQUEST, message).into_response(),
+        };
+    }
+
     let auth = IngestAuth::Http {
         pubkey,
         scopes: buzz_auth::Scope::all_known(), // Pure Nostr: full scopes, channel access via membership
@@ -1600,34 +1685,7 @@ async fn submit_event_authed(
             crate::handlers::event::publish_http_agent_observer(state, tenant, event, pubkey).await,
         )
     } else {
-        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
-        // and running a redundant Schnorr verification on `x-auth-tag` for
-        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
-        let deferred = (u32::from(event.kind.as_u16())
-            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
-            .then(|| {
-                // Populate the deferred NIP-OA credential only when NIP-OA actually
-                // verified the admitted owner and no NIP-FI token owner superseded it.
-                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
-                    (Some(owner.to_bytes()), None)
-                } else if let Some(tag) = auth_tag {
-                    match super::relay_members::extract_nip_oa_owner(
-                        &pubkey_bytes,
-                        Some(tag),
-                        signed_auth_created_at,
-                    ) {
-                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
-                        None => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
-                crate::handlers::ingest::DeferredActionAdmission {
-                    nip_fi: caller.deferred_nip_fi(),
-                    nip_oa_auth_tag,
-                    admitted_owner,
-                }
-            });
+        let deferred = caller.deferred_event_admission(kind_u32, auth_tag);
         crate::handlers::ingest::ingest_event_with_deferred_admission(
             state, tenant, event, auth, deferred,
         )
@@ -1717,6 +1775,9 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
+        Err(IngestError::Migration(refusal)) => SubmitOutcome::Err {
+            response: migration_refusal_response(refusal),
+        },
         // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
         Err(IngestError::Ban { .. } | IngestError::NipFiDenied(_)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
@@ -1733,6 +1794,29 @@ async fn submit_event_authed(
             }
         }
     }
+}
+
+fn migration_refusal_response(refusal: crate::admission::migration::Refusal) -> Response {
+    use crate::admission::migration::Refusal;
+
+    let message = refusal.message();
+    let mut response = match refusal {
+        // Admission always runs before event application. Make the refusal
+        // definitive for publishers that treat other HTTP 503s as ambiguous.
+        Refusal::Unavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": message, "sent": false})),
+        )
+            .into_response(),
+        Refusal::Throttled(_) | Refusal::Paused => {
+            api_error(StatusCode::TOO_MANY_REQUESTS, &message).into_response()
+        }
+    };
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from(refusal.retry_after()),
+    );
+    response
 }
 
 /// Query events via HTTP bridge (NIP-98 auth). Returns JSON array of events.
@@ -1876,6 +1960,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -2017,12 +2106,29 @@ async fn query_member_events(
     )
     .await?;
 
+    let mut any_search_has = false;
     for (raw, filter) in raw_filters.iter().zip(&filters) {
+        let has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        if !has.is_empty() {
+            any_search_has = true;
+        }
         extract_search_from(raw, filter)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
     }
-    if filters.iter().any(|f| f.search.is_some()) {
-        if has_mixed_search_filters(&filters) {
+    if any_search_has {
+        state
+            .search
+            .ensure_search_has_supported()
+            .await
+            .map_err(|e| search_read_error("search error", &e))?;
+    }
+    if raw_filters
+        .iter()
+        .zip(&filters)
+        .any(|(raw, f)| is_search_filter(raw, f))
+    {
+        if has_mixed_search_filters(&raw_filters, &filters) {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "mixed search and non-search filters not supported",
@@ -2164,10 +2270,11 @@ async fn query_member_events(
                     .db
                     .query_feed_activity_routed(
                         // The feed also reads rows with no channel. The SQL binds
-                        // this list, but HOME_CHANNEL_ID matches no row: the
-                        // filter always ORs in `channel_id IS NULL`, and no
-                        // channel can have the zero id. Revisit this if
-                        // channel-less rows ever store HOME_CHANNEL_ID.
+                        // this list and always ORs in the channel-less test (NULL
+                        // or HOME_CHANNEL_ID), so the home id in the list adds
+                        // nothing: no channel can have the zero id, and the rows
+                        // that store it are channel-less rows the filter already
+                        // keeps.
                         Scope::Channels(
                             tenant.community(),
                             accessible_channels
@@ -2409,14 +2516,18 @@ async fn query_member_events(
             async move {
                 // The route was resolved from client-carried `consistency`
                 // intent in phase 1 (`resolve_read_route`). `Writer` pins the
-                // read to the writer pool (`query_events`); `Routed` takes the
+                // read to the writer pool under the per-pod strong-read cap,
+                // one permit per filter (`query_events_strong`); `Routed` takes the
                 // replica-eligible path. Only these two directions exist — the
                 // inverse "force replica" is deliberately unrepresentable.
                 // A routed latest-state author lookup shares its rows with
                 // identical concurrent ones; phase 3 still scopes them per
                 // request.
                 let result = match read_route {
-                    ReadRoute::Writer => db.query_events(query.scope(), &query).await.map(Arc::new),
+                    ReadRoute::Writer => db
+                        .query_events_strong("bridge_query", query.scope(), &query)
+                        .await
+                        .map(Arc::new),
                     ReadRoute::Routed => match crate::shared_lookups::lookup_key(&query) {
                         Some(key) => {
                             lookups
@@ -2468,6 +2579,24 @@ async fn query_member_events(
                 }
             }
             Err(e) => {
+                // Names the caller of a strong read the writer could not serve
+                // by its filter shape (no tag values) and actor type. The cause,
+                // a full strong-read cap or a writer acquire timeout, is told
+                // apart by `buzz_db_route_decision`.
+                if e.is_connection_unavailable()
+                    && matches!(extract_consistency(&raw_filters[idx]), Consistency::Strong)
+                {
+                    let kinds: Vec<u16> =
+                        filter.kinds.iter().flatten().map(|k| k.as_u16()).collect();
+                    let tag_keys: String =
+                        filter.generic_tags.keys().map(|t| t.as_char()).collect();
+                    tracing::warn!(
+                        ?kinds,
+                        tag_keys,
+                        actor = crate::metrics::actor_type(caller.admitted_agent),
+                        "strong read failed: database unavailable"
+                    );
+                }
                 return Err(db_read_error("query error", &e));
             }
         }
@@ -2702,6 +2831,22 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
+        if let Some(channel) =
+            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        {
+            let n = crate::handlers::count::self_membership_count(
+                state,
+                tenant.community(),
+                channel,
+                &pubkey_bytes,
+            )
+            .await
+            .map_err(|e| internal_error(&format!("self membership lookup: {e}")))?;
+            if n > 0 {
+                total += n;
+                continue;
+            }
+        }
         let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
             filter,
             &accessible_channels,
@@ -2887,8 +3032,20 @@ async fn count_member_events(
     Ok(Json(serde_json::json!({ "count": total })))
 }
 
-fn has_mixed_search_filters(filters: &[nostr::Filter]) -> bool {
-    filters.iter().any(|f| f.search.is_some()) && filters.iter().any(|f| f.search.is_none())
+fn is_search_filter(raw: &Value, filter: &nostr::Filter) -> bool {
+    filter.search.is_some() || extract_search_has(raw).is_ok_and(|facets| !facets.is_empty())
+}
+
+fn has_mixed_search_filters(raw_filters: &[Value], filters: &[nostr::Filter]) -> bool {
+    let any_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| is_search_filter(raw, f));
+    let any_non_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| !is_search_filter(raw, f));
+    any_search && any_non_search
 }
 
 /// Decide whether a search hit should be returned to the caller.
@@ -2942,10 +3099,25 @@ async fn handle_bridge_search(
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
         let search_page = extract_search_page(raw);
+        let search_has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
         let search_text = match &filter.search {
             Some(s) if !s.is_empty() => s.clone(),
+            _ if !search_has.is_empty() => String::new(),
             _ => continue,
         };
+
+        let kinds = filter.kinds.as_ref().and_then(|ks| {
+            if ks.is_empty() {
+                None
+            } else {
+                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
+            }
+        });
+        if !search_has.is_empty() {
+            buzz_search::validate_search_has_filter(kinds.as_deref(), &search_text, search_mode)
+                .map_err(|e| search_read_error("search error", &e))?;
+        }
 
         let limit = buzz_core::filter::clamp_limit(filter.limit, 100, 500);
         if limit == 0 {
@@ -2985,13 +3157,6 @@ async fn handle_bridge_search(
                 }
             };
 
-        let kinds = filter.kinds.as_ref().and_then(|ks| {
-            if ks.is_empty() {
-                None
-            } else {
-                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
-            }
-        });
         let authors = filter.authors.as_ref().and_then(|au| {
             if au.is_empty() {
                 None
@@ -3022,6 +3187,7 @@ async fn handle_bridge_search(
                     kind,
                     relay: state.relay_keypair.public_key().to_bytes(),
                 }),
+            has: search_has,
         };
 
         let search_result = state
@@ -3759,32 +3925,65 @@ pub(crate) mod postgres_tests {
 
     #[test]
     fn bridge_detects_mixed_search_and_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().kind(Kind::TextNote),
         ];
 
-        assert!(has_mixed_search_filters(&filters));
+        assert!(has_mixed_search_filters(&raw, &filters));
+
+        // Standalone `search_has` (no `search` field) mixed with a non-search filter is also mixed.
+        let raw_has_mixed = vec![
+            serde_json::json!({ "kinds": [9], "search_has": ["link"] }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
+        let filters_has_mixed = vec![
+            nostr::Filter::new().kind(Kind::Custom(9)),
+            nostr::Filter::new().kind(Kind::TextNote),
+        ];
+        assert!(has_mixed_search_filters(&raw_has_mixed, &filters_has_mixed));
     }
 
     #[test]
     fn bridge_accepts_all_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "search": "world" }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().search("world"),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
+
+        let raw_has = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [9], "search_has": ["code"] }),
+        ];
+        let filters_has = vec![
+            nostr::Filter::new().search("hello"),
+            nostr::Filter::new().kind(Kind::Custom(9)),
+        ];
+        assert!(!has_mixed_search_filters(&raw_has, &filters_has));
     }
 
     #[test]
     fn bridge_accepts_all_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "kinds": [1] }),
+            serde_json::json!({ "kinds": [0] }),
+        ];
         let filters = vec![
             nostr::Filter::new().kind(Kind::TextNote),
             nostr::Filter::new().kind(Kind::Metadata),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
     }
 
     /// Production-wiring seam for the Redis-outage boundary. Drives the real
@@ -3996,9 +4195,54 @@ pub(crate) mod postgres_tests {
                 serde_json::json!({ "search": "", "search_from": "people" }),
                 Err("search_from needs search text"),
             ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["link"], "search_from": "people" }),
+                Ok(Some(Person)),
+            ),
         ] {
             let filter: nostr::Filter = serde_json::from_value(raw.clone()).expect("filter");
             assert_eq!(extract_search_from(&raw, &filter), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bridge_search_has_extension_validates_and_deduplicates() {
+        use buzz_search::SearchHas::{Code, File, Image, Link, Media, Video};
+        for (raw, expected) in [
+            (serde_json::json!({ "search": "pro" }), Ok(vec![])),
+            (
+                serde_json::json!({ "search": "pro", "search_has": null }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_has": [] }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({
+                    "kinds": [9],
+                    "search_has": ["link", "media", "image", "video", "file", "code", "link"]
+                }),
+                Ok(vec![Link, Media, Image, Video, File, Code]),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": "link" }),
+                Err("search_has must be an array of strings"),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["audio"] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": [123] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+        ] {
+            assert_eq!(extract_search_has(&raw), expected, "{raw}");
         }
     }
 
@@ -5269,7 +5513,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6304,7 +6548,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6415,7 +6659,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6461,7 +6705,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -7291,11 +7535,15 @@ pub(crate) mod postgres_tests {
         let host = with_community(&base).await;
 
         let mut quota = (*base).clone();
-        let mut auth_config = quota.config.auth.clone();
-        auth_config.rate_limits.human_api_calls_per_min = 0;
-        quota.auth = Arc::new(buzz_auth::AuthService::new(auth_config));
-        let (status, lines) =
-            signed_query_auth_lines(Arc::new(quota), &host, &Keys::generate()).await;
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+            crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+            crate::settings::flags::Value::Int(1),
+        )]));
+        // A limit of one: the first query spends it, the second is refused.
+        let quota = Arc::new(quota);
+        let keys = Keys::generate();
+        signed_query_auth_lines(Arc::clone(&quota), &host, &keys).await;
+        let (status, lines) = signed_query_auth_lines(quota, &host, &keys).await;
         assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_one_auth_line(&lines, "denied", Some("quota_exceeded"));
 
@@ -8268,6 +8516,12 @@ pub(crate) mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn nip_fi_buzz_v1_follows_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/follows?limit=1", b"").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn nip_fi_buzz_v1_write_wire_contract() {
         let body = serde_json::to_vec(&serde_json::json!({"intents":[{
             "type":"mark_through", "target":{"channel_id":uuid::Uuid::new_v4()},
@@ -8852,13 +9106,19 @@ pub(crate) mod postgres_tests {
         use crate::nip_fi_test_hooks::http_ban_recheck_hook::arm;
         use axum::http::{header, StatusCode};
 
-        for case in ["banned", "owner_banned", "unavailable"] {
-            for route in ["buzz_v1", "git_settings"] {
+        for case in ["banned", "owner_banned", "unavailable", "timeout"] {
+            let routes: &[&str] = if case == "timeout" {
+                &["preview"]
+            } else {
+                &["buzz_v1", "git_settings"]
+            };
+            for &route in routes {
                 let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
                 let mut state = (*fixture).clone();
                 let config = Arc::make_mut(&mut state.config);
                 config.require_relay_membership = true;
                 config.buzz_v1_enabled = true;
+                config.push_enabled = route == "preview";
                 state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
                 let state = Arc::new(state);
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
@@ -8888,7 +9148,10 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 let refuse = tokio::spawn(async move {
                     arrived.await.expect("ban reread reached");
-                    if case == "banned" {
+                    if case == "timeout" {
+                        // Hold the owner check until the outer preview deadline fires.
+                        return;
+                    } else if case == "banned" {
                         db.ban_community_member(
                             Scope::Home(community),
                             &agent_bytes,
@@ -8916,10 +9179,16 @@ pub(crate) mod postgres_tests {
 
                 let path = match route {
                     "buzz_v1" => "/buzz/v1/me/activity".to_owned(),
+                    "preview" => "/buzz/v1/push/eligible".to_owned(),
                     _ => format!("/git/{}/repo/default-branch", owner.public_key().to_hex()),
                 };
                 let url = format!("https://{host}{path}");
-                let mut headers = make_nip98_headers(&agent, &url, "GET", b"");
+                let (method, payload): (&str, &[u8]) = if route == "preview" {
+                    ("POST", b"{}")
+                } else {
+                    ("GET", b"")
+                };
+                let mut headers = make_nip98_headers(&agent, &url, method, payload);
                 headers.insert(
                     buzz_auth::CLIENT_ATTACHED_HEADER,
                     format!("Bearer {}", signed_agent_assertion(&agent, &owner))
@@ -8929,11 +9198,11 @@ pub(crate) mod postgres_tests {
                 let ((status, headers, body), records, lines) =
                     crate::nip_fi_shadow::tests::enforce_records_during(oneshot_request_full(
                         state.clone(),
-                        "GET",
+                        method,
                         &path,
                         &host,
                         headers,
-                        b"",
+                        payload,
                     ))
                     .await;
                 refuse.await.expect("refusal task");
@@ -8943,9 +9212,14 @@ pub(crate) mod postgres_tests {
                 let (expected, reason) = match case {
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
+                    "timeout" => ("", None),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
-                assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                if case == "timeout" {
+                    assert!(!headers.contains_key(header::RETRY_AFTER));
+                } else {
+                    assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                }
                 if let Some(reason) = reason {
                     assert!(
                         lines.len() == 1 && lines[0].contains(&format!("reason=\"{reason}\"")),
@@ -9258,6 +9532,11 @@ pub(crate) mod postgres_tests {
         } else if path.starts_with("/buzz/v1/me/mentions") {
             // The feed carries only rows and where they continue.
             assert_eq!(value, serde_json::json!({"rows": [], "next": null}));
+        } else if path.starts_with("/buzz/v1/me/follows") {
+            assert_eq!(
+                value,
+                serde_json::json!({"follows": [], "next": 0, "more": false, "reset": false})
+            );
         } else {
             assert_eq!(value["rows"], serde_json::json!([]));
             assert_eq!(value["removed"], serde_json::json!([]));
@@ -9869,7 +10148,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10109,7 +10388,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10253,7 +10532,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10856,7 +11135,7 @@ pub(crate) mod postgres_tests {
             );
             let audit =
                 buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer_pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(
                 writer_pool.clone(),
             ));
@@ -11110,7 +11389,7 @@ pub(crate) mod postgres_tests {
             redis_pool,
             buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer.clone())),
             pubsub,
-            buzz_auth::AuthService::new(config.auth.clone()),
+            buzz_auth::AuthService::new(),
             buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(search.clone())),
             Arc::new(buzz_workflow::WorkflowEngine::new(
                 db,
@@ -11529,6 +11808,164 @@ pub(crate) mod postgres_tests {
         );
 
         drop(held);
+        fx.drop().await;
+    }
+
+    /// `"consistency": "strong"` filters read the writer under the per-pod
+    /// strong-read cap, one permit per filter. A two-filter strong request
+    /// holds both permits of a cap of two at once, so filter fan-out cannot
+    /// slip past the cap. With every permit taken, a strong filter answers
+    /// 503 `database unavailable` within the permit wait, even beside a
+    /// routed filter, while routed reads and other writer reads still serve
+    /// and an empty strong filter (`limit: 0`) is answered without a permit.
+    /// A strong read whose caller goes away holds its permit until its
+    /// statement ends. Mutations: count the cap once per request, call
+    /// `query_events` in the `Writer` arm, release the permit with the
+    /// caller's future, or admit before the empty-query check → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn strong_reads_are_capped_per_filter_and_shed_as_retryable() {
+        use std::time::{Duration, Instant};
+        let fx = cancel_fixture().await;
+        let gate = fx.state.db.strong_read_gate().clone();
+        let strong =
+            serde_json::json!({"kinds": [9], "#h": [&fx.channel], "consistency": "strong"});
+        let routed = serde_json::json!({"kinds": [9], "#h": [&fx.channel]});
+        let empty_strong = serde_json::json!(
+            {"kinds": [9], "#h": [&fx.channel], "limit": 0, "consistency": "strong"}
+        );
+        let mut writer_query = buzz_db::EventQuery::for_community(fx.community);
+        writer_query.channel_id = Some(fx.channel.parse().expect("channel uuid"));
+        writer_query.kinds = Some(vec![9]);
+        let query = |filters: &[&Value]| {
+            fx.post(
+                "/query",
+                serde_json::to_vec(filters).expect("json"),
+                axum::http::HeaderMap::new(),
+            )
+        };
+
+        let (status, body) = query(&[&strong, &strong]).await;
+        assert_eq!(status, StatusCode::OK, "healthy strong read: {body}");
+        assert!(
+            body.to_string().contains("root needle"),
+            "strong hit: {body}"
+        );
+
+        // Both strong filters block on a locked `events` table; the request
+        // must hold both permits while they wait.
+        assert_eq!(gate.set_limit(2), 2);
+        let mut locker = fx.writer.begin().await.expect("begin locker");
+        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .expect("lock writer events");
+        let probe = async {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let saturated = loop {
+                match gate.admit(Duration::ZERO).await {
+                    None => break true,
+                    Some(_) if Instant::now() >= deadline => break false,
+                    Some(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            locker.rollback().await.expect("unlock");
+            saturated
+        };
+        let ((status, body), saturated) = tokio::join!(query(&[&strong, &strong]), probe);
+        assert!(
+            saturated,
+            "one two-filter strong request must hold both permits"
+        );
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "strong reads finish once unlocked: {body}"
+        );
+
+        // A strong read whose caller goes away keeps its permit until its
+        // statement ends: sqlx leaves a dropped read running on the writer.
+        assert_eq!(gate.set_limit(1), 1);
+        let mut locker = fx.writer.begin().await.expect("begin locker");
+        sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *locker)
+            .await
+            .expect("lock writer events");
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(300),
+            fx.state
+                .db
+                .query_events_strong("test", writer_query.scope(), &writer_query),
+        )
+        .await;
+        assert!(abandoned.is_err(), "the strong read blocks on the lock");
+        assert!(
+            gate.admit(Duration::ZERO).await.is_none(),
+            "an abandoned strong read holds its permit while its statement runs"
+        );
+        locker.rollback().await.expect("unlock");
+        drop(
+            gate.admit(Duration::from_secs(5))
+                .await
+                .expect("the permit returns once the statement ends"),
+        );
+        assert_eq!(gate.set_limit(gate.ceiling()), gate.ceiling());
+
+        // Every permit taken: strong filters shed fast as retryable; routed
+        // and other writer reads keep serving.
+        let mut held = Vec::new();
+        while let Some(permit) = gate.admit(Duration::ZERO).await {
+            held.push(permit);
+        }
+        for filters in [&[&strong][..], &[&routed, &strong][..]] {
+            let started = Instant::now();
+            let (status, body) = query(filters).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "shed took {:?}",
+                started.elapsed()
+            );
+            assert_eq!(
+                (status, body["error"].as_str()),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some(super::super::DATABASE_UNAVAILABLE)
+                ),
+                "capped strong read: {body}"
+            );
+        }
+        let (status, body) = query(&[&routed]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "routed read under a full strong cap: {body}"
+        );
+        let (status, body) = query(&[&routed, &empty_strong]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "an empty strong filter needs no permit: {body}"
+        );
+        assert!(
+            body.to_string().contains("root needle"),
+            "routed rows kept: {body}"
+        );
+        let rows = fx
+            .state
+            .db
+            .query_events(writer_query.scope(), &writer_query)
+            .await
+            .expect("other writer reads still serve under a full strong cap");
+        assert_eq!(rows.len(), 1, "writer read sees the root");
+
+        drop(held);
+        let (status, body) = query(&[&strong]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "released permits admit strong reads: {body}"
+        );
+
         fx.drop().await;
     }
 

@@ -142,6 +142,9 @@ async fn execute_claim(
                 return Ok(1);
             }
             NextStage::Stage(row) => {
+                if let Some(warning) = row.metadata_json.get("warning") {
+                    super::delete_account::print_warning(warning);
+                }
                 if executed >= handler_budget {
                     if options.next_step {
                         return Ok(0);

@@ -15,6 +15,13 @@ use crate::scope::Scope;
 
 /// Async trait for checking channel membership.
 ///
+/// "Accessible" means **read** authority: an active membership whose role may
+/// read ([`buzz_core::channel::MemberRole::can_read`]). A write-only `writer`
+/// membership is never accessible, so every check built on this trait fails
+/// closed for a writer. A writer's narrow write authority (chat messages,
+/// replies, reactions, its own edits and deletes) is decided by the relay's
+/// write gate from the member's role, not here.
+///
 /// Implemented by the database layer (`buzz-db`) in production. The `buzz-auth`
 /// crate defines the trait so it can enforce access rules without a direct dependency
 /// on `buzz-db`.
@@ -38,7 +45,8 @@ pub trait ChannelAccessChecker: Send + Sync {
         pubkey: &PublicKey,
     ) -> impl Future<Output = Result<HashSet<Uuid>, AuthError>> + Send;
 
-    /// Returns `true` if `pubkey` is a member of `(ctx.community, channel_id)`.
+    /// Returns `true` if `pubkey` is a member of `(ctx.community, channel_id)`
+    /// with read authority (never a write-only `writer`).
     ///
     /// Default implementation calls [`Self::accessible_channel_ids`] and checks
     /// membership. Implementations may override this with a more efficient
@@ -85,6 +93,9 @@ pub async fn check_read_access(
 }
 
 /// Verify write access: scope + membership in `ctx`'s community.
+///
+/// Uses the same read-authority check as [`check_read_access`], so it denies a
+/// write-only `writer`; the relay decides a writer's writes from its role.
 pub async fn check_write_access(
     checker: &impl ChannelAccessChecker,
     ctx: &TenantContext,

@@ -41,6 +41,7 @@ fn document(text: &str) -> SearchDocument {
         author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
+        has: Vec::new(),
         created_at: chrono::Utc::now(),
         content: text.to_string(),
     }
@@ -54,6 +55,7 @@ impl Fixture {
             basic_auth: None,
             aws_sigv4: None,
             index_prefix: format!("buzz-test-{}-", Uuid::new_v4().simple()),
+            index_settings: Default::default(),
         })
         .expect("create OpenSearch test client");
         index.ensure().await.expect("ensure test index");

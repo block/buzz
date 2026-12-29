@@ -9,7 +9,10 @@ use std::time::Duration;
 use buzz_db::search_index::{IndexGeneration, IndexState, Refused};
 use buzz_db::{Db, DbError};
 
-use crate::opensearch::{SearchIndex, MAPPING_VERSION, REQUEST_TIMEOUT};
+use crate::opensearch::{
+    supported_versions_text, supports_mapping_version, SearchIndex, MAPPING_VERSION,
+    REQUEST_TIMEOUT, SUPPORTED_MAPPING_VERSIONS,
+};
 use crate::target::CACHE_AGE;
 use crate::SearchError;
 
@@ -46,15 +49,18 @@ pub enum GenerationError {
 }
 
 /// Start a blue/green rebuild: record `max(generation) + 1` as `building` at
-/// this build's mapping version while the `active` generation keeps serving.
-/// Refuses unless an `active` generation exists at the same mapping version,
-/// its backfill is complete, and no `building` generation exists.
+/// this build's newest mapping version ([`MAPPING_VERSION`]) while the
+/// `active` generation keeps serving. The active generation may be of any
+/// version this build supports, so a rebuild can also change the mapping.
+/// Refuses unless an `active` generation exists at a supported version, its
+/// backfill is complete, and no `building` generation exists.
 pub async fn start(db: &Db, index: &SearchIndex) -> Result<IndexGeneration, GenerationError> {
     let started = db
         .search_index_store()
         .start(
             &|number| index.generation_names(number),
             MAPPING_VERSION as i32,
+            SUPPORTED_MAPPING_VERSIONS,
         )
         .await?;
     started.map_err(|refused| match refused {
@@ -71,14 +77,14 @@ pub async fn start(db: &Db, index: &SearchIndex) -> Result<IndexGeneration, Gene
                  wait for backfill to complete before starting a blue/green rebuild"
             ))
         }
-        Refused::MappingVersionMismatch {
+        Refused::UnsupportedActiveVersion {
             active,
             active_version,
-            requested_version,
         } => GenerationError::Refused(format!(
             "active generation {active} has mapping version {active_version}, \
-             this build writes {requested_version}; blue/green rebuilds cover same-mapping \
-             rebuilds only (use `buzz-admin search-index replace` for mapping changes)"
+             and this build supports {}; run the `buzz-admin` of a release that supports \
+             it, or rebuild it with `buzz-admin search-index replace`",
+            supported_versions_text()
         )),
         other => GenerationError::Refused(format!("cannot start build: {other:?}")),
     })
@@ -241,10 +247,11 @@ pub async fn promote(
         ));
     };
     index.check_prefix(&recorded.index_name)?;
-    if u32::try_from(recorded.mapping_version) != Ok(MAPPING_VERSION) {
+    if !supports_mapping_version(recorded.mapping_version) {
         return Err(GenerationError::Refused(format!(
-            "building generation {building} has mapping version {}, this build writes {MAPPING_VERSION}",
-            recorded.mapping_version
+            "building generation {building} has mapping version {}, this build writes {}",
+            recorded.mapping_version,
+            supported_versions_text()
         )));
     }
 

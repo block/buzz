@@ -593,6 +593,82 @@ async fn a_claim_reports_the_session_idle_limit() {
     }
 }
 
+/// The indexer's own pool opens nothing until used, allows its workers plus
+/// two, and installs the writer's idle-transaction limit, which sizes the
+/// indexer's bulk requests. Its connection setup and its claim's checkout are
+/// counted under `pool_role="search_indexer"`, not as the serving writer's.
+/// Mutation: connect the pool without the writer session hook → RED (no
+/// idle limit). Mutation: count either under the writer's role → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_indexer_pool_claims_under_the_writer_idle_limit() {
+    let db = connect().await;
+    let config = DbConfig {
+        database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+            .expect("Postgres wrapper must provide an isolated database URL"),
+        idle_txn_timeout_ms: 90_000,
+        ..DbConfig::default()
+    };
+    let indexer_pool = crate::SearchIndexerPool::connect(&config, 4).expect("indexer pool");
+    let stats = indexer_pool.pool_stats();
+    assert_eq!((stats.size, stats.max), (0, 6));
+
+    search_outbox::enable(db.pool())
+        .await
+        .expect("enable outbox");
+    let community = create_community(db.pool()).await;
+    db.insert_event(
+        Scope::Home(community),
+        &signed(&Keys::generate(), 9, "hello", vec![]),
+    )
+    .await
+    .expect("insert");
+    // The test runtime has one thread, so the pool's connect hook records
+    // here too.
+    let recorder = metrics_util::debugging::DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let recording = metrics::set_default_local_recorder(&recorder);
+    let batch = indexer_pool
+        .search_outbox_store()
+        .claim_batch_share(1000, &[], 1)
+        .await
+        .expect("claim")
+        .expect("a batch");
+    assert_eq!(batch.idle_limit, Some(std::time::Duration::from_secs(90)));
+    batch.complete().await.expect("complete");
+    drop(recording);
+
+    let roles_of = |metric: &str, label: (&str, &str)| -> std::collections::BTreeSet<String> {
+        snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == metric)
+            .filter(|(key, ..)| key.key().labels().any(|l| (l.key(), l.value()) == label))
+            .filter_map(|(key, ..)| {
+                key.key()
+                    .labels()
+                    .find(|l| l.key() == "pool_role")
+                    .map(|l| l.value().to_owned())
+            })
+            .collect()
+    };
+    let indexer = std::collections::BTreeSet::from(["search_indexer".to_owned()]);
+    assert_eq!(
+        roles_of(
+            "buzz_db_pool_acquire_started_total",
+            ("operation", "maintenance")
+        ),
+        indexer,
+        "the claim's checkout is the indexer pool's"
+    );
+    assert!(
+        roles_of("buzz_db_connection_step_attempts_total", ("step", "ready"))
+            .contains("search_indexer"),
+        "the pool's connection setup is its own"
+    );
+}
+
 async fn seed_generation(pool: &PgPool, generation: i64, state: &str) {
     sqlx::query(
         "INSERT INTO search_index_generations \
@@ -941,6 +1017,74 @@ async fn parked_cleanup_is_generation_aware() {
     );
 }
 
+/// A backfill that walks a community in small steps queues every searchable
+/// event once, newest first, including events that share one `created_at`
+/// across a step boundary (the cursor is `(created_at, id)`, not a time).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn backfill_steps_walk_every_event_once_across_equal_timestamps() {
+    let db = connect().await;
+    let pool = db.pool();
+    let community = create_community(pool).await;
+    let keys = Keys::generate();
+
+    // Five events: three share one second, so a step of two ends inside it.
+    let base = nostr::Timestamp::now().as_secs() - 1_000;
+    let mut expected = Vec::new();
+    for (i, offset) in [0u64, 10, 10, 10, 20].into_iter().enumerate() {
+        let event = EventBuilder::new(Kind::Custom(9), format!("walked message {i}"))
+            .custom_created_at(nostr::Timestamp::from_secs(base + offset))
+            .sign_with_keys(&keys)
+            .expect("sign event");
+        db.insert_event(Scope::Home(community), &event)
+            .await
+            .expect("insert");
+        expected.push(event.id.as_bytes().to_vec());
+    }
+    sqlx::query("DELETE FROM search_outbox WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(pool)
+        .await
+        .expect("clear outbox");
+    crate::search_index::register_first(
+        pool,
+        crate::search_index::GenerationNames {
+            index_name: "test-walk-g1".into(),
+            write_alias: "test-walk-g1-write".into(),
+        },
+        4,
+        true,
+    )
+    .await
+    .expect("register gen 1");
+
+    let mut steps = Vec::new();
+    loop {
+        let step = crate::search_backfill::step(pool, 2, &[], 1)
+            .await
+            .expect("backfill step")
+            .expect("a community to backfill");
+        let done = step.completed;
+        steps.push(step.queued);
+        assert!(steps.len() <= 4, "the walk must end: {steps:?}");
+        if done {
+            break;
+        }
+    }
+    assert_eq!(steps, [2, 2, 1]);
+
+    let mut queued: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT event_id FROM search_outbox WHERE community_id = $1 ORDER BY event_id",
+    )
+    .bind(community.as_uuid())
+    .fetch_all(pool)
+    .await
+    .expect("read outbox");
+    expected.sort();
+    queued.sort();
+    assert_eq!(queued, expected, "each event is queued once");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn backfill_step_is_fenced_by_current_backfill_generation() {
@@ -1011,6 +1155,7 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
             write_alias: format!("test-v4-g{n}-write"),
         },
         4,
+        &[4],
     )
     .await
     .expect("start")
@@ -1086,6 +1231,7 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
             write_alias: format!("test-v4-g{n}-write"),
         },
         4,
+        &[4],
     )
     .await
     .expect("start gen 3")
@@ -1191,4 +1337,37 @@ async fn promote_readiness_counts_tagged_rows_and_ignores_null_parked() {
         lag >= std::time::Duration::from_secs(115) && lag <= std::time::Duration::from_secs(180),
         "expected ~120s lag (not 1h from parked NULL row), got {lag:?}"
     );
+}
+
+/// A claimed channel-less document with the home id has no channel.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn claim_reads_home_documents_as_channel_less() {
+    let db = connect().await;
+    let pool = db.pool();
+    search_outbox::enable(pool).await.expect("enable outbox");
+    let community = create_community(pool).await;
+    let author = Keys::generate();
+    let message = signed(&author, 9, "home message", vec![]);
+    event::insert_event(pool, community, &message, None)
+        .await
+        .expect("insert home message");
+    sqlx::query("UPDATE events SET channel_id = $3 WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(message.id.as_bytes().as_slice())
+        .bind(crate::HOME_CHANNEL_ID)
+        .execute(pool)
+        .await
+        .expect("store the home id");
+
+    let batch = search_outbox::claim_batch(pool, 10, &[])
+        .await
+        .expect("claim")
+        .expect("a batch");
+    let doc = batch
+        .documents
+        .iter()
+        .find(|doc| doc.event_id == *message.id.as_bytes())
+        .expect("home document");
+    assert_eq!(doc.channel_id, None);
 }

@@ -26,6 +26,7 @@ struct Bucket {
     marker_keys: HashMap<String, String>,
     stale_null_listing: bool,
     cycle_markers: bool,
+    receipt_gate: Option<tokio::sync::mpsc::Sender<tokio::sync::oneshot::Sender<()>>>,
 }
 
 // S3-compatible services may include opaque cache state in continuation markers.
@@ -38,6 +39,14 @@ async fn s3(
     uri: Uri,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
+    if query.contains_key("versionId") {
+        let gate = state.lock().unwrap().receipt_gate.clone();
+        if let Some(gate) = gate {
+            let (release, wait) = tokio::sync::oneshot::channel();
+            gate.try_send(release).unwrap();
+            wait.await.unwrap();
+        }
+    }
     let mut bucket = state.lock().unwrap();
     if query.contains_key("versions") {
         bucket.listings += 1;
@@ -246,7 +255,7 @@ async fn resume_at_last_committed_community_and_relist_on_retry() {
     let (endpoint, server) = serve_bucket(bucket.clone()).await;
     let id = stdout(invoke(&database, &endpoint, &["submit"]).await);
     assert_eq!(bucket.lock().unwrap().listings, 0);
-    let failure = invoke(&database, &endpoint, &["run", &id]).await;
+    let failure = invoke(&database, &endpoint, &["run", &id, "--concurrency", "3"]).await;
     assert!(!failure.status.success());
     let inspect: Value = serde_json::from_str(&stdout(
         invoke(&database, &endpoint, &["inspect", &id]).await,

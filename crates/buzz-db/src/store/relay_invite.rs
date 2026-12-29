@@ -276,22 +276,21 @@ async fn mint(
     if principal_restricted(tx.conn(), community, created_by).await? {
         return Err(crate::DbError::InviteRestricted);
     }
-    let row = sqlx::query(
+    let invite_id = buzz_core::new_row_id();
+    sqlx::query(
         "INSERT INTO relay_invites \
-         (community_id, token_hash, max_uses, expires_at, created_by, legacy_admission) \
-         VALUES ($1, $2, $3, $4, $5, false) \
-         RETURNING id",
+         (id, community_id, token_hash, max_uses, expires_at, created_by, legacy_admission) \
+         VALUES ($1, $2, $3, $4, $5, $6, false)",
     )
+    .bind(invite_id)
     .bind(community.as_uuid())
     .bind(token_hash.as_slice())
     .bind(max_uses)
     .bind(expires_at)
     .bind(created_by)
-    .fetch_one(tx.conn())
+    .execute(tx.conn())
     .await?;
     tx.commit().await?;
-
-    let invite_id: uuid::Uuid = row.try_get("id")?;
 
     Ok(MintedInvite {
         code,
@@ -754,8 +753,7 @@ pub async fn claim_relay_invite_with_owner(
             record_join_policy_acceptance(tx.conn(), community, claimer_pubkey, version).await?;
         }
         let owner =
-            claim_owner::persist_claim_owner(tx.conn(), community, claimer_pubkey, verified_owner)
-                .await?;
+            claim_owner::persist_claim_owner(&mut tx, claimer_pubkey, verified_owner).await?;
         tx.commit().await?;
         log_claim_outcome(
             community,
@@ -811,8 +809,7 @@ pub async fn claim_relay_invite_with_owner(
 
     if !inserted {
         let owner =
-            claim_owner::persist_claim_owner(tx.conn(), community, claimer_pubkey, verified_owner)
-                .await?;
+            claim_owner::persist_claim_owner(&mut tx, claimer_pubkey, verified_owner).await?;
         tx.commit().await?;
         log_claim_outcome(
             community,
@@ -839,9 +836,7 @@ pub async fn claim_relay_invite_with_owner(
         .execute(tx.conn())
         .await?;
 
-    let owner =
-        claim_owner::persist_claim_owner(tx.conn(), community, claimer_pubkey, verified_owner)
-            .await?;
+    let owner = claim_owner::persist_claim_owner(&mut tx, claimer_pubkey, verified_owner).await?;
     let snapshot = write_nip43_membership_snapshot(&mut tx, relay_keypair).await?;
     tx.commit().await?;
 
@@ -1590,6 +1585,10 @@ mod revocation_postgres_tests;
 #[cfg(test)]
 #[path = "relay_invite/upgrade_postgres_tests.rs"]
 mod upgrade_postgres_tests;
+
+#[cfg(test)]
+#[path = "relay_invite/repair_batch_postgres_tests.rs"]
+mod repair_batch_postgres_tests;
 
 #[cfg(test)]
 mod owner_admission_postgres_tests;

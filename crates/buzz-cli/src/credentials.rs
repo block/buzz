@@ -210,8 +210,8 @@ fn parse_auth_tag(input: &str, public_key: &PublicKey) -> Result<AuthTag, CliErr
             public_key.to_hex()
         ))
     })?;
-    // Canonical wire form derives from the parsed-and-verified tag
-    // (same shape as buzz-acp's RestClient), never from raw input.
+    // Canonical wire form derives from the parsed-and-verified tag, never
+    // from raw input.
     let canonical = serde_json::to_string(tag.as_slice())
         .map_err(|e| CliError::Auth(format!("BUZZ_AUTH_TAG serialization failed: {e}")))?;
     Ok(AuthTag {

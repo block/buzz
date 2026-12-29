@@ -237,7 +237,7 @@ impl Db {
         if let RouteDecision::Replica(mut tx, _, reason) = self
             .route_read(
                 path,
-                RoutePredicate::from_channel_cursor(request.channel, &cursor),
+                RoutePredicate::from_channel_cursor(community, request.channel, &cursor),
                 crate::observability::ReaderOperation::SubscriptionHistory,
             )
             .await?
@@ -374,7 +374,7 @@ async fn select_aux(
          octet_length(content) + octet_length(tags::text) AS payload_bytes \
          FROM events WHERE community_id = ");
     q.push_bind(query.community.as_uuid())
-        .push(" AND ((channel_id IS NULL AND kind IN (5, 9005)) OR channel_id = ANY(")
+        .push(" AND (((channel_id IS NULL OR channel_id = '00000000-0000-0000-0000-000000000000'::uuid) AND kind IN (5, 9005)) OR channel_id = ANY(")
         .push_bind(query.accessible)
         .push("))")
         .push(" AND kind = ANY(")
@@ -412,7 +412,12 @@ async fn select_aux(
     // Never collect a full raw page: 1,001 ingest-valid edits can contain
     // 250 MiB. Charge each row (including tombstones and the probe) before
     // reconstruction, and preserve this request-wide ledger across retries.
-    let mut raw = q.build().fetch(&mut *conn);
+    // Run as an unnamed statement, so Postgres plans each scan with its
+    // values. A cached generic plan cannot estimate the `tags @>` probes: it
+    // skips the `tags` GIN index and reads every auxiliary-kind event in the
+    // accessible channels since `since` (thousands of open channels), which
+    // exceeds the statement deadline.
+    let mut raw = q.build().persistent(false).fetch(&mut *conn);
     let mut events = Vec::new();
     let mut target_ids = Vec::new();
     let mut last_cursor = None;

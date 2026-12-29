@@ -81,6 +81,9 @@ pub enum CommandPolicyError {
     /// The issuer string was empty.
     #[error("issuer must be non-empty")]
     EmptyIssuer,
+    /// The issuer string used the reserved NIP-FI virtual-issuer namespace.
+    #[error("issuer uses the reserved virtual-issuer namespace")]
+    ReservedIssuer,
 }
 
 impl CommandIssuerPolicy {
@@ -93,6 +96,9 @@ impl CommandIssuerPolicy {
     ) -> Result<Self, CommandPolicyError> {
         if issuer.is_empty() {
             return Err(CommandPolicyError::EmptyIssuer);
+        }
+        if super::virtual_issuer::is_virtual_issuer(&issuer) {
+            return Err(CommandPolicyError::ReservedIssuer);
         }
         if maximum_command_age_seconds == 0 || maximum_command_age_seconds > MAX_COMMAND_AGE_SECONDS
         {
@@ -908,7 +914,7 @@ mod tests {
     // Each test carries a named mutation anchor: the assertion that goes wrong
     // when the guarded code path is removed.
 
-    const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n";
+    const TEST_EC_PKCS8_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcnxDM4EiirH9dHUE\nWZc759TX4s5PAn8kO5ovXSnGxCWhRANCAARFb6ZnsfkqOOXyEhj3KBQphGKF4vTa\nzhebbavbZ1ZoklqkF1cGg+jTO7rONAVEzXvXUWtV6CdDV+rybiVmFP2w\n-----END PRIVATE KEY-----\n"; // sadscan:disable np.pem.1 kingfisher.privkey.2 -- unchanged public ES256 test fixture
     const TEST_JWK_X: &str = "RW-mZ7H5Kjjl8hIY9ygUKYRiheL02s4Xm22r22dWaJI";
     const TEST_JWK_Y: &str = "WqQXVwaD6NM7us40BUTNe9dRa1XoJ0NX6vJuJWYU_bA";
     const TEST_KID: &str = "cmd-test-key-1";
