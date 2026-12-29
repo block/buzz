@@ -20,8 +20,8 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{
-    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
-    PRE_GENERATIONS_MAPPING_VERSION, TEST_MAPPING_VERSION,
+    supports_mapping_version, SearchIndex, MAPPING_VERSION, PRE_GENERATIONS_MAPPING_VERSION,
+    TEST_MAPPING_VERSION,
 };
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
@@ -31,8 +31,8 @@ use uuid::Uuid;
 
 use opensearch_support::{
     channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
-    next_version, opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version,
-    Create, Proxy,
+    new_prefix, next_version, opensearch_client, raw_client, raw_exists, search, series,
+    series_text, service, sync_db, unsupported_version, Create, Proxy,
 };
 
 /// Helper: bootstrap a clean active generation 1 with a completed backfill,
@@ -61,15 +61,8 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("clear outbox");
 
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     let names1 = if version == MAPPING_VERSION as i32 {
         base.generation_names(1)
     } else {
@@ -124,13 +117,13 @@ async fn bluegreen_mapping_change_writes_each_generation_in_its_own_shape() {
     bluegreen_lifecycle(TEST_MAPPING_VERSION).await;
 }
 
-/// The move a deployment at mapping version 4 makes to version 5: the
-/// version 4 generation keeps message text out of `_source`, the version 5
+/// The move a deployment at mapping version 4 makes to the newest version:
+/// the version 4 generation keeps message text out of `_source`, the newest
 /// one stores it, and searches return the same hits before and after
 /// `promote`.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
-async fn bluegreen_moves_a_version_4_deployment_to_version_5() {
+async fn bluegreen_moves_a_version_4_deployment_to_the_newest_version() {
     assert!(supports_mapping_version(4));
     bluegreen_lifecycle(4).await;
 }
@@ -186,15 +179,6 @@ async fn bluegreen_lifecycle(active_version: i32) {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let scrape = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let indexed = |series: &str| -> u64 {
-        scrape
-            .render()
-            .lines()
-            .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '))
-            .map_or(0, |value| {
-                value.parse::<f64>().expect("metric value") as u64
-            })
-    };
     let indexed_counts = || {
         [
             "buzz_search_indexed_documents_total{op=\"write\"}",
@@ -202,7 +186,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
             "buzz_search_building_indexed_documents_total{op=\"write\"}",
             "buzz_search_building_indexed_documents_total{op=\"remove\"}",
         ]
-        .map(indexed)
+        .map(|name| series(&scrape, name))
     };
 
     let db = sync_db().await;
@@ -428,10 +412,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
                 assert!(source.get("content").is_none(), "{label}: {source}");
             }
         }
-        let s = SearchService::with_opensearch(
-            buzz_db::SearchStore::from_pool(db.pool().clone()),
-            idx.clone(),
-        );
+        let s = service(&db, idx);
         assert_eq!(
             find(&s, community, "bluegreenpreexisting").await.len(),
             2,
@@ -653,10 +634,7 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
         record_foreign_generation(&db, &prefix, 2, "building", version, community, &event).await;
     let foreign = base.at(&building);
 
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        foreign.clone(),
-    );
+    let service = service(&db, &foreign);
     let refused = search(&service, community, "unsupportedword")
         .await
         .expect_err("an unsupported index is never searched");
@@ -784,10 +762,7 @@ async fn bluegreen_abort_deletes_building_without_rebackfilling_active() {
     assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
 
     // Active gen 1 still serves the original message.
-    let svc = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
+    let svc = service(&db, &idx1);
     assert_eq!(
         find(&svc, community, "abortkeepsactiveintact").await,
         vec![*msg.id.as_bytes()]
@@ -1099,12 +1074,7 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let scrape = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let building_depth = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_building_outbox_depth ")
-                .map(str::to_owned)
-        })
-    };
+    let building_depth = || series_text(&scrape, "buzz_search_building_outbox_depth");
 
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "bluegreen-stalled.example").await;
@@ -1169,10 +1139,7 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
 
     // 1. Every live event is searchable in `active`.
     idx1.refresh().await.expect("refresh gen 1");
-    let svc = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
+    let svc = service(&db, &idx1);
     let hits = find(&svc, community, "stalledbuildliveevent").await;
     assert_eq!(
         hits.len(),
