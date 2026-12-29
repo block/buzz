@@ -2,19 +2,9 @@
 
 pub use buzz_deletion::user::Command as UserDeletionsCommand;
 
-/// Delegate request intake to the shared deletion crate. Commands that
-/// delete stored objects hold the backup lock shared, so no backup runs
-/// with them.
+/// Delegate to the shared deletion crate, which holds the backup lock shared
+/// while it deletes stored objects.
 pub async fn run(command: UserDeletionsCommand) -> anyhow::Result<i32> {
-    let deletes_objects = match &command {
-        UserDeletionsCommand::Run { delete, .. } => *delete,
-        UserDeletionsCommand::MediaBatches(args) => args.delete,
-        _ => false,
-    };
-    let _backup_lock = match deletes_objects {
-        true => Some(crate::backup::lock_for_deletion().await?),
-        false => None,
-    };
     buzz_deletion::user::run(command).await
 }
 

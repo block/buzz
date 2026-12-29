@@ -50,6 +50,10 @@ pub async fn run(args: Args) -> Result<i32> {
         "user_media",
     )
     .await?;
+    let _backup_lock = match args.delete {
+        true => Some(crate::hold_backup_lock(&db).await?),
+        false => None,
+    };
     handle(&db, &args.pubkey, args.delete).await?;
     Ok(0)
 }
