@@ -77,6 +77,9 @@ mod home_channel_writers_postgres_tests;
 #[cfg(test)]
 mod moderation_home_backfill_postgres_tests;
 
+#[cfg(test)]
+mod deleted_reaction_removal_postgres_tests;
+
 /// Backfill: the home channel id on old moderation rows.
 pub mod moderation_home_backfill;
 

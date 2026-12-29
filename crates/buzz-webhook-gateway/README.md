@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, Rootly, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -20,11 +20,13 @@ use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_A
 Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
 one second.
 
-On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
-expressions. Send a new `operation_id`, a higher `revision`, and the desired
+On the owner API, `PUT /v1/integrations/{id}` edits the CEL expressions.
+Send a new `operation_id`, a higher `revision`, and the desired
 `channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
-Omitting an expression or sending `null` clears it. Caller-selected delivery
-requires `channel_expr`. Other settings, including `provider`, `community_host`,
+Omitting one of these four or sending `null` clears it. `mentions_expr` and
+`thread_key_expr` keep their stored value when omitted, so a client that does
+not know them cannot erase them. Send `null` to clear one, or a new expression
+to replace it. Caller-selected delivery requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
 ## Configure an individually owned integration
@@ -44,7 +46,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, `rootly`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -62,7 +64,7 @@ establish individual ownership.
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
 `provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
-includes delivery mode, group action and the four CEL expressions. It contains no
+includes delivery mode, group action and the CEL expressions. It contains no
 signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
 configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
@@ -94,9 +96,9 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty, create the
-registration first and give PagerDuty the returned webhook URL. Once PagerDuty
-provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
+Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty and
+Rootly, create the registration first and give the provider the returned webhook URL.
+Once the provider generates the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
 it later through the same route. Use this route for immediate rotation.
 
@@ -309,6 +311,34 @@ that key target its original message. Each integration and channel has its
 own groups. Idle groups expire after the gateway retention period (14 days by
 default). Omitting `group_key_expr` posts each match as a new message.
 
+Two more optional expressions shape a delivery's event:
+
+- `mentions_expr` evaluates to a list of strings, or null. Each entry is a
+  64-character hex pubkey or an `npub1...`. Each person becomes a
+  `["p", <hex>]` tag on the event the delivery produces as a root or a thread
+  reply, so clients notify them. An edit carries no `p` tags. The message text does not change.
+  The gateway does not resolve usernames: the caller looks up pubkeys itself.
+  It does not check pubkeys against channel membership. Any other entry,
+  including a username or a pubkey that is not a valid secp256k1 x-only point, is skipped and never fails the delivery. The gateway
+  counts entries in `webhook_gateway_mentions_total{outcome}` (`tagged`,
+  `invalid`, `dropped_by_signer`). The list is deduplicated and capped at 50. The gateway computes
+  it once, at fan-out, and stores the pubkeys on the message, so every resend
+  signs the same event. With remote custody, the custodian receives
+  `mention_pubkeys` in the `sign-message` request and must sign exactly those
+  `p` tags. A custodian that signs no `p` tags is still accepted; see the
+  remote signing contract.
+- `thread_key_expr` evaluates to a string, or null. A non-empty key posts the
+  delivery as a reply (kind 9 with an `e` tag marked `reply`) under the root
+  message of the group that has this key in the same integration and channel,
+  whatever `group_key_action` is. A card that updates in place can therefore
+  collect replies. The reply waits until that root is delivered, as follow-ups
+  do. It joins no group of its own, and `group_key_expr` is ignored for it. To
+  keep the root ahead of the reply, the gateway fans out the deliveries of an
+  integration with `thread_key_expr` one at a time, in the order received. If
+  no live group has the key (it never existed, or it expired), the gateway
+  does not post. The message ends as `failed` with an error that starts with
+  `skipped:`. A null or empty key leaves the delivery unchanged.
+
 For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `channel_expr` to `payload.destination_channel_id`, and `message_expr` to
 `payload.message`. For example, a verified webhook body of
@@ -363,6 +393,11 @@ endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
+A post with mentions also sends `post.mention_pubkeys`, a list of hex pubkeys.
+The signed event must carry one `["p", <hex>]` tag per entry, in the same order,
+and no other `p` tag. A post without mentions and an edit must carry no `p` tag.
+A custodian that predates this field signs no `p` tags. The gateway still
+accepts its event, drops the mentions, and counts them as `dropped_by_signer`.
 Edits send an `edit` object with `target_event_id`, `content`, and its own
 `operation_id`, and receive the signed event under `edit`.
 When present, either object also carries `message_data_json`. The signed event
@@ -619,6 +654,22 @@ PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
+Rootly integrations use `"provider":"rootly"`. Rootly generates the signing secret
+when you create the webhook endpoint and shows it once, so create the registration
+first, point the Rootly endpoint at the returned webhook URL, and add the secret with
+`PUT /v1/integrations/{id}/secret`. The gateway verifies
+`X-Rootly-Signature: t=<unix seconds>,v1=<hex>`, an HMAC-SHA256 of the `t` value
+immediately followed by the raw body (no separator). Rootly sends no delivery-id header:
+the delivery ID is `event.id` and the event type is `event.type`, for example
+`incident.created`, from the `{"event":{"id","type","issued_at"},"data":{...}}`
+envelope. Rootly resends the same payload on retry, so the repeated `event.id` is
+reported as a duplicate. Rootly retries after 15 seconds, 1 minute and 5 minutes and
+does not document whether `t` is refreshed, so the gateway accepts a `t` within 15
+minutes of the current time in either direction even when
+`BUZZ_WEBHOOK_TIMESTAMP_TOLERANCE_SECS` is lower (a higher setting still applies).
+Filters and message expressions can use `event.type`, `payload.event`, and
+`payload.data`.
+
 Internal services use `"provider":"internal"`. Use the delivery URL as issued.
 The integration ID must be a lowercase, hyphenated UUID with no percent escapes
 so path-based access rules and the gateway agree on the URL. Other spellings
@@ -691,3 +742,12 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
+
+### Upgrade before configuring `thread_key_expr` or `mentions_expr`
+
+Finish rolling out every replica before you set `thread_key_expr` or
+`mentions_expr` on any integration. A replica from before this change claims
+queued thread replies as ordinary messages and posts them unthreaded, with no
+`e` or `p` tags. Its fan-out also evaluates `group_key_expr` and ignores
+`thread_key_expr`. Before you roll back after adopting either expression,
+send `null` for both on every integration and wait until the queued messages drain.
