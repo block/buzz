@@ -324,7 +324,9 @@ split in two by who is asking.
 
 **Quiet kinds** are signed for every token: typing and presence, read state,
 the identity's own lists (mute, pin, bookmark and emoji lists, follow sets),
-DM hide, agent memory (`30174`) and observer frames.
+DM hide, agent memory (`30174`) and observer frames. A provider SHOULD list
+the quiet kinds and treat every other ordinary kind as a posting kind, so a
+kind added later needs the grant until it is listed as quiet.
 
 **Posting kinds** publish content others read as the identity's own words,
 change what others see of a conversation, or start work under its name:
@@ -476,7 +478,8 @@ an access control list is the planned Windows transport.
   pairing with the grant and hope the human approves it. The sandbox or
   separate-OS-user guidance above is still the real guard. The grant also
   covers signed posting events only: an `owner` token without it still signs
-  auth proofs, and those authorize HTTP actions such as a git push or creating
-  an invite, so an ungranted token is not read-only.
+  auth proofs, which authorize HTTP actions such as a git push or creating an
+  invite, and observer frames, which carry agent control messages such as
+  stopping a turn, so an ungranted token is not read-only.
 - **Approval fatigue.** The provider prompts only for sensitive operations,
   never for every signature, so prompts stay meaningful.
