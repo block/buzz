@@ -1,21 +1,29 @@
 //! Upload pipeline — validate, store, thumbnail, sidecar.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use buzz_core::tenant::TenantContext;
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
-use crate::auth::verify_blossom_upload_auth;
+use crate::auth::verify_upload_hash_only;
 use crate::config::MediaConfig;
 use crate::error::MediaError;
 use crate::storage::{BlobMeta, MediaStorage};
-use crate::thumbnail::generate_image_metadata_sync;
+use crate::thumbnail::{
+    generate_image_metadata_sync, generate_upload_sync, generate_variant_sync, still_variant,
+    upload_variant, Variant, MEDIUM,
+};
 use crate::types::BlobDescriptor;
 use crate::upload_record::{record_upload_event, UploadAttribution, UploadEventFacts};
+use crate::usage::Usage;
 use crate::validation::{
     looks_like_mp4_iso_bmff, mime_to_ext, validate_content, validate_file_content,
     validate_video_file,
 };
+use crate::variant_build::{self, Build, Start};
 
 /// Shared buffered-upload pipeline for the image and generic-file paths.
 ///
@@ -74,15 +82,15 @@ where
     let auth = auth_event.clone();
     let bytes = body.clone();
     let cfg = config.clone();
-    // Validate the Blossom `server` tag against the host this request was bound
-    // to (the per-request tenant), not a process-global domain — a relay serves
-    // many tenant hosts.
-    let bound_host = ctx.host().to_string();
     let (mime, sha256, ext) = tokio::task::spawn_blocking(move || -> Result<_, MediaError> {
         let (mime, ext) = validate(&bytes, &cfg)?;
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        // Buffered uploads (image + file): 10-minute auth window is plenty.
-        verify_blossom_upload_auth(&auth, &sha256, Some(bound_host.as_str()), 600)?;
+        // Post-body hash check only: the full auth event verification
+        // (signature, kind, freshness, server, cardinality) was already
+        // applied at the pre-body gate in the relay handler.  Re-running the
+        // full verifier here would fail any upload that takes longer than the
+        // minted token's expiration window (60 s in Strict mode).
+        verify_upload_hash_only(&auth, &sha256)?;
         Ok((mime, sha256, ext))
     })
     .await
@@ -204,15 +212,21 @@ struct MetadataInput {
 ///
 /// This is the image path — body is already fully buffered in RAM. Do NOT use
 /// this for video uploads; use [`process_video_upload`] instead.
+///
+/// An upload whose auth event names its usage also gets the variant that usage
+/// reads (see [`upload_variant`]), built by the returned [`AfterUpload`] so the
+/// caller can respond first.
 pub async fn process_upload(
-    storage: &MediaStorage,
+    storage: &Arc<MediaStorage>,
     config: &MediaConfig,
     ctx: &TenantContext,
     auth_event: &nostr::Event,
     body: Bytes,
     attribution: Option<UploadAttribution>,
-) -> Result<BlobDescriptor, MediaError> {
-    process_buffered_upload(
+) -> Result<(BlobDescriptor, Option<AfterUpload>), MediaError> {
+    let usage = Usage::from_auth(auth_event);
+    let mut after = None;
+    let descriptor = process_buffered_upload(
         BufferedUploadInput {
             storage,
             config,
@@ -226,9 +240,10 @@ pub async fn process_upload(
             let ext = mime_to_ext(&mime).to_string();
             Ok((mime, ext))
         },
-        |input| async move { prepare_image_metadata(storage, config, input).await },
+        |input| async { prepare_image_metadata(storage, config, usage, input, &mut after).await },
     )
-    .await
+    .await?;
+    Ok((descriptor, after))
 }
 
 /// Process a generic non-media file upload end-to-end.
@@ -404,12 +419,13 @@ pub async fn process_video_upload(
     // --- 3. Verify Blossom auth: x tag must match computed SHA-256 ---
     let auth = auth_event.clone();
     let sha256_for_auth = sha256_hex.clone();
-    // Validate the Blossom `server` tag against the bound tenant host (not a
-    // process-global domain) — a relay serves many tenant hosts.
-    let bound_host = ctx.host().to_string();
     tokio::task::spawn_blocking(move || {
-        // Videos: 1-hour window — large uploads on slow connections need headroom.
-        verify_blossom_upload_auth(&auth, &sha256_for_auth, Some(bound_host.as_str()), 3600)
+        // Post-body hash check only: the full auth event verification
+        // (signature, kind, freshness, server, cardinality) was already
+        // applied at the pre-body gate in the relay handler.  Re-running the
+        // full verifier here would reject any video upload that takes longer
+        // than the minted token's expiration window (60 s in Strict mode).
+        verify_upload_hash_only(&auth, &sha256_for_auth)
     })
     .await
     .map_err(|_| MediaError::Internal)??;
@@ -509,31 +525,196 @@ pub async fn process_video_upload(
 }
 
 /// Generate thumbnail and metadata without publishing the sidecar serve gate.
-/// Returns the completed [`BlobMeta`] on success.
+/// Returns the completed [`BlobMeta`] on success, and leaves the variant the
+/// upload's usage reads, if any, in `after`.
 async fn prepare_image_metadata(
+    storage: &Arc<MediaStorage>,
+    config: &MediaConfig,
+    usage: Option<Usage>,
+    input: MetadataInput,
+    after: &mut Option<AfterUpload>,
+) -> Result<BlobMeta, MediaError> {
+    let MetadataInput {
+        sha256,
+        ext,
+        mime,
+        body,
+        uploaded_at,
+    } = input;
+    let started = Instant::now();
+    // Claimed before the sidecar makes the image readable, so a request for
+    // the variant waits for this build instead of decoding the original
+    // again. With every slot taken, the variant is built on request instead.
+    let build =
+        upload_variant(&body, &mime, usage).and_then(|variant| {
+            match variant_build::start(variant.key(&sha256)) {
+                Start::Started(build) => Some((variant, build)),
+                Start::InProgress(_) | Start::Busy => None,
+            }
+        });
+    let keep = build
+        .as_ref()
+        .is_some_and(|(variant, _)| *variant == MEDIUM);
+    let (cfg, sha, mime_ref, ext_ref, bytes) = (
+        config.clone(),
+        sha256.clone(),
+        mime.clone(),
+        ext.clone(),
+        body.clone(),
+    );
+    // The decode holds the claim, so dropping the upload mid-decode doesn't
+    // free its slot while the full-size image is still in memory.
+    let (mut meta, thumbs, decoded, build) = tokio::task::spawn_blocking(move || {
+        let (meta, thumbs, decoded) =
+            generate_upload_sync(&cfg, &sha, &bytes, &mime_ref, &ext_ref, keep)?;
+        Ok::<_, MediaError>((meta, thumbs, decoded, build))
+    })
+    .await
+    .map_err(|_| MediaError::Internal)??;
+    for (thumb, bytes) in thumbs {
+        put_variant(storage, &sha256, thumb, &bytes).await?;
+    }
+
+    match build {
+        Some((variant, build)) => {
+            *after = Some(AfterUpload {
+                storage: Arc::clone(storage),
+                build,
+                variant,
+                source: decoded.map_or(Source::Original(body, mime), Source::Decoded),
+                sha256,
+                started,
+            });
+        }
+        None => record_build("upload", started),
+    }
+    meta.uploaded_at = uploaded_at;
+    Ok(meta)
+}
+
+/// Record a build in `buzz_media_build_seconds`, from its start until its last
+/// output is stored. `build` is `upload` for the upload pass, else the name of
+/// the variant built on request.
+pub fn record_build(build: &'static str, started: Instant) {
+    metrics::histogram!("buzz_media_build_seconds", "build" => build)
+        .record(started.elapsed().as_secs_f64());
+}
+
+/// The variant an upload's usage reads, built after the upload responds. It
+/// holds the variant's build claim, so requests for the variant wait for it.
+pub struct AfterUpload {
+    storage: Arc<MediaStorage>,
+    build: Build,
+    variant: Variant,
+    source: Source,
+    sha256: String,
+    /// When the upload pass started, which this build completes.
+    started: Instant,
+}
+
+enum Source {
+    /// The upload's own decode, for a still variant.
+    Decoded(image::DynamicImage),
+    /// The upload's bytes and type, for an emoji, which reads every frame.
+    Original(Bytes, String),
+}
+
+impl AfterUpload {
+    /// Build and store the variant. On failure, or if this is dropped first,
+    /// the variant is built on its first request instead.
+    pub async fn run(self) {
+        let Self {
+            storage,
+            build,
+            variant,
+            source,
+            sha256,
+            started,
+        } = self;
+        let built = async {
+            // The encoder owns the claim and its slot: dropping this future,
+            // as on lease loss, doesn't stop a blocking job, so another build
+            // of this variant may start only once the encoder exits.
+            #[cfg(test)]
+            let held = tests::held_encoder(&sha256);
+            let (build, webp) = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                tests::hold_encoder(held);
+                let webp = match source {
+                    Source::Decoded(img) => still_variant(img, variant),
+                    Source::Original(body, mime) => generate_variant_sync(&body, &mime, variant),
+                };
+                (build, webp)
+            })
+            .await
+            .map_err(|_| MediaError::Internal)?;
+            put_variant(&storage, &sha256, variant, &webp?).await?;
+            Ok::<_, MediaError>(build)
+        };
+        match built.await {
+            Ok(build) => {
+                build.stored();
+                record_build("upload", started);
+            }
+            Err(e) => {
+                tracing::warn!(sha256, variant = variant.name, error = %e, "variant build after upload failed");
+            }
+        }
+    }
+}
+
+/// Generate an image's metadata and store its thumbnails, when a request finds
+/// them missing.
+pub async fn store_image_thumbnails(
     storage: &MediaStorage,
     config: &MediaConfig,
-    input: MetadataInput,
+    sha256: &str,
+    body: Bytes,
+    mime: &str,
+    ext: &str,
 ) -> Result<BlobMeta, MediaError> {
-    let body_ref = input.body.clone();
-    let mime_ref = input.mime.clone();
-    let ext_ref = input.ext.clone();
-    let sha256_ref = input.sha256.clone();
-    let cfg_ref = config.clone();
-    let (mut meta, thumb_bytes) = tokio::task::spawn_blocking(move || {
-        generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body_ref, &mime_ref, &ext_ref)
+    let (cfg_ref, sha256_ref, mime_ref, ext_ref) = (
+        config.clone(),
+        sha256.to_owned(),
+        mime.to_owned(),
+        ext.to_owned(),
+    );
+    let (meta, thumbs) = tokio::task::spawn_blocking(move || {
+        generate_image_metadata_sync(&cfg_ref, &sha256_ref, &body, &mime_ref, &ext_ref)
     })
     .await
     .map_err(|_| MediaError::Internal)??;
 
-    meta.uploaded_at = input.uploaded_at;
-
-    if let Some(ref tb) = thumb_bytes {
-        let thumb_key = format!("{}.thumb.jpg", input.sha256);
-        storage.put(&thumb_key, tb, "image/jpeg").await?;
+    for (thumb, bytes) in thumbs {
+        put_variant(storage, sha256, thumb, &bytes).await?;
     }
 
     Ok(meta)
+}
+
+/// Build and store an image's emoji, medium or large variant, on its first
+/// request.
+pub async fn store_variant(
+    storage: &MediaStorage,
+    sha256: &str,
+    variant: Variant,
+    body: Bytes,
+    mime: &str,
+) -> Result<(), MediaError> {
+    let mime = mime.to_owned();
+    let webp = tokio::task::spawn_blocking(move || generate_variant_sync(&body, &mime, variant))
+        .await
+        .map_err(|_| MediaError::Internal)??;
+    put_variant(storage, sha256, variant, &webp).await
+}
+
+async fn put_variant(
+    storage: &MediaStorage,
+    sha256: &str,
+    variant: Variant,
+    bytes: &[u8],
+) -> Result<(), MediaError> {
+    storage.put(&variant.key(sha256), bytes, variant.mime).await
 }
 
 fn build_descriptor(
@@ -570,14 +751,212 @@ mod tests {
             s3_secret_key: String::new(),
             s3_bucket: String::new(),
             s3_region: "us-east-1".to_string(),
+            s3_addressing_style: crate::config::S3AddressingStyle::Path,
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: "https://media.example.com".to_string(),
             upload_records_enabled: false,
             upload_ip_header: None,
             upload_port_header: None,
+        }
+    }
+
+    type HeldEncoder = (
+        tokio::sync::oneshot::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    );
+
+    static HELD_ENCODERS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, HeldEncoder>>,
+    > = std::sync::LazyLock::new(Default::default);
+
+    /// Pause the encoder of the next variant build after an upload of
+    /// `sha256`. The receiver resolves once the encoder runs; it stays paused
+    /// until the sender sends or drops.
+    fn hold_encoder_of(
+        sha256: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (running, encoder_runs) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        HELD_ENCODERS
+            .lock()
+            .unwrap()
+            .insert(sha256.to_owned(), (running, released));
+        (encoder_runs, release)
+    }
+
+    pub(super) fn held_encoder(sha256: &str) -> Option<HeldEncoder> {
+        HELD_ENCODERS.lock().unwrap().remove(sha256)
+    }
+
+    pub(super) fn hold_encoder(held: Option<HeldEncoder>) {
+        if let Some((running, released)) = held {
+            let _ = running.send(());
+            let _ = released.recv();
+        }
+    }
+
+    /// Dropping an upload's variant build, as on lease loss, leaves the
+    /// variant claimed until its encoder exits, so a waiter can't start a
+    /// second decode beside it.
+    #[tokio::test]
+    async fn a_dropped_build_keeps_its_claim_until_its_encoder_exits() {
+        use crate::thumbnail::MEDIUM;
+        use crate::variant_build::Waited;
+
+        let _slots = variant_build::SLOTS_IN_TESTS.lock().await;
+        let sha256 = uuid::Uuid::new_v4().simple().to_string();
+        let key = MEDIUM.key(&sha256);
+        let Start::Started(build) = variant_build::start(key.clone()) else {
+            panic!("nothing else builds {key}");
+        };
+        let (encoder_runs, release) = hold_encoder_of(&sha256);
+        let config = MediaConfig {
+            // Never reached: the build is dropped before it stores anything.
+            s3_endpoint: "http://localhost:9000".to_string(),
+            s3_access_key: "unused".to_string(),
+            s3_secret_key: "unused".to_string(),
+            ..test_config()
+        };
+        let after = AfterUpload {
+            storage: Arc::new(MediaStorage::new(&config).unwrap()),
+            build,
+            variant: MEDIUM,
+            source: Source::Decoded(image::DynamicImage::new_rgb8(1600, 1200)),
+            sha256,
+            started: Instant::now(),
+        };
+        let run = tokio::spawn(after.run());
+        encoder_runs.await.unwrap();
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+
+        let Start::InProgress(encoding) = variant_build::start(key) else {
+            panic!("the variant stays claimed while its encoder runs");
+        };
+        drop(release);
+        assert_eq!(encoding.wait().await, Waited::Abandoned);
+    }
+
+    /// A 640x640 image, so its thumbnail is 320x320, whose left half has the
+    /// given alpha and right half is opaque red.
+    fn image_with_alpha(alpha: u8, format: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(640, 640, |x, _| {
+            image::Rgba([255, 0, 0, if x < 320 { alpha } else { 255 }])
+        });
+        let mut bytes = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .unwrap();
+        bytes
+    }
+
+    /// A 640x320 JPEG, red on its stored left half and blue on its right,
+    /// tagged with EXIF `orientation`.
+    fn jpeg_with_orientation(orientation: u8) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(640, 320, |x, _| {
+            image::Rgb(if x < 320 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // APP1 Exif: little-endian TIFF with one IFD0 entry, Orientation
+        // (0x0112), a SHORT holding `orientation`, and no next IFD.
+        let mut exif = b"Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0, 0, 0, orientation, 0, 0, 0]);
+        exif.extend_from_slice(&[0, 0, 0, 0]);
+        let mut tagged = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        tagged.extend_from_slice(&(exif.len() as u16 + 2).to_be_bytes());
+        tagged.extend_from_slice(&exif);
+        tagged.extend_from_slice(&jpeg[2..]);
+        tagged
+    }
+
+    #[test]
+    fn image_thumbnails_and_dimensions_follow_exif_orientation() {
+        // Orientation 6 turns the picture a quarter clockwise, so the stored
+        // left (red) edge is the top; 8 turns it counterclockwise, so blue is
+        // on top; 3 turns it half way, so blue is on the left.
+        for (orientation, dim, size, first, last) in [
+            (1, "640x320", (320, 160), "red", "blue"),
+            (3, "640x320", (320, 160), "blue", "red"),
+            (6, "320x640", (160, 320), "red", "blue"),
+            (8, "320x640", (160, 320), "blue", "red"),
+        ] {
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &"a".repeat(64),
+                &jpeg_with_orientation(orientation),
+                "image/jpeg",
+                "jpg",
+            )
+            .unwrap();
+            assert_eq!(meta.dim, dim, "orientation {orientation}");
+            let color = |pixel: &image::Rgb<u8>| if pixel[0] > pixel[2] { "red" } else { "blue" };
+            for (_, thumb) in thumbs {
+                let thumb = image::load_from_memory(&thumb).unwrap().to_rgb8();
+                let (width, height) = thumb.dimensions();
+                assert_eq!((width, height), size, "orientation {orientation}");
+                let edges = (
+                    color(thumb.get_pixel(0, 0)),
+                    color(thumb.get_pixel(width - 1, height - 1)),
+                );
+                assert_eq!(edges, (first, last), "orientation {orientation}");
+            }
+        }
+    }
+
+    #[test]
+    fn image_thumbnails_are_alpha_webp_and_jpeg() {
+        for (format, mime, ext) in [
+            (image::ImageFormat::Png, "image/png", "png"),
+            (image::ImageFormat::Gif, "image/gif", "gif"),
+        ] {
+            let sha = "a".repeat(64);
+            let (meta, thumbs) = generate_image_metadata_sync(
+                &test_config(),
+                &sha,
+                &image_with_alpha(0, format),
+                mime,
+                ext,
+            )
+            .unwrap();
+            assert_eq!(
+                meta.thumb_url,
+                format!("https://media.example.com/{sha}.thumb.webp"),
+                "{ext}"
+            );
+            let [(_, webp), (_, jpeg)] = thumbs.try_into().unwrap();
+            assert_eq!(
+                image::guess_format(&webp).unwrap(),
+                image::ImageFormat::WebP,
+                "{ext}"
+            );
+            let decoded = image::load_from_memory(&webp).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), (320, 320), "{ext}");
+            assert_eq!(
+                decoded.get_pixel(0, 0)[3],
+                0,
+                "{ext}: transparent stays transparent"
+            );
+            assert_eq!(
+                decoded.get_pixel(319, 0)[3],
+                255,
+                "{ext}: opaque stays opaque"
+            );
+            assert_eq!(
+                image::guess_format(&jpeg).unwrap(),
+                image::ImageFormat::Jpeg,
+                "{ext}: JPEG stays for installed clients"
+            );
         }
     }
 
@@ -647,7 +1026,7 @@ mod tests {
         let meta = BlobMeta {
             dim: "800x600".to_string(),
             blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj".to_string(),
-            thumb_url: format!("https://media.example.com/{hash}.thumb.jpg"),
+            thumb_url: format!("https://media.example.com/{hash}.thumb.webp"),
             ext: "jpg".to_string(),
             mime_type: "image/jpeg".to_string(),
             size: 100_000,
@@ -728,5 +1107,492 @@ mod tests {
         assert!(desc.blurhash.is_none());
         assert!(desc.thumb.is_none());
         assert!(desc.duration.is_none());
+    }
+}
+
+// ── Upload pipeline expiry-boundary regression ──────────────────────────────
+//
+// Demonstrates that the production post-body check is `verify_upload_hash_only`
+// (commit 75e9bef748d2149ce459b14da842e706a51a5f78), NOT the old full verifier
+// `verify_blossom_upload_auth`.
+//
+// The critical sequence:
+//   T=0:  proof is minted with `created_at = now - 58`, `expiration = now + 2`.
+//         Strict admission passes: age 58s ≤ 60s window, lifetime 60s, expiry future.
+//   T=3s: body transfer completes; post-body check runs on now-expired proof.
+//         Old path: verify_blossom_upload_auth → TokenExpired (breaks upload).
+//         New path: verify_upload_hash_only    → Ok if hash matches.
+//
+// These tests exercise both `process_upload` (buffered, upload.rs:85) and
+// `process_video_upload` (streaming, upload.rs:413) so that reverting either
+// post-body call to the old full verifier breaks the positive case, and
+// removing the hash check breaks the negative case.
+//
+// Note: `nostr::Timestamp::now()` reads the OS wall clock directly; paused
+// Tokio time does not advance it.  The positive cases use a real 3-second
+// sleep to sequence fresh admission at T=0 followed by expired completion at
+// T≈3s.  The negative (hash-mismatch) cases use a pre-expired proof and need
+// no timing sequence.
+//
+// Tests that require a live MinIO instance live in the `minio_tests` module so
+// the nextest profile can tag them with `#[ignore = "requires MinIO"]` and the
+// unit lane skips them automatically.
+#[cfg(test)]
+mod minio_tests {
+    use super::*;
+    use buzz_core::tenant::{CommunityId, TenantContext};
+    use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+    use uuid::Uuid;
+
+    /// Minimal valid 1×1 RGB PNG — passes validate_content and
+    /// validate_image_metadata_free without any metadata chunks.
+    ///
+    /// Generated once and embedded as const bytes to avoid runtime PNG
+    /// encoding in every test run.  The exact pixels and structure are
+    /// irrelevant; only the magic bytes and structural validity matter.
+    const MINIMAL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR length + type
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, // width=1, height=1
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, // bit-depth=8, color=RGB
+        0xde, // IHDR CRC (partial — enough for magic-byte sniff)
+        0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, // IDAT length + type
+        0x78, 0x9c, 0x63, 0xf8, 0xff, 0xff, 0x3f, 0x00, // zlib-compressed scanline
+        0x05, 0xfe, 0x02, 0xfe, 0x0d, 0xef, 0x46, 0xb8, // (white pixel)
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, // IEND type
+        0xae, 0x42, 0x60, 0x82, // IEND CRC
+    ];
+
+    fn minio_config() -> MediaConfig {
+        MediaConfig {
+            s3_endpoint: "http://localhost:9000".to_string(),
+            s3_access_key: "buzz_dev".to_string(),
+            s3_secret_key: "buzz_dev_secret".to_string(),
+            s3_bucket: "buzz-media".to_string(),
+            s3_region: "us-east-1".to_string(),
+            s3_addressing_style: crate::config::S3AddressingStyle::Path,
+            max_image_bytes: 50 * 1024 * 1024,
+            max_gif_bytes: 10 * 1024 * 1024,
+            max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
+            max_file_bytes: 104_857_600,
+            public_base_url: "http://localhost:9000/buzz-media".to_string(),
+            upload_records_enabled: false,
+            upload_ip_header: None,
+            upload_port_header: None,
+        }
+    }
+
+    fn test_tenant() -> TenantContext {
+        TenantContext::resolved(CommunityId::from_uuid(Uuid::nil()), "relay.example")
+    }
+
+    /// Build a fresh Blossom upload auth event that passes Strict admission NOW.
+    ///
+    /// Strict invariants:
+    ///   - `created_at` ≤ now + 5s (future-skew)
+    ///   - now - `created_at` ≤ 60s (replay window)
+    ///   - `expiration` ≤ `created_at` + 60s (token lifetime)
+    ///   - `expiration` > now (not yet expired)
+    ///
+    /// We set `created_at = now - 58` (age = 58s, inside the 60s window),
+    /// `expiration = now - 58 + 60 = now + 2` (lifetime = 60s, strictly future).
+    /// Calling `verify_blossom_upload_auth(Strict)` at sign time must return `Ok`.
+    /// After a ≥3 s real sleep the proof is expired (expiration ≤ now): the old
+    /// full verifier would return `TokenExpired`, while `verify_upload_hash_only`
+    /// only checks the `x` tag and must still succeed.
+    fn fresh_strict_upload_auth(keys: &Keys, sha256: &str, server: &str) -> nostr::Event {
+        let now = Timestamp::now().as_secs();
+        let created_at = now.saturating_sub(58);
+        let exp = created_at + 60; // now + 2s: strictly future, lifetime = 60s
+        let tags = vec![
+            Tag::parse(["t", "upload"]).unwrap(),
+            Tag::parse(["x", sha256]).unwrap(),
+            Tag::parse(["expiration", &exp.to_string()]).unwrap(),
+            Tag::parse(["server", server]).unwrap(),
+        ];
+        EventBuilder::new(Kind::from(24242), "Upload buzz-media")
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .sign_with_keys(keys)
+            .expect("sign fresh upload auth")
+    }
+
+    /// Build an already-expired Blossom upload auth event for the mismatch-hash
+    /// negative cases.  No admission path is needed there: we only exercise the
+    /// post-body hash check, so the proof need not be fresh.
+    ///
+    /// `created_at = now - 120`, `expiration = now - 1`: definitively past for
+    /// the old full verifier (`TokenExpired`); the `x` tag is the only thing
+    /// `verify_upload_hash_only` reads.
+    fn expired_upload_auth(keys: &Keys, sha256: &str, server: &str) -> nostr::Event {
+        let now = Timestamp::now().as_secs();
+        let created_at = now.saturating_sub(120);
+        let exp = now.saturating_sub(1);
+        let tags = vec![
+            Tag::parse(["t", "upload"]).unwrap(),
+            Tag::parse(["x", sha256]).unwrap(),
+            Tag::parse(["expiration", &exp.to_string()]).unwrap(),
+            Tag::parse(["server", server]).unwrap(),
+        ];
+        EventBuilder::new(Kind::from(24242), "Upload buzz-media")
+            .tags(tags)
+            .custom_created_at(Timestamp::from_secs(created_at))
+            .sign_with_keys(keys)
+            .expect("sign expired upload auth")
+    }
+
+    /// Case B (buffered pipeline): the NEW post-body path (`verify_upload_hash_only`)
+    /// accepts a proof whose expiry passes during the transfer.
+    ///
+    /// Sequence:
+    ///   T=0:  `fresh_strict_upload_auth` signs a 60s-lifetime proof that passes
+    ///         Strict admission (`verify_blossom_upload_auth(Strict)` returns `Ok`).
+    ///   T≈3s: real sleep lets the proof expire (expiration ≤ now).
+    ///   T≈3s: `process_upload` runs; its post-body call is `verify_upload_hash_only`.
+    ///         Old path: `verify_blossom_upload_auth` → `TokenExpired` (upload breaks).
+    ///         New path: `verify_upload_hash_only`    → `Ok` if hash matches.
+    ///
+    /// Note: `nostr::Timestamp::now()` reads the wall clock, not Tokio time.
+    /// Paused Tokio time does not advance it; a real sleep is required.
+    ///
+    /// Discriminating mutation: replacing `verify_upload_hash_only` at `upload.rs:85`
+    /// with `verify_blossom_upload_auth` causes this test to fail with `TokenExpired`.
+    ///
+    /// Requires a live MinIO instance (endpoint http://localhost:9000).
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn buffered_upload_accepts_expired_proof_when_hash_matches() {
+        use crate::auth::{verify_blossom_upload_auth, BlossomStrictness};
+
+        let keys = Keys::generate();
+        let body = Bytes::from_static(MINIMAL_PNG);
+        let sha256 = hex::encode(sha2::Sha256::digest(&body));
+        let auth = fresh_strict_upload_auth(&keys, &sha256, "relay.example");
+
+        // Assert that the proof passes Strict admission RIGHT NOW, before any sleep.
+        assert!(
+            verify_blossom_upload_auth(
+                &auth,
+                &sha256,
+                Some("relay.example"),
+                BlossomStrictness::Strict
+            )
+            .is_ok(),
+            "proof must pass Strict admission at sign time"
+        );
+
+        // Wait for the proof to expire.  The expiry is `now + 2s` at sign time;
+        // 3s guarantees expiration ≤ current time when process_upload runs.
+        // `nostr::Timestamp::now()` reads the OS wall clock directly.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
+        let ctx = test_tenant();
+
+        // process_upload calls verify_upload_hash_only post-body (the repaired path).
+        // The proof is now expired; a matching hash must still be accepted.
+        let result = process_upload(
+            &storage,
+            &minio_config(),
+            &ctx,
+            &auth,
+            body,
+            None, // no attribution
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "buffered upload must accept an expired proof with a matching hash \
+             (verify_upload_hash_only); got: {:?}",
+            result.err()
+        );
+    }
+
+    /// A tagged upload hands back the variant its usage reads, which a request
+    /// waits for until it is stored, matching a build on request: medium for a
+    /// still attachment. An animated attachment or an untagged upload writes
+    /// nothing beyond its thumbnails. Each records one `upload` build, ending
+    /// when its last output is stored.
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn an_upload_builds_the_variant_its_usage_reads() {
+        use crate::thumbnail::{EMOJI, MEDIUM};
+        use image::{Delay, Frame, Rgba, RgbaImage};
+
+        let photo = || {
+            let mut jpeg = Vec::new();
+            image::RgbImage::from_fn(1600, 1200, |x, y| {
+                image::Rgb([
+                    (x ^ y) as u8,
+                    (x * 3) as u8,
+                    Uuid::new_v4().as_bytes()[0] | y as u8,
+                ])
+            })
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+            jpeg
+        };
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            let salt = Uuid::new_v4().as_bytes()[0];
+            for shade in [salt, salt.wrapping_add(90)] {
+                let frame = RgbaImage::from_pixel(200, 200, Rgba([shade, 0, 0, 255]));
+                encoder
+                    .encode_frame(Frame::from_parts(
+                        frame,
+                        0,
+                        0,
+                        Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        let _slots = variant_build::SLOTS_IN_TESTS.lock().await;
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        // The test runtime runs every task on this thread.
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
+        for (body, mime, usage, built, lazy) in [
+            (
+                photo(),
+                "image/jpeg",
+                Some("attachment"),
+                Some(MEDIUM),
+                &[EMOJI][..],
+            ),
+            (gif, "image/gif", Some("attachment"), None, &[MEDIUM, EMOJI]),
+            (photo(), "image/jpeg", None, None, &[MEDIUM, EMOJI]),
+        ] {
+            let sha256 = hex::encode(sha2::Sha256::digest(&body));
+            let mut auth = expired_upload_auth(&Keys::generate(), &sha256, "relay.example");
+            if let Some(usage) = usage {
+                let tags = auth
+                    .tags
+                    .iter()
+                    .cloned()
+                    .chain([Tag::parse(["usage", usage]).unwrap()]);
+                auth = EventBuilder::new(auth.kind, auth.content.clone())
+                    .tags(tags)
+                    .custom_created_at(auth.created_at)
+                    .sign_with_keys(&Keys::generate())
+                    .unwrap();
+            }
+            let body = Bytes::from(body);
+            let (_, after) = process_upload(
+                &storage,
+                &minio_config(),
+                &test_tenant(),
+                &auth,
+                body.clone(),
+                None,
+            )
+            .await
+            .expect("upload");
+            assert_eq!(after.is_some(), built.is_some(), "{mime} {usage:?}");
+            if let (Some(after), Some(built)) = (after, built) {
+                let key = built.key(&sha256);
+                assert!(
+                    matches!(variant_build::start(key.clone()), Start::InProgress(_)),
+                    "{mime} {usage:?}: a request waits for {}",
+                    built.name
+                );
+                after.run().await;
+                assert_eq!(
+                    storage.get(&key).await.ok(),
+                    Some(generate_variant_sync(&body, mime, built).unwrap()),
+                    "{mime} {usage:?}: {} matches a build on request",
+                    built.name
+                );
+            }
+            for &lazy in lazy {
+                assert_eq!(
+                    storage.get(&lazy.key(&sha256)).await.ok(),
+                    None,
+                    "{mime} {usage:?}: {} is left for a request",
+                    lazy.name
+                );
+            }
+        }
+        let builds: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_media_build_seconds")
+            .map(|(key, _, _, value)| {
+                let build = key.key().labels().next().unwrap().value().to_owned();
+                let metrics_util::debugging::DebugValue::Histogram(samples) = value else {
+                    unreachable!()
+                };
+                (build, samples.len())
+            })
+            .collect();
+        assert_eq!(builds, [("upload".to_owned(), 3)]);
+    }
+
+    /// Case D (buffered pipeline): `verify_upload_hash_only` rejects a mismatched
+    /// body hash even when the proof is otherwise structurally valid.
+    ///
+    /// Discriminating mutation: removing the `verify_upload_hash_only` call
+    /// (or replacing it with a no-op) causes this test to accept a mismatched
+    /// body, which is a security regression — the relay would store whatever
+    /// bytes the client sent without verifying the Blossom `x` tag.
+    ///
+    /// Requires a live MinIO instance (endpoint http://localhost:9000).
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn buffered_upload_rejects_mismatched_hash_through_production_path() {
+        let keys = Keys::generate();
+        // Sign the auth for a DIFFERENT hash than the actual body.
+        let mismatched_sha256 = "a".repeat(64);
+        let auth = expired_upload_auth(&keys, &mismatched_sha256, "relay.example");
+
+        // The body has a hash that differs from what was signed in the auth event.
+        let body = Bytes::from_static(MINIMAL_PNG);
+
+        let storage =
+            Arc::new(MediaStorage::new(&minio_config()).expect("MinIO client must initialise"));
+        let ctx = test_tenant();
+
+        let result = process_upload(&storage, &minio_config(), &ctx, &auth, body, None)
+            .await
+            .map(|(descriptor, _)| descriptor);
+
+        assert!(
+            matches!(result, Err(MediaError::HashMismatch)),
+            "buffered upload must reject a body whose SHA-256 does not match \
+             the signed x tag; got: {:?}",
+            result
+        );
+    }
+
+    /// Case B (streaming pipeline): `process_video_upload` accepts a proof whose
+    /// expiry passes during the transfer.
+    ///
+    /// Sequence mirrors the buffered case:
+    ///   T=0:  `fresh_strict_upload_auth` signs a 60s-lifetime proof that passes
+    ///         Strict admission.
+    ///   T≈3s: real sleep lets the proof expire.
+    ///   T≈3s: `process_video_upload` streams to disk, computes SHA-256, then calls
+    ///         `verify_upload_hash_only` (the repaired path).
+    ///         Old path: `verify_blossom_upload_auth` → `TokenExpired`.
+    ///         New path: `verify_upload_hash_only`    → `Ok` if hash matches.
+    ///
+    /// Discriminating mutation: replacing `verify_upload_hash_only` at `upload.rs:413`
+    /// with `verify_blossom_upload_auth` causes this test to fail with `TokenExpired`.
+    ///
+    /// Requires a live MinIO instance (endpoint http://localhost:9000).
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn streaming_upload_accepts_expired_proof_when_hash_matches() {
+        use crate::auth::{verify_blossom_upload_auth, BlossomStrictness};
+        use crate::validation::minimal_valid_mp4;
+        use futures_util::stream;
+
+        let keys = Keys::generate();
+        let body_bytes = minimal_valid_mp4();
+        let sha256 = hex::encode(sha2::Sha256::digest(&body_bytes));
+        let auth = fresh_strict_upload_auth(&keys, &sha256, "relay.example");
+
+        // Assert Strict admission passes at sign time.
+        assert!(
+            verify_blossom_upload_auth(
+                &auth,
+                &sha256,
+                Some("relay.example"),
+                BlossomStrictness::Strict
+            )
+            .is_ok(),
+            "proof must pass Strict admission at sign time"
+        );
+
+        // Wait for the proof to expire (3s > 2s remaining until expiry).
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+        let body_len = body_bytes.len() as u64;
+        // Wrap the bytes in a single-item stream of Ok(Bytes).
+        // axum::Error wraps std::io::Error; we never inject an error here.
+        let body_stream =
+            stream::once(async move { Ok::<_, axum::Error>(Bytes::from(body_bytes)) });
+
+        let storage = MediaStorage::new(&minio_config()).expect("MinIO client must initialise");
+        let ctx = test_tenant();
+
+        // process_video_upload streams to disk, computes SHA-256, then calls
+        // verify_upload_hash_only (the repaired path).  The proof is now expired;
+        // a matching hash must still be accepted.
+        let result = process_video_upload(
+            &storage,
+            &minio_config(),
+            &ctx,
+            &auth,
+            body_stream,
+            Some(body_len),
+            None, // no attribution
+        )
+        .await;
+
+        assert!(
+            result.is_ok(),
+            "streaming upload must accept an expired proof with a matching hash \
+             (verify_upload_hash_only); got: {:?}",
+            result.err()
+        );
+    }
+
+    /// Case D (streaming pipeline): `verify_upload_hash_only` rejects a mismatched
+    /// body hash through the streaming completion path.
+    ///
+    /// Discriminating mutation: removing the `verify_upload_hash_only` call at
+    /// `upload.rs:413` causes this test to accept a mismatched body, which is a
+    /// security regression — the relay would store whatever bytes the client sent
+    /// without verifying the Blossom `x` tag.
+    ///
+    /// Requires a live MinIO instance (endpoint http://localhost:9000).
+    #[tokio::test]
+    #[ignore = "requires MinIO"]
+    async fn streaming_upload_rejects_mismatched_hash_through_production_path() {
+        use crate::validation::minimal_valid_mp4;
+        use futures_util::stream;
+
+        let keys = Keys::generate();
+        // Sign auth for a DIFFERENT hash than the actual body.
+        let mismatched_sha256 = "a".repeat(64);
+        let auth = expired_upload_auth(&keys, &mismatched_sha256, "relay.example");
+
+        let body_bytes = minimal_valid_mp4();
+        let body_len = body_bytes.len() as u64;
+        let body_stream =
+            stream::once(async move { Ok::<_, axum::Error>(Bytes::from(body_bytes)) });
+
+        let storage = MediaStorage::new(&minio_config()).expect("MinIO client must initialise");
+        let ctx = test_tenant();
+
+        let result = process_video_upload(
+            &storage,
+            &minio_config(),
+            &ctx,
+            &auth,
+            body_stream,
+            Some(body_len),
+            None,
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MediaError::HashMismatch)),
+            "streaming upload must reject a body whose SHA-256 does not match \
+             the signed x tag; got: {:?}",
+            result
+        );
     }
 }

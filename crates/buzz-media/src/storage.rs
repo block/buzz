@@ -1,24 +1,104 @@
 //! S3/MinIO storage client.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::pin::Pin;
 
 use buzz_core::tenant::{CommunityId, TenantContext};
 
-use crate::config::MediaConfig;
+use crate::config::{MediaConfig, S3AddressingStyle};
 use crate::error::MediaError;
 use bytes::Bytes;
 use s3::creds::Credentials;
+use s3::request::Request as _;
 use s3::{Bucket, Region};
 use serde::{Deserialize, Serialize};
+
+mod versions_xml;
+use versions_xml::parse_object_versions_page;
+
+fn version_read_error(status: u16, body: &[u8]) -> MediaError {
+    #[derive(Deserialize)]
+    struct S3ErrorBody {
+        #[serde(rename = "Code")]
+        code: String,
+    }
+    let code = quick_xml::de::from_reader::<_, S3ErrorBody>(body)
+        .ok()
+        .map(|value| value.code);
+    let message = match &code {
+        Some(code) => format!("version read failed: {status} {code}"),
+        None => format!("version read failed: {status}"),
+    };
+    match (status, code.as_deref()) {
+        // Reads start at byte zero. An unsatisfiable range identifies an empty receipt.
+        (404, Some("NoSuchKey" | "NoSuchVersion"))
+        | (416, Some("InvalidRange"))
+        | (410 | 412, _) => MediaError::InvalidObjectVersion(message),
+        _ => MediaError::StorageError(message),
+    }
+}
 
 /// A stream of byte chunks from S3, usable with `axum::body::Body::from_stream()`.
 pub type ByteStream = Pin<Box<dyn futures_core::Stream<Item = Result<Bytes, MediaError>> + Send>>;
 
+/// The kind of versioned S3 object-store entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectVersionKind {
+    /// A concrete object version with bytes.
+    Object,
+    /// A delete-marker version hiding older bytes from live-object listing.
+    DeleteMarker,
+}
+
+/// One S3 object version or delete marker under a tenant prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectVersionEntry {
+    /// Object key.
+    pub key: String,
+    /// Concrete S3 version id.
+    pub version_id: String,
+    /// Whether this entry is a byte-bearing object or delete marker.
+    pub kind: ObjectVersionKind,
+    /// Byte size for object versions; zero for delete markers.
+    pub size: u64,
+}
+
+/// Exact version identifier used for permanent deletion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectVersionRef {
+    /// Object key.
+    pub key: String,
+    /// Concrete S3 version id.
+    pub version_id: String,
+}
+
+/// One `ListObjectVersions` page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectVersionsPage {
+    /// Object versions and delete markers returned by this page.
+    pub entries: Vec<ObjectVersionEntry>,
+    /// ETags pin the bytes of mutable null versions between listing and reading.
+    pub null_version_etags: HashMap<String, String>,
+    /// Next key marker for truncated listings.
+    pub next_key_marker: Option<String>,
+    /// Next version-id marker for truncated listings.
+    pub next_version_id_marker: Option<String>,
+    /// Whether more pages remain.
+    pub is_truncated: bool,
+}
+
 /// S3-compatible object storage client.
 pub struct MediaStorage {
     bucket: Box<Bucket>,
+    /// `bucket` without rust-s3's whole-request deadline, which would also
+    /// cover a streamed body that the client reading it paces.
+    stream_bucket: Box<Bucket>,
 }
+
+#[path = "storage_checked_delete.rs"]
+mod checked_delete;
 
 impl MediaStorage {
     /// Create a new storage client from config.
@@ -61,9 +141,21 @@ impl MediaStorage {
         }
         .map_err(|e| MediaError::StorageError(e.to_string()))?;
         let bucket = Bucket::new(&config.s3_bucket, region, creds)
-            .map_err(|e| MediaError::StorageError(e.to_string()))?
-            .with_path_style();
-        Ok(Self { bucket })
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let bucket = match config.s3_addressing_style {
+            S3AddressingStyle::Path => bucket.with_path_style(),
+            S3AddressingStyle::Virtual => bucket,
+        };
+        Ok(Self::with_bucket(bucket))
+    }
+
+    fn with_bucket(bucket: Box<Bucket>) -> Self {
+        let mut stream_bucket = bucket.clone();
+        stream_bucket.set_request_timeout(None);
+        Self {
+            bucket,
+            stream_bucket,
+        }
     }
 
     /// Store an object from a byte slice.
@@ -129,11 +221,16 @@ impl MediaStorage {
     /// The full object is never buffered — intended for streaming large
     /// blobs (video) directly into HTTP responses via `Body::from_stream()`.
     pub async fn get_stream(&self, key: &str) -> Result<ByteStream, MediaError> {
-        let response = self
-            .bucket
-            .get_object_stream(key)
-            .await
-            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let request = self.stream_bucket.get_object_stream(key);
+        // Waiting for the response keeps the bucket's deadline; only the body
+        // goes without one.
+        let response = match self.bucket.request_timeout() {
+            Some(limit) => tokio::time::timeout(limit, request)
+                .await
+                .map_err(|_| MediaError::StorageError("storage response timed out".into()))?,
+            None => request.await,
+        }
+        .map_err(|e| MediaError::StorageError(e.to_string()))?;
 
         if response.status_code == 404 {
             return Err(MediaError::NotFound);
@@ -174,6 +271,80 @@ impl MediaStorage {
         }
     }
 
+    /// Bulk-delete up to one manifest chunk of keys via S3 `DeleteObjects`.
+    ///
+    /// Never fails on per-key outcomes: they are folded into
+    /// [`BulkDeleteOutcome`] so the caller owns retry/fail-closed policy.
+    /// Historical MinIO releases report already-absent keys as
+    /// `NoSuchKey`/`NoSuchVersion` errors instead of deleted; both map to
+    /// `already_missing` to keep checkpointed retry idempotent.
+    pub async fn delete_objects(&self, keys: &[String]) -> Result<BulkDeleteOutcome, MediaError> {
+        if keys.is_empty() {
+            return Ok(BulkDeleteOutcome::default());
+        }
+        let identifiers = keys
+            .iter()
+            .map(|key| s3::serde_types::ObjectIdentifier::new(key.clone()))
+            .collect::<Vec<_>>();
+        self.delete_object_identifiers(identifiers).await
+    }
+
+    /// Non-destructively verify that versioned bucket APIs are reachable.
+    ///
+    /// `ListObjectVersions` can be proven without mutation. S3 has no equivalent
+    /// dry-run for `DeleteObjectVersion`: `DeleteObjects` is always destructive,
+    /// even for exact versions, and deleting a fabricated version id does not
+    /// prove permission when policies can be prefix- or tag-constrained.
+    /// Operators must still provision `s3:DeleteObjectVersion`; the first exact
+    /// version deletion remains the destructive proof.
+    pub async fn preflight_version_listing(&self, prefix: &str) -> Result<(), MediaError> {
+        self.list_prefix_versions_page(prefix, None, None, 1)
+            .await
+            .map(|_| ())
+    }
+
+    /// Bulk-delete exact object versions via S3 `DeleteObjects`.
+    ///
+    /// Every identifier includes a version id, so this removes historical
+    /// versions and delete markers permanently instead of adding another
+    /// delete marker to a versioned bucket.
+    pub async fn delete_object_versions(
+        &self,
+        versions: &[ObjectVersionRef],
+    ) -> Result<BulkDeleteOutcome, MediaError> {
+        self.delete_object_versions_with_folding(versions, fold_version_delete_result)
+            .await
+    }
+
+    async fn delete_object_versions_with_folding(
+        &self,
+        versions: &[ObjectVersionRef],
+        fold: fn(s3::serde_types::DeleteObjectsResult) -> BulkDeleteOutcome,
+    ) -> Result<BulkDeleteOutcome, MediaError> {
+        if versions.is_empty() {
+            return Ok(BulkDeleteOutcome::default());
+        }
+        let identifiers = object_version_identifiers(versions);
+        let result = self
+            .bucket
+            .delete_objects(identifiers)
+            .await
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        Ok(fold(result))
+    }
+
+    async fn delete_object_identifiers(
+        &self,
+        identifiers: Vec<s3::serde_types::ObjectIdentifier>,
+    ) -> Result<BulkDeleteOutcome, MediaError> {
+        let result = self
+            .bucket
+            .delete_objects(identifiers)
+            .await
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        Ok(fold_bulk_delete_result(result))
+    }
+
     /// Build the community-scoped sidecar key for a given sha256 (bare hash).
     ///
     /// Raw media bytes remain shared content-addressed CAS (`{sha}.{ext}`), but
@@ -196,7 +367,11 @@ impl MediaStorage {
         sha256: &str,
     ) -> Result<BlobMeta, MediaError> {
         let key = Self::ctx_sidecar_key(ctx, sha256);
-        let resp = self.bucket.get_object(&key).await?;
+        let resp = match self.bucket.get_object(&key).await {
+            Ok(response) => response,
+            Err(s3::error::S3Error::HttpFailWithBody(404, _)) => return Err(MediaError::NotFound),
+            Err(error) => return Err(error.into()),
+        };
         let meta: BlobMeta = serde_json::from_slice(&resp.to_vec())?;
         Ok(meta)
     }
@@ -231,6 +406,11 @@ impl MediaStorage {
             .map(|m| m.mime_type)
     }
 
+    /// Probe object-store connectivity and bucket access.
+    pub async fn ping(&self) -> Result<(), MediaError> {
+        self.list_page(None, 1).await.map(|_| ())
+    }
+
     /// One page of a full-bucket listing, for the storage sweep. Wraps
     /// rust-s3's manual `list_page` (NOT the auto-paginating `list`, which
     /// has no cap) and converts the result into the storage-agnostic
@@ -244,10 +424,27 @@ impl MediaStorage {
         continuation_token: Option<String>,
         max_keys: usize,
     ) -> Result<crate::bucket_index::Page, MediaError> {
+        self.list_prefix_page("", continuation_token, max_keys)
+            .await
+    }
+
+    /// One page of a prefix-scoped listing.
+    ///
+    /// Deletion enumerates the target community's exact key prefixes with
+    /// this instead of listing the whole fleet bucket: cost stays
+    /// O(tenant objects) regardless of fleet size. `ListObjectsV2` returns
+    /// keys in ascending UTF-8 binary order, which callers rely on for
+    /// streaming key-stream digests.
+    pub async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        continuation_token: Option<String>,
+        max_keys: usize,
+    ) -> Result<crate::bucket_index::Page, MediaError> {
         let (result, _status) = self
             .bucket
             .list_page(
-                String::new(),
+                prefix.to_string(),
                 None,
                 continuation_token,
                 None,
@@ -264,12 +461,314 @@ impl MediaStorage {
             is_truncated: result.is_truncated,
         })
     }
+
+    /// One page of object versions and delete markers under a prefix.
+    ///
+    /// This uses S3 `ListObjectVersions` (`?versions`) instead of
+    /// `ListObjectsV2`: versioned buckets can be logically empty while still
+    /// retaining historical versions or delete markers, and permanent deletion
+    /// must enumerate both. Pagination must carry both `KeyMarker` and
+    /// `VersionIdMarker`; carrying only the key marker can skip siblings when a
+    /// key has multiple versions on a page boundary.
+    pub async fn list_prefix_versions_page(
+        &self,
+        prefix: &str,
+        key_marker: Option<String>,
+        version_id_marker: Option<String>,
+        max_keys: usize,
+    ) -> Result<ObjectVersionsPage, MediaError> {
+        let mut query = HashMap::from([
+            ("versions".to_string(), String::new()),
+            ("prefix".to_string(), prefix.to_string()),
+            ("max-keys".to_string(), max_keys.to_string()),
+        ]);
+        if let Some(marker) = key_marker {
+            query.insert("key-marker".to_string(), marker);
+        }
+        if let Some(marker) = version_id_marker {
+            query.insert("version-id-marker".to_string(), marker);
+        }
+        let bucket = self
+            .bucket
+            .with_extra_query(query)
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let request = s3::request::tokio_backend::ReqwestRequest::new(
+            &bucket,
+            "/",
+            s3::command::Command::GetObject,
+        )
+        .await
+        .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let response = request
+            .response_data(false)
+            .await
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        if response.status_code() >= 300 {
+            return Err(MediaError::StorageError(format!(
+                "list object versions failed with status {}: {}",
+                response.status_code(),
+                response.as_str().unwrap_or("")
+            )));
+        }
+        parse_object_versions_page(response.as_slice())
+    }
+}
+
+/// Per-key outcomes of one bulk `DeleteObjects` call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BulkDeleteOutcome {
+    /// Keys the backend reported deleted (S3 reports already-missing keys as
+    /// deleted too — the API is idempotent by design).
+    pub deleted: u64,
+    /// Keys reported absent via legacy MinIO `NoSuchKey`/`NoSuchVersion`
+    /// per-key errors; equivalent to deleted for retry purposes.
+    pub already_missing: u64,
+    /// Keys whose deletion produced a version artifact (delete marker or
+    /// version id) — evidence of bucket versioning, which deletion must
+    /// fail closed on.
+    pub versioned_keys: Vec<String>,
+    /// Remaining per-key failures as `(key, code, message)`.
+    pub failed: Vec<(String, String, String)>,
+}
+
+fn object_version_identifiers(
+    versions: &[ObjectVersionRef],
+) -> Vec<s3::serde_types::ObjectIdentifier> {
+    versions
+        .iter()
+        .map(|version| {
+            s3::serde_types::ObjectIdentifier::with_version(
+                version.key.clone(),
+                version.version_id.clone(),
+            )
+        })
+        .collect()
+}
+
+fn fold_bulk_delete_result(result: s3::serde_types::DeleteObjectsResult) -> BulkDeleteOutcome {
+    fold_delete_result(result, DeleteMode::Unversioned)
+}
+
+fn fold_version_delete_result(result: s3::serde_types::DeleteObjectsResult) -> BulkDeleteOutcome {
+    fold_delete_result(result, DeleteMode::ExplicitVersion)
+}
+
+enum DeleteMode {
+    Unversioned,
+    ExplicitVersion,
+}
+
+fn fold_delete_result(
+    result: s3::serde_types::DeleteObjectsResult,
+    mode: DeleteMode,
+) -> BulkDeleteOutcome {
+    let mut outcome = BulkDeleteOutcome::default();
+    for deleted in result.deleted {
+        let has_version_artifact = deleted.delete_marker == Some(true)
+            || deleted.delete_marker_version_id.is_some()
+            || deleted.version_id.is_some();
+        match mode {
+            DeleteMode::Unversioned if has_version_artifact => {
+                outcome.versioned_keys.push(deleted.key);
+            }
+            DeleteMode::Unversioned | DeleteMode::ExplicitVersion => {
+                outcome.deleted += 1;
+            }
+        }
+    }
+    for error in result.errors {
+        if error.code == "NoSuchKey" || error.code == "NoSuchVersion" {
+            outcome.already_missing += 1;
+        } else {
+            outcome.failed.push((error.key, error.code, error.message));
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn a_streamed_body_outlives_the_request_deadline() {
+        const CHUNKS: usize = 5;
+        let app = axum::Router::new().fallback(|| async {
+            let chunks = futures_util::stream::unfold(0, |sent| async move {
+                (sent < CHUNKS).then_some(())?;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Some((Ok::<_, std::io::Error>(vec![b'x'; 10]), sent + 1))
+            });
+            (
+                [("content-length", (CHUNKS * 10).to_string())],
+                axum::body::Body::from_stream(chunks),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let region = Region::Custom {
+            region: "us-east-1".into(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let creds = Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
+        let mut bucket = Bucket::new("buzz-media", region, creds)
+            .unwrap()
+            .with_path_style();
+        bucket.set_request_timeout(Some(std::time::Duration::from_millis(250)));
+        let storage = MediaStorage::with_bucket(bucket);
+
+        let mut stream = storage.get_stream("a.png").await.unwrap();
+        let mut body = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(body.len(), CHUNKS * 10);
+    }
+
+    #[test]
+    fn failed_version_reads_distinguish_receipts_from_storage_failures() {
+        for (status, code, skippable) in [
+            (404, "NoSuchVersion", true),
+            (404, "NoSuchKey", true),
+            (416, "InvalidRange", true),
+            (412, "PreconditionFailed", true),
+            (404, "NoSuchBucket", false),
+            (404, "", false),
+            (403, "AccessDenied", false),
+            (503, "ServiceUnavailable", false),
+        ] {
+            let body = format!("<Error><Code>{code}</Code></Error>");
+            let error = version_read_error(status, body.as_bytes());
+            assert_eq!(
+                matches!(error, MediaError::InvalidObjectVersion(_)),
+                skippable,
+                "{status} {code}"
+            );
+        }
+    }
+
+    /// The bulk-delete fold is the retry-idempotence contract: legacy MinIO
+    /// absent-key errors count as success, version artifacts are surfaced for
+    /// fail-closed handling, and anything else stays a per-key failure.
+    #[test]
+    fn bulk_delete_fold_maps_absent_keys_and_version_artifacts() {
+        use s3::serde_types::{DeleteError, DeleteObjectsResult, DeletedObject};
+        let deleted_object = |key: &str, marker: bool| DeletedObject {
+            key: key.to_string(),
+            version_id: None,
+            delete_marker: marker.then_some(true),
+            delete_marker_version_id: marker.then(|| "v1".to_string()),
+        };
+        let delete_error = |key: &str, code: &str, message: &str| DeleteError {
+            key: key.to_string(),
+            code: code.to_string(),
+            message: message.to_string(),
+            version_id: None,
+        };
+        let result = DeleteObjectsResult {
+            deleted: vec![
+                deleted_object("plain", false),
+                deleted_object("marked", true),
+            ],
+            errors: vec![
+                delete_error("gone", "NoSuchKey", "absent"),
+                delete_error("gone-version", "NoSuchVersion", "absent"),
+                delete_error("denied", "AccessDenied", "nope"),
+            ],
+        };
+        let outcome = fold_bulk_delete_result(result);
+        assert_eq!(outcome.deleted, 1);
+        assert_eq!(outcome.already_missing, 2);
+        assert_eq!(outcome.versioned_keys, vec!["marked".to_string()]);
+        assert_eq!(
+            outcome.failed,
+            vec![(
+                "denied".to_string(),
+                "AccessDenied".to_string(),
+                "nope".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn version_delete_fold_counts_explicit_version_artifacts_as_deleted() {
+        use s3::serde_types::{DeleteError, DeleteObjectsResult, DeletedObject};
+        let result = DeleteObjectsResult {
+            deleted: vec![DeletedObject {
+                key: "versioned".to_string(),
+                version_id: Some("v1".to_string()),
+                delete_marker: Some(true),
+                delete_marker_version_id: Some("v1".to_string()),
+            }],
+            errors: vec![
+                DeleteError {
+                    key: "retried-version".to_string(),
+                    code: "NoSuchVersion".to_string(),
+                    message: "already absent".to_string(),
+                    version_id: Some("v-gone".to_string()),
+                },
+                DeleteError {
+                    key: "denied-version".to_string(),
+                    code: "AccessDenied".to_string(),
+                    message: "denied".to_string(),
+                    version_id: Some("v-denied".to_string()),
+                },
+            ],
+        };
+
+        let outcome = fold_version_delete_result(result);
+        assert_eq!(outcome.deleted, 1);
+        assert_eq!(outcome.already_missing, 1);
+        assert!(outcome.versioned_keys.is_empty());
+        assert_eq!(
+            outcome.failed,
+            vec![(
+                "denied-version".to_string(),
+                "AccessDenied".to_string(),
+                "denied".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn object_version_identifiers_include_explicit_version_ids() {
+        let identifiers = object_version_identifiers(&[
+            ObjectVersionRef {
+                key: "_meta/tenant/a.json".to_string(),
+                version_id: "v-object".to_string(),
+            },
+            ObjectVersionRef {
+                key: "uploads/tenant/event/blob".to_string(),
+                version_id: "v-delete-marker".to_string(),
+            },
+        ]);
+
+        assert_eq!(identifiers.len(), 2);
+        assert_eq!(identifiers[0].key, "_meta/tenant/a.json");
+        assert_eq!(identifiers[0].version_id.as_deref(), Some("v-object"));
+        assert_eq!(identifiers[1].key, "uploads/tenant/event/blob");
+        assert_eq!(
+            identifiers[1].version_id.as_deref(),
+            Some("v-delete-marker")
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_object_versions_empty_input_short_circuits_before_folding() {
+        let storage = MediaStorage::new(&storage_config("buzz_dev", "buzz_dev_secret"))
+            .expect("static client");
+        let outcome = storage
+            .delete_object_versions_with_folding(&[], |_| BulkDeleteOutcome {
+                deleted: 0,
+                already_missing: 0,
+                versioned_keys: vec!["wrong-fold".to_string()],
+                failed: Vec::new(),
+            })
+            .await
+            .expect("empty delete short-circuits before fold");
+        assert_eq!(outcome, BulkDeleteOutcome::default());
+    }
 
     fn tenant(n: u128) -> TenantContext {
         TenantContext::resolved(
@@ -285,9 +784,11 @@ mod tests {
             s3_secret_key: secret.to_string(),
             s3_bucket: "buzz-media".to_string(),
             s3_region: "us-west-2".to_string(),
+            s3_addressing_style: S3AddressingStyle::Path,
             max_image_bytes: 50 * 1024 * 1024,
             max_gif_bytes: 10 * 1024 * 1024,
             max_video_bytes: 524_288_000,
+            max_video_duration_secs: 1800,
             max_file_bytes: 104_857_600,
             public_base_url: "http://localhost:3000/media".to_string(),
             upload_records_enabled: false,
@@ -310,6 +811,23 @@ mod tests {
     }
 
     #[test]
+    fn client_constructor_applies_both_addressing_styles() {
+        let path = MediaStorage::new(&storage_config("buzz_dev", "buzz_dev_secret"))
+            .expect("path-style client");
+        assert!(path.bucket.is_path_style());
+        assert_eq!(path.bucket.url(), "http://localhost:9000/buzz-media");
+
+        let mut virtual_config = storage_config("buzz_dev", "buzz_dev_secret");
+        virtual_config.s3_addressing_style = S3AddressingStyle::Virtual;
+        let virtual_hosted = MediaStorage::new(&virtual_config).expect("virtual-hosted client");
+        assert!(virtual_hosted.bucket.is_subdomain_style());
+        assert_eq!(
+            virtual_hosted.bucket.url(),
+            "http://buzz-media.localhost:9000"
+        );
+    }
+
+    #[test]
     fn partial_static_keys_are_rejected() {
         let err = match MediaStorage::new(&storage_config("buzz_dev", "")) {
             Ok(_) => panic!("partial static creds must not silently use credential chain"),
@@ -328,6 +846,28 @@ mod tests {
             err.to_string().contains("must be configured together"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn tenant_key_writers_are_covered_by_deletion_taxonomy() {
+        let ctx = tenant(1);
+        let community = *ctx.community().as_uuid();
+        let sha = "a".repeat(64);
+        let event_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let sidecar = MediaStorage::ctx_sidecar_key(&ctx, &sha);
+        let upload = crate::upload_record::upload_record_key(&ctx, &sha, event_id);
+        let prefixes = crate::bucket_index::tenant_prefixes(community);
+
+        for key in [sidecar, upload] {
+            assert!(
+                prefixes.iter().any(|prefix| key.starts_with(prefix)),
+                "tenant writer key {key} is outside deletion prefixes"
+            );
+            assert!(
+                crate::bucket_index::is_tenant_owned_key(community, &key),
+                "tenant writer key {key} is not recognized by deletion taxonomy"
+            );
+        }
     }
 
     #[test]
@@ -401,4 +941,64 @@ pub struct BlobMeta {
     /// Video duration in seconds. `None` for non-video blobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<f64>,
+}
+
+impl MediaStorage {
+    /// Read a small attribution record at its exact immutable version. A bounded
+    /// Range request avoids fetching arbitrary media bytes as upload metadata.
+    pub async fn get_small_version(
+        &self,
+        key: &str,
+        version_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, MediaError> {
+        self.get_small_version_matching(key, version_id, max_bytes, None)
+            .await
+    }
+
+    /// Read a bounded version and verify its returned ETag when a listing
+    /// identified a mutable null version.
+    pub async fn get_small_version_matching(
+        &self,
+        key: &str,
+        version_id: &str,
+        max_bytes: usize,
+        etag: Option<&str>,
+    ) -> Result<Vec<u8>, MediaError> {
+        let bucket = self
+            .bucket
+            .with_extra_query(HashMap::from([(
+                "versionId".to_owned(),
+                version_id.to_owned(),
+            )]))
+            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let response = bucket
+            .get_object_range(key, 0, Some(max_bytes as u64))
+            .await
+            .map_err(|error| match error {
+                s3::error::S3Error::HttpFailWithBody(code, body) => {
+                    version_read_error(code, body.as_bytes())
+                }
+                other => MediaError::StorageError(other.to_string()),
+            })?;
+        if !matches!(response.status_code(), 200 | 206) {
+            return Err(version_read_error(
+                response.status_code(),
+                response.as_slice(),
+            ));
+        }
+        if response.as_slice().len() > max_bytes {
+            return Err(MediaError::InvalidObjectVersion(
+                "upload record exceeds size bound".into(),
+            ));
+        }
+        if let Some(expected) = etag {
+            if response.headers().get("etag").map(String::as_str) != Some(expected) {
+                return Err(MediaError::InvalidObjectVersion(
+                    "listed upload record ETag changed".into(),
+                ));
+            }
+        }
+        Ok(response.to_vec())
+    }
 }

@@ -100,9 +100,11 @@ This document uses MUST, MUST NOT, SHOULD, SHOULD NOT, MAY, and RECOMMENDED as d
 }
 ```
 
-The plaintext MUST be a single JSON object. Parsers MUST reject duplicate object keys anywhere in the plaintext, and executors MUST reject a plaintext containing members not defined for its `v` (`invalid: unknown field`) — schema evolution happens by version bump, not by silent extension. Size bounds are advertised in the descriptor and enforced before parsing: `.content` ciphertext ≤ `max_content_len` bytes, decrypted plaintext ≤ `max_plaintext_len` bytes, `d` ≤ 64 bytes, `endpoint` ≤ `max_endpoint_len` bytes, every string value ≤ `max_string_len` bytes.
+The plaintext MUST be a single JSON object. Parsers MUST reject duplicate object keys anywhere in the plaintext, and executors MUST reject a plaintext containing members not defined for its `v` (`invalid: unknown field`) — schema evolution happens by version bump, not by silent extension. An executor MUST reject a `v` it does not implement (`invalid: unsupported version`). Size bounds are advertised in the descriptor and enforced before parsing: `.content` ciphertext ≤ `max_content_len` bytes, decrypted plaintext ≤ `max_plaintext_len` bytes, `d` ≤ 64 bytes, `endpoint` ≤ `max_endpoint_len` bytes, every string value ≤ `max_string_len` bytes.
 
-**Schema (v=1).** For an active lease, required members are exactly `v`, `origin`, `app_profile`, `transport`, `endpoint`, `generation`, `active`, `subscriptions`; there are no optional top-level members. Types: `v` is a non-negative integer ≤ 2^53−1 and `generation` is a positive integer ≤ 2^53−1; `active` is a JSON boolean; `origin`, `app_profile`, `transport`, `endpoint` are strings; `subscriptions` is a non-empty array of subscription objects, each with required `filter` (object) and `class` (string from the class registry) and optional `ignore` (array of filter objects) and `suppress` (object with the single member `p_tags_max`, a positive integer). All timestamps anywhere in this NIP are integer Unix seconds; all descriptor limits are positive integers.
+**Schema (v=1).** For an active lease, members are exactly `v`, `origin`, `app_profile`, `transport`, `endpoint`, `generation`, `active`, `subscriptions`; an inactive lease has no optional members. Types: `v` is a non-negative integer ≤ 2^53−1 and `generation` is a positive integer ≤ 2^53−1; `active` is a JSON boolean; `origin`, `app_profile`, `transport`, `endpoint` are strings; `subscriptions` is a non-empty array of subscription objects, each with required `filter` (object) and `class` (string from the class registry) and optional `ignore` (array of filter objects) and `suppress` (object with the single member `p_tags_max`, a positive integer). All timestamps anywhere in this NIP are integer Unix seconds; all descriptor limits are positive integers.
+
+**Schema (v=2).** Identical to v=1, except that an active lease MAY also carry the optional top-level member `skip_aware`, a JSON boolean whose absence means `false` (see [Suppression](#suppression)). An inactive v=2 lease has the same members as an inactive v=1 lease. A client MUST send v=2 only to an origin that advertises it (see [Suppression](#suppression)); every other lease is v=1.
 
 Validation is fail-closed: if any rule in this document fails, the executor MUST reject the entire lease with `invalid: <reason>` without disturbing a previously accepted lease at the same address.
 
@@ -139,6 +141,10 @@ Each subscription `filter` is a NIP-01 filter object under these restrictions �
 ### Suppression
 
 A subscription MAY carry `ignore` (≤ `max_ignore` NIP-01 filters) and `suppress` (`p_tags_max` ≥ 1). Suppression evaluates after a positive match: if the matched event matches any `ignore` filter or carries more than `p_tags_max` `p` tags (the hellthread gate), the wake is dropped. `ignore` filters obey the grammar above *except* the narrowing-selector rule — they only subtract from an already-narrowed stream and cannot amplify. Suppression is safe to skip: a minimal executor MAY ignore it and remain correct, since extra wakes are harmless. Consequently a client MUST NOT infer from any observed behavior that suppression was enforced; it is best-effort noise reduction, not policy.
+
+After a positive match an executor MAY suppress a wake for an agents-only message only if the active v2 lease sets `skip_aware` to `true`. This opt-in applies to one installation and generation. It means the installation can exclude skipped messages from previews of opaque wakes. Existing `ignore` and `suppress` rules still apply.
+
+An executor that accepts v=2 lists `"nip-pl-v2"` in NIP-11 `supported_extensions` beside its push advertisement (a deployment profile that advertises push under its own name may use its own name for this too). It is an extension name rather than a descriptor member because clients may reject a descriptor with members they do not know. An origin served by several executors MUST list it only once every executor behind the origin accepts v=2, since an executor that implements only v=1 rejects the whole lease (`invalid: unsupported version`, or `invalid: unknown field` for `skip_aware`) and the installation would then get no wakes from it. A client MUST NOT send v=2 to an origin that does not list the name. If an executor rejects a v=2 lease with either of those errors, including on renewal, the client MUST drop its cached view that the origin accepts v=2 and retry that publication once as v=1; it may try v=2 again after it next reads the origin's NIP-11 document and finds the name listed.
 
 ### Priority Classes
 
@@ -224,7 +230,7 @@ Common invariant, all transports: the application payload is a transport-owned r
 
 ### APNs
 
-The APNs application body is the exact UTF-8 byte constant `{"aps":{"alert":{"body":"Reconnect to your relay now"},"mutable-content":1}}`. It has no custom member, event identifier, unread count, or relay-supplied byte. The constant mutable-content flag lets the Buzz Notification Service Extension compute a local badge and, when separately authorized data is available, replace the generic text; the gateway does not carry that data. The gateway MUST send that exact body for every accepted APNs attempt; it MUST NOT serialize any relay request, endpoint grant, provider response, or generic JSON value into the body. `apns-topic`, environment, credentials, push type `alert`, and priority `10` come only from gateway configuration. `apns-id` is a canonical UUID and `apns-expiration` is bounded by the endpoint capability and a gateway-local ceiling.
+The APNs application body is the exact UTF-8 byte constant `{"aps":{"alert":{"body":"Reconnect to your relay now"},"sound":"default","mutable-content":1}}`. It has no custom member, event identifier, unread count, or relay-supplied byte. The constant sound requests the system default alert sound, subject to notification authorization and user sound, Focus, and haptics settings. It does not select critical alerts or guarantee vibration. Sound is present even when the Notification Service Extension does not run. The constant mutable-content flag lets the Buzz Notification Service Extension compute a local badge and, when separately authorized data is available, replace the generic text; the gateway does not carry that data. The gateway MUST send that exact body for every accepted APNs attempt; it MUST NOT serialize any relay request, endpoint grant, provider response, or generic JSON value into the body. `apns-topic`, environment, credentials, push type `alert`, and priority `10` come only from gateway configuration. `apns-id` is a canonical UUID and `apns-expiration` is bounded by the endpoint capability and a gateway-local ceiling.
 
 ### FCM
 
@@ -264,25 +270,32 @@ This section registers the public last-hop profile served at `https://push.buzz.
 
 ### Registered values and lease mapping
 
-The registered `app_profile` values are `buzz-ios-production` (Apple production APNs environment) and `buzz-ios-sandbox` (Apple sandbox APNs environment). A gateway deployment MUST enable only profiles for which its App Attest application identifier, APNs topic, credentials, and APNs environment are configured consistently. The APNs token registered with the gateway is called the **installation endpoint** and never leaves gateway custody after enrollment.
+The registered `app_profile` value is `buzz-ios-dogfood`. It identifies the
+closed Buzz dogfood application identity, not an APNs transport environment.
+The canonical gateway owns its exact App Attest application identifier, APNs
+topic, certificate-backed connection pool, and APNs environment. Enrollment
+succeeds only when App Attest cryptographically verifies the configured
+application identifier. The gateway MUST NOT accept an APNs topic from a client. The APNs token
+registered with the gateway is called the **installation endpoint** and never
+leaves gateway custody after enrollment.
 
 The opaque string returned as `endpoint_grant` by `POST /v1/delegations` is the **delivery capability**. For this profile, the active lease plaintext's `endpoint` member MUST contain that `endpoint_grant`, not the raw APNs token. `transport` MUST be `apns`, and `app_profile` MUST equal the profile sealed into the grant. Base-protocol endpoint uniqueness, rotation, hashing, and coalescing operate on this opaque lease `endpoint` within an origin. A capability is scoped to one installation, relay signing pubkey, endpoint epoch, generation, and expiry; grants independently issued to different relays are intentionally distinct. The gateway separately enforces global installation-endpoint uniqueness using `(app_profile, SHA-256(token))`. A public-profile relay MUST treat `endpoint` as opaque and MUST NOT parse or transform it.
 
 ### Common HTTP and value rules
 
-All routes below accept only `POST`. Clients MUST send `Content-Type: application/json`; bodies are UTF-8 JSON and MUST be at most 8192 bytes. Every request object is closed: unknown members, duplicate members at any depth, missing or incorrectly typed members, trailing non-whitespace data, or a `v` other than integer `1` are `400 {"error":"invalid_request"}`. Integers are signed JSON integers in the ranges stated below. Unix times are integer seconds. UUIDs use the canonical lowercase hyphenated representation. Relay pubkeys are exactly 64 lowercase hexadecimal characters. APNs endpoints are non-empty, even-length lowercase hexadecimal strings encoding at most 512 bytes. Challenges are exactly 32 bytes encoded as unpadded URL-safe base64. `key_id`, `attestation`, and `assertion` use padded or unpadded standard base64 as accepted by Apple's App Attest API; decoded key ids are exactly 32 bytes, attestations are 1..16384 bytes, and assertions are 1..1024 bytes. An `endpoint_grant`, including its key-id prefix, MUST be at most 4096 bytes.
+All routes below accept only `POST`. Clients MUST send `Content-Type: application/json`; bodies are UTF-8 JSON and MUST be at most 8192 bytes, except `POST /v1/installations`, whose body MUST be at most 23960 bytes. That installation-only ceiling is derived from the maximum permitted base64-encoded 16384-byte App Attest object, the maximum 512-byte APNs endpoint encoded as hex, 64 bytes of array framing for an Android attestation chain of at most 8 certificates, and 1024 bytes for the remaining closed envelope. A body over its applicable limit is rejected with HTTP `413` before JSON parsing. Every request object is closed: unknown members, duplicate members at any depth, missing or incorrectly typed members, trailing non-whitespace data, or a `v` other than integer `1` are `400 {"error":"invalid_request"}`. Integers are signed JSON integers in the ranges stated below. Unix times are integer seconds. UUIDs use the canonical lowercase hyphenated representation. Relay pubkeys are exactly 64 lowercase hexadecimal characters. APNs endpoints are non-empty, even-length lowercase hexadecimal strings encoding at most 512 bytes. Challenges are exactly 32 bytes encoded as unpadded URL-safe base64. `key_id`, `attestation`, and `assertion` use padded or unpadded standard base64 as accepted by Apple's App Attest API; decoded key ids are exactly 32 bytes, attestations are 1..16384 bytes, and assertions are 1..1024 bytes. An `endpoint_grant`, including its key-id prefix, MUST be at most 4096 bytes.
 
-Successful and error responses are UTF-8 `application/json`. Closed error bodies are `{"error":"invalid_request"}`, `{"error":"invalid_attestation"}`, `{"error":"not_authorized"}`, `{"error":"invalid_auth"}`, `{"error":"invalid_grant"}`, `{"error":"temporarily_unavailable"}`, `{"error":"configuration_fault"}`, or `{"error":"not_ready"}`. Authority/custody/quota rejection MUST NOT reveal whether an installation, delegation, or endpoint exists. In particular, delivery grant/authority/replay/quota failures collapse to `404 invalid_grant`; storage failures use `503 temporarily_unavailable`.
+Handler responses are UTF-8 `application/json`. Closed error bodies are `{"error":"invalid_request"}`, `{"error":"invalid_attestation"}`, `{"error":"not_authorized"}`, `{"error":"invalid_auth"}`, `{"error":"invalid_grant"}`, `{"error":"installation_conflict"}`, `{"error":"rate_limited"}`, `{"error":"temporarily_unavailable"}`, `{"error":"configuration_fault"}`, or `{"error":"not_ready"}`. Authority, custody, and quota rejection MUST NOT reveal whether an installation, delegation, or endpoint exists. Delivery grant, authority, and replay failures collapse to `404 invalid_grant`; endpoint quota exhaustion uses `429 rate_limited`; storage failures use `503 temporarily_unavailable`.
 
 ### Exact App Attest transcript construction
 
 Every App Attest operation signs a **transcript**, not the received request bytes. Transcript bytes are UTF-8 bytes of:
 
 ```
-<domain> + "\\n" + <compact ordered JSON object>
+<domain> || 0x0a || <compact ordered JSON object>
 ```
 
-The JSON object has no insignificant whitespace and members appear in the exact order shown below. Strings use JSON escaping for quotation mark, reverse solidus, and U+0000..U+001F; all authority-bearing strings admitted by this profile are ASCII. UUID strings are canonical lowercase-hyphenated. Integers use shortest decimal notation. The fixed `audience` value is part of the signed object and prevents cross-route use. For enrollment, these exact transcript bytes are the App Attest `clientData` supplied to attestation verification. For every assertion route, `clientDataHash = SHA-256(transcript bytes)` is verified by App Attest. The separately stored challenge must equal the request `challenge`, is single-use, expires after 300 seconds, and is consumed only after successful cryptographic verification. Assertion `signCount` MUST strictly increase atomically for the installation.
+`||` is byte concatenation and `0x0a` is a single line feed byte (U+000A), not the two characters reverse solidus and `n`. The JSON object has no insignificant whitespace and members appear in the exact order shown below. Strings use JSON escaping for quotation mark, reverse solidus, and U+0000..U+001F; all authority-bearing strings admitted by this profile are ASCII. UUID strings are canonical lowercase-hyphenated. Integers use shortest decimal notation. The fixed `audience` value is part of the signed object and prevents cross-route use. For enrollment, these exact transcript bytes are the App Attest `clientData` supplied to attestation verification. For every assertion route, `clientDataHash = SHA-256(transcript bytes)` is verified by App Attest. The separately stored challenge must equal the request `challenge`, is single-use, expires after 300 seconds, and is consumed only after successful cryptographic verification. Assertion `signCount` MUST strictly increase atomically for the installation.
 
 ### Challenge
 
@@ -296,7 +309,7 @@ Success `200`:
 {"challenge_id":"<uuid>","challenge":"<base64url-no-pad-32-bytes>","expires_at":<unix-seconds>}
 ```
 
-The challenge is single-use. Invalid input is `400 invalid_request`; storage/randomness failure is `503 temporarily_unavailable`.
+The challenge is single-use. Invalid input is `400 invalid_request`; deployment-global challenge issuance limits return `429 rate_limited`; storage/randomness failure is `503 temporarily_unavailable`.
 
 ### Installation enrollment
 
@@ -305,7 +318,7 @@ The challenge is single-use. Invalid input is `400 invalid_request`; storage/ran
 Request members, in any request order:
 
 ```json
-{"v":1,"challenge_id":"<uuid>","challenge":"<challenge>","key_id":"<standard-base64>","attestation":"<standard-base64 CBOR>","app_profile":"buzz-ios-production","endpoint":"<lowercase APNs-token hex>","endpoint_epoch":1,"expires_at":<unix-seconds>}
+{"v":1,"challenge_id":"<uuid>","challenge":"<challenge>","key_id":"<standard-base64>","attestation":"<standard-base64 CBOR>","app_profile":"buzz-ios-dogfood","endpoint":"<lowercase APNs-token hex>","endpoint_epoch":1,"expires_at":<unix-seconds>}
 ```
 
 `expires_at` MUST satisfy `now < expires_at <= now + configured_max_installation_lifetime`; the selected profile MUST be enabled. The exact transcript is domain `buzz.push.enroll.v1` followed by this ordered object:
@@ -320,7 +333,33 @@ The gateway verifies Apple's attestation chain, configured application identifie
 {"installation_handle":"<uuid>","endpoint_epoch":1,"expires_at":<unix-seconds>}
 ```
 
-Invalid attestation is `401 invalid_attestation`; a consumed/expired challenge or duplicate key/token is `404 not_authorized`.
+The client MUST durably journal the exact attested enrollment request before its first send and retain it until it has durably stored the returned `installation_handle`, which it MUST do before its first delegation request. If that exact request is replayed after the installation commit, the gateway MUST return the same success response after re-verifying the attestation, even though the challenge was already consumed. Replay recovery lasts only while the installation keeps the expiration it was enrolled with: a delegation that extends it ends recovery, and a later replay of the enrollment, while that request is otherwise still valid, is `404 not_authorized`. Idempotency requires exact equality of attested key, profile, endpoint fingerprint, epoch, and expiration, and the recovered public key MUST equal the committed key; any mismatch remains indistinguishable from other authority rejection. This recovery rule grants no authority beyond replaying the already authenticated request.
+
+Consuming the challenge and committing the installation are one atomic step: a challenge is never spent without the installation it pays for, and a refused creation leaves it unspent. An exact replay that races an enrollment still in progress waits for its outcome and returns the committed installation, or enrolls itself if that attempt rolled back; it never receives `404` while the original can still commit, even when the challenge's expiry passes while it waits. After a rollback, the restored challenge's expiry decides as usual. A request that finds its challenge expired retires it before answering `404`, so a slower request for the same challenge cannot spend it afterwards.
+
+Invalid attestation is `401 invalid_attestation`; a consumed or expired challenge is `404 not_authorized`. After successful attestation verification, a key or token owned by a different live installation is `409 installation_conflict`; the conflicting request does not replace existing live authority. A fresh verified enrollment may replace expired or revoked ownership so an app that missed its renewal window can recover.
+
+### Android installation enrollment
+
+`POST /v1/installations` also enrolls an Android installation when the gateway has an Android application configured; otherwise an Android request is `400 invalid_request`. The gateway derives the platform from which attestation the request carries: exactly one of `attestation` (iOS, with `key_id`) or `android_attestation` (Android, without `key_id`) MUST be present. Request members, in any request order:
+
+```json
+{"v":1,"challenge_id":"<uuid>","challenge":"<challenge>","android_attestation":["<standard-base64 DER certificate>", ...],"endpoint":"<FCM registration token>","endpoint_epoch":1,"expires_at":<unix-seconds>}
+```
+
+`android_attestation` is the Android Key Attestation certificate chain, leaf first: 1..8 padded standard-base64 DER certificates whose decoded total is at most 16384 bytes. `endpoint` is the FCM registration token as issued: 1..512 bytes of ASCII letters, digits, `:`, `_` and `-`. The `expires_at` rule is the same as for iOS.
+
+A Keystore key is generated from its attestation challenge, so the transcript holds only values known before the key exists and has no `key_id`. The exact transcript is domain `buzz.push.enroll.android.v1` followed by this ordered object:
+
+```json
+{"v":1,"audience":"https://push.buzz.xyz/v1/installations","challenge_id":"<uuid>","challenge":"<challenge>","endpoint":"<FCM registration token>","endpoint_epoch":1,"expires_at":<unix-seconds>}
+```
+
+The client generates a hardware-backed, sign-only ECDSA P-256 key whose attestation challenge is `SHA-256(transcript bytes)`, and sends the key's certificate chain. The gateway follows Google's Key Attestation verification guidance: the chain ends at a pinned Google hardware attestation root, every signature verifies, no certificate appears on Google's attestation status list, and the attestation extension appears only in the leaf. From the attestation extension it requires TEE or StrongBox security levels, the challenge above, and, from the hardware-enforced list, an EC P-256 key generated in hardware for signing only, a locked bootloader, and a verified boot state (or a self-signed one whose boot key the gateway is configured to accept). The application id MUST name exactly the configured package and include an accepted signing certificate digest. The installation's key is the leaf's P-256 public key; its key id is `SHA-256` of the uncompressed SEC1 point. Success, replay idempotency, `409 installation_conflict`, and `404 not_authorized` follow the iOS rules above, with the attested public key and FCM token in place of the App Attest key and APNs token.
+
+A rejected chain is `401 invalid_attestation`. When the gateway cannot check a chain yet, because it has not fetched the attestation status list since starting or its newest list is older than the configured grace period, enrollment is `503 temporarily_unavailable` and spends nothing; the client keeps its key and replays the same request later.
+
+**Signed installation calls.** Delegation, endpoint rotation, and both revocations use the same routes, requests, transcripts, and challenge rules as iOS below. For an Android installation, the request's `assertion` member carries a padded standard-base64 DER ECDSA P-256 signature (Keystore `SHA256withECDSA`, at most 80 decoded bytes) over the exact transcript bytes, verified against the enrolled key. Either form of `s` is accepted. There is no counter; the single-use challenge inside the transcript is the replay protection. On endpoint rotation, `endpoint` is an FCM registration token as defined above.
 
 ### Relay delegation and capability issuance
 
@@ -330,7 +369,7 @@ Invalid attestation is `401 invalid_attestation`; a consumed/expired challenge o
 {"v":1,"challenge_id":"<uuid>","challenge":"<challenge>","installation_handle":"<uuid>","endpoint_epoch":<positive-integer>,"generation":<positive-integer>,"relay_pubkey":"<64-lowercase-hex>","not_before":<unix-seconds>,"expires_at":<unix-seconds>,"assertion":"<standard-base64 CBOR>"}
 ```
 
-`not_before <= now + 300`, `not_before < expires_at`, and `expires_at <= min(now + configured_max_grant_lifetime, installation.expires_at)`. The endpoint epoch MUST equal the current installation epoch. For each `(installation_handle, relay_pubkey)`, generation MUST strictly increase. Transcript domain `buzz.push.delegate.v1`; ordered object:
+`not_before <= now + 300`, `not_before < expires_at`, and `expires_at <= now + configured_max_grant_lifetime`. The endpoint epoch MUST equal the current installation epoch. For each `(installation_handle, relay_pubkey)`, generation MUST strictly increase. A successful delegation atomically extends the authenticated installation lifetime through at least the delegation's `expires_at`, allowing renewal without duplicate token enrollment. Transcript domain `buzz.push.delegate.v1`; ordered object:
 
 ```json
 {"v":1,"audience":"https://push.buzz.xyz/v1/delegations","challenge_id":"<uuid>","challenge":"<challenge>","installation_handle":"<uuid>","endpoint_epoch":<integer>,"generation":<integer>,"relay_pubkey":"<hex>","not_before":<integer>,"expires_at":<integer>}
@@ -386,25 +425,26 @@ Success is `200 {"status":"revoked"}`. The revocation atomically invalidates the
 
 ### Relay delivery
 
-`POST /v1/deliveries/apns` has the exact externally configured URL `https://push.buzz.xyz/v1/deliveries/apns`. Request:
+The relay sends requests to the configured HTTP(S) delivery URL ending in `/v1/deliveries`. The route is platform-neutral: the request is the same whatever the device's platform is. A gateway also serves the same handler at `/v1/deliveries/apns`, an alias that earlier relays use. Delivery authentication uses the NIP-98 event format with method/path binding rather than full request-URL matching. The signed method MUST be `POST` and the signed HTTP(S) URL path MUST be exactly the path of the route the request is sent to, without query, fragment or credentials, so a request signed for one route is rejected on the other. The gateway does not compare scheme, host or port to the incoming request and rejects incoming request queries. `https://push.example.com/v1/deliveries` is an example. Request:
 
 ```json
 {"v":1,"endpoint_grant":"<opaque-capability>","request_id":"<uuid>","expires_at":<unix-seconds>}
 ```
 
-The relay supplies a NIP-98 `Authorization: Nostr <standard-base64-event-json>` header for method `POST`, the exact URL above, and the SHA-256 payload hash of the **received request body bytes**. The gateway verifies the NIP-98 event signature, timestamp under NIP-98 rules, method, URL, and payload; the event pubkey is the relay identity. It decrypts `endpoint_grant`, requires that signer, current installation/delegation, endpoint epoch and generation, and both `now <= request.expires_at <= grant.expires_at`. Every NIP-98 event id is burned at admission.
+The relay supplies a NIP-98 `Authorization: Nostr <standard-base64-event-json>` header for method `POST`, the configured delivery URL, and the SHA-256 payload hash of the **received request body bytes**. The gateway verifies the event ID and signature, event kind, timestamp under NIP-98 rules, method, signed URL path, and payload; the event pubkey is the relay identity. It decrypts `endpoint_grant`, requires that signer, current installation/delegation, endpoint epoch and generation, and both `now <= request.expires_at <= grant.expires_at`. Every NIP-98 event id is burned at admission.
 
-The relay's durable job UUID is `request_id` and becomes the stable APNs `apns-id`. Delivery replay/quota reservation is one transaction. The commit of that transaction is send-begin: a revocation or rotation commit that completes first prevents the old-capability send; a send admitted first may finish. Terminal outcomes retain the `(relay_pubkey, request_id)` reservation; transient/configuration outcomes release it only after provider processing so a fresh NIP-98 event may retry the same job. Endpoint quota is charged once per admitted attempt and never refunded. A crash before transient cleanup can reject that id until its bounded request expiry; exactly-once provider delivery is not guaranteed.
+The relay's durable job UUID is `request_id` and becomes the stable APNs `apns-id`. Delivery replay/quota reservation is one transaction. The commit of that transaction is send-begin: a revocation or rotation commit that completes first prevents the old-capability send; a send admitted first may finish. Admission records the `(relay_pubkey, request_id)` reservation as in flight. Terminal outcomes retain it as finished; transient/configuration outcomes release it only after provider processing so a fresh NIP-98 event may retry the same job. A request whose reservation is still in flight is answered with a retry, not a replay rejection: a relay that timed out an attempt and retries while the gateway is still sending it MUST NOT be told the job is finished, since that attempt may yet fail transiently. Endpoint quota is charged once per admitted attempt and never refunded. A crash before cleanup, or a failure to record a terminal outcome, leaves the reservation in flight (the terminal outcome is still returned), so retries of that id keep receiving the retry response until its bounded request expiry; exactly-once provider delivery is not guaranteed.
 
 Responses:
 
 - `200 {"status":"accepted"}` — APNs accepted; terminal reservation retained.
 - `410 {"status":"invalid_endpoint","generation":<integer>,"invalid_at":<unix-seconds-or-null>}` — permanent endpoint invalidation; terminal reservation retained. The relay applies it only if that generation remains current.
-- `503 {"status":"retry","retry_after_seconds":<positive-integer-or-null>}` — transient APNs outcome; request reservation released after processing.
+- `503 {"status":"retry","retry_after_seconds":<positive-integer-or-null>}` — transient APNs outcome, request reservation released after processing; or an earlier attempt of this `request_id` is still in flight, in which case nothing is sent, no quota is charged and `retry_after_seconds` is always set. The relay retries later with a fresh NIP-98 event.
 - `503 {"error":"configuration_fault"}` — provider configuration fault; request reservation released after processing.
 - `400 {"error":"invalid_request"}` — malformed request or permanent APNs request fault; a provider-reached permanent fault is terminal.
 - `401 {"error":"invalid_auth"}` — absent or invalid NIP-98 authorization.
-- `404 {"error":"invalid_grant"}` — capability, signer, authority, replay, expiry, or quota rejection.
+- `404 {"error":"invalid_grant"}` — capability, signer, authority, finished-replay, or expiry rejection.
+- `429 {"error":"rate_limited"}` — endpoint delivery quota exhausted.
 - `503 {"error":"temporarily_unavailable"}` — durable authority/custody/disposition failure.
 
 The gateway performs one APNs request, except that an APNs expired-provider-token response permits one credential refresh and one retry. The application body is always the exact constant registered in the APNs transport profile above; no request or grant field enters it.
@@ -436,7 +476,7 @@ Zombie leases (e.g. `#h` after leaving a channel) are neutralized by match-time 
 
 - `kind:30350`: push lease (addressable)
 - `exec` tag: executor encryption-key identifier for `kind:30350`
-- NIP-11 `supported_extensions`: contains `"nip-pl"` pre-numbering; descriptor object `push` as specified in Executor Discovery
+- NIP-11 `supported_extensions`: contains `"nip-pl"` pre-numbering; descriptor object `push` as specified in Executor Discovery; `"nip-pl-v2"` where every executor behind the origin accepts lease plaintext v=2 (Suppression)
 - Classes: `silent`, `default`, `time_sensitive`, `urgent`
 - `h_grammar` values: `"uuid-v4-lowercase"` (initial entry; origins may register additional grammars with this NIP)
-- Public APNs gateway profile: base URL `https://push.buzz.xyz`; app profiles `buzz-ios-production`, `buzz-ios-sandbox`; wire version `1`
+- Public APNs gateway profile: base URL `https://push.buzz.xyz`; app profile `buzz-ios-dogfood`; wire version `1`

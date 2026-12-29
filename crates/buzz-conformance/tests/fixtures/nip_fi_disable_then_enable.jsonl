@@ -1,0 +1,16 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"enable","community":"community-b","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-b","principal":"principal","role":"admin","command":"cmd-2","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s1","transport":"ws","community":"community-a","aud":"community-a","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s2","transport":"ws","community":"community-b","aud":"community-b","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"use","session":"s1","kind":"enqueue","work":"w1","at":1000,"access":"allowed","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"disable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"use","session":"s1","kind":"live","work":null,"at":1100,"access":"allowed","verdict":"deny"}}
+{"schema_version":1,"action":{"type":"admit","session":"s3","transport":"ws","community":"community-a","aud":"community-a","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"deny"}}
+{"schema_version":1,"action":{"type":"use","session":"s2","kind":"live","work":null,"at":1200,"access":"allowed","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"admit","session":"s4","transport":"ws","community":"community-a","aud":"community-a","signer":"principal","owner":null,"evidence":"valid","deadline":10000,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"use","session":"s4","kind":"live","work":null,"at":1300,"access":"allowed","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"use","session":"s1","kind":"live","work":null,"at":1400,"access":"allowed","verdict":"deny"}}
+{"schema_version":1,"action":{"type":"execute","work":"w1","at":2000,"access":"allowed","verdict":"deny"}}

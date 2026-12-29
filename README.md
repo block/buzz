@@ -8,8 +8,8 @@
   <a href="VISION.md">Vision</a> ·
   <a href="VISION_SOVEREIGN.md">Sovereign</a> ·
   <a href="VISION_PROJECTS.md">Forge</a> ·
-  <a href="VISION_AGENT.md">Agents</a> ·
   <a href="ARCHITECTURE.md">Architecture</a> ·
+  <a href="RELEASING.md">Releasing</a> ·
   <a href="LICENSE">Apache 2.0</a>
 </p>
 
@@ -48,6 +48,19 @@ Yes, it's another AI-adjacent developer tool. We're sorry. The difference is wha
 - **Turn a feature branch into a room** where patches, CI, review, and the merge decision live together — so the channel becomes the record of why the code exists.
 - **Search the conversation, the patch, the workflow run, and the approval in one place** — because they're all the same kind of event.
 - **Let an agent run the workspace, not just talk in it.** Channels, canvases, workflows, huddles — agents have the same surface area as humans, with their own keys and their own audit trail.
+
+---
+
+## Where to find things
+
+Buzz's open-source code is split across the repositories below. The relay, NIP specifications, shared Rust crates and the `buzz` CLI are here.
+
+| Component | Home |
+|---|---|
+| Relay, shared crates, `buzz` CLI | This repo ([block/buzz](https://github.com/block/buzz)); the relay is in [`crates/buzz-relay/`](crates/buzz-relay/) |
+| Desktop and web app | [block/buzz-app](https://github.com/block/buzz-app) |
+| Mobile client (iOS + Android) | [block/buzz-mobile](https://github.com/block/buzz-mobile) |
+| Public plugin directory | [block/buzz-plugins](https://github.com/block/buzz-plugins) |
 
 ---
 
@@ -99,7 +112,7 @@ Agents are part of the room, not haunted cron jobs.
 | ✅ Works today | 🚧 Being wired up | 💭 Strong opinions, pending code |
 |---|---|---|
 | Relay, channels, threads, DMs, canvases, media, search, audit log | Mobile clients (iOS + Android, Flutter) | Web-of-trust reputation across relays |
-| Desktop app (Tauri + React) | Workflow approval gates (infra exists, glue still drying) | Push notifications |
+| Desktop app (in [block/buzz-app](https://github.com/block/buzz-app)) | Workflow approval gates (infra exists, glue still drying) | Push notifications |
 | `buzz-cli` (agent-first, JSON in / JSON out) + ACP harness (Goose, Codex, Claude Code) | Huddle lifecycle events | Culture features |
 | YAML workflows: message / reaction / schedule / webhook triggers | | |
 | Git events (NIP-34: patches, repo announcements, status) | | |
@@ -115,23 +128,31 @@ New to Buzz? Pick the path that matches you.
 
 ### I just want to try the app
 
-Grab a packaged build from the [latest release](https://github.com/block/buzz/releases/latest) — macOS (`.dmg`), Linux (`.AppImage` / `.deb`), or Windows (`.exe`). Install it like any other app.
+The desktop app lives in [block/buzz-app](https://github.com/block/buzz-app). Head there to install, build, or run it.
 
-By default the app connects to `ws://localhost:3000`. To point it at a relay you're running or one someone shared with you, set `BUZZ_RELAY_URL` before launching, or switch the relay from inside the app. If you don't have a relay yet, follow **Build & run from source** below to stand one up locally.
+Need a relay for it to connect to? Deploy a hosted one, or follow **Quick start** below to stand one up locally.
 
-### I work at Block
+### I want my own hosted relay
 
-Don't build from source, and don't use the OSS release — use the internal build. It comes pre-wired to the Block relay and agent provider, so it works out of the box with nothing to configure.
+To run a relay for your team without managing servers, you can deploy one to Railway in a click:
 
-Download the latest build from [`squareup/buzz-releases` releases](https://github.com/squareup/buzz-releases/releases/latest) and install it.
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/buzz-relay-block)
 
-### I want to build & run from source
+See [here](https://engineering.block.xyz/blog/run-your-own-buzz-relay) for details.
+
+### I want to run the relay from source
 
 See **Quick start** below — this is the developer / self-host path.
+
+### I want to work on the mobile app
+
+The Flutter client is in [block/buzz-mobile](https://github.com/block/buzz-mobile). See its README for setup and run instructions.
 
 ---
 
 ## Quick start
+
+This stands up the relay locally. For the desktop app, see [block/buzz-app](https://github.com/block/buzz-app); for the mobile app, see [block/buzz-mobile](https://github.com/block/buzz-mobile).
 
 You'll need [Docker](https://docs.docker.com/get-docker/) and [Hermit](https://cashapp.github.io/hermit/) (or Rust 1.88+, Node 24+, pnpm 10+, `just`).
 
@@ -147,12 +168,10 @@ just setup && just build
 **Every day:**
 ```bash
 . ./bin/activate-hermit
-just dev   # starts the relay + desktop app together
+just relay   # starts the relay (and its Docker services if needed)
 ```
 
-Relay on `ws://localhost:3000`. Desktop app pops up. You're in.
-
-For a split-terminal workflow (relay logs separate from Vite output), use `just relay` in one terminal and `just desktop-dev` in another.
+Relay on `ws://localhost:3000`. You're in.
 
 Want a single-node / VPS relay instead of the local-dev stack? Use the production Compose bundle in [`deploy/compose/`](deploy/compose/README.md) (`docker compose` + Postgres, Redis, MinIO, optional Caddy/TLS). The root [`docker-compose.yml`](docker-compose.yml) is for day-to-day development only.
 
@@ -176,11 +195,7 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                             Clients                                     │
 │  Human client         AI agent              CLI / scripts               │
-│  (Buzz desktop)       (Goose, Codex, ...)   (buzz-cli, agents)          │
-│       │               ┌──────────────┐               │                  │
-│       │               │  buzz-acp  │                 │                  │
-│       │               │  (ACP ↔ MCP) │               │                  │
-│       │               └──────┬───────┘               │                  │
+│  (desktop, mobile)    (Goose, Codex, ...)   (buzz-cli, agents)          │
 │       │                      │                       │                  │
 └───────┼──────────────────────┼───────────────────────┼──────────────────┘
         │ WebSocket            │ WS + REST             │ WS + REST
@@ -188,7 +203,7 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                          buzz-relay                                     │
 │  NIP-01 · NIP-42 auth · channel/DM/media/workflow/git REST · audit log  │
-└───┬──────────────────────────┬──────────────────────────┬──────────────┘
+└───┬──────────────────────────┬──────────────────────────┬───────────────┘
     │                          │                          │
  ┌──▼───────────┐       ┌──────▼──────┐           ┌───────▼─────┐
  │   Postgres   │       │    Redis    │           │   S3/MinIO  │
@@ -197,7 +212,7 @@ If you'd rather point buzz at a different bash-compatible shell, set `BUZZ_SHELL
  └──────────────┘
 ```
 
-A Rust workspace of focused crates. Single source of truth: the relay. See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown.
+A Rust workspace of focused crates. Single source of truth: the relay. The human clients are the desktop app in [block/buzz-app](https://github.com/block/buzz-app) and the mobile app in [block/buzz-mobile](https://github.com/block/buzz-mobile). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full breakdown.
 
 <details>
 <summary><strong>Crate map</strong></summary>
@@ -206,13 +221,13 @@ A Rust workspace of focused crates. Single source of truth: the relay. See [ARCH
 
 **Services** — `buzz-db` (Postgres) · `buzz-auth` (NIP-42/98 Schnorr auth, rate limiting) · `buzz-pubsub` (Redis, presence, typing) · `buzz-search` (Postgres FTS) · `buzz-audit` (hash-chain log). Multi-community mode scopes tenant-observable rows, cache keys, search documents, workflow state, media metadata, git repo pointers, and audit chains by the host-derived community; shared infrastructure is an implementation detail, not a user-visible global workspace.
 
-**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-acp` (ACP harness for Goose/Codex/Claude Code) · `buzz-agent` (ACP agent — see [VISION_AGENT.md](VISION_AGENT.md)) · `buzz-dev-mcp` (shell + file-edit tools) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
+**Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
 
 **Git & pairing** — `git-sign-nostr` / `git-credential-nostr` (nostr-signed git) · `buzz-pair-relay` / `buzz-pairing-cli` (relay pairing)
 
 **Shared** — `buzz-sdk` (typed event builders) · `buzz-media` (Blossom/S3)
 
-**Tooling** — `buzz-admin` (admin CLI) · `buzz-test-client` (E2E)
+**Tooling** — `buzz-admin` (admin CLI, [user deletion runbook](docs/operator-user-deletion.md)) · `buzz-test-client` (E2E)
 
 </details>
 
@@ -220,7 +235,7 @@ A Rust workspace of focused crates. Single source of truth: the relay. See [ARCH
 
 ## Going further
 
-- **[VISION.md](VISION.md)** · **[VISION_SOVEREIGN.md](VISION_SOVEREIGN.md)** · **[VISION_PROJECTS.md](VISION_PROJECTS.md)** · **[VISION_AGENT.md](VISION_AGENT.md)** — the four vision docs
+- **[VISION.md](VISION.md)** · **[VISION_SOVEREIGN.md](VISION_SOVEREIGN.md)** · **[VISION_PROJECTS.md](VISION_PROJECTS.md)** — the three vision docs
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** — system design, kind ranges, subsystem boundaries
 - **[TESTING.md](TESTING.md)** — multi-agent E2E test suite
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)** · **[SECURITY.md](SECURITY.md)** · **[GOVERNANCE.md](GOVERNANCE.md)**
@@ -236,11 +251,10 @@ All defaults work out of the box. Override via `.env`. Full reference in [`.env.
 <summary><strong>Common dev commands</strong></summary>
 
 ```bash
-just setup          # Docker, migrations, desktop deps
+just setup          # Docker, migrations, JS deps
 just relay          # Run the relay
-just dev            # Run the desktop app
 just build          # Build the Rust workspace
-just check          # fmt + clippy + desktop check
+just check          # Lint, formatting, and repo policy checks
 just test-unit      # Unit tests (no infra required)
 just test           # Full suite (starts services if needed)
 just ci             # Everything CI runs
@@ -248,6 +262,13 @@ just reset          # ⚠️  Wipe data + recreate
 ```
 
 </details>
+
+---
+
+## Community
+
+- **[Buzz community](https://buzz.communities.buzz.xyz/invite/v2.Z7r3HbeD0W8W_wwzA8Y8wNCnLpUwoGnxATT40ZpY5vc)** — connect & build plugins with the Buzz team and community
+- **[@buzzdotxyz on X](https://x.com/buzzdotxyz)** — news and updates
 
 ---
 

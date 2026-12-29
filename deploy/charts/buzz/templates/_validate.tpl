@@ -18,6 +18,42 @@ surface at template time regardless of which manifest helm renders first.
   {{- end -}}
 {{- end -}}
 
+{{/* The deletion executor always uses Redis for tenant-scoped invalidation. */}}
+{{- if .Values.operatorJobs.deletionDrain.enabled -}}
+  {{- if and (not .Values.redis.enabled) (not .Values.externalRedis.url) (not .Values.secrets.existingSecret) -}}
+    {{- fail "operatorJobs.deletionDrain requires Redis. Enable redis.enabled=true, set externalRedis.url, or provide secrets.existingSecret with key REDIS_URL." -}}
+  {{- end -}}
+{{- end -}}
+
+{{/* The acceptance probe ships only in relay images that include it, so the
+     chart's default appVersion image can't run it. The probe needs a key the
+     relay admits, so the chart never lets it fall back to a new key per run.
+     acceptance.tags keys are canonical (see values.schema.json) and can't
+     override probe-owned metric tag keys or repeat a key, so one run never
+     lands in two populations of the same tag. */}}
+{{- if .Values.acceptance.enabled -}}
+  {{- if not (or .Values.image.tag .Values.image.digest) -}}
+    {{- fail "acceptance.enabled requires image.tag or image.digest: the probe binary is not in the chart's default appVersion image." -}}
+  {{- end -}}
+  {{- if and .Values.acceptance.privateKeySecret.name .Values.acceptance.privateKeyFile -}}
+    {{- fail "acceptance: set privateKeySecret.name or privateKeyFile, not both." -}}
+  {{- end -}}
+  {{- if not (or .Values.acceptance.privateKeySecret.name .Values.acceptance.privateKeyFile) -}}
+    {{- fail "acceptance.enabled requires acceptance.privateKeySecret.name or acceptance.privateKeyFile: without a key the probe signs with a new key each run, which a members-only relay refuses and an open relay joins to every auto-join channel." -}}
+  {{- end -}}
+  {{- $seen := dict -}}
+  {{- range .Values.acceptance.tags -}}
+    {{- $key := splitList ":" . | first -}}
+    {{- if has $key (list "probe_revision" "relay_version" "check" "stage" "result") -}}
+      {{- fail (printf "acceptance.tags: %q uses the probe-owned tag key %q." . $key) -}}
+    {{- end -}}
+    {{- if hasKey $seen $key -}}
+      {{- fail (printf "acceptance.tags: tag key %q appears more than once." $key) -}}
+    {{- end -}}
+    {{- $_ := set $seen $key true -}}
+  {{- end -}}
+{{- end -}}
+
 {{/* Multiple replicas do NOT require ReadWriteMany git storage.
 
      Git ref/object state is object-store-backed: every read and write hydrates
@@ -75,10 +111,12 @@ surface at template time regardless of which manifest helm renders first.
   {{- fail "Postgres source missing: enable postgresql.enabled=true, set externalPostgresql.url, or provide secrets.existingSecret with key DATABASE_URL." -}}
 {{- end -}}
 
-{{/* S3 / object-storage source must exist somewhere (relay hard-fails its
-     startup conformance probe without a reachable bucket). */}}
+{{/* S3 / object-storage source must exist somewhere. With the default
+     BUZZ_GIT_CONFORMANCE_PROBE behavior, an unreachable bucket is detected
+     before the relay opens its listener; operators can explicitly disable that
+     startup gate. */}}
 {{- if not (or .Values.minio.enabled .Values.s3.endpoint .Values.secrets.existingSecret) -}}
-  {{- fail "S3/object-storage source missing: enable minio.enabled=true (quickstart in-cluster), set s3.endpoint + s3.bucket + credentials, or provide secrets.existingSecret with keys BUZZ_S3_ACCESS_KEY + BUZZ_S3_SECRET_KEY. The relay runs a startup S3 conformance probe and exits if storage is unreachable." -}}
+  {{- fail "S3/object-storage source missing: enable minio.enabled=true (quickstart in-cluster), set s3.endpoint + s3.bucket + credentials, or provide secrets.existingSecret with keys BUZZ_S3_ACCESS_KEY + BUZZ_S3_SECRET_KEY. By default the relay runs a startup S3 conformance probe and exits if storage is unreachable; disabling BUZZ_GIT_CONFORMANCE_PROBE also removes that startup storage check." -}}
 {{- end -}}
 
 {{- end -}}

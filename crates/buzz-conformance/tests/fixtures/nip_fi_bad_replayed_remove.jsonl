@@ -1,0 +1,5 @@
+{"schema_version":1,"action":{"type":"enable","community":"community-a","operator":true,"verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"admin","command":"cmd-1","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"remove","community":"community-a","principal":"principal","role":"owner","command":"stale","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"grant","community":"community-a","principal":"principal","role":"owner","command":"cmd-2","verdict":"allow"}}
+{"schema_version":1,"action":{"type":"remove","community":"community-a","principal":"principal","role":"owner","command":"stale","verdict":"allow"}}

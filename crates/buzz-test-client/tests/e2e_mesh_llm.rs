@@ -11,7 +11,9 @@
 //! # Running (manual / runbook)
 //!
 //! ```text
-//! # 1. prepare the matching native runtime with `scripts/ensure-mesh-native-runtime.sh`
+//! # 1. the mesh-enabled desktop installs the signed native runtime itself on
+//! #    first init; stale pre-0.75 cache entries are skipped rather than
+//! #    fatal (MeshLLM >= 0.75.1), so no manual cleanup is needed
 //! # 2. start the normal membership-gated relay and a mesh-enabled desktop
 //! # 3. have that desktop publish status, then run the trust assertions:
 //! RELAY_URL=ws://localhost:3000 \
@@ -32,8 +34,11 @@
 //! | 2 | non-member REQ for kind:30003 returns nothing | `trust_nonmember_read_denied` | relay membership tests |
 //! | 3 | untrusted Mesh owner cannot infer with a leaked join token | hardware harness | `mesh_admission_smoke` |
 //! | 4 | B's agent completes a chat against A's model over mesh | `live_agent_completes_chat_over_mesh` | runbook |
-//! | 5 | dropped member → typed auth failure reaches lastError | runbook (desktop harness) | buzz-agent `-32001` unit |
+//! | 5 | dropped member → typed auth failure reaches lastError | runbook (desktop harness) | — |
 //! | 6 | split: model too big → 2 serve nodes → chat completes | `live_split_model_completes` | runbook |
+
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
 use std::time::Duration;
 
@@ -211,7 +216,7 @@ async fn trust_nonmember_read_denied() {
 }
 
 /// Assertion 4 (the headline demo): with desktop A serving a model and desktop
-/// B running a mesh client + a launched buzz-agent pointed at B's local
+/// B running a mesh client + an agent pointed at B's local
 /// `:9337/v1`, a chat completion returns a non-empty response routed over the
 /// mesh to A's GPU.
 ///

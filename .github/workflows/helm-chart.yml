@@ -4,7 +4,7 @@ name: helm chart
 # PUBLISHES it to GHCR as an OCI artifact on `chart-v*` tags.
 #
 # Publishing mirrors the relay image (see docker.yml): the chart is versioned
-# independently of the desktop app and the relay via its own `chart-v*` tags
+# independently of the relay via its own `chart-v*` tags
 # (Chart.yaml `version`, cut by merging a `chart-release/<version>` PR). Only
 # `chart-v*` tags publish — `main` pushes and PRs stay lint/render-only so we
 # never overwrite a released chart version from an in-progress `main`.
@@ -28,8 +28,8 @@ on:
   push:
     # No `paths` filter here: GitHub applies a push `paths` filter to tag
     # pushes too, so a `chart-v*` tag whose commit didn't touch a chart file
-    # would be filtered out and never publish. docker.yml / release.yml / sprig
-    # all keep `paths` out of a tag-carrying `push` for exactly this reason —
+    # would be filtered out and never publish. Other tag-triggered workflows
+    # keep `paths` out of a tag-carrying `push` for exactly this reason —
     # PR runs stay scoped via `pull_request.paths` below; main pushes lint
     # unconditionally (cheap), and tag pushes always run so publish can fire.
     branches: [main]
@@ -59,7 +59,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # On chart-tag rescue dispatch, lint/render the tagged commit that the
           # publish job will package, not whatever `main` is when the dispatch
@@ -119,7 +119,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           fetch-depth: 0
 
@@ -166,7 +166,7 @@ jobs:
       packages: write    # push the chart to GHCR
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # On the rescue dispatch, build the tagged commit (github.ref is
           # `main` there); on a tag push, the default ref is already the tag.

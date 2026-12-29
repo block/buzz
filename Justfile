@@ -2,19 +2,12 @@
 
 set dotenv-load := true
 
-desktop_dir := "desktop"
-desktop_tauri_manifest := "desktop/src-tauri/Cargo.toml"
 web_dir := "web"
 
-# Opt-in mesh-llm. Off by default so `just dev`/`just staging`/`just production`
-# skip ~420 extra crates + the llama.cpp native runtime build and stay fast to
-# iterate on. Turn on to test mesh compute features: `just mesh=1 dev` /
-# `just mesh=1 staging` / `just mesh=1 production`.
-mesh := ""
-
-# Reset only the current standalone desktop instance before launch.
-# Usage: `just fresh=1 desktop-standalone`.
-fresh := ""
+# Opt-in OpenSearch message index. Off by default so Postgres-only work skips
+# the extra JVM container. Turn on with `just search=1 relay` / `just search=1 setup`,
+# or by uncommenting BUZZ_OPENSEARCH_URL in .env.
+search := ""
 
 # List all available tasks
 default:
@@ -41,12 +34,13 @@ bootstrap:
     fi
     if [[ ! -f .env ]]; then
         cp .env.example .env
-        echo "Created .env from .env.example — review it before running just dev."
+        echo "Created .env from .env.example — review it before running just relay."
     fi
+    ./scripts/ensure-local-relay-key.sh .env
 
-# Start Docker services, run migrations, install desktop deps
+# Start Docker services, run migrations, install web deps
 setup: bootstrap
-    ./scripts/dev-setup.sh
+    BUZZ_DEV_SEARCH="{{search}}" ./scripts/dev-setup.sh
 
 # Install git hooks via lefthook (dispatches from the shared .git/hooks dir so all
 # linked worktrees inherit the same hooks without a worktree-relative .hooks path)
@@ -64,22 +58,22 @@ hooks:
     git config --local core.hooksPath "$HOOKS_DIR"
     lefthook install --force
 
-# Wipe development state and recreate a clean environment. Installed Buzz is preserved.
-[confirm("This will DELETE all development data and preserve installed Buzz. Continue? (y/N)")]
+# Wipe development state and recreate a clean environment.
+[confirm("This will DELETE all development data. Continue? (y/N)")]
 reset:
     ./scripts/dev-reset.sh --yes
 
 # Stop all dev services (keep data)
 down:
-    docker compose down
+    docker compose --profile '*' down
 
 # Show dev service status
 ps:
-    docker compose ps
+    docker compose --profile '*' ps
 
 # Tail all service logs
 logs *ARGS:
-    docker compose logs -f {{ARGS}}
+    docker compose --profile '*' logs -f {{ARGS}}
 
 # ─── Build & Check ───────────────────────────────────────────────────────────
 
@@ -91,8 +85,48 @@ build:
 build-release:
     cargo build --workspace --release
 
-# Run repo lint and formatting checks
-check: fmt-check clippy desktop-check desktop-tauri-fmt-check desktop-tauri-clippy web-check mobile-check
+# Run repo lint, formatting, and repository policy checks
+check: fmt-check clippy sqlx-boundary-check migration-lint scope-lint-check web-check security-review-check file-size-check
+
+# Fail when a crate outside buzz-db and the standalone push and webhook gateways depends
+# on SQLx, or turns on buzz-db's test-support feature, outside its
+# dev-dependencies, and test that check.
+sqlx-boundary-check:
+    python3 scripts/check-sqlx-boundary.py
+    python3 scripts/test-sqlx-boundary.py
+
+# Fail when a buzz-db or buzz-relay statement on a tenant table does not
+# filter on community_id, or a SQLx migrator escapes buzz-db's locked
+# migration runner (see crates/buzz-scope-lint), and test that check.
+scope-lint-check:
+    cargo test -q -p buzz-scope-lint
+    cargo run -q -p buzz-scope-lint -- crates/buzz-db
+    cargo run -q -p buzz-scope-lint -- crates/buzz-relay
+
+# Fail when schema/schema.sql does not describe the schema that migrations/
+# build. Starts its own throwaway Postgres container.
+check-schema-drift:
+    ./scripts/check-schema-drift.sh
+
+# Fail when a migration or a desired-state schema file breaks a rule in
+# docs/database.md: migration timestamp naming, new triggers, functions or
+# foreign keys, data writes, a missing lock_timeout, community_id keys, or
+# the schema layout.
+migration-lint:
+    cargo run -q -p buzz-migration-lint
+
+# Validate the trusted security-review workflow support and renderer contract.
+security-review-check:
+    node --check .github/scripts/codex-security-review.js
+    node --test .github/scripts/codex-security-review.test.js
+    actionlint .github/workflows/codex-security-review.yml
+
+# Run the repository-wide differential file-size ratchet and its policy tests.
+# The ratchet inspects only files changed from the merge base, so this stays
+# cheap enough to run unconditionally without duplicating path filters.
+file-size-check:
+    node --test scripts/check-file-sizes-core.test.mjs
+    node web/scripts/check-file-sizes.mjs
 
 # Format all Rust code
 fmt:
@@ -102,62 +136,44 @@ fmt:
 fmt-check:
     cargo fmt --all -- --check
 
+# Prove the governed Git decision (crates/buzz-git-gate) with Verus
+verify-git-gate:
+    ./scripts/verify-git-gate.sh
+
 # Run clippy with warnings as errors
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
 
-# Install JS dependencies (pnpm workspace — installs all packages from root)
-desktop-install:
-    pnpm install
-
-# Install JS dependencies reproducibly for CI (pnpm workspace)
-desktop-install-ci:
-    pnpm install --frozen-lockfile
-
-# Run desktop lint and format checks
-desktop-check:
-    cd {{desktop_dir}} && pnpm check
-
-# Fix desktop lint and format issues
-desktop-fix:
-    cd {{desktop_dir}} && pnpm exec biome check --write . && pnpm check:file-sizes
-
-# Run desktop TS helper unit tests
-desktop-test:
-    cd {{desktop_dir}} && pnpm test
-
-# Run desktop TypeScript checks
-desktop-typecheck:
-    cd {{desktop_dir}} && pnpm typecheck
-
-# Build desktop frontend assets
-desktop-build:
-    cd {{desktop_dir}} && pnpm build
-
-# Format desktop Tauri Rust code
-desktop-tauri-fmt:
-    cargo fmt --manifest-path {{desktop_tauri_manifest}} --all
-
-# Check desktop Tauri Rust formatting
-desktop-tauri-fmt-check:
-    cargo fmt --manifest-path {{desktop_tauri_manifest}} --all -- --check
-
-# Format all code (Rust + Tauri Rust + Dart)
-fmt-all: fmt desktop-tauri-fmt mobile-fmt
+# Format all code
+fmt-all: fmt
 
 # Fix all formatting and lint issues
-fix-all: fmt desktop-tauri-fmt desktop-fix web-fix mobile-fix
+fix-all: fmt web-fix
 
-# Ensure sidecar placeholder binaries exist (Tauri validates externalBin at compile time)
-# Sidecar binary list must stay in sync with desktop-release-build below.
-_ensure-sidecar-stubs:
+# Ensure the opt-in OpenSearch dev container is running and healthy
+_ensure-opensearch:
     #!/usr/bin/env bash
     set -euo pipefail
-    TARGET=$(rustc -vV | sed -n 's|host: ||p')
-    mkdir -p desktop/src-tauri/binaries
-    for bin in buzz-acp buzz-agent buzz-dev-mcp git-credential-nostr buzz; do
-        touch "desktop/src-tauri/binaries/${bin}-${TARGET}"
+    os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+    if [[ "$os" == "healthy" ]]; then
+        echo "OpenSearch already healthy"
+        exit 0
+    fi
+    echo "Starting OpenSearch..."
+    docker compose --profile search up -d opensearch
+    echo -n "Waiting for OpenSearch"
+    for i in $(seq 1 60); do
+        os=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-opensearch 2>/dev/null || echo "not_found")
+        if [[ "$os" == "healthy" ]]; then
+            echo " ready"
+            exit 0
+        fi
+        echo -n "."
+        sleep 2
     done
+    echo " timed out"
+    docker logs buzz-opensearch 2>&1 | tail -30 >&2 || true
+    exit 1
 
 # Ensure Docker dev services (Postgres, Redis, etc.) are running and healthy
 _ensure-services:
@@ -167,103 +183,50 @@ _ensure-services:
     redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
     if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
         echo "Services already healthy"
-        exit 0
-    fi
-    echo "Starting services..."
-    docker compose up -d || true
-    echo -n "Waiting for services"
-    for i in $(seq 1 40); do
-        pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
-        redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
-        if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
-            echo " ready"
-            exit 0
+    else
+        echo "Starting services..."
+        docker compose up -d || true
+        echo -n "Waiting for services"
+        ready=false
+        for i in $(seq 1 40); do
+            pg=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-postgres 2>/dev/null || echo "not_found")
+            redis=$(docker inspect --format '{{"{{"}}.State.Health.Status{{"}}"}}' buzz-redis 2>/dev/null || echo "not_found")
+            if [[ "$pg" == "healthy" && "$redis" == "healthy" ]]; then
+                echo " ready"
+                ready=true
+                break
+            fi
+            echo -n "."
+            sleep 3
+        done
+        if [[ "$ready" != true ]]; then
+            echo " timed out"
+            exit 1
         fi
-        echo -n "."
-        sleep 3
-    done
-    echo " timed out"
-    exit 1
+    fi
+    want_opensearch=false
+    if [[ -n "{{search}}" ]]; then
+        want_opensearch=true
+    else
+        os_url="${BUZZ_OPENSEARCH_URL:-}"
+        if [[ -z "$os_url" && -f .env ]]; then
+            os_url="$(bash -c 'set -a; source .env >/dev/null 2>&1; printf "%s" "${BUZZ_OPENSEARCH_URL:-}"')"
+        fi
+        case "${os_url%/}" in
+            http://localhost:9200|http://127.0.0.1:9200) want_opensearch=true ;;
+        esac
+    fi
+    if [[ "$want_opensearch" == true ]]; then
+        "{{justfile_directory()}}/bin/just" _ensure-opensearch
+    fi
 
 # Apply database migrations and seed the local dev community if the dev database is running
 _ensure-migrations: _ensure-services
     cargo run -p buzz-admin -- migrate
     ./scripts/seed-local-community.sh
 
-# Run clippy on the desktop Tauri Rust crate
-desktop-tauri-clippy: _ensure-sidecar-stubs
-    cargo clippy --manifest-path {{desktop_tauri_manifest}} --all-targets -- -D warnings
-
-# Check the desktop Tauri Rust crate compiles
-desktop-tauri-check: _ensure-sidecar-stubs
-    cargo check --manifest-path {{desktop_tauri_manifest}}
-
-# Run desktop Tauri Rust unit tests
-desktop-tauri-test: _ensure-sidecar-stubs
-    cd desktop/src-tauri && cargo test
-
-# Verify compiled-flag behavior under both compile states (clean + internal).
-# Runs the observer_archive focused test twice with independently supplied
-# expected values; build.rs rerun-if-env-changed triggers recompilation.
-desktop-tauri-test-compiled-flags: _ensure-sidecar-stubs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd desktop/src-tauri
-    echo "=== Clean build (no flag) → expect false ==="
-    env -u BUZZ_BUILD_OBSERVER_ARCHIVE_DEFAULT \
-      -u BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY \
-      BUZZ_TEST_EXPECTED_OBSERVER_ARCHIVE_DEFAULT=false \
-      cargo test observer_archive_default_enabled_matches_expected -- --ignored --nocapture
-    env -u BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY \
-      BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=false \
-      cargo test compiled_flag_matches_expected -- --ignored --nocapture
-    echo "=== Internal build (flags set) → expect true ==="
-    BUZZ_BUILD_OBSERVER_ARCHIVE_DEFAULT=1 \
-      BUZZ_TEST_EXPECTED_OBSERVER_ARCHIVE_DEFAULT=true \
-      cargo test observer_archive_default_enabled_matches_expected -- --ignored --nocapture
-    BUZZ_BUILD_AUTO_CONNECT_DEFAULT_RELAY=1 \
-      BUZZ_TEST_EXPECTED_AUTO_CONNECT_DEFAULT_RELAY=true \
-      cargo test compiled_flag_matches_expected -- --ignored --nocapture
-    echo "Both compiled states verified."
-
-# Build the full desktop Tauri app locally (unsigned, for testing)
-# Sidecar binary list must stay in sync with _ensure-sidecar-stubs above.
-# pnpm install is unconditional here: release builds must start from a clean dep tree.
-desktop-release-build target="aarch64-apple-darwin":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    TARGET={{target}}
-    mkdir -p desktop/src-tauri/binaries
-    touch "desktop/src-tauri/binaries/buzz-acp-$TARGET"
-    touch "desktop/src-tauri/binaries/buzz-agent-$TARGET"
-    touch "desktop/src-tauri/binaries/buzz-dev-mcp-$TARGET"
-    touch "desktop/src-tauri/binaries/git-credential-nostr-$TARGET"
-    touch "desktop/src-tauri/binaries/buzz-$TARGET"
-    pnpm install
-    cd {{desktop_dir}} && pnpm tauri build --features mesh-llm --target {{target}}
-
-# Run desktop checks suitable for CI / pre-push
-desktop-ci: desktop-check desktop-test desktop-tauri-fmt-check desktop-build desktop-tauri-check desktop-tauri-test
-
-# Seed deterministic channel data for desktop Playwright tests
-desktop-e2e-seed: _ensure-migrations
-    ./scripts/setup-desktop-test-data.sh
-
-# Run desktop browser smoke tests
-desktop-e2e-smoke:
-    cd {{desktop_dir}} && pnpm test:e2e:smoke
-
-# Run desktop relay-backed e2e tests
-desktop-e2e-integration: _ensure-migrations
-    cd {{desktop_dir}} && pnpm test:e2e:integration
-
-# Run only the e2e specs changed vs origin/main (both projects) before pushing
-desktop-e2e-pre-push: _ensure-migrations
-    git fetch origin main
-    cd {{desktop_dir}} && pnpm build:e2e && pnpm exec playwright test --only-changed=origin/main
-
 # Run all checks suitable for CI / pre-push (no infra needed)
-ci: check test-unit desktop-test desktop-build desktop-tauri-check desktop-tauri-test web-build mobile-test
+ci: check test-unit web-build
 
 # ─── Test ─────────────────────────────────────────────────────────────────────
 
@@ -274,24 +237,28 @@ test:
 # Run unit tests only (no infra needed)
 test-unit:
     #!/usr/bin/env bash
+    set -euo pipefail
+    ./scripts/test-ensure-local-relay-key.sh
     if command -v cargo-nextest &>/dev/null; then
-        cargo nextest run -p buzz-core -p buzz-auth --lib
-        # buzz-db migrator/lint tests: pure SQL-parsing unit tests (no infra).
-        # They guard the embedded-migrator invariant (exactly the consolidated
-        # 0001; cutover/backfill stays an operator script, not startup state)
-        # and the tenant-scoping lints. The Postgres-backed buzz-db tests are
-        # #[ignore]d, so --lib runs only the infra-free set. Without this gate a
-        # stray file in migrations/ or a broken lint ships green.
-        cargo nextest run -p buzz-db --lib
-        # Multi-tenant conformance gate (buzz-conformance): the independent
-        # replay checker + golden fixtures. No infra — pure in-process trace
-        # replay — so it belongs in the unit job. Run all targets (lib + the
-        # tests/replay_fixtures.rs integration test), not just --lib.
-        cargo nextest run -p buzz-conformance
-        # Gateway unit and black-box HTTP tests are infra-free. Postgres-backed
-        # contract/race tests run in the dedicated CI job below.
-        cargo nextest run -p buzz-push-gateway
+        # Run every non-ignored test across the root workspace under the
+        # declarative `unit-ci` profile (.config/nextest.toml). Any new
+        # non-ignored #[test] runs in CI automatically without updating a
+        # hand-maintained allowlist here.
+        cargo nextest run --workspace --profile unit-ci
+        # Feature-gated suites that --workspace default features do not cover.
+        cargo nextest run -p buzz-core --features http-client
+        cargo nextest run -p buzz-push-gateway --features personal-dev-app-attest
+        # Under `--workspace`, `buzz-relay` unifies `buzz-workflow`'s `reqwest`
+        # feature; keep checking `buzz-workflow` without `reqwest` so its
+        # `#[cfg(not(feature = "reqwest"))]` arms stay compiled in CI.
+        cargo check -p buzz-workflow --lib --tests
+        # nextest does not run doctests; keep sealed-authority / CommunityTx
+        # compile_fail doctests covered here.
+        cargo test -p buzz-auth --doc
+        cargo test -p buzz-db --doc
     else
+        # Shared Huddle transport, codec, and loopback authentication regressions.
+        cargo test -p buzz-audio-client
         ./scripts/run-tests.sh unit
     fi
 
@@ -299,67 +266,56 @@ test-unit:
 test-integration:
     ./scripts/run-tests.sh integration
 
-# Buzz shared compute e2e: current desktop discovery/admission logic and
-# Playwright UI coverage.
-mesh-e2e:
-    cargo test --manifest-path {{desktop_dir}}/src-tauri/Cargo.toml --features mesh-llm mesh_llm --lib
-    cd {{desktop_dir}} && pnpm test:e2e:smoke -- mesh-compute.spec.ts
-
-# Reset only development state, seed deterministic local channels, and launch
-# the mesh-enabled desktop with the repository's public Tyler test identity.
-# This is for local verification only; never point this identity at staging/prod.
-[confirm("This will reset development data, preserve installed Buzz, then launch a seeded mesh dev app. Continue? (y/N)")]
-mesh-dev-fresh:
+# Run PostgreSQL-backed tests (auto-starts Docker services, including OpenSearch,
+# matching the CI PostgreSQL lane)
+[positional-arguments]
+test-postgres *ARGS: _ensure-services
     #!/usr/bin/env bash
     set -euo pipefail
-    ./scripts/dev-reset.sh --yes
-    ./scripts/setup-desktop-test-data.sh
-    export BUZZ_PRIVATE_KEY="3dbaebadb5dfd777ff25149ee230d907a15a9e1294b40b830661e65bb42f6c03"
-    export BUZZ_REQUIRE_RELAY_MEMBERSHIP=true
-    export BUZZ_ALLOW_NIP_OA_AUTH=true
-    export RELAY_OWNER_PUBKEY="e5ebc6cdb579be112e336cc319b5989b4bb6af11786ea90dbe52b5f08d741b34"
-    export BUZZ_RELAY_PRIVATE_KEY="0000000000000000000000000000000000000000000000000000000000000001"
-    export BUZZ_RECONCILE_CHANNELS=true
-    export BUZZ_RESET_WEBVIEW_STATE=1
-    exec just mesh=1 dev
+    export PATH="{{justfile_directory()}}/bin:$PATH"
+    export PGHOST="${PGHOST:-localhost}"
+    export PGPORT="${PGPORT:-5432}"
+    export PGUSER="${PGUSER:-buzz}"
+    export PGPASSWORD="${PGPASSWORD:-buzz_dev}"
+    export REDIS_URL="${REDIS_URL:-redis://localhost:6379}"
+    export BUZZ_POSTGRES_ADMIN_URL="${BUZZ_POSTGRES_ADMIN_URL:-postgres://${PGUSER}:${PGPASSWORD}@${PGHOST}:${PGPORT}/postgres}"
+    export BUZZ_TEST_OPENSEARCH_URL="${BUZZ_TEST_OPENSEARCH_URL:-http://localhost:9200}"
+    case "${BUZZ_TEST_OPENSEARCH_URL%/}" in
+        http://localhost:9200|http://127.0.0.1:9200)
+            "{{justfile_directory()}}/bin/just" _ensure-opensearch
+            ;;
+    esac
+    ./scripts/postgres-test-run.sh "$@"
+
+# Run search integration tests (Postgres FTS + OpenSearch; auto-starts Postgres and OpenSearch)
+[positional-arguments]
+test-search *ARGS:
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-search --tests "$@"
+
+# Enforce-mode upload/publication/read journey (requires PostgreSQL and Redis).
+# Uses the isolated PostgreSQL runner, including CLI edits and the target index.
+test-media-access:
+    "{{justfile_directory()}}/bin/just" test-postgres -p buzz-relay -p buzz-db --lib -E 'test(/^api::media_access_postgres_tests::/) | test(effective_edit_uses_target_index) | test(historical_edit_preflight)'
 
 # Real serve->client->inference on this machine (not CI).
 mesh-e2e-hardware:
     #!/usr/bin/env bash
     set -euo pipefail
-    export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    cargo run -p buzz-relay --example mesh_serve_client_smoke
+    cargo run -p buzz-mesh-smoke --example mesh_serve_client_smoke
 
 # Three isolated node processes: trusted member joins and infers; stranger is rejected.
 # Uses temp homes and explicit mesh owner keystores. Never reads the Buzz Keychain.
 mesh-e2e-admission:
     #!/usr/bin/env bash
     set -euo pipefail
-    export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    cargo run -p buzz-relay --example mesh_admission_smoke
+    cargo run -p buzz-mesh-smoke --example mesh_admission_smoke
 
-# Full hardware confidence suite: routing, owner admission, and real agent inference.
+# Full hardware confidence suite: routing and owner admission.
 mesh-e2e-confidence:
     #!/usr/bin/env bash
     set -euo pipefail
-    export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    cargo build --release -p buzz-agent -p buzz-dev-mcp
-    cargo run -p buzz-relay --example mesh_serve_client_smoke
-    cargo run -p buzz-relay --example mesh_admission_smoke
-    cargo run -p buzz-relay --example mesh_agent_e2e
-
-# Take desktop screenshots using the mock bridge
-desktop-screenshot *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    pnpm -C {{desktop_dir}} build:e2e
-    cd {{desktop_dir}}
-    if ! curl -sf http://127.0.0.1:4173/ >/dev/null 2>&1; then
-        python3 -m http.server 4173 -d dist >/dev/null 2>&1 &
-        trap "kill $! 2>/dev/null || true" EXIT
-        for i in $(seq 1 20); do curl -sf http://127.0.0.1:4173/ >/dev/null && break; sleep 0.5; done
-    fi
-    node tests/helpers/screenshot.mjs {{ARGS}}
+    cargo run -p buzz-mesh-smoke --example mesh_serve_client_smoke
+    cargo run -p buzz-mesh-smoke --example mesh_admission_smoke
 
 # ─── Run ──────────────────────────────────────────────────────────────────────
 
@@ -368,199 +324,94 @@ relay: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    set -o allexport
+    source .env
+    set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+    fi
     cargo run -p buzz-relay
+
+# Post one root + N replies (and a few reactions) to the local dev relay, for eyeballing long threads
+seed-long-thread replies="187":
+    ./scripts/seed-long-thread.sh {{replies}}
 
 # Start the relay with the built web UI served from it
 relay-web: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    set -o allexport
+    source .env
+    set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+    fi
     [[ -d node_modules ]] || pnpm install
     pnpm -C web build
     BUZZ_WEB_DIR=./web/dist cargo run -p buzz-relay
 
-# Build and run the private read-only admin dashboard
+# Build and run the private admin dashboard
 admin: bootstrap _ensure-migrations
     #!/usr/bin/env bash
     set -euo pipefail
     export PATH="{{justfile_directory()}}/bin:$PATH"
+    set -o allexport
+    source .env
+    set +o allexport
     [[ -d node_modules ]] || pnpm install
     pnpm -C admin-web build
     export BUZZ_ADMIN_HOST="${BUZZ_ADMIN_HOST:-admin.localhost:3000}"
     export BUZZ_ADMIN_WEB_DIR="${BUZZ_ADMIN_WEB_DIR:-{{justfile_directory()}}/admin-web/dist}"
+    # Default to disabled auth locally: a NIP-07 signer extension can't be
+    # assumed in dev. Disabled mode serves every moderation read (reports,
+    # feedback, restrictions, community directory, member profiles, any stored
+    # message by ID) to anyone who can reach the relay port and refuses writes
+    # and staffing, so it binds the relay to 127.0.0.1 (port from .env)
+    # unless the mode is exactly nip98: a padded or misspelled value stays
+    # local. Override per run with BUZZ_ADMIN_AUTH=nip98 (plus
+    # RELAY_OPERATOR_PUBKEYS or RELAY_OWNER_PUBKEY) to exercise the
+    # authenticated path; that keeps BUZZ_BIND_ADDR as configured.
+    export BUZZ_ADMIN_AUTH="${BUZZ_ADMIN_AUTH:-disabled}"
+    if [[ "$BUZZ_ADMIN_AUTH" != nip98 ]]; then
+        bind_addr="${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
+        relay_port="${bind_addr##*:}"; [[ -n "$relay_port" ]] || relay_port=3000
+        export BUZZ_BIND_ADDR="127.0.0.1:${relay_port}"
+    fi
     echo "Admin dashboard: http://${BUZZ_ADMIN_HOST}/reports"
+    echo "Auth mode: ${BUZZ_ADMIN_AUTH} (set BUZZ_ADMIN_AUTH=nip98 to require a signed operator)"
+    echo "Relay bind: ${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
     cargo run -p buzz-relay
 
 # Seed deterministic reports and product feedback for local admin dashboard review
 admin-seed: _ensure-migrations
     ./scripts/seed-admin-dashboard.sh
 
-# Run focused relay and browser checks for the read-only admin dashboard
+# Run focused relay and browser checks for the admin dashboard
 admin-check: fmt-check
     cargo check -p buzz-relay --all-targets
     cargo test -p buzz-relay api::admin
     cargo test -p buzz-relay router::tests
     pnpm -C admin-web check
-    pnpm -C admin-web exec playwright test
+    pnpm -C admin-web test:e2e
 
 # Start the relay server in release mode
-relay-release: _ensure-migrations
+relay-release: bootstrap _ensure-migrations
+    #!/usr/bin/env bash
+    set -euo pipefail
+    _caller_os_url="${BUZZ_OPENSEARCH_URL-}"
+    set -o allexport
+    source .env
+    set +o allexport
+    [[ -n "$_caller_os_url" ]] && export BUZZ_OPENSEARCH_URL="$_caller_os_url"
+    if [[ -n "{{search}}" ]]; then
+        export BUZZ_OPENSEARCH_URL="${BUZZ_OPENSEARCH_URL:-http://localhost:9200}"
+    fi
     cargo run -p buzz-relay --release
-
-
-# Run the desktop Tauri app in dev mode with a local relay (ports and identity derived from worktree)
-dev *ARGS: bootstrap _ensure-sidecar-stubs _ensure-migrations
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    bind_addr="${BUZZ_BIND_ADDR:-0.0.0.0:3000}"
-    relay_port="${bind_addr##*:}"; [[ -n "$relay_port" ]] || relay_port=3000
-    health_port="${BUZZ_HEALTH_PORT:-8080}"
-    metrics_port="${BUZZ_METRICS_PORT:-9102}"
-    if command -v lsof >/dev/null 2>&1; then
-        for spec in "relay:$relay_port" "health:$health_port" "metrics:$metrics_port"; do
-            name="${spec%%:*}"; port="${spec##*:}"
-            if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
-                echo "Error: $name port $port is already in use; refusing to launch desktop against a stale relay." >&2
-                lsof -nP -iTCP:"$port" -sTCP:LISTEN >&2 || true
-                echo "Stop the process above (often a stale buzz-relay) and rerun: just dev" >&2
-                exit 1
-            fi
-        done
-    fi
-    cargo build -p buzz-acp -p buzz-agent -p buzz-dev-mcp -p buzz-cli -p git-credential-nostr -p buzz-relay
-    if [[ -n "{{mesh}}" ]]; then
-        export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    fi
-    # Docker Desktop's forwarded MinIO port can stall under the deployment
-    # probe's 32 concurrent writers. Keep the gate enabled in local dev, using
-    # the bounded profile already used by the relay test launcher.
-    export BUZZ_GIT_PROBE_WRITERS="${BUZZ_GIT_PROBE_WRITERS:-8}"
-    export BUZZ_GIT_PROBE_ROUNDS="${BUZZ_GIT_PROBE_ROUNDS:-2}"
-    ./target/debug/buzz-relay &
-    RELAY_PID=$!
-    cleanup() {
-        [[ -n "${INSTANCE_ID:-}" ]] && ../scripts/cleanup-instance-agents.sh "$INSTANCE_ID" || true
-        kill "$RELAY_PID" 2>/dev/null || true
-    }
-    trap cleanup EXIT
-    relay_ready=false
-    for _ in $(seq 1 120); do
-        if ! kill -0 "$RELAY_PID" 2>/dev/null; then
-            echo "Error: buzz-relay exited during startup; refusing to launch desktop." >&2
-            wait "$RELAY_PID" || true
-            exit 1
-        fi
-        if curl --silent --fail --max-time 1 "http://127.0.0.1:${health_port}/_readiness" >/dev/null; then
-            relay_ready=true
-            break
-        fi
-        sleep 0.5
-    done
-    if [[ "$relay_ready" != true ]]; then
-        echo "Error: buzz-relay did not become healthy within 60 seconds; refusing to launch desktop." >&2
-        exit 1
-    fi
-    cd {{desktop_dir}}
-    [[ -d node_modules ]] || pnpm install
-    source ../scripts/instance-env.sh
-    INSTANCE_ID=$(node -e "console.log(JSON.parse(process.env.BUZZ_TAURI_CONFIG).identifier)")
-    echo "Starting on Vite port ${BUZZ_VITE_PORT}, relay ${BUZZ_RELAY_URL}"
-    FEATURES=(); [[ -n "{{mesh}}" ]] && FEATURES=(--features mesh-llm)
-    pnpm exec tauri dev ${FEATURES[@]+"${FEATURES[@]}"} --config "$BUZZ_TAURI_CONFIG" {{ARGS}}
-
-# Run only the desktop app. No relay, database, Docker, migrations, or .env are needed.
-# The app opens normally and asks for a community before making a relay connection.
-desktop-standalone *ARGS: _ensure-sidecar-stubs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    cargo build -p buzz-acp -p buzz-agent -p buzz-dev-mcp -p buzz-cli -p git-credential-nostr
-    TARGET=$(rustc -vV | sed -n 's|host: ||p')
-    TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).target_directory")
-    for bin in buzz-acp buzz-agent buzz-dev-mcp git-credential-nostr buzz; do
-        cp "${TARGET_DIR}/debug/${bin}" "desktop/src-tauri/binaries/${bin}-${TARGET}"
-        chmod +x "desktop/src-tauri/binaries/${bin}-${TARGET}"
-    done
-    cd {{desktop_dir}}
-    [[ -d node_modules ]] || pnpm install
-    unset BUZZ_PRIVATE_KEY BUZZ_SHARE_IDENTITY
-    if [[ -n "{{fresh}}" ]]; then
-        export BUZZ_RESET_WEBVIEW_STATE=1
-    fi
-    source ../scripts/instance-env.sh
-    INSTANCE_ID=$(node -e "console.log(JSON.parse(process.env.BUZZ_TAURI_CONFIG).identifier)")
-    export BUZZ_DEV_KEYRING_SERVICE="buzz-desktop-dev.${BUZZ_INSTANCE_SLUG:-main}"
-    if [[ -n "{{fresh}}" ]]; then
-        ../scripts/reset-desktop-standalone-state.sh "$INSTANCE_ID" "$BUZZ_DEV_KEYRING_SERVICE"
-    fi
-    trap '../scripts/cleanup-instance-agents.sh "$INSTANCE_ID" || true' EXIT
-    echo "Starting standalone desktop on Vite port ${BUZZ_VITE_PORT}; no relay services were started"
-    pnpm exec tauri dev --config "$BUZZ_TAURI_CONFIG" {{ARGS}}
-
-# Run the desktop app against the internal staging relay (installs deps + builds agent tools automatically)
-staging *ARGS: bootstrap _ensure-sidecar-stubs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    pnpm install  # unconditional: staging must always start with a clean dep tree
-    cargo build --release -p buzz-acp -p buzz-agent -p buzz-dev-mcp -p buzz-cli -p git-credential-nostr
-    FEATURES=()
-    if [[ -n "{{mesh}}" ]]; then
-        FEATURES=(--features mesh-llm)
-        export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    fi
-    # Replace the 0-byte sidecar stub with the real CLI binary so tauri dev picks it up.
-    TARGET=$(rustc -vV | sed -n 's|host: ||p')
-    TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).target_directory")
-    cp "${TARGET_DIR}/release/buzz" "desktop/src-tauri/binaries/buzz-${TARGET}"
-    chmod +x "desktop/src-tauri/binaries/buzz-${TARGET}"
-    cd {{desktop_dir}}
-    export BUZZ_RELAY_URL="wss://sprout-oss.stage.blox.sqprod.co"
-    source ../scripts/instance-env.sh
-    # Ctrl+C kills the Tauri app before its in-process sweep finishes, leaking
-    # agent workers. Reap this instance's agents on exit as a backstop.
-    INSTANCE_ID=$(node -e "console.log(JSON.parse(process.env.BUZZ_TAURI_CONFIG).identifier)")
-    trap '../scripts/cleanup-instance-agents.sh "$INSTANCE_ID" || true' EXIT
-    echo "Starting staging on Vite port ${BUZZ_VITE_PORT}, relay ${BUZZ_RELAY_URL}"
-    pnpm exec tauri dev ${FEATURES[@]+"${FEATURES[@]}"} --config "$BUZZ_TAURI_CONFIG" {{ARGS}}
-
-# Run the desktop app against the production relay (installs deps + builds agent tools automatically)
-production *ARGS: bootstrap _ensure-sidecar-stubs
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    pnpm install  # unconditional: production must always start with a clean dep tree
-    cargo build --release -p buzz-acp -p buzz-agent -p buzz-dev-mcp -p buzz-cli -p git-credential-nostr
-    FEATURES=()
-    if [[ -n "{{mesh}}" ]]; then
-        FEATURES=(--features mesh-llm)
-        export MESH_LLM_NATIVE_RUNTIME_CACHE_DIR="$(./scripts/ensure-mesh-native-runtime.sh)"
-    fi
-    # Replace the 0-byte sidecar stub with the real CLI binary so tauri dev picks it up.
-    TARGET=$(rustc -vV | sed -n 's|host: ||p')
-    TARGET_DIR=$(cargo metadata --format-version 1 --no-deps | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).target_directory")
-    cp "${TARGET_DIR}/release/buzz" "desktop/src-tauri/binaries/buzz-${TARGET}"
-    chmod +x "desktop/src-tauri/binaries/buzz-${TARGET}"
-    cd {{desktop_dir}}
-    export BUZZ_RELAY_URL="wss://buzz.block.builderlab.xyz"
-    source ../scripts/instance-env.sh
-    # Ctrl+C kills the Tauri app before its in-process sweep finishes, leaking
-    # agent workers. Reap this instance's agents on exit as a backstop.
-    INSTANCE_ID=$(node -e "console.log(JSON.parse(process.env.BUZZ_TAURI_CONFIG).identifier)")
-    trap '../scripts/cleanup-instance-agents.sh "$INSTANCE_ID" || true' EXIT
-    echo "Starting production on Vite port ${BUZZ_VITE_PORT}, relay ${BUZZ_RELAY_URL}"
-    pnpm exec tauri dev ${FEATURES[@]+"${FEATURES[@]}"} --config "$BUZZ_TAURI_CONFIG" {{ARGS}}
-
-# Run the desktop frontend dev server (port derived from worktree)
-desktop-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    cd {{desktop_dir}}
-    [[ -d node_modules ]] || pnpm install
-    source ../scripts/instance-env.sh
-    echo "Starting frontend dev server on Vite port ${BUZZ_VITE_PORT}, relay ${BUZZ_RELAY_URL}"
-    pnpm exec vite --port "${BUZZ_VITE_PORT}" --strictPort
 
 # ─── Web ─────────────────────────────────────────────────────────────────────
 
@@ -582,7 +433,7 @@ web-check:
 
 # Fix web lint and format issues
 web-fix:
-    cd {{web_dir}} && pnpm exec biome check --write . && pnpm check:file-sizes
+    cd {{web_dir}} && pnpm exec biome check --write .
 
 # Run web TypeScript checks
 web-typecheck:
@@ -596,116 +447,62 @@ web-build:
 web-e2e-smoke:
     cd {{web_dir}} && pnpm test:e2e:smoke
 
-# ─── Mobile ──────────────────────────────────────────────────────────────────
-
-mobile_dir := "mobile"
-
-# Install mobile Flutter dependencies
-mobile-install:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter pub get
-
-# Format all Dart code
-mobile-fmt:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format .
-
-# Fix mobile formatting and run analysis
-mobile-fix:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format . && flutter analyze
-
-# Run mobile lint and format checks
-mobile-check:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && dart format --output=none --set-exit-if-changed . && flutter analyze && node ./scripts/check-file-sizes.mjs
-
-# Run mobile tests
-mobile-test:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter test
-
-# Compile an unsigned Android debug APK
-mobile-build-android:
-    unset GIT_DIR GIT_WORK_TREE; cd {{mobile_dir}} && flutter build apk --debug --no-pub
-
-# Run the mobile app on iOS simulator
-mobile-dev:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if ! pgrep -x Simulator &>/dev/null; then
-        open -a Simulator
-        sleep 3
-    fi
-    cd {{mobile_dir}}
-    unset GIT_DIR GIT_WORK_TREE
-    flutter run
-
 # ─── Database ─────────────────────────────────────────────────────────────────
 
 # Apply database migrations
 migrate: _ensure-migrations
 
-# Assert schema/schema.sql matches the schema built by migrations/ (#1322)
-check-schema-drift:
-    ./scripts/check-schema-drift.sh
+# Create a new timestamped migration file (target: relay, push-gateway, or webhook-gateway)
+new-migration name target="relay":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export LC_ALL=C
+    name={{quote(name)}}
+    target={{quote(target)}}
+    case "$target" in
+        relay) dir="migrations" ;;
+        push-gateway) dir="crates/buzz-push-gateway/migrations" ;;
+        webhook-gateway) dir="crates/buzz-webhook-gateway/migrations" ;;
+        *)
+            echo "Error: unknown target '$target' (expected: relay, push-gateway, webhook-gateway)" >&2
+            exit 1 ;;
+    esac
+    if [[ ! "$name" =~ ^[a-z0-9_]+$ || "$name" == _* || "$name" == *_ || "$name" == *__* || ! "$name" =~ [a-z] ]]; then
+        echo "Error: migration name '$name' must be lowercase snake_case (e.g. add_widget_index)" >&2
+        exit 1
+    fi
+    ts="$(date -u +%Y%m%d%H%M%S)"
+    if compgen -G "${dir}/${ts}_*.sql" >/dev/null; then
+        echo "Error: a migration with timestamp ${ts} already exists in ${dir}; retry in a second" >&2
+        exit 1
+    fi
+    file="${dir}/${ts}_${name}.sql"
+    printf "SET LOCAL lock_timeout = '5s';\n\n" > "$file"
+    echo "Created ${file}"
 
 # ─── Utilities ────────────────────────────────────────────────────────────────
 
 # Remove build artifacts
 clean:
     cargo clean
-    cargo clean --manifest-path desktop/src-tauri/Cargo.toml
 
 # Check the Rust workspace compiles without producing binaries
 check-compile:
     cargo check --workspace --all-targets
 
-# ─── Release ─────────────────────────────────────────────────────────────────
+# Regenerate docs/relay-settings.md from crates/buzz-relay/src/settings/mod.rs
+relay-settings-doc:
+    BUZZ_WRITE_SETTINGS_DOC=1 cargo test -p buzz-relay --lib -- --exact settings::tests::relay_settings_doc_is_current
 
-# Read the current desktop version from package.json
-get-current-version:
-    @node -p "require('./desktop/package.json').version"
+# ─── Release ─────────────────────────────────────────────────────────────────
 
 # Read the current relay version from its crate manifest
 get-current-relay-version:
     @grep -m1 '^version = ' crates/buzz-relay/Cargo.toml | sed -E 's/version = "(.*)"/\1/'
 
-# Compute next minor version (e.g., 0.3.0 → 0.4.0)
-get-next-minor-version:
-    @python3 -c "v='$(just get-current-version)'.split('.'); print(f'{v[0]}.{int(v[1])+1}.0')"
-
-# Compute next patch version (e.g., 0.3.0 → 0.3.1)
-get-next-patch-version:
-    @python3 -c "v='$(just get-current-version)'.split('.'); print(f'{v[0]}.{v[1]}.{int(v[2])+1}')"
-
 # Compute next relay patch version (e.g., 0.3.0 → 0.3.1)
 get-next-relay-patch-version:
     @python3 -c "v='$(just get-current-relay-version)'.split('.'); print(f'{v[0]}.{v[1]}.{int(v[2])+1}')"
-
-# Update version in desktop package manifests and regenerate lockfiles
-bump-desktop-version version:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # desktop/package.json
-    cd desktop && npm pkg set "version={{ version }}" && cd ..
-    # desktop/src-tauri/tauri.conf.json
-    node -e "
-        const fs = require('fs');
-        const p = 'desktop/src-tauri/tauri.conf.json';
-        const c = JSON.parse(fs.readFileSync(p, 'utf8'));
-        c.version = '{{ version }}';
-        fs.writeFileSync(p, JSON.stringify(c, null, 2) + '\n');
-    "
-    # JSON.stringify expands arrays/objects in a way biome rejects; reformat to match.
-    (cd desktop && pnpm exec biome format --write src-tauri/tauri.conf.json)
-    # desktop/src-tauri/Cargo.toml — only first version line (under [package])
-    node -e "
-        const fs = require('fs');
-        const p = 'desktop/src-tauri/Cargo.toml';
-        let t = fs.readFileSync(p, 'utf8');
-        t = t.replace(/^version = \".*\"/m, 'version = \"{{ version }}\"');
-        fs.writeFileSync(p, t);
-    "
-    # Regenerate lockfiles
-    pnpm install --lockfile-only
-    cargo update -p buzz-desktop --manifest-path desktop/src-tauri/Cargo.toml
-    echo "Bumped desktop manifests to {{ version }} and regenerated lockfiles"
 
 # Bump the relay crate version and regenerate the lockfile
 bump-relay-version version:
@@ -716,18 +513,6 @@ bump-relay-version version:
     perl -i -pe 's/^version = ".*"/version = "{{ version }}"/' crates/buzz-relay/Cargo.toml
     cargo update -p buzz-relay
     echo "Bumped buzz-relay to {{ version }} and regenerated Cargo.lock"
-
-# Open or update the desktop release PR (signed desktop app)
-release-desktop *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    ARG="{{ ARGS }}"
-    if [[ -z "$ARG" || "$ARG" == "patch" ]]; then
-        VERSION=$(just get-next-patch-version)
-    else
-        VERSION="$ARG"
-    fi
-    just _release-pr desktop "$VERSION"
 
 # Open or update the relay release PR (ghcr.io/block/buzz image)
 release-relay *ARGS:
@@ -741,8 +526,7 @@ release-relay *ARGS:
     fi
     just _release-pr relay "$VERSION"
 
-# Shared release-PR engine for desktop and relay. Mobile publishes immutable
-# candidate tags directly from remote main instead of using metadata-only PRs.
+# Release-PR engine for the relay.
 _release-pr lane version:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -753,16 +537,6 @@ _release-pr lane version:
     fi
     # Lane-specific identifiers. The bump command runs after the branch switch.
     case "{{ lane }}" in
-        desktop)
-            BRANCH_PREFIX="version-bump"
-            TAG_FETCH='v*'
-            TAG_MATCH='v[0-9]*'
-            TAG_EXCLUDE='*-*'
-            TAG_PREFIX="v"
-            CHANGELOG="CHANGELOG.md"
-            ADD_FILES=(desktop/package.json desktop/src-tauri/tauri.conf.json desktop/src-tauri/Cargo.toml desktop/src-tauri/Cargo.lock pnpm-lock.yaml CHANGELOG.md)
-            LOG_PATHS=(desktop/ crates/buzz-core/ crates/buzz-persona/ crates/buzz-sdk/ crates/buzz-agent/)
-            ARTIFACT="Buzz Desktop" ;;
         relay)
             BRANCH_PREFIX="relay-release"
             TAG_FETCH='relay-v*'
@@ -811,7 +585,6 @@ _release-pr lane version:
     fi
     # Lane-specific bump (the one diverging step).
     case "{{ lane }}" in
-        desktop) just bump-desktop-version "$VERSION" ;;
         relay)   just bump-relay-version "$VERSION" ;;
     esac
     # Generate the changelog from commits since this lane's last release tag.
@@ -891,36 +664,3 @@ _release-pr lane version:
         echo "Release PR opened: ${PR_URL}"
     fi
     echo "Merge it to trigger the release build."
-
-# ─── Agent Harness ────────────────────────────────────────────────────────────
-
-# Run a goose agent connected to a Buzz relay (foreground)
-goose relay="ws://localhost:3000" agents="1" heartbeat="0" prompt="" key="$BUZZ_PRIVATE_KEY":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    source ./scripts/_goose-env.sh "{{relay}}" "{{key}}" "{{agents}}" "{{heartbeat}}" "{{prompt}}"
-    exec env "${env_args[@]}" ./target/release/buzz-acp
-
-# Run a goose agent in the background (screen session named 'goose-agent-N')
-goose-bg relay="ws://localhost:3000" agents="1" heartbeat="0" prompt="" key="$BUZZ_PRIVATE_KEY":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    source ./scripts/_goose-env.sh "{{relay}}" "{{key}}" "{{agents}}" "{{heartbeat}}" "{{prompt}}"
-    screen -dmS goose-agent-{{agents}} bash -c "$(printf '%q ' env "${env_args[@]}") ./target/release/buzz-acp"
-    echo "Agent running in screen session 'goose-agent-{{agents}}'. Attach with: screen -r goose-agent-{{agents}}"
-
-# ─── Benchmarking ─────────────────────────────────────────────────────────────
-
-# Run the Buzz orchestra benchmark — leaderboard-eligible by default (TB 2.1, k=5, Sonnet+Haiku). Stands up its own Docker stack; --gui opens a live spectator desktop app; other flags pass to benchmark.py (--dataset/--path, --include-task, --attempts, --manifest, --dry-run, ...)
-benchmark *ARGS:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    export PATH="{{justfile_directory()}}/bin:$PATH"
-    uv run --project benchmarks/harbor-buzz-orchestra/testbed \
-        benchmarks/harbor-buzz-orchestra/scripts/benchmark.py {{ARGS}}
-
-# Stop the benchmark Docker stack (state and channels are kept)
-benchmark-down:
-    docker compose --project-name buzz-benchmark down

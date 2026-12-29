@@ -1,0 +1,146 @@
+name: Webhook gateway image and chart
+
+on:
+  pull_request:
+    paths:
+      - "Dockerfile.webhook-gateway"
+      - ".dockerignore"
+      - ".github/workflows/webhook-gateway-packaging.yml"
+      - "scripts/smoke-webhook-gateway-image.sh"
+      - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-core/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
+      - "deploy/charts/buzz-webhook-gateway/**"
+      - ".cargo/config.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile.webhook-gateway"
+      - ".dockerignore"
+      - ".github/workflows/webhook-gateway-packaging.yml"
+      - "scripts/smoke-webhook-gateway-image.sh"
+      - "crates/buzz-webhook-gateway/**"
+      - "crates/buzz-core/**"
+      - "crates/buzz-ws-client/**"
+      - "crates/buzz-sdk/**"
+      - "deploy/charts/buzz-webhook-gateway/**"
+      - ".cargo/config.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+
+concurrency:
+  group: webhook-gateway-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CHART: deploy/charts/buzz-webhook-gateway
+  IMAGE: ghcr.io/block/buzz-webhook-gateway
+
+jobs:
+  build:
+    name: Build and smoke test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+        with: { version: v3.16.4 }
+      - name: Check the packaged chart selects the tested image
+        run: |
+          helm package "$CHART" --app-version "sha-$GITHUB_SHA" -d "$RUNNER_TEMP"
+          helm template webhook "$RUNNER_TEMP"/buzz-webhook-gateway-*.tgz > "$RUNNER_TEMP/chart.yaml"
+          for kind in Deployment Job; do
+            image=$(KIND="$kind" yq 'select(.kind == strenv(KIND)) | .spec.template.spec.containers[0].image' "$RUNNER_TEMP/chart.yaml")
+            test "$image" = "$IMAGE:sha-$GITHUB_SHA"
+          done
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: Dockerfile.webhook-gateway
+          load: true
+          tags: webhook-gateway:${{ matrix.arch }}
+          cache-from: type=gha,scope=webhook-gateway-${{ matrix.arch }}
+          cache-to: type=gha,scope=webhook-gateway-${{ matrix.arch }},mode=max
+      - name: Check the image against an empty PostgreSQL database
+        run: scripts/smoke-webhook-gateway-image.sh webhook-gateway:${{ matrix.arch }}
+      - name: Save tested image
+        if: github.event_name == 'push' && github.repository == 'block/buzz'
+        run: docker save webhook-gateway:${{ matrix.arch }} -o "$RUNNER_TEMP/${{ matrix.arch }}.tar"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: github.event_name == 'push' && github.repository == 'block/buzz'
+        with:
+          name: webhook-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push' && github.repository == 'block/buzz'
+    needs: build
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: webhook-image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+      - uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the multi-architecture image
+        id: image
+        run: |
+          for arch in amd64 arm64; do
+            docker load -i "$RUNNER_TEMP/images/$arch.tar"
+            ref="$IMAGE:sha-$GITHUB_SHA-$arch"
+            docker tag "webhook-gateway:$arch" "$ref"
+            docker push --platform "linux/$arch" "$ref"
+          done
+          ref="$IMAGE:sha-$GITHUB_SHA"
+          docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
+          digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -er .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Image: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4
+        with: { version: v3.16.4 }
+      - name: Publish the matching OCI chart
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(helm show chart "$CHART" | awk '$1 == "version:" {print $2}')
+          version="$version-sha.g$GITHUB_SHA"
+          helm package "$CHART" --version "$version" --app-version "sha-$GITHUB_SHA" -d "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          helm push "$RUNNER_TEMP/buzz-webhook-gateway-$version.tgz" oci://ghcr.io/block/buzz/charts
+          echo "Chart: \`oci://ghcr.io/block/buzz/charts/buzz-webhook-gateway\` version \`$version\`" >> "$GITHUB_STEP_SUMMARY"

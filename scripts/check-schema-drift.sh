@@ -11,8 +11,8 @@
 #
 # This gate makes drift unmergeable:
 #   1. Start an ephemeral Postgres container (same image as docker-compose).
-#   2. Apply migrations/*.sql in order, each in one transaction (matching
-#      sqlx's per-migration transaction semantics).
+#   2. Apply migrations/*.sql in order, each in one transaction unless it
+#      starts with `-- no-transaction` (matching sqlx).
 #   3. `pgschema plan` the snapshot against that database. An empty plan means
 #      the snapshot describes exactly the schema the migrations build; any
 #      diff is printed and fails the check.
@@ -87,8 +87,14 @@ log "Applying $(ls migrations/*.sql | wc -l | tr -d ' ') migrations..."
 for migration in migrations/*.sql; do
   # -1: one transaction per file, matching sqlx migrate! semantics (0007's
   # LOCK TABLE requires a transaction block).
+  # A `-- no-transaction` first line opts out, as it does for sqlx.
+  single_transaction=(-1)
+  if head -n 1 "${migration}" | grep -q '^-- no-transaction'; then
+    single_transaction=()
+  fi
   if ! docker exec -i "${CONTAINER}" psql -U buzz -d drift_migrations \
-      -v ON_ERROR_STOP=1 -q -1 < "${migration}"; then
+      -v ON_ERROR_STOP=1 -q ${single_transaction[@]+"${single_transaction[@]}"} \
+      < "${migration}" >/dev/null; then
     err "migration failed to apply: ${migration}"
     exit 1
   fi
@@ -121,9 +127,8 @@ fi
 
 err "schema/schema.sql does NOT match the schema built by migrations/*.sql."
 err "The plan below is what pgschema would change on the migration-built"
-err "database to reach the snapshot — i.e. the drift. Update schema/schema.sql"
-err "(and, for new events-parent row triggers, scripts/attach-schema-partitions.sql)"
-err "so this plan is empty."
+err "database to reach the snapshot — i.e. the drift. Update the files under"
+err "schema/ so this plan is empty."
 echo
 cat "${PLAN_HUMAN}"
 exit 1

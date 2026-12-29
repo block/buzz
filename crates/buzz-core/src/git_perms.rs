@@ -15,6 +15,30 @@
 use crate::channel::MemberRole;
 use std::fmt;
 
+/// Machine-readable token prefixing the push-policy denial for a kind:30617
+/// announcement with no `buzz-channel` binding.
+///
+/// This is a **declared cross-component contract**, not a log string. Known
+/// consumers switch on it:
+/// - relay `api/git/policy.rs` — produces [`GIT_NO_CHANNEL_BINDING_BODY`]
+/// - desktop `src-tauri/commands/project_git_workflow.rs` — merge-failure
+///   classifier maps it to a structured `no_channel_binding` error code
+/// - desktop `src/features/projects/lib/projectBranchErrors.ts` — dialog
+///   copy matcher (TS re-types the literal; its test pins the value)
+pub const GIT_NO_CHANNEL_BINDING_TOKEN: &str = "no_channel_binding";
+
+/// Full push-policy denial body for an unbound repository.
+///
+/// Format: `<token>: <legacy phrase>`. The trailing prose deliberately
+/// repeats the token's meaning because desktops already in the field match
+/// the exact phrase `no channel binding` (spaces, not underscores — the
+/// token alone would NOT satisfy that matcher). Do not "fix" the redundancy:
+/// removing the phrase silently breaks every shipped desktop, and removing
+/// the token breaks the structured consumers above. A relay-side test pins
+/// both matchers.
+pub const GIT_NO_CHANNEL_BINDING_BODY: &str =
+    "no_channel_binding: repository has no channel binding";
+
 /// Maximum number of `buzz-protect` tags per repo.
 pub const MAX_PROTECTION_RULES: usize = 50;
 /// Maximum character length of a ref pattern.
@@ -320,10 +344,13 @@ pub fn parse_protection_tag_with_warnings(
             let role: MemberRole = role_str
                 .parse()
                 .map_err(|_| RuleParseError::InvalidRole(role_str.to_string()))?;
-            // Reject push:bot and push:guest — nonsensical rules.
+            // Reject push:bot, push:guest and push:writer — nonsensical rules.
             // Bot is promoted to Member at the policy layer; push:bot is meaningless.
-            // Guest cannot push regardless; push:guest would be confusing.
-            if matches!(role, MemberRole::Bot | MemberRole::Guest) {
+            // Guest and Writer cannot push regardless; naming them would be confusing.
+            if matches!(
+                role,
+                MemberRole::Bot | MemberRole::Guest | MemberRole::Writer
+            ) {
                 return Err(RuleParseError::InvalidRole(role_str.to_string()));
             }
             // Take the strictest (highest permission level).
@@ -920,6 +947,20 @@ mod tests {
         // evaluate_push, so bots in a channel CAN push in practice. This test
         // verifies the raw evaluator behavior; the promotion is tested in policy.
         assert!(evaluate_ref_update(&update, MemberRole::Bot, &rules).is_err());
+    }
+
+    #[test]
+    fn writer_never_pushes_and_cannot_be_named_in_a_rule() {
+        assert!(parse_protection_tag(&["refs/heads/main", "push:writer"]).is_err());
+        let update = RefUpdate {
+            ref_name: "refs/heads/main".to_string(),
+            kind: UpdateKind::FastForward,
+            old_oid: "a".repeat(40),
+            new_oid: "b".repeat(40),
+        };
+        assert!(evaluate_ref_update(&update, MemberRole::Writer, &[]).is_err());
+        let rules = vec![parse_protection_tag(&["refs/heads/main", "no-force-push"]).unwrap()];
+        assert!(evaluate_ref_update(&update, MemberRole::Writer, &rules).is_err());
     }
 
     #[test]

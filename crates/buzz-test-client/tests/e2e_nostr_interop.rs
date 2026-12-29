@@ -19,6 +19,9 @@
 //! RELAY_URL=ws://relay.example.com cargo test --test e2e_nostr_interop -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use buzz_test_client::{BuzzTestClient, RelayMessage, TestClientError};
@@ -792,25 +795,21 @@ async fn test_dm_discovery_events_emitted() {
         .await
         .expect("membership EOSE");
 
-    let membership = membership_events
-        .iter()
-        .find(|e| {
+    assert!(
+        membership_events.iter().any(|e| {
             e.kind == Kind::Custom(44100)
                 && e.tags.iter().any(|t| {
                     let p = t.as_slice();
                     p.len() >= 2 && p[0] == "p" && p[1] == a_pubkey_hex
                 })
-        })
-        .expect("kind:44100 membership notification addressed to A");
-
-    let membership_has_h = membership.tags.iter().any(|t| {
-        let p = t.as_slice();
-        p.len() >= 2 && p[0] == "h" && p[1] == channel_id
-    });
-    assert!(
-        membership_has_h,
-        "kind:44100 missing h tag = DM channel id. tags: {:?}",
-        membership.tags
+                // Other tests' auto-joins can notify A about other channels
+                // on this shared relay; only the DM's notice counts.
+                && e.tags.iter().any(|t| {
+                    let p = t.as_slice();
+                    p.len() >= 2 && p[0] == "h" && p[1] == channel_id
+                })
+        }),
+        "kind:44100 membership notification for the DM channel addressed to A missing: {membership_events:?}"
     );
 
     let sid_discovery = sub_id("dm-discovery-39000");
@@ -1814,9 +1813,9 @@ async fn test_channel_window_rows_overlays_and_exact_multiple_exhaustion() {
         ])
         .sign_with_keys(&keys)
         .expect("sign reaction");
+    let reaction_id = reaction.id.to_hex();
     let ok = client.send_event(reaction).await.expect("send reaction");
     assert!(ok.accepted, "relay rejected reaction: {}", ok.message);
-    client.disconnect().await.expect("disconnect");
 
     // Page 1 (head request).
     let page1 = query_channel_window(&keys, &channel, 2, None).await;
@@ -1909,6 +1908,27 @@ async fn test_channel_window_rows_overlays_and_exact_multiple_exhaustion() {
     let mut expected = top_ids.clone();
     expected.sort();
     assert_eq!(paged, expected, "paged union != inserted top-level set");
+
+    // Deleting the reaction soft-deletes it in the deletion's own commit, so
+    // it leaves the closure.
+    let unreact = EventBuilder::new(Kind::EventDeletion, "")
+        .tags([
+            Tag::parse(["h", &channel]).unwrap(),
+            Tag::parse(["e", &reaction_id]).unwrap(),
+        ])
+        .sign_with_keys(&keys)
+        .expect("sign reaction deletion");
+    let ok = client.send_event(unreact).await.expect("send deletion");
+    assert!(ok.accepted, "relay rejected deletion: {}", ok.message);
+    client.disconnect().await.expect("disconnect");
+    let after = query_channel_window(&keys, &channel, 2, None).await;
+    let (_, _, _, aux_after) = partition_window(&after);
+    assert!(
+        aux_after
+            .iter()
+            .all(|a| a["id"].as_str() != Some(reaction_id.as_str())),
+        "deleted reaction must leave the aux closure: {aux_after:?}"
+    );
 }
 
 /// The window cursor is composite by contract: `until` without `before_id`

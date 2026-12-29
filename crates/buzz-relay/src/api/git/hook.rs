@@ -94,11 +94,11 @@ done
 
 # Phase 2: Compute HMAC-SHA256 signature.
 # Payload format MUST match relay's compute_hmac() in policy.rs:
-#   repo_id | repo_owner | community_id | pusher_pubkey | (old_oid + new_oid + ref_name + is_ancestor) per ref sorted by ref_name | timestamp
+#   repo_id | repo_owner | community_id | pusher_pubkey | grant | (old_oid + new_oid + ref_name + is_ancestor) per ref sorted by ref_name | timestamp
 TIMESTAMP=$(date +%s)
 
 # Structurally unambiguous HMAC format (matches Rust's compute_hmac):
-# len(repo_id):repo_id | repo_owner | pusher | (old_oid + new_oid + len(ref):ref + is_anc)* | timestamp
+# len(repo_id):repo_id | repo_owner | community_id | pusher | (old_oid + new_oid + len(ref):ref + is_anc)* | timestamp
 REPO_ID_LEN=${#BUZZ_REPO_ID}
 HMAC_INPUT="${REPO_ID_LEN}:${BUZZ_REPO_ID}|${BUZZ_REPO_OWNER}|${BUZZ_COMMUNITY_ID}|${BUZZ_PUSHER_PUBKEY}|"
 # Sort by ref_name (field 1) — matches Rust's sort_by(|a, b| a.ref_name.cmp(&b.ref_name))

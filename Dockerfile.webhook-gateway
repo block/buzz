@@ -1,0 +1,21 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.98-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY . .
+RUN cargo build --locked --release -p buzz-webhook-gateway --bin buzz-webhook-gateway \
+    && strip target/release/buzz-webhook-gateway
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+LABEL org.opencontainers.image.source="https://github.com/block/buzz" \
+      org.opencontainers.image.title="Buzz Webhook Gateway" \
+      org.opencontainers.image.licenses="Apache-2.0"
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/target/release/buzz-webhook-gateway /usr/local/bin/buzz-webhook-gateway
+USER 65532:65532
+EXPOSE 8080 8081
+ENTRYPOINT ["/usr/local/bin/buzz-webhook-gateway"]

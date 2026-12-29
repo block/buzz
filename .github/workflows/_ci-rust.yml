@@ -1,0 +1,192 @@
+name: CI / Rust
+on:
+  workflow_call:
+    inputs:
+      rust:
+        required: true
+        type: boolean
+      git_gate:
+        required: true
+        type: boolean
+      lane:
+        required: true
+        type: string
+      # runs-on specs (JSON) from ci.yml's changes job.
+      runner_8core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
+      runner_16core:
+        required: false
+        default: '"ubuntu-26.04"'
+        type: string
+    outputs:
+      rust_lint_result:
+        value: ${{ jobs.results.outputs.rust_lint_result }}
+      unit_tests_result:
+        value: ${{ jobs.results.outputs.unit_tests_result }}
+      windows_rust_result:
+        value: ${{ jobs.results.outputs.windows_rust_result }}
+
+env:
+  CARGO_TERM_COLOR: always
+  BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
+
+jobs:
+  rust-lint:
+    name: Rust Lint
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: $/.github/actions/setup
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Format check
+        run: just fmt-check
+      - name: Clippy
+        run: just clippy
+      - name: SQLx boundary
+        run: just sqlx-boundary-check
+      - name: Migration lint
+        run: just migration-lint
+      - name: Scope lint
+        run: just scope-lint-check
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ${{ fromJSON(inputs.runner_16core) }}
+    timeout-minutes: 30
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    # Same sccache setup as _ci-relay.yml: pushes write, everything else reads.
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.event_name == 'push' && 'READ_WRITE' || 'READ_ONLY' }}
+      SCCACHE_IDLE_TIMEOUT: "0"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: $/.github/actions/setup
+      - uses: rui314/setup-mold@7e4f20ad28a2e8ca6fd0892ccf72e2abb706b9c3 # v1
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          # Named so the advisory flake lane (_ci-flake.yml) can restore it;
+          # with shared-key set, rust-cache ignores `key`, so the cache-bust
+          # suffix lives here. Bump it to discard every saved cache.
+          shared-key: unit-tests-sherpa-cache-v1
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cargo-nextest@0.9.136
+      # Verus ships as one ~450 MB archive, so allow each attempt longer than
+      # the default deadline. A PR fetches it only when a path that can change
+      # the proof changed (ci.yml `git-gate`); main proves every commit.
+      - name: Fetch Verus
+        if: github.event_name == 'push' || inputs.git_gate
+        env:
+          CI_HERMIT_ATTEMPT_SECONDS: "300"
+        run: scripts/ci-hermit-retry.sh ./bin/verus --version
+      # Proves the governed Git decision. Cargo erases the proofs, so the
+      # unit tests below do not check what this step checks.
+      - name: Verify Git gate
+        if: github.event_name == 'push' || inputs.git_gate
+        run: just verify-git-gate
+      - name: Set up sccache
+        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+      - name: Start sccache
+        id: sccache
+        run: |
+          if sccache --start-server; then
+            echo "wrapper=sccache" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::sccache did not start; building without it"
+            echo "wrapper=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Unit tests
+        env:
+          RUSTC_WRAPPER: ${{ steps.sccache.outputs.wrapper }}
+        run: just test-unit
+
+  server-cross-compile:
+    name: Server Cross-Compile
+    runs-on: ${{ fromJSON(inputs.runner_8core) }}
+    timeout-minutes: 30
+    if: inputs.lane == 'cross-compile' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: $/.github/actions/setup
+        with:
+          cache-key: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: cross-${{ matrix.target }}
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Install cross
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cross@0.2.5
+      - name: Build server binaries
+        env:
+          TARGET: ${{ matrix.target }}
+          # PRs: compile + build-script gate only (no codegen/link). Main: full link gate.
+          CARGO_CMD: ${{ github.event_name == 'pull_request' && 'check' || 'build' }}
+        run: |
+          cross "$CARGO_CMD" --release --target "$TARGET" \
+            -p buzz-relay \
+            -p git-credential-nostr \
+            -p git-sign-nostr
+
+  windows-rust:
+    name: Windows Rust (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    # Covers the crates buzz-app ships in its Windows build. buzz-cli has
+    # non-Unix code branches that no Linux job type-checks.
+    timeout-minutes: 60
+    if: inputs.lane == 'required' && (github.event_name == 'push' || inputs.rust)
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      # MSVC needs windows.h (aws-lc-sys et al.), so this runs on a real Windows
+      # runner — hermit, used by the Linux jobs, does not provide MSVC. The
+      # toolchain (1.98.1, minimal profile plus clippy and rustfmt) comes from the
+      # repo-root rust-toolchain.toml, which the runner's preinstalled rustup
+      # honors on demand; the host triple already is x86_64-pc-windows-msvc.
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          key: windows-msvc
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Clippy (Windows-shipped crates)
+        run: cargo clippy -p buzz-cli -p buzz-audio-client --all-targets --target $env:TARGET -- -D warnings
+
+  results:
+    name: Results
+    if: ${{ always() }}
+    needs: [rust-lint, unit-tests, server-cross-compile, windows-rust]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      rust_lint_result: ${{ needs.rust-lint.result }}
+      unit_tests_result: ${{ needs.unit-tests.result }}
+      windows_rust_result: ${{ needs.windows-rust.result }}
+    steps:
+      - run: echo "Captured Rust job results"
