@@ -20,11 +20,13 @@ use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_A
 Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
 one second.
 
-On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
-expressions. Send a new `operation_id`, a higher `revision`, and the desired
-`channel_expr`, `message_expr`, `message_data_expr`, `group_key_expr`,
-`mentions_expr`, and `thread_key_expr`. Omitting an expression or sending
-`null` clears it. Caller-selected delivery requires `channel_expr`. Other settings, including `provider`, `community_host`,
+On the owner API, `PUT /v1/integrations/{id}` edits the CEL expressions.
+Send a new `operation_id`, a higher `revision`, and the desired
+`channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
+Omitting one of these four or sending `null` clears it. `mentions_expr` and
+`thread_key_expr` keep their stored value when omitted, so a client that does
+not know them cannot erase them. Send `null` to clear one, or a new expression
+to replace it. Caller-selected delivery requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
 ## Configure an individually owned integration
@@ -732,4 +734,4 @@ Finish rolling out every replica before you set `thread_key_expr` or
 queued thread replies as ordinary messages and posts them unthreaded, with no
 `e` or `p` tags. Its fan-out also evaluates `group_key_expr` and ignores
 `thread_key_expr`. Before you roll back after adopting either expression,
-clear both on every integration and wait until the queued messages drain.
+send `null` for both on every integration and wait until the queued messages drain.

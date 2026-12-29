@@ -1029,12 +1029,60 @@ async fn mentions_and_thread_key_expressions_are_validated_and_echoed() {
     assert_eq!(created["thread_key_expr"], config["thread_key_expr"]);
 
     let path = format!("/v1/integrations/{}", created["id"].as_str().unwrap());
-    let edit = serde_json::json!({
-        "operation_id": Uuid::new_v4(), "revision": 2, "message_expr": "payload.message",
-    });
-    let (status, cleared) = h.save("PUT", &path, &edit).await;
-    assert_eq!(status, StatusCode::OK, "{cleared}");
-    assert!(cleared["mentions_expr"].is_null() && cleared["thread_key_expr"].is_null());
+    let edit = |revision: i64, fields: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "operation_id": Uuid::new_v4(), "revision": revision, "message_expr": "payload.message",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        body
+    };
+
+    // A client that predates both fields omits them, and they survive its edit.
+    let omitted = edit(2, serde_json::json!({}));
+    let (status, kept) = h.save("PUT", &path, &omitted).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["message_expr"], "payload.message");
+    assert!(kept["group_key_expr"].is_null());
+    assert_eq!(kept["mentions_expr"], config["mentions_expr"]);
+    assert_eq!(kept["thread_key_expr"], config["thread_key_expr"]);
+
+    // `null` is a different request, not a retry of the one that omitted it.
+    let mut reused = omitted.clone();
+    reused["mentions_expr"] = serde_json::Value::Null;
+    let (status, refused) = h.save("PUT", &path, &reused).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "operation_conflict");
+
+    // Each field is edited on its own.
+    let mixed = edit(
+        3,
+        serde_json::json!({ "mentions_expr": "payload.owners", "thread_key_expr": null }),
+    );
+    let (status, updated) = h.save("PUT", &path, &mixed).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["mentions_expr"], "payload.owners");
+    assert!(updated["thread_key_expr"].is_null());
+    let (status, replayed) = h.save("PUT", &path, &mixed).await;
+    assert_eq!((status, replayed), (StatusCode::OK, updated));
+
+    let mixed = edit(
+        4,
+        serde_json::json!({ "mentions_expr": null, "thread_key_expr": "payload.parent" }),
+    );
+    let (status, updated) = h.save("PUT", &path, &mixed).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["mentions_expr"].is_null());
+    assert_eq!(updated["thread_key_expr"], "payload.parent");
+
+    let invalid = edit(
+        5,
+        serde_json::json!({ "mentions_expr": "payload.names ==" }),
+    );
+    let (status, refused) = h.save("PUT", &path, &invalid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["field"], "mentions_expr");
 }
 
 #[tokio::test]

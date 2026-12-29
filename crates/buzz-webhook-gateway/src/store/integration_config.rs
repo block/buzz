@@ -2,7 +2,7 @@
 //! channels, what it posts, and how it groups related deliveries. Every
 //! expression is CEL over `event` and `payload`, checked by the management
 //! API before it is stored.
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 /// How a delivery finds its destination channels.
@@ -56,7 +56,7 @@ pub struct IntegrationConfig {
     pub delivery_mode: DeliveryMode,
     /// Action for a repeated key from `group_key_expr`.
     pub group_key_action: GroupKeyAction,
-    /// CEL expressions replaced together by the management API.
+    /// CEL expressions, edited together through [`ExpressionsEdit`].
     #[serde(flatten)]
     pub expressions: IntegrationExpressions,
 }
@@ -131,6 +131,70 @@ impl IntegrationExpressions {
     }
 }
 
+/// An owner's edit of an integration's expressions. The first four are always
+/// replaced, so omitting one clears it. The later two are kept when omitted and
+/// cleared only by `null`, so a client that predates them cannot erase them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct ExpressionsEdit {
+    /// Replaces [`IntegrationExpressions::channel_expr`].
+    pub channel_expr: Option<String>,
+    /// Replaces [`IntegrationExpressions::message_expr`].
+    pub message_expr: Option<String>,
+    /// Replaces [`IntegrationExpressions::message_data_expr`].
+    pub message_data_expr: Option<String>,
+    /// Replaces [`IntegrationExpressions::group_key_expr`].
+    pub group_key_expr: Option<String>,
+    /// `None` keeps the stored expression; `Some(None)` clears it.
+    #[serde(default, deserialize_with = "present")]
+    pub mentions_expr: Option<Option<String>>,
+    /// `None` keeps the stored expression; `Some(None)` clears it.
+    #[serde(default, deserialize_with = "present")]
+    pub thread_key_expr: Option<Option<String>>,
+}
+
+/// Runs only when the field is in the request, so `null` differs from absent.
+fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(value).map(Some)
+}
+
+impl ExpressionsEdit {
+    /// The expressions an integration holding `current` has after this edit.
+    pub(crate) fn applied_to(&self, current: &IntegrationExpressions) -> IntegrationExpressions {
+        let edited = |edit: &Option<Option<String>>, current: &Option<String>| {
+            edit.as_ref().unwrap_or(current).clone()
+        };
+        IntegrationExpressions {
+            channel_expr: self.channel_expr.clone(),
+            message_expr: self.message_expr.clone(),
+            message_data_expr: self.message_data_expr.clone(),
+            group_key_expr: self.group_key_expr.clone(),
+            mentions_expr: edited(&self.mentions_expr, &current.mentions_expr),
+            thread_key_expr: edited(&self.thread_key_expr, &current.thread_key_expr),
+        }
+    }
+
+    /// The expressions this edit sets, without any it keeps.
+    pub(crate) fn supplied(&self) -> IntegrationExpressions {
+        self.applied_to(&IntegrationExpressions::default())
+    }
+
+    /// Omitting a later expression hashes as requests did before it existed. An
+    /// explicit `null` is marked, so it is not taken for a retry of one of those.
+    pub(super) fn fingerprint(&self, hasher: &mut Sha256) {
+        self.supplied().fingerprint(hasher);
+        for (name, edit) in [
+            ("mentions_expr", &self.mentions_expr),
+            ("thread_key_expr", &self.thread_key_expr),
+        ] {
+            if matches!(edit, Some(None)) {
+                hasher.update(b"\x03");
+                hasher.update(name.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
+    }
+}
+
 impl IntegrationConfig {
     /// Feed every field into an operation fingerprint. Each expression is
     /// length-prefixed so no expression collides with another request's, and
@@ -159,6 +223,36 @@ mod tests {
         earlier.update(b"\0\0\0\0");
         earlier.update(b"reply_in_thread");
         assert_eq!(hasher.finalize(), earlier.finalize());
+    }
+
+    #[test]
+    fn an_edit_fingerprints_omitted_null_and_set_expressions_apart() {
+        let digest = |body: serde_json::Value| {
+            let mut hasher = Sha256::new();
+            serde_json::from_value::<ExpressionsEdit>(body)
+                .unwrap()
+                .fingerprint(&mut hasher);
+            hasher.finalize()
+        };
+        let omitted = digest(serde_json::json!({}));
+        assert_eq!(
+            omitted,
+            Sha256::digest(b"\0\0\0\0"),
+            "matches earlier edits"
+        );
+        let mut seen = vec![omitted];
+        for body in [
+            serde_json::json!({ "mentions_expr": null }),
+            serde_json::json!({ "thread_key_expr": null }),
+            serde_json::json!({ "mentions_expr": null, "thread_key_expr": null }),
+            serde_json::json!({ "mentions_expr": "payload.x" }),
+            serde_json::json!({ "thread_key_expr": "payload.x" }),
+            serde_json::json!({ "mentions_expr": "payload.x", "thread_key_expr": null }),
+        ] {
+            let d = digest(body.clone());
+            assert!(!seen.contains(&d), "{body}");
+            seen.push(d);
+        }
     }
 
     #[test]

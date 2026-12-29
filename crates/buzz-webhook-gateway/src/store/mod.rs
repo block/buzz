@@ -8,7 +8,7 @@ mod memory;
 mod outbox;
 
 pub use integration_config::{
-    DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
+    DeliveryMode, ExpressionsEdit, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
 };
 
 /// The in-memory reference store, for tests here and in `tests/`. Not for production use.
@@ -127,10 +127,10 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the CEL expressions on an existing integration.
+    /// Edit only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<OwnerEdit>,
-        expressions: IntegrationExpressions,
+        expressions: ExpressionsEdit,
     },
     PutSecret {
         binding: Option<OwnerEdit>,
@@ -657,7 +657,7 @@ pub fn transition(
         (Mutation::CreateIntegration { .. }, Some(_)) => return Err(ApplyOutcome::Conflict),
         (_, None) => return Err(ApplyOutcome::NotFound),
         (Mutation::ReplaceExpressions { expressions, .. }, Some(mut existing)) => {
-            existing.config.expressions = expressions.clone();
+            existing.config.expressions = expressions.applied_to(&existing.config.expressions);
             existing
         }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,
