@@ -512,9 +512,23 @@ async fn propose(
             "only channel_rename carries an event",
         ));
     }
-    let target_community = validate_intent(state, kind, &body.intent).await?;
     let proposer = signer.to_bytes();
     check_eligible(state, &proposer).await?;
+    // A retried rename keeps its stored target: its community may have been
+    // archived since, and the store refuses any other kind, intent or proposer.
+    let stored = match kind {
+        Kind::ChannelRename => state
+            .db
+            .control_plane()
+            .get_operator_command(id)
+            .await
+            .map_err(db_error)?,
+        _ => None,
+    };
+    let target_community = match stored {
+        Some(command) => command.target_community,
+        None => validate_intent(state, kind, &body.intent).await?,
+    };
     let step = state
         .db
         .control_plane()

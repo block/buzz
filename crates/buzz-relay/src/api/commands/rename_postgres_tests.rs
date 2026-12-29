@@ -297,3 +297,102 @@ async fn an_approval_after_the_community_is_archived_is_refused() {
         old
     );
 }
+
+/// The proposer retrying an executed rename after its community is archived
+/// gets the saved receipt, even with the host still in this pod's cache; the
+/// outstanding publication stays owed rather than reaching an archived host.
+/// Mutation: validate the retried intent, or publish through the cache → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_retry_after_the_community_is_archived_returns_the_receipt() {
+    let (state, _scratch) = scratch_state("rename_retry_archived").await;
+    let owner = Keys::generate();
+    let host = format!("rename-retry-{}.test", Uuid::new_v4().simple());
+    let buzz_db::CreateCommunityWithOwnerResult::Created(created) = state
+        .db
+        .create_community_with_owner(
+            buzz_db::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &state.relay_keypair,
+        )
+        .await
+        .expect("create community")
+        .outcome
+    else {
+        panic!("community");
+    };
+    let tenant = buzz_core::TenantContext::resolved(created.id, &host);
+    let (a, b) = (Keys::generate(), Keys::generate());
+    grant_operator(&state, &a).await;
+    grant_operator(&state, &b).await;
+    set_signer_mode(&state, 2).await;
+    let channel = create_channel(&state, &tenant, &owner, &[]).await;
+    let scope = || buzz_db::Scope::Channel(tenant.community(), channel);
+    let old = state.db.get_channel(scope()).await.expect("channel").name;
+    let intent = json!({
+        "community_host": host,
+        "channel_id": channel,
+        "expected_name": old,
+        "new_name": "retried",
+    });
+    let cp = state.db.control_plane();
+    let id = Uuid::new_v4();
+    cp.propose_operator_command(NewCommand {
+        id,
+        kind: "channel_rename",
+        intent: &intent,
+        target_community: Some(*created.id.as_uuid()),
+        proposed_by: &a.public_key().to_bytes(),
+    })
+    .await
+    .expect("propose");
+    let Step::Execute(completion) = cp
+        .approve_operator_command(id, &b.public_key().to_bytes())
+        .await
+        .expect("approve")
+    else {
+        panic!("the approval completes the quorum");
+    };
+    let h = channel.to_string();
+    let rename = event(&b, &[&["h", &h], &["name", "retried"]]);
+    let (completion, receipt) =
+        super::rename(&state, completion, &intent, Some(&rename), &b.public_key())
+            .await
+            .expect("rename");
+    completion
+        .finish_with_effects(&receipt, Some(&json!({ "effect": "publish_discovery" })))
+        .await
+        .expect("finish");
+    crate::tenant::bind_community(state.as_ref(), &host)
+        .await
+        .expect("warm the host cache");
+    state
+        .db
+        .archive_community_owned_by(
+            buzz_db::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &buzz_core::tenant::relay_url_authority(&state.config.relay_url),
+        )
+        .await
+        .expect("archive community")
+        .expect("owned community");
+
+    let body =
+        serde_json::to_vec(&json!({ "kind": "channel_rename", "intent": intent })).expect("body");
+    let response = crate::api::commands::propose(&state, &a.public_key(), id, &body)
+        .await
+        .expect("the retry returns the receipt");
+    assert_eq!(
+        response.0["receipt"]["new_name"], "retried",
+        "{}",
+        response.0
+    );
+    assert!(!response.0["effects_pending"].is_null(), "{}", response.0);
+    let stored = cp.get_operator_command(id).await.unwrap().unwrap();
+    assert!(
+        stored.effects_pending.is_some(),
+        "the publication stays owed"
+    );
+}

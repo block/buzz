@@ -162,7 +162,8 @@ pub(super) async fn after_commit(state: &Arc<AppState>, receipt: &Value) -> bool
         tracing::warn!("channel_rename receipt without host or channel");
         return true;
     };
-    let tenant = match crate::tenant::bind_community(state.as_ref(), host).await {
+    // Uncached: another pod's warm cache may still serve an archived host.
+    let tenant = match crate::tenant::bind_community(&state.db, host).await {
         Ok(tenant) => tenant,
         Err(_) => {
             tracing::warn!(%host, "channel_rename discovery: community lookup failed");
