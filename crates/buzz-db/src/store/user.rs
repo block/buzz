@@ -608,6 +608,39 @@ pub async fn is_agent_owner(
     Ok(row.unwrap_or(false))
 }
 
+/// Whether `actor_pubkey` is the agent `target_pubkey`'s recorded owner, and
+/// whether the target is an active owner of `channel_id`. The role is a hint
+/// for choosing locks; callers re-read it under the channel lock.
+pub(crate) async fn agent_ownership_and_owner_role(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    target_pubkey: &[u8],
+    actor_pubkey: &[u8],
+) -> Result<(bool, bool)> {
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let row = sqlx::query_as::<_, (bool, bool)>(
+        "SELECT u.agent_owner_pubkey = $3, \
+                EXISTS (SELECT 1 FROM channel_members cm \
+                         WHERE cm.community_id = u.community_id AND cm.channel_id = $4 \
+                           AND cm.pubkey = u.pubkey AND cm.role = 'owner' \
+                           AND cm.removed_at IS NULL) \
+           FROM users u \
+          WHERE u.community_id = $1 AND u.pubkey = $2 AND u.agent_owner_pubkey IS NOT NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(target_pubkey)
+    .bind(actor_pubkey)
+    .bind(channel_id)
+    .fetch_optional(&mut *connection)
+    .await?;
+    Ok(row.unwrap_or((false, false)))
+}
+
 /// Set the channel_add_policy for a user.
 /// Returns an error if the pubkey is not found (rows_affected == 0).
 /// Returns an error if `policy` is not one of the valid ENUM values.

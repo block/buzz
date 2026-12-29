@@ -34,8 +34,6 @@ const DEFAULT_REFRESH_INTERVAL: &str = "30s";
 /// They apply when an index is created and never to a live one: an operator
 /// changes `refresh_interval` and `number_of_replicas` on a live index with
 /// `PUT /<index>/_settings`, and a different shard count needs a new index.
-/// Amazon OpenSearch Serverless manages shards and replicas itself, so the
-/// counts are refused when signing for `aoss`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexSettings {
     /// `index.number_of_shards`; `None` leaves the cluster's default.
@@ -168,8 +166,8 @@ impl std::fmt::Debug for OpenSearchConfig {
 /// token, container role, instance role) and are reloaded before they expire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AwsSigV4 {
-    /// Signing service name: `es` for a managed domain, `aoss` for a
-    /// Serverless collection.
+    /// Signing service name: always `es`, an Amazon OpenSearch Service
+    /// domain's.
     pub service: String,
     /// AWS region of the cluster, for example `us-east-1`.
     pub region: String,
@@ -228,7 +226,8 @@ impl OpenSearchConfig {
 
     /// Add AWS SigV4 request signing to the OpenSearch settings.
     /// `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` turns it on and names the signing
-    /// service: `es` for a managed domain, `aoss` for a Serverless collection.
+    /// service, which must be `es`: an Amazon OpenSearch Service domain.
+    /// OpenSearch Serverless (`aoss`) is not supported and is refused.
     /// The region is `BUZZ_OPENSEARCH_AWS_REGION`, or else the AWS
     /// environment's own (`aws_region`). Empty values count as unset.
     ///
@@ -252,8 +251,8 @@ impl OpenSearchConfig {
         let Some(mut opensearch) = opensearch else {
             return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE needs BUZZ_OPENSEARCH_URL".into());
         };
-        if !matches!(service.as_str(), "es" | "aoss") {
-            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es (a managed domain) or aoss (a Serverless collection)".into());
+        if service != "es" {
+            return Err("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es: Amazon OpenSearch Service domains are supported, OpenSearch Serverless (aoss) is not".into());
         }
         if opensearch.basic_auth.is_some() {
             return Err("set BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE or BUZZ_OPENSEARCH_USERNAME and BUZZ_OPENSEARCH_PASSWORD, not both".into());
@@ -270,11 +269,6 @@ impl OpenSearchConfig {
     /// `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`. Empty values count as unset,
     /// unset ones keep the defaults, and an invalid one is refused, as is any
     /// of them without `BUZZ_OPENSEARCH_URL`.
-    ///
-    /// Call it after [`OpenSearchConfig::with_aws_sigv4`]: when signing is
-    /// for `aoss`, Amazon OpenSearch Serverless manages shards and replicas
-    /// itself, so `BUZZ_OPENSEARCH_INDEX_SHARDS` and
-    /// `BUZZ_OPENSEARCH_INDEX_REPLICAS` are refused.
     pub fn with_index_settings(
         opensearch: Option<Self>,
         shards: Option<String>,
@@ -287,13 +281,6 @@ impl OpenSearchConfig {
         let Some(mut opensearch) = opensearch else {
             return Err("BUZZ_OPENSEARCH_INDEX_SHARDS, BUZZ_OPENSEARCH_INDEX_REPLICAS and BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL need BUZZ_OPENSEARCH_URL".into());
         };
-        let serverless = opensearch
-            .aws_sigv4
-            .as_ref()
-            .is_some_and(|sigv4| sigv4.service == "aoss");
-        if serverless && (settings.shards.is_some() || settings.replicas.is_some()) {
-            return Err("BUZZ_OPENSEARCH_INDEX_SHARDS and BUZZ_OPENSEARCH_INDEX_REPLICAS cannot be set with BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE=aoss: OpenSearch Serverless manages shards and replicas itself".into());
-        }
         opensearch.index_settings = settings;
         Ok(Some(opensearch))
     }
@@ -420,25 +407,39 @@ mod tests {
         );
         assert!(basic.unwrap().unwrap().basic_auth.is_some());
 
-        for (service, region, aws_region, expected) in [
-            ("aoss", some("eu-west-1"), some("us-east-1"), "eu-west-1"),
-            ("es", None, some("us-east-1"), "us-east-1"),
+        for (region, aws_region, expected) in [
+            (some("eu-west-1"), some("us-east-1"), "eu-west-1"),
+            (None, some("us-east-1"), "us-east-1"),
         ] {
             let signed = OpenSearchConfig::with_aws_sigv4(
                 cluster(None, None),
-                some(service),
+                some("es"),
                 region,
                 aws_region,
             );
             let signed = signing(signed.unwrap()).unwrap();
             assert_eq!(
                 (signed.service.as_str(), signed.region.as_str()),
-                (service, expected)
+                ("es", expected)
             );
         }
 
+        // OpenSearch Serverless is refused at startup, naming what is
+        // supported.
+        let refused = OpenSearchConfig::with_aws_sigv4(
+            cluster(None, None),
+            some("aoss"),
+            some("us-east-1"),
+            None,
+        )
+        .expect_err("Serverless is not supported");
+        assert!(
+            refused.contains("must be es") && refused.contains("Serverless (aoss) is not"),
+            "{refused}"
+        );
+
         for (opensearch, service, region, aws_region, why) in [
-            (cluster(None, None), some("aoss"), None, None, "no region"),
+            (cluster(None, None), some("es"), None, None, "no region"),
             (
                 cluster(None, None),
                 some("s3"),
@@ -448,12 +449,12 @@ mod tests {
             ),
             (
                 cluster(some("relay"), some("secret")),
-                some("aoss"),
+                some("es"),
                 some("us-east-1"),
                 None,
                 "with basic auth",
             ),
-            (None, some("aoss"), some("us-east-1"), None, "no URL"),
+            (None, some("es"), some("us-east-1"), None, "no URL"),
             (
                 cluster(None, None),
                 None,
@@ -532,16 +533,14 @@ mod tests {
             "without a URL"
         );
 
-        let signed = |service: &str| {
-            OpenSearchConfig::with_aws_sigv4(cluster(), some(service), some("us-east-1"), None)
-                .unwrap()
-        };
-        let on = |service: &str, shards, replicas, refresh| {
-            OpenSearchConfig::with_index_settings(signed(service), shards, replicas, refresh)
-                .map(|config| config.unwrap().index_settings)
-        };
+        let signed =
+            OpenSearchConfig::with_aws_sigv4(cluster(), some("es"), some("us-east-1"), None)
+                .unwrap();
         assert_eq!(
-            on("es", some("3"), some("1"), None).unwrap(),
+            OpenSearchConfig::with_index_settings(signed, some("3"), some("1"), None)
+                .unwrap()
+                .unwrap()
+                .index_settings,
             IndexSettings {
                 shards: Some(3),
                 replicas: Some(1),
@@ -549,16 +548,5 @@ mod tests {
             },
             "a managed domain takes the counts"
         );
-        assert_eq!(
-            on("aoss", None, None, some("5s")).unwrap().refresh_interval,
-            "5s",
-            "Serverless takes the refresh interval"
-        );
-        for (shards, replicas, why) in [
-            (some("3"), None, "shards on Serverless"),
-            (None, some("0"), "replicas on Serverless"),
-        ] {
-            assert!(on("aoss", shards, replicas, None).is_err(), "{why}");
-        }
     }
 }

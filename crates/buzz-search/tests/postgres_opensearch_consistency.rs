@@ -886,25 +886,28 @@ async fn connect() -> Db {
     db
 }
 
-/// Leave nothing of an earlier, failed run for this one to index.
-async fn reset(db: &Db) {
+/// Leave nothing of an earlier, failed run for this one to index, and record
+/// and create a generation of this run's own through `base`, with every
+/// earlier community's backfill complete in it. Returns `base` aimed at it.
+async fn reset(db: &Db, base: &SearchIndex) -> SearchIndex {
     sqlx::query("DELETE FROM search_outbox")
         .execute(db.pool())
         .await
         .expect("clear outbox");
-    // Each run indexes into an index of its own, which the indexer adopts.
     sqlx::query("DELETE FROM search_index_generations")
         .execute(db.pool())
         .await
         .expect("forget earlier indexes");
+    let index = search_suite::recorded_index(db, base).await;
     sqlx::query(
-        "INSERT INTO search_backfill (community_id, enqueued, completed_at) \
-         SELECT id, 0, now() FROM communities \
-         ON CONFLICT (community_id) DO UPDATE SET completed_at = now()",
+        "INSERT INTO search_backfill (community_id, enqueued, completed_at, generation) \
+         SELECT id, 0, now(), 1 FROM communities \
+         ON CONFLICT (community_id) DO UPDATE SET completed_at = now(), generation = 1",
     )
     .execute(db.pool())
     .await
     .expect("complete earlier backfills");
+    index
 }
 
 async fn setup_world(db: &Db, rng: &mut StdRng, seed: u64) -> World {
@@ -1249,8 +1252,8 @@ async fn upstream(method: reqwest::Method, path: &str, body: Option<Value>) -> V
 }
 
 /// Check the index against Postgres and the model; returns the violations.
-async fn verify(db: &Db, world: &World, prefix: &str) -> Vec<String> {
-    let alias = format!("{prefix}messages");
+async fn verify(db: &Db, world: &World, index: &str) -> Vec<String> {
+    let alias = index;
     let mut violations = Vec::new();
     let depth = search_outbox::depth(db.pool()).await.expect("depth");
     if depth != 0 {
@@ -1347,9 +1350,13 @@ async fn verify(db: &Db, world: &World, prefix: &str) -> Vec<String> {
                     "{event}: text matches {matched:?}, want {want_token}"
                 ));
             }
+            // The document keeps the message text; no message here has a
+            // link or media, so it has no facets.
             let fields = json!({
                 "community": community.as_uuid().to_string(),
                 "event_id": event,
+                "content": row.content,
+                "has": [],
                 "kind": row.kind,
                 "author": row.author,
                 "channel": row.channel,
@@ -1392,15 +1399,13 @@ struct RunReport {
 }
 
 async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
-    reset(db).await;
+    let prefix = format!("cons-{}-", Uuid::new_v4().simple());
+    let direct = reset(db, &opensearch_client(&prefix)).await;
     let mut rng = StdRng::seed_from_u64(seed);
     let plan = plan(seed, &mut rng);
     let world = Arc::new(setup_world(db, &mut rng, seed).await);
     stored_history(db, &world, &mut rng).await;
 
-    let prefix = format!("cons-{}-", Uuid::new_v4().simple());
-    let direct = opensearch_client(&prefix);
-    direct.ensure().await.expect("create index");
     let proxy = Arc::new(Proxy::start(seed).await);
     let indexer = |workers: usize| {
         Indexer::new(db.clone(), proxy.index(&prefix))
@@ -1492,7 +1497,7 @@ async fn run(db: &Db, seed: u64, ops: usize) -> Result<RunReport, Vec<String>> {
             "the outbox did not drain within 120 s; last drain error: {last_error:?}"
         ));
     }
-    violations.extend(verify(db, &world, &prefix).await);
+    violations.extend(verify(db, &world, direct.index_name()).await);
     let report = RunReport {
         messages: world.messages.lock().expect("model").len(),
         bulks: proxy.state.bulks.load(Ordering::Relaxed),

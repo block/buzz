@@ -35,6 +35,7 @@ pub enum Provider {
     Github,
     Launchdarkly,
     Pagerduty,
+    Rootly,
     Internal,
 }
 
@@ -46,6 +47,7 @@ impl Provider {
             Provider::Github => "github",
             Provider::Launchdarkly => "launchdarkly",
             Provider::Pagerduty => "pagerduty",
+            Provider::Rootly => "rootly",
             Provider::Internal => "internal",
         }
     }
@@ -57,6 +59,7 @@ impl Provider {
             "github" => Some(Provider::Github),
             "launchdarkly" => Some(Provider::Launchdarkly),
             "pagerduty" => Some(Provider::Pagerduty),
+            "rootly" => Some(Provider::Rootly),
             "internal" => Some(Provider::Internal),
             _ => None,
         }
