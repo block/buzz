@@ -830,14 +830,7 @@ mod tests {
             }
         });
 
-        let config = crate::opensearch::OpenSearchConfig {
-            url: format!("http://{addr}"),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        };
-        let index = SearchIndex::new(&config).expect("index client");
+        let index = crate::opensearch::test_client(&format!("http://{addr}"), "test-");
         let mut backend = OpenSearchBackend::new(index, Selection::Fixed(BackendSetting::Shadow));
         backend.set_shadow_deadline(Duration::from_secs(30));
 
@@ -897,14 +890,7 @@ mod tests {
                 .filter_map(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
                 .sum()
         };
-        let config = crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:1".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        };
-        let index = SearchIndex::new(&config).expect("index client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:1", "test-");
         let query = SearchQuery {
             community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
             q: "deploy".into(),
@@ -959,14 +945,7 @@ mod tests {
             }))
         };
 
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:9200".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:9200", "test-");
 
         let query = SearchQuery {
             community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),

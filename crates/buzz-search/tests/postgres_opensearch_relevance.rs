@@ -10,7 +10,7 @@
 mod search_suite;
 
 use buzz_core::CommunityId;
-use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchSort};
+use buzz_search::{SearchMode, SearchQuery, SearchSort};
 use search_suite::{insert_event, mk_community, rand_bytes32, Backend, Fixture};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -48,19 +48,10 @@ async fn post(pool: &PgPool, community: CommunityId, content: &str, age: i64) ->
 
 fn query(community: CommunityId, q: &str, mode: SearchMode, sort: SearchSort) -> SearchQuery {
     SearchQuery {
-        community,
-        q: q.into(),
-        channel_scope: ChannelScope::Any,
-        kinds: None,
-        authors: None,
-        since: None,
-        until: None,
-        page: 1,
         per_page: 50,
         mode,
         sort,
-        from: None,
-        has: Vec::new(),
+        ..search_suite::search_query(community, q)
     }
 }
 

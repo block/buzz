@@ -315,6 +315,9 @@ holding a write-blocking lock. Scans that do not block writes, such as
   from a top-level `DO` block with `COMMIT` (outside any `BEGIN`) or from a
   psql or shell loop; never with `CREATE FUNCTION` or `CREATE PROCEDURE`,
   even a temporary one. Once the framework ships, new repairs MUST use it.
+  One exception: a repair MAY still be such a script when proving it needs a
+  read of the whole table that cannot finish within the framework's validation
+  timeout on a large deployment. The PR MUST say so and how it was checked.
 - A repair script MUST respect community deletion, as
   [ARCHITECTURE.md](../ARCHITECTURE.md) § *Supported Writer Contract*
   requires of operator maintenance. Each batch MUST take
