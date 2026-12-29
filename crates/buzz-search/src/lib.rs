@@ -320,7 +320,7 @@ impl SearchService {
     ) -> Result<Option<opensearch::SearchIndex>, SearchError> {
         match (engine, &self.opensearch) {
             (backend::Engine::Postgres, _) if !query.has.is_empty() => {
-                Err(SearchError::Unsupported("search_has requires OpenSearch"))
+                Err(SearchError::Unsupported(backend::HAS_REQUIRES_OPENSEARCH))
             }
             (backend::Engine::Postgres, _) => Ok(None),
             (backend::Engine::OpenSearch, None) => {
