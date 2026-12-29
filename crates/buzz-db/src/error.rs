@@ -238,6 +238,17 @@ impl DbError {
         matches!(self, DbError::Unavailable(_))
     }
 
+    /// Stable error classes for live authorization metrics and logs.
+    pub fn authorization_failure_class(&self) -> &'static str {
+        match self.driver() {
+            Some(sqlx::Error::PoolTimedOut) => "pool_timeout",
+            Some(sqlx::Error::PoolClosed) => "pool_closed",
+            Some(sqlx::Error::Io(_)) => "io_error",
+            _ if self.is_statement_cancelled() => "statement_cancelled",
+            _ => "database_error",
+        }
+    }
+
     /// The driver error inside any driver variant.
     pub(crate) fn driver(&self) -> Option<&sqlx::Error> {
         use DbError as E;

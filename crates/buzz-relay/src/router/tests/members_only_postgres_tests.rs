@@ -391,6 +391,9 @@ mod postgres_tests {
         set_policy(&state, &operator, open.id, &open_host, true).await;
         dropped(&mut stranger_open).await;
         refused(addr, &open_host, &nostr::Keys::generate()).await;
+        // The periodic backstop must agree with the immediate policy change:
+        // closing an open community doesn't invalidate a still-valid owner proof.
+        assert_eq!(state.revalidate_live_authorizations().await, 0);
         for client in [&mut owner_open, &mut owner_agent_open] {
             alive(client).await;
         }
@@ -398,7 +401,7 @@ mod postgres_tests {
         // Reopening drops nothing and admits strangers again.
         set_policy(&state, &operator, open.id, &open_host, false).await;
         let mut stranger_open = admitted(addr, &open_host, &stranger, None).await;
-        assert_eq!(state.revalidate_live_communities().await, 0);
+        assert_eq!(state.revalidate_live_authorizations().await, 0);
 
         // The writer refuses a host that no longer names the locked row.
         assert!(matches!(
@@ -418,7 +421,7 @@ mod postgres_tests {
             .await
             .unwrap();
         alive(&mut stranger_open).await;
-        assert_eq!(state.revalidate_live_communities().await, 1);
+        assert_eq!(state.revalidate_live_authorizations().await, 1);
         dropped(&mut stranger_open).await;
         set_policy(&state, &operator, open.id, &open_host, false).await;
 

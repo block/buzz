@@ -36,6 +36,11 @@ use crate::connection::{ConnectionSubscriptions, RestartClose};
 use crate::nip_fi_core::NipFiSession;
 use crate::subscription::SubscriptionRegistry;
 
+mod live_authorization;
+use live_authorization::LiveAuthorizationRecord;
+pub(crate) use live_authorization::OwnerGrant;
+pub use live_authorization::LIVE_AUTHORIZATION_REVALIDATION_INTERVAL;
+
 pub(crate) type ScopedPubkeyKey = (CommunityId, [u8; 32]);
 
 /// Why a community-bound socket is being asked to stop.
@@ -54,6 +59,8 @@ pub(crate) enum CommunityDisconnectReason {
     /// Root-socket ban or roster removal. Its `OK false` frame carries the
     /// reason, so the close stays bare.
     Removed,
+    /// The relay could not re-establish the socket's access decision.
+    AuthorizationUnavailable,
 }
 
 impl CommunityDisconnectReason {
@@ -64,6 +71,7 @@ impl CommunityDisconnectReason {
             Self::CommunityDeleted => "community_deleted",
             Self::AuthPolicyUpgraded => "auth_policy_upgraded",
             Self::AuthorizationDenied => "authorization_denied",
+            Self::AuthorizationUnavailable => "authorization_unavailable",
             Self::AccessRevoked => "access_revoked",
             Self::Removed => "removed",
         }
@@ -87,6 +95,12 @@ impl CommunityDisconnectReason {
                 code: axum::extract::ws::close_code::POLICY,
                 reason: WsUtf8Bytes::from_static("authorization denied"),
             })),
+            Self::AuthorizationUnavailable => {
+                WsMessage::Close(Some(axum::extract::ws::CloseFrame {
+                    code: axum::extract::ws::close_code::POLICY,
+                    reason: WsUtf8Bytes::from_static("authorization unavailable"),
+                }))
+            }
             Self::AccessRevoked => WsMessage::Close(Some(axum::extract::ws::CloseFrame {
                 code: axum::extract::ws::close_code::POLICY,
                 reason: WsUtf8Bytes::from_static("access revoked"),
@@ -122,6 +136,8 @@ pub(crate) struct CommunityConnectionControl {
     /// Owner proven by this session's own NIP-OA `auth` tag, never a stored
     /// link or a NIP-FI token owner; members-only retention reads only this.
     nip_oa_owner: Arc<std::sync::OnceLock<[u8; 32]>>,
+    /// Authoritative policy facts for durable per-member revalidation.
+    live_authorization: Arc<std::sync::Mutex<Option<LiveAuthorizationRecord>>>,
     /// Shadow-mode observation of this socket; no enforce path reads it.
     nip_fi_shadow: Arc<std::sync::OnceLock<Arc<crate::nip_fi_shadow_session::ShadowSession>>>,
     /// A shadow upgrade would-deny's line, owned by the connection task.
@@ -149,6 +165,7 @@ impl CommunityConnectionControl {
             pubkey: Arc::default(),
             owner: Arc::default(),
             nip_oa_owner: Arc::default(),
+            live_authorization: Arc::default(),
             nip_fi_shadow: Arc::default(),
             nip_fi_line: Arc::default(),
             nip_fi_enforce: Arc::default(),
@@ -308,13 +325,39 @@ impl CommunityConnectionControl {
         frame_tx: Option<&mpsc::Sender<WsMessage>>,
         enforce: fn(&crate::nip_fi_shadow::EnforceSession),
     ) {
+        self.publish_nip_fi_denial(
+            route,
+            buzz_auth::DenialClass::AuthorizationDenied,
+            frame_tx,
+            enforce,
+        );
+    }
+
+    fn publish_nip_fi_denial(
+        &self,
+        route: crate::nip_fi_session::NipFiWsRoute,
+        class: buzz_auth::DenialClass,
+        frame_tx: Option<&mpsc::Sender<WsMessage>>,
+        enforce: fn(&crate::nip_fi_shadow::EnforceSession),
+    ) {
         let slot = self
             .terminal_frame_tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reason = if class == buzz_auth::DenialClass::AuthorizationUnavailable {
+            CommunityDisconnectReason::AuthorizationUnavailable
+        } else {
+            CommunityDisconnectReason::AuthorizationDenied
+        };
         let won = self.reason_tx.send_if_modified(|current| match current {
-            None | Some(CommunityDisconnectReason::Removed) => {
-                *current = Some(CommunityDisconnectReason::AuthorizationDenied);
+            None => {
+                *current = Some(reason);
+                true
+            }
+            Some(CommunityDisconnectReason::Removed)
+                if class == buzz_auth::DenialClass::AuthorizationDenied =>
+            {
+                *current = Some(reason);
                 true
             }
             Some(_) => false,
@@ -328,10 +371,7 @@ impl CommunityConnectionControl {
             }
         }
         if let Some(tx) = frame_tx.or(slot.as_ref()) {
-            let _ = tx.try_send(crate::nip_fi_session::denial_frame(
-                route,
-                buzz_auth::DenialClass::AuthorizationDenied,
-            ));
+            let _ = tx.try_send(crate::nip_fi_session::denial_frame(route, class));
         }
     }
 
@@ -365,10 +405,24 @@ impl CommunityConnectionControl {
     /// transition on the root connection's `terminal_ctrl_tx` (drained first
     /// by `send_loop` on cancel), then cancels.
     pub(crate) fn manager_disconnect_nip_fi(&self, frame_tx: &mpsc::Sender<WsMessage>) {
-        self.publish_authorization_denied(
-            crate::nip_fi_session::NipFiWsRoute::Root,
-            Some(frame_tx),
+        self.manager_disconnect_nip_fi_with_class(
+            frame_tx,
+            buzz_auth::DenialClass::AuthorizationDenied,
             crate::nip_fi_shadow::EnforceSession::revoke,
+        );
+    }
+
+    fn manager_disconnect_nip_fi_with_class(
+        &self,
+        frame_tx: &mpsc::Sender<WsMessage>,
+        class: buzz_auth::DenialClass,
+        enforce: fn(&crate::nip_fi_shadow::EnforceSession),
+    ) {
+        self.publish_nip_fi_denial(
+            crate::nip_fi_session::NipFiWsRoute::Root,
+            class,
+            Some(frame_tx),
+            enforce,
         );
         self.cancel.cancel();
     }
@@ -417,26 +471,38 @@ impl CommunityConnectionControl {
     /// `authorization_denied` transition, so its client sees the same denial
     /// as any other NIP-FI refusal; an Off-mode socket closes `AccessRevoked`.
     /// Neither overwrites a terminal response already chosen.
-    fn revoke_access(&self) {
+    fn disconnect_live_authorization(
+        &self,
+        route: crate::nip_fi_session::NipFiWsRoute,
+        class: buzz_auth::DenialClass,
+    ) {
         let nip_fi = self
             .proven_identity
             .read()
             .is_ok_and(|id| id.as_ref().is_some_and(|id| id.nip_fi.is_some()));
         if nip_fi {
-            self.publish_authorization_denied(
-                crate::nip_fi_session::NipFiWsRoute::Audio,
-                None,
-                |_| {},
-            );
+            self.publish_nip_fi_denial(route, class, None, |_| {});
         } else {
+            let reason = if class == buzz_auth::DenialClass::AuthorizationUnavailable {
+                CommunityDisconnectReason::AuthorizationUnavailable
+            } else {
+                CommunityDisconnectReason::AccessRevoked
+            };
             self.reason_tx.send_if_modified(|current| {
                 current.is_none() && {
-                    *current = Some(CommunityDisconnectReason::AccessRevoked);
+                    *current = Some(reason);
                     true
                 }
             });
         }
         self.cancel.cancel();
+    }
+
+    fn revoke_access(&self) {
+        self.disconnect_live_authorization(
+            crate::nip_fi_session::NipFiWsRoute::Audio,
+            buzz_auth::DenialClass::AuthorizationDenied,
+        );
     }
 }
 
@@ -1745,7 +1811,7 @@ pub struct AppState {
     pub conn_manager: Arc<ConnectionManager>,
     /// Lifecycle cancellation for every long-lived socket, including huddle audio.
     pub community_connections: Arc<CommunityConnectionRegistry>,
-    /// Stops only the periodic lifecycle revalidator during graceful shutdown.
+    /// Stops periodic community and live-authorization revalidation at shutdown.
     pub community_revalidator_cancel: CancellationToken,
     /// Cancels push claims and in-flight delivery on process shutdown.
     pub push_cancel: CancellationToken,
@@ -3174,8 +3240,10 @@ impl AppState {
             .await
     }
 
-    /// Revalidate lifecycle, effective FI policy and members-only admission
-    /// for every locally bound community.
+    /// Revalidate lifecycle and effective FI policy for every locally bound community.
+    /// Keep the independent members-only roster sweep in every mode: a policy
+    /// switch on another pod can still revoke nonmembers when the authorization
+    /// worker cannot read `users` but the community policy and roster are readable.
     ///
     /// Reads the writer by immutable ID, independent of host-cache/pubsub delivery.
     /// Failed reads retain sockets until a later sweep; late registrations are
@@ -4100,6 +4168,74 @@ pub(crate) mod tests {
             text.contains("authorization denied"),
             "denial frame must contain 'authorization denied'; got: {text}"
         );
+    }
+
+    /// Live policy failures close root sockets without attributing them to
+    /// the NIP-FI deny set, just as the audio registry does.
+    #[test]
+    fn live_revalidation_does_not_record_deny_set_revocation() {
+        for class in [
+            buzz_auth::DenialClass::AuthorizationDenied,
+            buzz_auth::DenialClass::AuthorizationUnavailable,
+        ] {
+            let (records, lines, _, ()) =
+                crate::nip_fi_shadow::tests::enforce_observed(async {}, |()| async move {
+                    let manager = ConnectionManager::new();
+                    let community = buzz_core::CommunityId::from_uuid(Uuid::new_v4());
+                    let conn_id = Uuid::new_v4();
+                    let key = nostr::Keys::generate().public_key();
+                    let (tx, _rx) = mpsc::channel(8);
+                    let (ctrl_tx, _ctrl_rx) = mpsc::channel(8);
+                    let (terminal_tx, mut terminal_rx) = mpsc::channel(1);
+                    let cancel = CancellationToken::new();
+                    let control = CommunityConnectionControl::new(cancel.clone());
+                    let reason = control.disconnect_reason();
+                    control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
+                        "ws",
+                        crate::nip_fi_shadow::BOUND.into(),
+                        Some(key),
+                    ));
+                    control.nip_fi_enforce().expect("attached").admit(key);
+                    manager.register(
+                        conn_id,
+                        tx,
+                        ctrl_tx,
+                        terminal_tx,
+                        None,
+                        cancel.clone(),
+                        community,
+                        Arc::new(AtomicU8::new(0)),
+                        Arc::new(Mutex::new(HashMap::new())),
+                        3,
+                        control,
+                    );
+                    manager.set_authenticated_identity(
+                        conn_id,
+                        key.to_bytes().to_vec(),
+                        Some(NipFiSession::new("test-issuer", None)),
+                    );
+                    assert!(manager.disconnect_live_authorization(community, conn_id, class));
+                    assert!(cancel.is_cancelled());
+                    assert_eq!(
+                        *reason.borrow(),
+                        Some(
+                            if class == buzz_auth::DenialClass::AuthorizationUnavailable {
+                                CommunityDisconnectReason::AuthorizationUnavailable
+                            } else {
+                                CommunityDisconnectReason::AuthorizationDenied
+                            }
+                        ),
+                    );
+                    assert!(terminal_rx.try_recv().is_ok(), "terminal denial frame");
+                });
+            assert_eq!(records.iter().filter(|r| *r == "ws admit/admit").count(), 1);
+            assert!(
+                records
+                    .iter()
+                    .all(|r| !r.contains("end/") && !r.contains("deny/")),
+                "{class:?} must not be attributed to the deny set: {lines:?}"
+            );
+        }
     }
 
     #[test]
