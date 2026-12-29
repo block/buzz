@@ -66,22 +66,22 @@ This command shares the serving relay container's memory limit. Pod replacement 
 
 ## 1. Submit once and preview the original
 
-**Accounts with more than one key.** Before submitting anything, list the current key and all historical keys from the identity provider. A request covers one key, but blocking and deletion affect the entire account. Confirm that the deployed provider supports multi-key deletion. For providers that use the following selection rules, choose one key for account deletion.
+**Accounts with more than one key.** A request covers one key, but blocking and deletion at the identity provider affect the entire account. Before submitting anything, list the current key and all historical keys from the identity provider, and confirm that the deployed provider supports multi-key deletion. Select the key your identity provider accepts for account deletion, per its operator guide. Every other key gets a Buzz-only request with `--skip-account`, which cleans the key’s Buzz data without calling the provider.
 
-1. Use the current key, even if it has no history row.
-2. Otherwise, find the latest timestamp across all links (`bound_at`) and retirements (`revoked_at`). If exactly one key marked `owner_target` was retired at that time, use it. This preserves a restored key through lockout.
-3. Otherwise, use the most recently linked key. Break equal link times with the highest binding ID.
+Give each key its own shell, report directory and independent approval, and work in this order:
 
-Run the steps below separately for each key with a fresh report directory and independent approval. Use the normal submission for the selected key only. For every other key, add `--skip-account` to the `ud submit` line in `start_preview` before running it. Confirm `inventory_manifest.skip_account` is true on that original request. This cleans the key’s Buzz data without calling the provider.
+1. **Block the login with the selected key.** Follow the steps below without `--skip-account`. Stop when `delete_account` reports `awaiting_verified_buzz_cleanup`, and keep that shell open.
+2. **Clean up the other keys one at a time.** For each one, run `start_preview --skip-account` and confirm `inventory_manifest.skip_account` is true on the original request. Finish and verify that deletion before submitting the next key. Each request saves community ownership at submission. If two keys that co-own a community are submitted together, each expects the other to remain an owner, and the second stops with `community owner handoff required`.
+3. **Delete the account.** Once every other key is verified, return to the selected key’s shell and run `run_approved_deletion --cleanup-verified`.
 
-If a provider returns 409, stop and inspect the request and provider state. The login may already be blocked while local sessions remain active. A conflict does not establish that the account is absent. If a Buzz-only request omitted `--skip-account`, reconcile any partial work before submitting a new request with the flag and obtaining fresh approval.
+If a provider returns 409, stop and escalate to the identity provider’s operator. The login may already be blocked while local sessions remain active, and a conflict does not establish that the account is absent. A deletion that has started stays active, so a replacement for the same key is refused with `another deletion is in progress for this user`, even once approved. No CLI command closes the original. Submit a replacement, with fresh approval, only if the original deletion never ran.
 
 You can submit a request even when you expect zero matching rows. A verified preview with zero proposed row changes can proceed through the same independent approval and deletion steps. The original request’s `--skip-account` setting still determines whether the workflow calls the external provider when one is configured.
 
 ```bash
 start_preview() {
     [[ -d "$OUT" && -n "$ROW_DIR" ]] || { echo "Repeat report directory setup."; return 1; }
-    ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" > "$OUT/original.json" || return 1
+    ud submit --pubkey "$USER_PUBKEY" --requested-by "$REQUESTED_BY" "$@" > "$OUT/original.json" || return 1
     DELETE_ID=$(jq -ers 'first.id | strings | select(length > 0)' "$OUT/original.json") || return 1
     printf 'Original request %s\n' "$DELETE_ID"
     preview_rc=0
@@ -178,8 +178,8 @@ Wait for the other person to record their decision. The CLI takes the approver n
 **Independent approver — review in your own shell.** Connect to the same environment and define the appropriate `ud` function from the setup above. If the environment changes, repeat steps 1–3 there first. Set `DELETE_ID`, `PREVIEW` and `DIGEST` from the handoff. Set `APPROVED_BY` to your own operator identity. Inspect both requests and review the findings. Confirm the target, completed preview and matching inventory digests before deciding.
 
 ```bash
-ud inspect "$PREVIEW" | jq '{id, target, status, inventory_digest, stage_history}'
-ud inspect "$DELETE_ID" | jq '{id, target, requested_by, status, inventory_digest}'
+ud inspect "$PREVIEW" | jq '{id, target, status, inventory_digest, skip_account: (.inventory_manifest.skip_account // false), stage_history}'
+ud inspect "$DELETE_ID" | jq '{id, target, requested_by, status, inventory_digest, skip_account: (.inventory_manifest.skip_account // false)}'
 ```
 
 If you approve, record your decision against the **original** ID and the digest you reviewed, then notify the requester.
