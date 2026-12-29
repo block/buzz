@@ -100,20 +100,23 @@ BEGIN
               AND r.removed_at IS NULL;
             -- An edit's text is searchable as its message. Index that message
             -- again, if this database has a search index to keep up to date.
-            IF target.kind = 40003 AND (SELECT is_called FROM search_index_version) THEN
-                INSERT INTO search_outbox (community_id, event_id, event_created_at)
-                SELECT message.community_id, message.id, message.created_at
-                FROM events AS message
-                WHERE message.community_id = target.community_id
-                  AND message.channel_id = removed.channel_id
-                  AND message.kind IN (9, 40002, 40008, 45001, 45003)
-                  AND message.id = (
-                      SELECT decode(tag ->> 1, 'hex')
-                      FROM jsonb_array_elements(removed.tags) WITH ORDINALITY AS t(tag, n)
-                      WHERE tag ->> 0 = 'e' AND tag ->> 1 ~ '^[0-9A-Fa-f]{64}$'
-                      ORDER BY n
-                      LIMIT 1
-                  );
+            -- The schema of relay 0.3.0 has none, so look for it first.
+            IF target.kind = 40003 AND to_regclass('search_index_version') IS NOT NULL THEN
+                IF (SELECT is_called FROM search_index_version) THEN
+                    INSERT INTO search_outbox (community_id, event_id, event_created_at)
+                    SELECT message.community_id, message.id, message.created_at
+                    FROM events AS message
+                    WHERE message.community_id = target.community_id
+                      AND message.channel_id = removed.channel_id
+                      AND message.kind IN (9, 40002, 40008, 45001, 45003)
+                      AND message.id = (
+                          SELECT decode(tag ->> 1, 'hex')
+                          FROM jsonb_array_elements(removed.tags) WITH ORDINALITY AS t(tag, n)
+                          WHERE tag ->> 0 = 'e' AND tag ->> 1 ~ '^[0-9A-Fa-f]{64}$'
+                          ORDER BY n
+                          LIMIT 1
+                      );
+                END IF;
             END IF;
         END IF;
         COMMIT;

@@ -4,13 +4,12 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::process::Stdio;
-use std::time::Duration;
 
 use sqlx::PgPool;
 use tokio::process::{Child, Command};
 use uuid::Uuid;
 
-use crate::test_support::{set_deletion_state, ScratchDb};
+use crate::test_support::{set_deletion_state, wait_for_lock_wait, ScratchDb};
 
 const REACTION: i32 = 7;
 const MESSAGE: i32 = 9;
@@ -28,6 +27,14 @@ impl Fixture {
     async fn new(prefix: &str) -> Self {
         let (pool, scratch) =
             ScratchDb::migrated(&crate::test_support::database_url(), prefix).await;
+        Self { pool, scratch }
+    }
+
+    /// A database at the last migration of relay 0.3.0, the oldest relay that
+    /// the script supports.
+    async fn at_relay_0_3_0(prefix: &str) -> Self {
+        let (pool, scratch) =
+            ScratchDb::migrated_through(&crate::test_support::database_url(), prefix, 86).await;
         Self { pool, scratch }
     }
 
@@ -73,26 +80,6 @@ impl Fixture {
         finish(self.start_script()).await
     }
 
-    /// Wait until the script waits for the lock of a community.
-    async fn wait_for_blocked_script(&self) {
-        let blocked = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT FROM pg_stat_activity \
-                 WHERE datname = current_database() AND application_name = 'psql' \
-                   AND wait_event_type = 'Lock' AND wait_event = 'advisory')",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .expect("read activity")
-            {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(30), blocked)
-            .await
-            .expect("the script waits for the community's lock");
-    }
-
     /// Run the script, and make `change` while it waits for the lock of
     /// `community`. Return how many rows it says it removed.
     async fn run_script_during(&self, community: Uuid, change: impl Future<Output = ()>) -> u32 {
@@ -106,7 +93,7 @@ impl Fixture {
         .await
         .expect("lock the community");
         let script = self.start_script();
-        self.wait_for_blocked_script().await;
+        wait_for_lock_wait(&self.pool, "psql").await;
         change.await;
         lock.commit().await.expect("release the community");
         finish(script).await
@@ -409,6 +396,22 @@ async fn script_queues_the_edited_message_when_search_is_indexed() {
         f.queued().await,
         [true],
         "only the edited message is queued"
+    );
+}
+
+/// The script needs nothing that migrations added after relay 0.3.0.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn script_runs_on_the_schema_of_relay_0_3_0() {
+    let f = Fixture::at_relay_0_3_0("removal_0_3_0").await;
+    let c = f.community().await;
+    c.message().await;
+    c.unapplied("edit", EDIT, 10).await;
+    c.unapplied("reaction", REACTION, 10).await;
+    assert_eq!(f.run_script().await, 2);
+    assert_eq!(
+        c.live(&["message", "edit", "reaction"]).await,
+        set(&["message"])
     );
 }
 
