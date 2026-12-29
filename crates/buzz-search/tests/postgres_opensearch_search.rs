@@ -1372,20 +1372,17 @@ async fn no_community_reports_a_complete_backfill_while_it_runs_again() {
     .execute(db.pool())
     .await
     .expect("unqueue the community's messages");
+    // The first batch queued the two newest messages, so the cursor is the
+    // older of them. The community counts before that batch is queued, so
+    // wait for the count and the cursor together.
+    let first_batch = Some(late_events[1].created_at.as_secs().to_string());
     tokio::time::timeout(Duration::from_secs(30), async {
-        while remaining().as_deref() != Some("1") {
+        while remaining().as_deref() != Some("1") || cursor() != first_batch {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .expect("the new community's backfill counts");
-    // The first batch queued the two newest messages, so the cursor is the
-    // older of them.
-    assert_eq!(
-        cursor(),
-        Some(late_events[1].created_at.as_secs().to_string()),
-        "the cursor names the oldest message queued so far"
-    );
+    .expect("the new community's backfill counts, with its cursor at the oldest message queued");
     proxy.set(Bulk::Pass).await;
     settled().await;
     assert_eq!(
