@@ -13440,9 +13440,7 @@ mod tests {
         /// huddle and gives up the owner entry and the lease. On the wire it gets
         /// only its terminal frames, never the roster.
         ///
-        /// Mutation: send a cancelled owner-pod join down the failed-confirm
-        /// teardown → that path never releases the attached lease → the owner
-        /// entry stays. Queue the bootstrap regardless → `joined` precedes Close.
+        /// Mutation: queue the bootstrap regardless → `joined` precedes Close.
         #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
         #[tokio::test]
         async fn owner_join_cancelled_while_publishing_leaves_with_terminal_frames_only() {
@@ -13504,6 +13502,49 @@ mod tests {
                 assert_eq!(pod.event_count(48102).await, 1, "one leave");
                 assert_eq!(pod.event_count(48103).await, 1, "one ending");
             }
+        }
+
+        /// As above, but someone else is in the huddle, who hears of the leave.
+        ///
+        /// Mutation: send a cancelled owner-pod join down the failed-confirm
+        /// teardown → it leaves without a word to the others on this pod.
+        #[ignore = "requires Postgres — runs in postgres-ci nextest lane"]
+        #[tokio::test]
+        async fn owner_join_cancelled_while_publishing_is_announced_as_a_leave() {
+            let pod = owner_pod().await;
+            let community = pod.tenant.community();
+            let (publishing, publish) =
+                crate::nip_fi_test_hooks::audio_participant_fanout_hook::arm(community);
+            let (tenant, key) = (pod.tenant.clone(), &pod.local_key);
+            let (mut local, server) =
+                start_audio_auth(&pod.state, tenant, pod.channel_id, key, None, None).await;
+            tokio::time::timeout(Duration::from_secs(10), publishing)
+                .await
+                .expect("the join reaches its publication")
+                .unwrap();
+            let rooms = &pod.state.audio_rooms;
+            let room = rooms.get(community, pod.channel_id).unwrap();
+            let (_, _, _, _, mut control, _) = room.add_peer("stays".into(), 1).unwrap();
+
+            let sockets = &pod.state.community_connections;
+            assert_eq!(sockets.disconnect_archived_community(community), 1);
+            publish.notify_one();
+            audio_frames_until_close(&mut local).await;
+
+            let left = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let Some(PeerCtrl::Json(json)) = control.recv().await else {
+                        panic!("the other participant stays connected");
+                    };
+                    let message: serde_json::Value = serde_json::from_str(&json).unwrap();
+                    if message["type"] == "left" {
+                        break message["pubkey"].clone();
+                    }
+                }
+            })
+            .await;
+            server.abort();
+            assert_eq!(left.expect("told of the leave"), key.public_key().to_hex());
         }
 
         /// The last participant leaves through another relay after the owner's

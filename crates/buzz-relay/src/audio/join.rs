@@ -3241,10 +3241,27 @@ mod tests {
         }
     }
 
-    /// The last remote peer leaving releases the owner's room and lease either
-    /// way, but only a clean leave (`UnregisterPeer`) ends the Huddle. A bare
-    /// stream close is transport loss: the ingress tells its clients to rejoin,
-    /// so ending the Huddle there would refuse the rejoin.
+    /// A send half that reports every control message it could not send.
+    struct ReportFailedSend {
+        frames: tmpsc::UnboundedSender<MeshStreamFrame>,
+        failed: tmpsc::UnboundedSender<HuddleControlMsg>,
+    }
+
+    impl StreamSendHalf for ReportFailedSend {
+        fn send_frame(&mut self, frame: MeshStreamFrame) -> BoxFuture<'_, Result<(), MeshError>> {
+            let sent = self.frames.send(frame).map_err(|unsent| {
+                if let MeshStreamFrame::Data { payload, .. } = unsent.0 {
+                    self.failed.send(decode_control(&payload).unwrap()).unwrap();
+                }
+                MeshError::Transport("peer closed".into())
+            });
+            Box::pin(async move { sent })
+        }
+        fn finish(&mut self) -> Result<(), MeshError> {
+            Ok(())
+        }
+    }
+
     /// A pod whose client has left stops reading its stream. The owner then
     /// cannot send it roster messages, but must still read the leave that waits
     /// on the stream, or see the stream end. Otherwise the client stays in the
@@ -3267,10 +3284,11 @@ mod tests {
                 owner_rt,
                 Arc::clone(&owners),
             );
-            let (to_client, mut from_owner) = tmpsc::unbounded_channel();
+            let (frames, mut from_owner) = tmpsc::unbounded_channel();
+            let (failed, mut unsent) = tmpsc::unbounded_channel();
             let (to_owner, from_client) = tmpsc::unbounded_channel();
             let owner_stream = MeshStream::new(
-                Box::new(ChanSend(to_client)),
+                Box::new(ReportFailedSend { frames, failed }),
                 Box::new(ChanRecv(from_client)),
             );
             let (_, never) = tmpsc::unbounded_channel();
@@ -3297,10 +3315,11 @@ mod tests {
                 let (other, ..) = room.add_peer("other".into(), 2).unwrap();
                 room.remove_peer(other).unwrap();
             }
-            // One thread runs both tasks: let the owner try to send first.
-            for _ in 0..100 {
-                tokio::task::yield_now().await;
-            }
+            // The roster message must fail before the owner can see the leave.
+            let wait = std::time::Duration::from_secs(5);
+            let unsent = tokio::time::timeout(wait, unsent.recv()).await.unwrap();
+            let is_snapshot = matches!(unsent, Some(HuddleControlMsg::RosterSnapshot { .. }));
+            assert_eq!(is_snapshot, resync, "{unsent:?}");
             assert!(!served.is_finished(), "resync={resync}: it still reads");
             if clean_leave {
                 send_clean_close(&mut client, fenced, "remote").await;
@@ -3319,6 +3338,10 @@ mod tests {
         }
     }
 
+    /// The last remote peer leaving releases the owner's room and lease either
+    /// way, but only a clean leave (`UnregisterPeer`) ends the Huddle. A bare
+    /// stream close is transport loss: the ingress tells its clients to rejoin,
+    /// so ending the Huddle there would refuse the rejoin.
     #[tokio::test]
     async fn remote_only_stream_close_releases_owner_room_and_lease() {
         for clean_leave in [false, true] {
@@ -3563,9 +3586,6 @@ mod tests {
         });
     }
 
-    /// A second `attach` on a live room reuses the installed renewer and hands
-    /// back its `lost` — and releases the extra lease so no second renewer
-    /// leaks. The reused signal is the same token the first attach returned.
     /// The pod lost its lease and got the huddle back before the old entry was
     /// gone. The new lease must not be thrown away with the old entry, and an
     /// older lease must not replace a newer entry.
@@ -3593,6 +3613,9 @@ mod tests {
         await_release_calls(&newer_dir, 1).await;
     }
 
+    /// A second `attach` on a live room reuses the installed renewer and hands
+    /// back its `lost` — and releases the extra lease so no second renewer
+    /// leaks. The reused signal is the same token the first attach returned.
     #[tokio::test]
     async fn registry_double_attach_reuses_renewer_and_releases_extra_lease() {
         let dir = Arc::new(FakeDir::default()); // renew holds, release => Released

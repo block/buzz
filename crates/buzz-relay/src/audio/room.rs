@@ -1406,6 +1406,15 @@ mod tests {
         }
     }
 
+    /// Whoever marked the room as ended also ends the huddle.
+    #[test]
+    fn last_leave_does_not_end_a_room_that_is_already_marked_ended() {
+        let (room, last) = Fixture::new().join();
+        assert!(!room.mark_ended(), "one is left");
+        let (_, should_end) = room.remove_peer_and_check_ended(last).unwrap();
+        assert!(!should_end);
+    }
+
     /// The answer whether a forwarded client ends the huddle belongs to its own
     /// removal. Both clients are gone before either one cleans up.
     #[test]
