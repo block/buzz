@@ -245,14 +245,9 @@ async fn backfill(
     };
     let (status, value) = signed_exchange(credentials, &url, body)
         .await
-        .map_err(|e| {
-            unconfirmed(
-                e,
-                &match request_id {
-                    Some(id) => format!("--request-id {id}"),
-                    None => "read (reads are safe to retry)".into(),
-                },
-            )
+        .map_err(|e| match request_id {
+            Some(id) => unconfirmed(e, &format!("--request-id {id}")),
+            None => e,
         })?;
     let value = value.ok_or_else(|| {
         CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))

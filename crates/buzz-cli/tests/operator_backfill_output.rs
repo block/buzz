@@ -108,3 +108,16 @@ async fn an_answer_for_another_request_prints_nothing_and_exits_2() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_never_connects_stays_retryable() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let output = run(&origin, "show").await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let error: Value = serde_json::from_str(stderr.lines().last().unwrap_or_default())
+        .unwrap_or_else(|e| panic!("no JSON error ({e}); stderr: {stderr}"));
+    assert_eq!(error["retryable"], true, "stderr: {stderr}");
+    assert!(output.stdout.is_empty());
+}
