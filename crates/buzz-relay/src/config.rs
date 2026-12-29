@@ -352,7 +352,8 @@ pub struct Config {
     /// and the settings of new indexes: `BUZZ_OPENSEARCH_INDEX_SHARDS`,
     /// `BUZZ_OPENSEARCH_INDEX_REPLICAS`, `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`).
     /// When set, admitted messages are queued in the search outbox and the
-    /// indexer keeps the index up to date; searches still use Postgres.
+    /// indexer keeps the index up to date; `BUZZ_SEARCH_BACKEND` decides
+    /// whether searches read it.
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
 
     /// Search indexer workers on the lease-holding instance
@@ -465,6 +466,15 @@ pub struct Config {
     /// Whether NIP-PL push discovery, lease acceptance, enqueueing, matching, and delivery
     /// are enabled for this deployment. Defaults to false.
     pub push_enabled: bool,
+    /// Whether the push matcher skips a message with the signed
+    /// `["audience","agents"]` tag, unless it tags the lease author. Agents-only
+    /// thread titles stay quiet even then. Requires opt-in and defaults off.
+    pub push_skip_agents_only_enabled: bool,
+    /// Whether NIP-11 lists `buzz-push-lease-v2`, offering lease plaintext
+    /// v2 (`skip_aware`). Every relay of this build accepts v2; the operator
+    /// turns this on once every relay node behind the origin does. Off by
+    /// default.
+    pub push_lease_v2_advertised: bool,
     /// Descriptor key identifier accepted in kind:30350 `exec` tags.
     pub push_executor_key_id: String,
     /// Exact HTTP(S) gateway endpoint used to sign and submit APNs delivery capabilities.
@@ -839,31 +849,25 @@ impl Config {
         let operator_listener_delivery_urls =
             env.get(&settings::OPERATOR_LISTENERS).map_err(get)?;
         let storage_usage_delivery_url = env.get(&settings::STORAGE_USAGE_URL).map_err(get)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            env.get(&settings::OPENSEARCH_URL).map_err(get)?,
-            env.get(&settings::OPENSEARCH_USERNAME).map_err(get)?,
-            env.get(&settings::OPENSEARCH_PASSWORD).map_err(get)?,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let aws_region = match env.get(&settings::AWS_REGION).map_err(get)? {
-            Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env.get(&settings::AWS_DEFAULT_REGION).map_err(get)?,
-        };
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-            opensearch,
-            env.get(&settings::OPENSEARCH_AWS_SIGV4_SERVICE)
-                .map_err(get)?,
-            env.get(&settings::OPENSEARCH_AWS_REGION).map_err(get)?,
-            aws_region,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_index_settings(
-            opensearch,
-            env.get(&settings::OPENSEARCH_INDEX_SHARDS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REPLICAS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REFRESH_INTERVAL)
-                .map_err(get)?,
-        )
+        let opensearch_settings = [
+            &settings::OPENSEARCH_URL,
+            &settings::OPENSEARCH_USERNAME,
+            &settings::OPENSEARCH_PASSWORD,
+            &settings::AWS_REGION,
+            &settings::AWS_DEFAULT_REGION,
+            &settings::OPENSEARCH_AWS_SIGV4_SERVICE,
+            &settings::OPENSEARCH_AWS_REGION,
+            &settings::OPENSEARCH_INDEX_SHARDS,
+            &settings::OPENSEARCH_INDEX_REPLICAS,
+            &settings::OPENSEARCH_INDEX_REFRESH_INTERVAL,
+        ];
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::from_lookup(|name| {
+            let setting = opensearch_settings
+                .iter()
+                .find(|setting| setting.name == name)
+                .ok_or_else(|| format!("{name} is not declared as a startup setting"))?;
+            env.get(setting)
+        })
         .map_err(ConfigError::InvalidValue)?;
         let search_indexer_workers = env.get(&settings::SEARCH_INDEXER_WORKERS).map_err(get)?;
         let search_indexer_batch_size =
@@ -1092,10 +1096,16 @@ impl Config {
 
         let buzz_v1_enabled = env.get(&settings::V1_ENABLED).map_err(get)?;
         // Like every v1 setting, ignored while v1 is off.
-        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled
-            && env
-                .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
-                .map_err(get)?;
+        let signal_requested = env
+            .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
+            .map_err(get)?;
+        let buzz_v1_read_state_signal_enabled = buzz_v1_enabled && signal_requested;
+        if signal_requested && !buzz_v1_enabled {
+            warn!(
+                "BUZZ_V1_READ_STATE_SIGNAL_ENABLED=true is ignored because BUZZ_V1_ENABLED is \
+                 not true: no read-state signal is sent"
+            );
+        }
         // Read only when enabled: a disabled relay ignores every v1 setting.
         let buzz_v1_retention_seconds =
             match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {
@@ -1201,6 +1211,10 @@ impl Config {
             git_max_concurrent_ops,
             git_hook_hmac_secret,
             push_enabled,
+            push_skip_agents_only_enabled: env
+                .get(&settings::PUSH_SKIP_AGENTS_ONLY_ENABLED)
+                .map_err(get)?,
+            push_lease_v2_advertised: env.get(&settings::PUSH_LEASE_V2_ADVERTISED).map_err(get)?,
             push_executor_key_id,
             push_gateway_delivery_url,
             push_gateway_timeout,

@@ -363,6 +363,93 @@ async fn a_due_schedule_is_sent_once_at_its_time() {
     live.assert_quiet("author").await;
 }
 
+/// Releasing a scheduled message does not read its channel or thread for its
+/// author on `/buzz/v1`: both stay unread from the position they had. A live
+/// post by the author reads them.
+/// Mutation: end the schedule without `activity::released` → RED (the release
+/// moves both positions).
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_release_does_not_read_the_conversation_for_its_author() {
+    buzz_db::activity::set_writer_enabled(true);
+    let b = bench().await;
+    let (state, channel) = (&b.f.state, b.channel.to_string());
+    let peer = Keys::generate();
+    state
+        .db
+        .add_member(
+            buzz_db::Scope::Channel(b.f.tenant.community(), b.channel),
+            &peer.public_key().to_bytes(),
+            MemberRole::Member,
+            Some(&b.author.public_key().to_bytes()),
+        )
+        .await
+        .expect("add the peer");
+    let here = ["h", channel.as_str()];
+    // `(id, unread, id read through)` of the author's conversation and thread.
+    let rows = || async {
+        assert!(buzz_db::activity::flush_pending(std::time::Duration::from_secs(5)).await);
+        let page = state
+            .db
+            .activity(
+                b.f.tenant.community(),
+                &b.author.public_key(),
+                buzz_db::personal_read::DEFAULT_RETENTION_SECONDS,
+                &buzz_db::activity::Query {
+                    kinds: buzz_db::activity::RowKind::LIST.to_vec(),
+                    select: buzz_db::activity::Select::Page {
+                        before: None,
+                        limit: 10,
+                    },
+                },
+            )
+            .await
+            .expect("read activity");
+        let mut rows: Vec<(String, bool, Option<String>)> = page
+            .rows
+            .into_iter()
+            .map(|row| {
+                let read = row.anchor.and_then(|anchor| anchor.read_through);
+                (row.id, row.unread, read.and_then(|read| read.id))
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let expect = |unread: bool, root: &str, channel_at: &str, thread_at: &str| {
+        let mut rows = vec![
+            (channel.clone(), unread, Some(channel_at.to_owned())),
+            (root.to_owned(), unread, Some(thread_at.to_owned())),
+        ];
+        rows.sort();
+        rows
+    };
+
+    rows().await; // Starts the author's account.
+    let root = publish(&b.f, &b.author, 9, "root", &[&here]).await;
+    let in_thread = ["e", root.as_str(), "", "reply"];
+    let detail = publish(&b.f, &b.author, 9, "a detail", &[&here, &in_thread]).await;
+    let due = b.now + 60;
+    for message in [
+        note(&b, b.channel, due, "good morning", &[]),
+        note(&b, b.channel, due, "and a reply", &[&in_thread]),
+    ] {
+        schedule(&b, &message).await;
+    }
+    publish(&b.f, &peer, 9, "while you were away", &[&here]).await;
+    publish(&b.f, &peer, 9, "an answer", &[&here, &in_thread]).await;
+    assert_eq!(rows().await, expect(true, &root, &root, &detail));
+
+    pass(state, due).await;
+    let sent = json!({"kinds": [9], "#h": [channel], "authors": [b.author.public_key().to_hex()]});
+    assert_eq!(req(&b.f, &b.author, sent).await.len(), 4, "both were sent");
+    assert_eq!(rows().await, expect(true, &root, &root, &detail));
+
+    let live = publish(&b.f, &b.author, 9, "I am back", &[&here]).await;
+    let reply = publish(&b.f, &b.author, 9, "reading this", &[&here, &in_thread]).await;
+    assert_eq!(rows().await, expect(false, &root, &live, &reply));
+}
+
 /// A cancel or an edit races the release of its schedule on another process:
 /// either the change is accepted and the message is never sent, or the
 /// message is sent and the change is refused.

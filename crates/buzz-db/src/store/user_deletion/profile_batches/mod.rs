@@ -147,7 +147,7 @@ impl UserDeletionStore {
         sqlx::query("SET statement_timeout='30s'")
             .execute(&mut conn)
             .await?;
-        sqlx::query("SET lock_timeout='3s'")
+        sqlx::query("SET lock_timeout='30s'")
             .execute(&mut conn)
             .await?;
         sqlx::query("SET TIME ZONE 'UTC'")
@@ -263,7 +263,7 @@ impl UserDeletionStore {
                 let mut raw = self.pool.begin().await?;
                 for setting in [
                     "SET LOCAL statement_timeout='30s'",
-                    "SET LOCAL lock_timeout='3s'",
+                    "SET LOCAL lock_timeout='30s'",
                     "SET LOCAL TIME ZONE 'UTC'",
                 ] {
                     // scope-lint: manual: SET LOCAL session settings read no table
@@ -489,12 +489,19 @@ fn removed_agent<'a>(op: &'a rows::Operation, scope: &Scope) -> Result<Option<&'
     Ok((key != scope.human).then_some(key))
 }
 
+/// Take the community deletion lock. Shared, like every serving writer, it
+/// keeps whole-community deletion and content batches out but never waits on
+/// or blocks normal writes; each delete matches its previewed fingerprint, so
+/// a row a writer changes meanwhile rolls the batch back for a rerun.
+/// An agent whose user row is still being created when a batch checks for it
+/// is not seen, and the account's own definition of it goes. That is the same
+/// result as the agent joining just after the batch.
 async fn lock(conn: &mut PgConnection, scope: &Scope) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock_shared($1)")
         .bind(crate::deletion::SCHEMA_DESTRUCTION_LOCK_KEY)
         .execute(&mut *conn)
         .await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1,0))")
         .bind(crate::deletion::community_deletion_lock_key(
             buzz_core::CommunityId::from_uuid(scope.community),
         ))

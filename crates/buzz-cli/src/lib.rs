@@ -283,7 +283,7 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Archive, unarchive, and list archived agent identities
+    /// Archive, unarchive, and list archived agent identities, and delete your agent records
     #[command(subcommand)]
     Agents(AgentsCmd),
     /// Send, read, search, and manage messages
@@ -368,6 +368,9 @@ enum Cmd {
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+    /// Relay operator policy reads and data backfill controls. Signed with
+    /// this CLI's key.
+    Operator(commands::operator::OperatorCmd),
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
     Raw(RawCmd),
@@ -635,6 +638,24 @@ Examples:\n  \
 buzz agents archived"
     )]
     Archived,
+    /// Delete your record for an agent (kind 30177) from the relay, so it
+    /// drops off your Agents list
+    #[command(
+        after_help = "Publishes a NIP-09 deletion (kind 5) for the coordinate \
+30177:<your pubkey>:<agent pubkey>, as Buzz Desktop's Delete does. Use it for an \
+agent whose device is gone, where Desktop only shows the row read-only. It does \
+not archive the agent or remove it from channels: run `agents archive` and \
+`channels remove-member` for those. Succeeds only once a read confirms the \
+record is gone. An open Buzz Desktop keeps showing its cached row until its \
+session changes (for example, a restart). A Desktop that still runs the agent \
+publishes the record again; delete the agent there instead.\n\n\
+Examples:\n  \
+buzz agents delete-record <AGENT_PUBKEY>"
+    )]
+    DeleteRecord {
+        /// Agent identity pubkey (hex)
+        agent_pubkey: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3007,6 +3028,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
+        Cmd::Operator(sub) => commands::operator::dispatch(sub, client.credentials()).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
     }
 }
@@ -3332,6 +3354,7 @@ mod tests {
             "messages",
             "moderation",
             "notes",
+            "operator",
             "pack",
             "patches",
             "pr",
@@ -3390,6 +3413,7 @@ mod tests {
             vec![
                 "archive",
                 "archived",
+                "delete-record",
                 "draft-create",
                 "draft-update",
                 "unarchive"
@@ -3557,7 +3581,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("agents", 5),
+            ("agents", 6),
             ("canvas", 4),
             ("channels", 17),
             ("dms", 4),

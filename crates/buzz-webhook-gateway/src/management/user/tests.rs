@@ -693,6 +693,8 @@ async fn owner_list_pages_by_encoded_size() {
                 message_expr: expression.clone(),
                 message_data_expr: expression.clone(),
                 group_key_expr: expression.clone(),
+                mentions_expr: expression.clone(),
+                thread_key_expr: expression.clone(),
             },
             ..Default::default()
         },
@@ -1000,8 +1002,92 @@ async fn registration_rejects_combined_group_action() {
 }
 
 #[tokio::test]
+async fn mentions_and_thread_key_expressions_are_validated_and_echoed() {
+    let h = Harness::new().await;
+    let mut config = h.configure("pagerduty", 1);
+    for (field, expression) in [
+        ("mentions_expr", r#""@alice""#),
+        ("mentions_expr", "payload.names =="),
+        ("thread_key_expr", "1"),
+        ("thread_key_expr", r#"["a"]"#),
+    ] {
+        let mut invalid = h.configure("pagerduty", 1);
+        invalid[field] = expression.into();
+        let (status, refused) = h.save("POST", "/v1/integrations", &invalid).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field}: {refused}");
+        assert_eq!(refused["error"], "invalid_expression");
+        assert_eq!(refused["field"], field);
+    }
+
+    config["mentions_expr"] = r#"payload.reviewers.map(r, "@" + r)"#.into();
+    config["thread_key_expr"] = "string(payload.parent)".into();
+    config["group_key_expr"] = "payload.id".into();
+    config["group_key_action"] = "update_message".into();
+    let (status, created) = h.save("POST", "/v1/integrations", &config).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["mentions_expr"], config["mentions_expr"]);
+    assert_eq!(created["thread_key_expr"], config["thread_key_expr"]);
+
+    let path = format!("/v1/integrations/{}", created["id"].as_str().unwrap());
+    let edit = |revision: i64, fields: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "operation_id": Uuid::new_v4(), "revision": revision, "message_expr": "payload.message",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        body
+    };
+
+    // A client that predates both fields omits them, and they survive its edit.
+    let omitted = edit(2, serde_json::json!({}));
+    let (status, kept) = h.save("PUT", &path, &omitted).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["message_expr"], "payload.message");
+    assert!(kept["group_key_expr"].is_null());
+    assert_eq!(kept["mentions_expr"], config["mentions_expr"]);
+    assert_eq!(kept["thread_key_expr"], config["thread_key_expr"]);
+
+    // `null` is a different request, not a retry of the one that omitted it.
+    let mut reused = omitted.clone();
+    reused["mentions_expr"] = serde_json::Value::Null;
+    let (status, refused) = h.save("PUT", &path, &reused).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"], "operation_conflict");
+
+    // Each field is edited on its own.
+    let mixed = edit(
+        3,
+        serde_json::json!({ "mentions_expr": "payload.owners", "thread_key_expr": null }),
+    );
+    let (status, updated) = h.save("PUT", &path, &mixed).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["mentions_expr"], "payload.owners");
+    assert!(updated["thread_key_expr"].is_null());
+    let (status, replayed) = h.save("PUT", &path, &mixed).await;
+    assert_eq!((status, replayed), (StatusCode::OK, updated));
+
+    let mixed = edit(
+        4,
+        serde_json::json!({ "mentions_expr": null, "thread_key_expr": "payload.parent" }),
+    );
+    let (status, updated) = h.save("PUT", &path, &mixed).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert!(updated["mentions_expr"].is_null());
+    assert_eq!(updated["thread_key_expr"], "payload.parent");
+
+    let invalid = edit(
+        5,
+        serde_json::json!({ "mentions_expr": "payload.names ==" }),
+    );
+    let (status, refused) = h.save("PUT", &path, &invalid).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["field"], "mentions_expr");
+}
+
+#[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    for provider in ["github", "buildkite"] {
+    for provider in ["github", "buildkite", "launchdarkly"] {
         let h = Harness::new().await;
         let mut config = h.configure(provider, 1);
         let (status, body) = h.save("POST", "/v1/integrations", &config).await;

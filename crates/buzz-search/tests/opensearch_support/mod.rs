@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
+use buzz_db::search_index::GenerationNames;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
-use buzz_search::opensearch::{
-    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
-};
-use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
+use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
+use buzz_search::{SearchQuery, SearchService, SearchSort};
+use metrics_exporter_prometheus::PrometheusHandle;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
 use opensearch::indices::IndicesExistsParts;
@@ -23,12 +23,9 @@ use opensearch::OpenSearch;
 use uuid::Uuid;
 
 use crate::search_suite;
-
-pub const TEST_OPENSEARCH_URL: &str = "http://localhost:9200";
-
-pub fn opensearch_url() -> String {
-    std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| TEST_OPENSEARCH_URL.into())
-}
+pub use crate::search_suite::{
+    new_prefix, opensearch_client, opensearch_client_at, opensearch_url,
+};
 
 /// A database layer with the search outbox on, as the relay runs it when
 /// OpenSearch is configured.
@@ -41,7 +38,7 @@ pub async fn sync_db() -> Db {
 /// A database layer as a relay without OpenSearch runs it: admission queues
 /// nothing.
 pub async fn unsynced_db() -> Db {
-    let (pool, _) = search_suite::setup().await;
+    let pool = search_suite::setup().await;
     pool.close().await;
     Db::new(&DbConfig {
         database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
@@ -55,15 +52,8 @@ pub async fn unsynced_db() -> Db {
 /// A new index of the test's own, and its index-name prefix.
 pub async fn sync_index() -> (SearchIndex, String) {
     let url = opensearch_url();
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: url.clone(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let index = opensearch_client(&prefix);
     index.ensure().await.unwrap_or_else(|err| {
         panic!(
             "create index on OpenSearch at {url}: {err}. \
@@ -72,6 +62,16 @@ pub async fn sync_index() -> (SearchIndex, String) {
         )
     });
     (index, prefix)
+}
+
+/// A search service over `db` that searches `index` as it is aimed, whatever
+/// generation is recorded. Chain `with_index_registry` to follow the recorded
+/// active generation instead.
+pub fn service(db: &Db, index: &SearchIndex) -> SearchService {
+    SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
 }
 
 /// A message signed `offset` seconds from now.
@@ -107,20 +107,10 @@ pub async fn search(
 ) -> Result<buzz_search::SearchResult, buzz_search::SearchError> {
     service
         .search(&SearchQuery {
-            community,
-            q: q.into(),
-            channel_scope: ChannelScope::Any,
             // A search of every kind stays on Postgres.
             kinds: Some(search_outbox::SEARCHABLE_KINDS.to_vec()),
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: SearchMode::FullText,
             sort: SearchSort::Newest,
-            from: None,
-            has: Vec::new(),
+            ..search_suite::search_query(community, q)
         })
         .await
 }
@@ -349,14 +339,7 @@ impl Proxy {
 
     /// The index behind this proxy, using `prefix`.
     pub fn index(&self, prefix: &str) -> SearchIndex {
-        SearchIndex::new(&OpenSearchConfig {
-            url: self.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.into(),
-            index_settings: Default::default(),
-        })
-        .expect("proxied client")
+        opensearch_client_at(&self.url, prefix)
     }
 
     pub async fn set(&self, bulk: Bulk) {
@@ -523,6 +506,44 @@ pub async fn next_version(db: &Db) -> i64 {
         .expect("next version")
 }
 
+/// Record generations straight into the registry at [`MAPPING_VERSION`], in
+/// one transaction so they share one `now()`. Each row is `(generation,
+/// names, state, created)`, where `created` is how long ago its index was
+/// created, or `None` while it is not. A `retired` row is retired now.
+pub async fn seed_generations(db: &Db, rows: &[(i64, &GenerationNames, &str, Option<Duration>)]) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    for (generation, names, state, created) in rows {
+        sqlx::query(
+            "INSERT INTO search_index_generations \
+                 (generation, index_name, write_alias, mapping_version, state, \
+                  index_created_at, retired_at) \
+             VALUES ($1, $2, $3, $4, $5::text, now() - $6 * interval '1 second', \
+                     CASE WHEN $5::text = 'retired' THEN now() END)",
+        )
+        .bind(generation)
+        .bind(&names.index_name)
+        .bind(&names.write_alias)
+        .bind(MAPPING_VERSION as i32)
+        .bind(state)
+        .bind(created.map(|age| age.as_secs_f64()))
+        .execute(&mut *tx)
+        .await
+        .expect("seed generation");
+    }
+    tx.commit().await.expect("commit generations");
+}
+
+/// `base` aimed at recorded generation `generation`.
+pub async fn recorded(db: &Db, base: &SearchIndex, generation: i64) -> SearchIndex {
+    let recorded = db
+        .search_index_store()
+        .get(generation)
+        .await
+        .expect("read generation")
+        .expect("generation is recorded");
+    base.at(&recorded)
+}
+
 /// Each generation's number and state, oldest first.
 pub async fn generation_states(db: &Db) -> Vec<(i64, String)> {
     sqlx::query_as("SELECT generation, state FROM search_index_generations ORDER BY generation")
@@ -544,6 +565,26 @@ pub async fn raw_exists(name: &str) -> bool {
         404 => false,
         status => panic!("exists answered HTTP {status}"),
     }
+}
+
+/// The text of series `series` in `scrape` (a name, with its labels if it
+/// has any), if it is recorded.
+pub fn series_text(scrape: &PrometheusHandle, series: &str) -> Option<String> {
+    scrape.render().lines().find_map(|line| {
+        line.strip_prefix(series)?
+            .strip_prefix(' ')
+            .map(str::to_owned)
+    })
+}
+
+/// A series' value in `scrape`, unrounded, zero while it is unrecorded.
+pub fn series_value(scrape: &PrometheusHandle, series: &str) -> f64 {
+    series_text(scrape, series).map_or(0.0, |value| value.parse().expect("metric value"))
+}
+
+/// A series' value in `scrape`, zero while it is unrecorded.
+pub fn series(scrape: &PrometheusHandle, series: &str) -> u64 {
+    series_value(scrape, series) as u64
 }
 
 /// The search backend fixed at one setting, shadowing every search.

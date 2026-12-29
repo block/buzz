@@ -290,6 +290,10 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `set-presence` | Set presence status |
 | | `set-status` | Set or clear your NIP-38 profile status; `--expires` takes a unix time or `30m`/`2h`/`1d`/`1w` |
 | | `status` | Read NIP-38 statuses (default: yours); expired or cleared are omitted |
+| `agents` | `archive` | Archive an identity (NIP-IA kind 9035) |
+| | `unarchive` | Unarchive an identity (kind 9036) |
+| | `archived` | Read the relay's verified archive snapshot |
+| | `delete-record` | Delete your record for an agent (kind 30177) from the relay |
 | `workflows` | `list` | List workflows |
 | | `get` | Get workflow definition |
 | | `create` | Create a workflow |
@@ -346,6 +350,33 @@ identity archive requests (kinds 9035 and 9036) that need one. The attached auth
 tag also travels on artifact revisions (kind 45010), where the relay checks its
 `kind=` conditions against the revision, so a credential scoped to other kinds
 gets `artifact auth kind mismatch`.
+
+## Operator commands
+
+`buzz operator` signs relay operator calls with the CLI's key (`--private-key`,
+`BUZZ_PRIVATE_KEY`, or the desktop signer). The desktop signer signs only for
+its bound relay origin, so a separate admin host needs an explicit operator key. Each call is one NIP-98 request
+with no automatic retry. `--origin` (or `BUZZ_OPERATOR_ORIGIN`) is the base
+origin, without a path; `--api` picks which API to call:
+
+- `--api operator` (default): the relay's `RELAY_OPERATOR_API_ORIGIN`. Policy
+  reads need this one.
+- `--api admin`: the relay's `BUZZ_ADMIN_HOST`. Backfill controls need this
+  one.
+
+`backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`
+calls `/api/admin/v1/backfills` directly (see `docs/data-backfills.md`).
+On the operator API, `nip-fi-policy status --operation-id <uuid>` (or
+`--community-id <uuid> --host <host>`) and `membership-policy status
+--community-id <uuid> --host <host>` are signed reads of
+`/operator/communities/{nip-fi,membership}-policy`. An operation read exits 0
+for `applied`, 10 `pending`, 11 `superseded`, 12 `unavailable`.
+
+```sh
+buzz operator --origin https://operator.example.org \
+  nip-fi-policy status --community-id <uuid> --host team.example.org
+buzz operator --api admin --origin https://admin.example.org backfill list
+```
 
 ## Huddles
 
