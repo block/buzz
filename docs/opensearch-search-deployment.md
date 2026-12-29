@@ -20,7 +20,7 @@ deploy.
 | `BUZZ_OPENSEARCH_URL` | HTTP(S) cluster URL without credentials, query or fragment. Unset turns indexing off. |
 | `BUZZ_OPENSEARCH_USERNAME`, `BUZZ_OPENSEARCH_PASSWORD` | Optional basic auth. Set both or neither. |
 | `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | Optional AWS SigV4 request signing for an Amazon OpenSearch Service domain: `es` is the only accepted value. Unset turns signing off. Not combined with basic auth. |
-| `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. |
+| `BUZZ_OPENSEARCH_AWS_REGION` | Region to sign for. Defaults to `AWS_REGION`, then `AWS_DEFAULT_REGION`. Signing needs one of them. Set without `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`, it stops the relay at startup, so unset both to turn signing off. |
 | `BUZZ_OPENSEARCH_INDEX_SHARDS` | `index.number_of_shards` of each index the relay creates: a positive integer. Unset leaves the cluster's default. See [Index settings](#index-settings). |
 | `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `index.number_of_replicas` of each index the relay creates: a non-negative integer. Unset leaves the cluster's default. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `index.refresh_interval` of each index the relay creates: a positive OpenSearch time value such as `30s`, `1s` or `500ms`; `-1` and zero are refused. Default `30s`. |
@@ -373,13 +373,19 @@ shows the generation created and its backfill complete.
    new cluster, and wait until no relay with the old settings is running. One
    that still holds the indexer lease would create the next generation's
    index on the old cluster.
-4. With `buzz_search_indexer_enabled` at `1`, check
-   `buzz_search_index_unavailable`. At `1`, replace the active generation,
-   as steps 2 and 3 of [Replacing the index](#replacing-the-index) describe.
-   If it stays `0`, no index had been created yet and the indexer creates it
-   on the new cluster itself.
-5. Wait for the backfill and the outbox, then set
-   `buzz.relay.search.backend` back, as step 4 there describes.
+4. If the list in step 2 showed an active generation with
+   `"created": true`, its index was on the old cluster: replace it, as steps
+   2 and 3 of [Replacing the index](#replacing-the-index) describe. Otherwise
+   the indexer creates the index on the new cluster itself. Do not decide
+   this from `buzz_search_index_unavailable`: it turns `1` only when the
+   relay reaches the cluster and finds the index missing, and stays `0`
+   while the cluster refuses the relay's requests.
+5. Wait for the backfill and the outbox, as step 4 there describes. Those
+   numbers come from Postgres, so they do not show that relays can read the
+   new cluster. Set `buzz.relay.search.backend` to `1`, search for a message
+   you know is stored, and check that
+   `buzz_search_shadow_comparison_total` counts it as `both_hits` and that
+   `os_failed` does not rise. Then set `buzz.relay.search.backend` back.
 6. Retire the replaced generation, if there is one. The new cluster never
    held its index, which counts as gone, so this only marks it `retired`.
 7. Delete the old cluster, or its message indexes. It still holds message
