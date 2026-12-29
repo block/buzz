@@ -76,10 +76,11 @@ longer one, unless the search has quotes or excludes a word. `prefix2`, `prefix3
 
 Words joined to others, such as `search/index.rs` or `a.b.c`, are never used
 as query words. Postgres stores them as one word, so it would always miss. Nor
-are words that Postgres can't find because of the punctuation around them, such
-as `/deploy`, `~deploy`, `<rollback>`, `&deploy;` or `-3rd`, or any word between
-a `<` and a later `>`. No probe shows how well either engine finds file paths and
-identifiers.
+are words that Postgres can't find because of the characters around them, such
+as `/deploy`, `~deploy`, `<rollback>`, `&deploy;`, `-3rd` or `_deploy._`, or a
+word with an emoji or a zero-width space attached. Nor is any word between a `<`
+and a later `>`, or after `<script` or `<style`. No probe shows how well either
+engine finds file paths and identifiers.
 
 For each shape and engine, the report gives:
 

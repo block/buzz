@@ -72,11 +72,17 @@ pub(super) struct Word {
     /// could never find the part, and a query built from one would measure
     /// token splitting instead of ranking. Links are joined text too.
     ///
-    /// Nor is a word that Postgres can't find because of the punctuation
-    /// around it, as in `/deploy`, `<rollback>` or `-3rd`. A test on Postgres
-    /// tries every punctuation character.
+    /// Nor is a word that Postgres can't find because of the characters
+    /// around it, as in `/deploy`, `<rollback>`, `-3rd` or `_deploy._`. A test
+    /// on Postgres tries every pair of ASCII punctuation characters, and every
+    /// other character that can follow a word.
     pub candidate: bool,
 }
+
+/// Punctuation outside ASCII that a candidate may have around it. Postgres
+/// keeps many other characters as part of the word before them, such as a
+/// combining accent, a zero-width space or an emoji's variation selector.
+const TYPOGRAPHIC: &str = "“”‘’«»…–—•";
 
 /// Every run of letters and digits in `text`, in order.
 pub(super) fn words(text: &str) -> Vec<Word> {
@@ -86,9 +92,14 @@ pub(super) fn words(text: &str) -> Vec<Word> {
     // Not all of that is a tag, but only Postgres's parser can tell.
     let mut tag_ends = text.matches('>').count();
     let mut tag_started = false;
+    // It also drops everything from `<script` or `<style` to the closing tag,
+    // or to the end of the message, so nothing after either is a candidate.
+    let mut code_started = false;
     for token in text.split_whitespace() {
         tag_started |= token.contains('<');
-        let in_tag = tag_started && tag_ends > 0;
+        let lower = token.to_ascii_lowercase();
+        code_started |= lower.contains("<script") || lower.contains("<style");
+        let in_tag = tag_started && tag_ends > 0 || code_started;
         tag_ends -= token.matches('>').count();
         let runs: Vec<&str> = token
             .split(|c: char| !c.is_alphanumeric())
@@ -113,10 +124,14 @@ pub(super) fn words(text: &str) -> Vec<Word> {
 
 /// Whether Postgres stores `token`, whose only word is `word`, as something a
 /// search for `word` doesn't match: a path (`/deploy`, `~deploy`), an entity
-/// (`&deploy;`), or a signed number and the rest (`-3rd`). Rejects a few
+/// (`&deploy;`), a signed number and the rest (`-3rd`), or the word with what
+/// follows it (`deploy._`, or `deploy` and a zero-width space). Rejects a few
 /// harmless tokens too, such as `deploy/`.
 fn hidden_from_postgres(token: &str, word: &str) -> bool {
     token.contains(['/', '~', '&'])
+        || token.contains("._")
+        || token
+            .contains(|c: char| !c.is_ascii() && !c.is_alphanumeric() && !TYPOGRAPHIC.contains(c))
         || word.starts_with(|c: char| c.is_ascii_digit()) && token.contains(['+', '-'])
 }
 
@@ -248,9 +263,19 @@ mod tests {
             "-3rd",
             "(+2x)",
             "<img hidden wide>",
+            "<script osprey tonight",
+            "`<STYLE>` osprey tonight",
+            "_deploy._",
+            "__deploy.__",
+            "deploy\u{200b}",
+            "resume\u{301}",
         ] {
             assert_eq!(candidate_words(text), [""; 0], "{text}");
         }
+        assert_eq!(
+            candidate_words("“deploy” ‘rollback’… osprey— a <scr tamsin"),
+            ["deploy", "rollback", "osprey", "scr", "tamsin"]
+        );
         assert_eq!(
             candidate_words("(deploy) **build** `cargo` #osprey -tamsin .env $path wait: 3rd"),
             ["deploy", "build", "cargo", "osprey", "tamsin", "env", "path", "wait", "3rd"]
@@ -328,8 +353,14 @@ mod postgres_tests {
                     messages.push(format!("osprey {before}{word}{after} tonight"));
                     // `~deploy` is a path only where a message starts.
                     messages.push(format!("{before}{word}{after} tonight"));
+                    // Both on one side, as in `_deploy._`.
+                    messages.push(format!("_{word}{before}{after} tonight"));
                 }
             }
+        }
+        for c in ('\u{80}'..='\u{ffff}').filter(|c| !c.is_alphanumeric()) {
+            messages.push(format!("osprey deploy{c} tonight"));
+            messages.push(format!("osprey {c}deploy tonight"));
         }
         // Tags can hold several words.
         for message in [
@@ -338,6 +369,9 @@ mod postgres_tests {
             "see <!-- draft > osprey --> tonight",
             "note <b title=\"one > two\" hidden> osprey",
             "less < more osprey and more > less",
+            "add a `<script>` tag to the header",
+            "see <Style osprey tonight",
+            "note <script>osprey</script> tonight",
         ] {
             messages.push(message.into());
         }
