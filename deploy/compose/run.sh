@@ -72,6 +72,15 @@ backup_restore() {
     echo "No backup at deploy/compose/backups/${id}" >&2
     exit 1
   fi
+  # The relay starts right after restore, before the search index is rebuilt,
+  # so it must not serve search from OpenSearch.
+  local search
+  search="$(compose config | awk '/^  relay:$/ { relay = 1; next } /^  [a-z]/ { relay = 0 }
+    relay && /^ +BUZZ_(FEATURE_FLAG_BUZZ_RELAY_)?SEARCH_BACKEND:/ { print $2 }')"
+  if grep -qiE '^"?(2|opensearch)"?$' <<<"${search}"; then
+    echo "The relay serves search from OpenSearch. Set BUZZ_SEARCH_BACKEND=postgres (and any live flag that overrides it) before restoring." >&2
+    exit 1
+  fi
   # Check first, while everything still runs: a damaged backup, or one from
   # another schema version, is refused before anything is deleted.
   backup_admin ":ro" restore "${id}" --check

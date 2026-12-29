@@ -79,6 +79,12 @@ restores the backup and starts the relay only when every step succeeded. Redis
 is cleared because its caches describe the replaced data. If a step fails, the
 relay stays stopped; run the same command again.
 
+Search must be on Postgres before a restore starts: set
+`BUZZ_SEARCH_BACKEND=postgres` in `.env`, and the same in any live flag
+provider that overrides it. Restore refuses while the relay's environment
+selects OpenSearch, because the restored relay starts before its search index
+is rebuilt.
+
 Set `BUZZ_COMPOSE_BACKUPS=true` to let the relay list and verify these backups
 from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
 writes there. Backups are written as your host user, so run both commands as
