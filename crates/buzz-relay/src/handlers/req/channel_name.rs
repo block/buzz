@@ -59,8 +59,8 @@ pub(super) async fn handle(
         {
             Ok(events) => events,
             Err(error) => {
-                // `invalid_data` means the channel's signed metadata is missing
-                // or stale. Other kinds are failed reads.
+                // `invalid_data` means the channel's signed metadata is missing,
+                // stale or malformed. Other kinds are failed reads.
                 warn!(
                     conn_id = %conn.conn_id,
                     sub_id = %sub,
