@@ -164,6 +164,7 @@ Read once at startup.
 | --- | --- | --- |
 | `BUZZ_GIT_REPO_PATH` | `./repos` | Directory for hosted repositories; created at startup. |
 | `BUZZ_GIT_PACK_CACHE_PATH` | `not set` | Pack cache directory; defaults to <repo path>/.pack-cache. |
+| `BUZZ_BACKUP_DIR` | `not set` | Folder of `buzz-admin backup` backups, mounted read-only; unset turns off the admin backup routes. |
 | `BUZZ_GIT_MAX_PACK_BYTES` | `524288000` | Maximum pushed pack size. |
 | `BUZZ_GIT_MAX_REPO_BYTES` | `not set` | Maximum repository size; defaults to twice the pack limit. |
 | `BUZZ_GIT_PACK_CACHE_MAX_BYTES` | `not set` | Pack cache size; defaults to five times the repo limit. |

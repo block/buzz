@@ -1584,6 +1584,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         })?;
         tokio::spawn(backfills.run(backfill_cancel.child_token()))
     };
+    if let Some(root) = state.config.backup_dir.clone() {
+        tokio::spawn(buzz_relay::backup_verify::run(
+            state.db.clone(),
+            root,
+            backfill_cancel.child_token(),
+        ));
+    }
 
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));

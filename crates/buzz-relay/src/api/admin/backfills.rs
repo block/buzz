@@ -295,4 +295,4 @@ pub(super) async fn control(
 
 #[cfg(test)]
 #[path = "backfills_tests.rs"]
-mod postgres_tests;
+pub(super) mod postgres_tests;

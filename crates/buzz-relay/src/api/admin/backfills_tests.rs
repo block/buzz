@@ -108,7 +108,7 @@ fn credential(keys: &Keys, method: &str, path: &str, body: Option<&[u8]>) -> Str
 
 /// A signed admin request on the production router, whose access layer
 /// writes the request's line.
-async fn signed(
+pub(in crate::api::admin) async fn signed(
     state: &Arc<AppState>,
     keys: &Keys,
     method: &str,

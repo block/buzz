@@ -955,6 +955,12 @@ pub static GIT_PACK_CACHE_PATH: Startup<Option<Text>> = startup(
     Parse::Lenient(None, opt_text),
     "Pack cache directory; defaults to <repo path>/.pack-cache.",
 );
+pub static BACKUP_DIR: Startup<Option<Text>> = startup(
+    "BUZZ_BACKUP_DIR",
+    GIT,
+    Parse::Lenient(None, opt_text),
+    "Folder of `buzz-admin backup` backups, mounted read-only; unset turns off the admin backup routes.",
+);
 pub static GIT_MAX_PACK_BYTES: Startup<u64> = startup(
     "BUZZ_GIT_MAX_PACK_BYTES",
     GIT,
@@ -1867,6 +1873,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &MEDIA_UPLOADS_PER_MINUTE,
     &GIT_REPO_PATH,
     &GIT_PACK_CACHE_PATH,
+    &BACKUP_DIR,
     &GIT_MAX_PACK_BYTES,
     &GIT_MAX_REPO_BYTES,
     &GIT_PACK_CACHE_MAX_BYTES,

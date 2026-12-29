@@ -9,6 +9,7 @@
 mod agent_tier;
 mod auth;
 mod backfills;
+mod backups;
 mod direct;
 mod error;
 mod migration;
@@ -79,6 +80,9 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
             "/backfills/{id}/{action}",
             axum::routing::post(backfills::control),
         )
+        .route("/backups", get(backups::list))
+        .route("/backups/{id}", get(backups::detail))
+        .route("/backups/{id}/verify", axum::routing::post(backups::verify))
         .route("/communities", get(reads::communities))
         .route("/members/search", get(reads::search_members))
         .route("/members/{pubkey}", get(reads::lookup_member))

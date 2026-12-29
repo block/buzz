@@ -19,6 +19,7 @@ path = "src/main.rs"
 buzz-core = { workspace = true, features = ["http-client"] }
 buzz-conformance = { workspace = true }
 buzz-git-gate = { path = "../buzz-git-gate" }
+buzz-backup = { workspace = true }
 buzz-db = { workspace = true }
 # The relay chooses its flag provider at startup (BUZZ_FEATURE_FLAGS_PROVIDER),
 # so every build carries the LaunchDarkly SDK; it is inert unless selected.
