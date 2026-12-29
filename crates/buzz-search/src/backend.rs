@@ -172,8 +172,7 @@ impl OpenSearchBackend {
         self.shadow_deadline = deadline;
     }
 
-    /// Search the active generation recorded in `store` instead of the
-    /// configured index.
+    /// Search the active generation recorded in `store`.
     pub(crate) fn use_index_registry(&mut self, store: buzz_db::search_index::SearchIndexStore) {
         self.index = IndexTarget::recorded(self.index.base().clone(), store);
     }
