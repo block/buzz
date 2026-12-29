@@ -90,6 +90,14 @@ id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["backup"])
 pass "backup create wrote $id ($(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["objects"], "objects,", d["sizeBytes"], "bytes")' "$work/create.json"))"
 admin backup verify "$id" >/dev/null
 pass "backup verify passed"
+admin backup restore "$id" --check >/dev/null
+pass "restore --check passed"
+missing="$(find "$BUZZ_BACKUP_DIR/$id/objects" -type f | head -1)"
+mv "$missing" "$work/held-object"
+set +e; admin backup restore "$id" --check >/dev/null 2>"$work/check.log"; code=$?; set -e
+mv "$work/held-object" "$missing"
+[[ $code == 2 ]] || { echo "FAIL restore --check with a missing object: exit $code, wanted 2"; exit 1; }
+pass "restore --check refused a missing object ($(tail -1 "$work/check.log"))"
 
 # A damaged and a cut-short copy are refused before anything changes.
 export DATABASE_URL="$pg/$dst_db" BUZZ_S3_BUCKET="$dst_bucket"

@@ -13,10 +13,11 @@ All three read `BUZZ_BACKUP_DIR`, a folder with one subfolder per backup.
 | `buzz-admin backup create` | With the relay stopped, writes a new backup named by the UTC time, `YYYYMMDDTHHMMSSZ`. |
 | `buzz-admin backup verify <id>` | Checks the backup without touching any database or bucket. |
 | `buzz-admin backup restore <id>` | Verifies the backup, then restores it into an empty database and an empty bucket. |
+| `buzz-admin backup restore <id> --check` | Runs every restore check that needs no database or bucket: integrity, format, the backup's schema version against this build, and that `objects/` holds the manifest's `objectCount` files. Writes nothing; exits 0 when the backup can be restored, 2 when refused. |
 
 A refusal exits with status 2; any other failure exits with 5.
 
-**Create** refuses while any other session is connected to the database, while
+**Create** (like restore) refuses while any other session is connected to the database (`--wait <seconds>` waits that long for them to disconnect first), while
 a community or user purge is half done, or when the database's schema isn't
 this build's. It writes to `.<id>.partial` and renames it into place only when
 the backup is complete, and never replaces an existing id.

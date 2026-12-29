@@ -34,7 +34,10 @@ pub enum BackupCommand {
     /// Back up the database and every stored object into a new folder named
     /// by the current UTC time. Stop every relay and job that uses the
     /// database first.
-    Create,
+    Create {
+        #[command(flatten)]
+        wait: Wait,
+    },
     /// Check a backup's checksums, its whole database dump and every git
     /// repository it lists. Changes nothing.
     Verify {
@@ -46,7 +49,22 @@ pub enum BackupCommand {
     Restore {
         /// Backup id, such as 20261229T224500Z.
         id: String,
+        /// Only run the checks that need no database or bucket (integrity,
+        /// format, schema version against this build); write nothing.
+        /// Exits 0 when the backup can be restored, 2 when refused.
+        #[arg(long)]
+        check: bool,
+        #[command(flatten)]
+        wait: Wait,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct Wait {
+    /// Wait up to this many seconds for other database sessions to
+    /// disconnect before refusing.
+    #[arg(long = "wait", value_name = "SECONDS", default_value_t = 0)]
+    seconds: u64,
 }
 
 /// A precondition the operator can fix; exits 2 rather than 5.
@@ -62,9 +80,14 @@ pub async fn run(command: BackupCommand) -> Result<i32> {
     let result = async {
         let root = PathBuf::from(crate::required_env("BUZZ_BACKUP_DIR")?);
         match command {
-            BackupCommand::Create => create(&root).await,
+            BackupCommand::Create { wait } => create(&root, &wait).await,
             BackupCommand::Verify { id } => verify(&backup_dir(&root, &id)?).await,
-            BackupCommand::Restore { id } => restore(&backup_dir(&root, &id)?).await,
+            BackupCommand::Restore {
+                id, check: true, ..
+            } => restore_check(&backup_dir(&root, &id)?).await.map(drop),
+            BackupCommand::Restore { id, wait, .. } => {
+                restore(&backup_dir(&root, &id)?, &wait).await
+            }
         }
     }
     .await;
@@ -90,7 +113,7 @@ fn backup_dir(root: &Path, id: &str) -> Result<PathBuf> {
 
 // ── create ──────────────────────────────────────────────────────────────────
 
-async fn create(root: &Path) -> Result<()> {
+async fn create(root: &Path, wait: &Wait) -> Result<()> {
     let started = chrono::Utc::now();
     let id = buzz_backup::backup_id(started);
     let dir = root.join(&id);
@@ -102,7 +125,7 @@ async fn create(root: &Path) -> Result<()> {
     let database_url = crate::required_env("DATABASE_URL")?;
     let storage = MediaStorage::new(&crate::storage_config_from_env()?)?;
     let mut lock = lock(&database_url, true).await?;
-    ensure_writers_stopped(&mut lock).await?;
+    ensure_writers_stopped(&mut lock, wait).await?;
     let unfinished = lock.unfinished_purges().await?;
     if !unfinished.is_empty() {
         return refuse(format!(
@@ -199,8 +222,13 @@ async fn create(root: &Path) -> Result<()> {
 
 /// Refuse unless nothing else can write: the operator stops every relay and
 /// job, and any other session on the database refuses the command.
-async fn ensure_writers_stopped(lock: &mut BackupLock) -> Result<()> {
-    let others = lock.other_sessions().await?;
+async fn ensure_writers_stopped(lock: &mut BackupLock, wait: &Wait) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait.seconds);
+    let mut others = lock.other_sessions().await?;
+    while others > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        others = lock.other_sessions().await?;
+    }
     if others > 0 {
         return refuse(format!(
             "{others} other session(s) are connected to the database; \
@@ -267,7 +295,9 @@ async fn verify(dir: &Path) -> Result<()> {
 
 // ── restore ─────────────────────────────────────────────────────────────────
 
-async fn restore(dir: &Path) -> Result<()> {
+/// Every restore check that needs no database or bucket, returning the
+/// manifest and the object files to upload. Writes nothing.
+async fn restore_check(dir: &Path) -> Result<(Manifest, Vec<PathBuf>)> {
     verify(dir).await?;
     let manifest = buzz_backup::read_manifest(dir)?;
     let build_schema = buzz_db::migration::latest_migration_version();
@@ -278,10 +308,27 @@ async fn restore(dir: &Path) -> Result<()> {
             manifest.schema_version, manifest.buzz_version
         ));
     }
+    // Listed here, before anything is deleted or restored: a copy that
+    // dropped the empty objects folder still passes its checksums.
+    let Ok(files) = buzz_backup::list_files(&dir.join(OBJECTS)) else {
+        return refuse(format!("the backup's {OBJECTS} folder can't be listed"));
+    };
+    if files.len() as u64 != manifest.object_count {
+        return refuse(format!(
+            "the backup has {} stored objects, its manifest says {}",
+            files.len(),
+            manifest.object_count
+        ));
+    }
+    Ok((manifest, files))
+}
+
+async fn restore(dir: &Path, wait: &Wait) -> Result<()> {
+    let (manifest, files) = restore_check(dir).await?;
     let database_url = crate::required_env("DATABASE_URL")?;
     let storage = MediaStorage::new(&crate::storage_config_from_env()?)?;
     let mut lock = lock(&database_url, false).await?;
-    ensure_writers_stopped(&mut lock).await?;
+    ensure_writers_stopped(&mut lock, wait).await?;
     if !lock.database_is_empty().await? {
         return refuse("the database is not empty; restore into a new, empty database");
     }
@@ -303,7 +350,6 @@ async fn restore(dir: &Path) -> Result<()> {
     .await
     .context("restore the database (nothing was committed; the database is still empty)")?;
     let root = dir.join(OBJECTS);
-    let files = buzz_backup::list_files(&root)?;
     futures_util::stream::iter(&files)
         .map(|path| restore_object(&storage, &root, path))
         .buffer_unordered(COPY_CONCURRENCY)
