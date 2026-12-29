@@ -12,7 +12,7 @@
 
 use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
-use sqlx::{PgPool, Postgres, Row as _, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Row as _, Transaction};
 
 use crate::error::{DbError, Result};
 
@@ -33,10 +33,10 @@ const OPERATOR_ROSTER_LOCK: &str = "relay_operator_roster";
 /// Take a transaction-scoped advisory lock keyed by the target pubkey. Held
 /// until the transaction commits or rolls back; serializes the read/upsert/audit
 /// sequence against a concurrent mutation of the same target (see `upsert`).
-async fn acquire_operator_lock(tx: &mut Transaction<'_, Postgres>, pubkey: &[u8]) -> Result<()> {
+async fn acquire_operator_lock(conn: &mut PgConnection, pubkey: &[u8]) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("{OPERATOR_LOCK_NAMESPACE}{}", hex::encode(pubkey)))
-        .execute(&mut **tx)
+        .execute(conn)
         .await?;
     Ok(())
 }
@@ -312,6 +312,25 @@ pub(crate) async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
 }
 
 impl crate::ControlPlane {
+    /// The roster role of `pubkey`, read under the per-target lock that
+    /// [`Self::upsert_relay_operator`] takes. `conn` is an open transaction
+    /// on this handle's writer, which holds the lock until it ends: an
+    /// appointment of `pubkey` either committed before this read or waits
+    /// for that transaction to finish.
+    pub(crate) async fn locked_roster_role(
+        &self,
+        conn: &mut PgConnection,
+        pubkey: &[u8],
+    ) -> Result<Option<String>> {
+        acquire_operator_lock(conn, pubkey).await?;
+        Ok(
+            sqlx::query_scalar("SELECT role FROM relay_operators WHERE pubkey = $1")
+                .bind(pubkey)
+                .fetch_optional(conn)
+                .await?,
+        )
+    }
+
     /// Fetch one relay operator/moderator row by pubkey (32-byte binary).
     #[datastore_span(name = "get_relay_operator", system = "postgresql")]
     pub async fn get_relay_operator(&self, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {

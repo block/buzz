@@ -97,24 +97,42 @@ pub(super) async fn grant(
     {
         Some(stored) => stored,
         None => {
-            let channel_id = match selector {
-                ChannelSelector::Id(id) => id,
-                ChannelSelector::Name(name) => match resolve_name(&state, community, name).await? {
-                    Ok(id) => id,
-                    Err(response) => return Ok(response),
+            let validated: Result<Uuid, Result<Response, ApiError>> = async {
+                let channel_id = match selector {
+                    ChannelSelector::Id(id) => id,
+                    ChannelSelector::Name(name) => resolve_name(&state, community, name)
+                        .await
+                        .map_err(Err)?
+                        .map_err(Ok)?,
+                };
+                refuse_staff_target(&state, &receiver).await.map_err(Err)?;
+                Ok(channel_id)
+            }
+            .await;
+            match validated {
+                Ok(channel_id) => {
+                    state
+                        .db
+                        .grant_channel_owner(
+                            Scope::Channel(community, channel_id),
+                            &OwnerGrantInput {
+                                request,
+                                channel_id,
+                            },
+                        )
+                        .await?
+                }
+                // A concurrent copy of this request may have committed
+                // since the first lookup; its receipt wins over the refusal.
+                Err(refusal) => match state
+                    .db
+                    .find_channel_owner_grant(Scope::Community(community), &request)
+                    .await?
+                {
+                    Some(stored) => stored,
+                    None => return refusal,
                 },
-            };
-            refuse_staff_target(&state, &receiver).await?;
-            state
-                .db
-                .grant_channel_owner(
-                    Scope::Channel(community, channel_id),
-                    &OwnerGrantInput {
-                        request,
-                        channel_id,
-                    },
-                )
-                .await?
+            }
         }
     };
     let (receipt, replayed) = match outcome {
@@ -144,7 +162,7 @@ pub(super) async fn grant(
                 }
                 OwnerGrantRefusal::Staff => conflict(
                     "target_is_staff",
-                    "the receiver is the acting operator",
+                    "target is relay staff; an operator must remove them from staff first",
                 ),
             })
         }

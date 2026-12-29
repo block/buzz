@@ -3966,6 +3966,17 @@ mod postgres_tests {
 
     /// Build a NIP-98 POST body-bearing Authorization header with `payload` sha256.
     pub(super) fn make_nostr_auth_post(keys: &nostr::Keys, path: &str, body: &[u8]) -> String {
+        make_nostr_auth_post_at(keys, path, body, nostr::Timestamp::now())
+    }
+
+    /// [`make_nostr_auth_post`] signed at `created_at`, so two credentials
+    /// for one request differ without waiting for the clock.
+    pub(super) fn make_nostr_auth_post_at(
+        keys: &nostr::Keys,
+        path: &str,
+        body: &[u8],
+        created_at: nostr::Timestamp,
+    ) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
         use nostr::{EventBuilder, Kind, Tag};
@@ -3980,6 +3991,7 @@ mod postgres_tests {
         ];
         let event = EventBuilder::new(Kind::HttpAuth, "")
             .tags(tags)
+            .custom_created_at(created_at)
             .sign_with_keys(keys)
             .expect("sign");
         let json = serde_json::to_string(&event).expect("serialize");

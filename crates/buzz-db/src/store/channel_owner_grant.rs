@@ -112,7 +112,7 @@ pub enum OwnerGrantRefusal {
     Banned,
     /// The receiver already owns the channel.
     AlreadyOwner,
-    /// The receiver is the acting operator.
+    /// The receiver is the acting operator or on the staff roster.
     Staff,
 }
 
@@ -169,7 +169,11 @@ async fn find_grant(
     }))
 }
 
-async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant> {
+async fn grant(
+    pool: &PgPool,
+    control_plane: &crate::ControlPlane,
+    input: &OwnerGrantInput<'_>,
+) -> Result<OwnerGrant> {
     let request = &input.request;
     let community = request.community_id;
     let mut tx = crate::begin_community_write_transaction(
@@ -213,6 +217,17 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
     // The acting operator never receives, even one whose staff row was
     // removed after the request authenticated.
     if request.receiver == request.actor_pubkey {
+        return refuse(OwnerGrantRefusal::Staff);
+    }
+    // The roster shares this writer, so the receiver's staff row is read
+    // under the appointment lock in this transaction: an appointment that
+    // committed while the grant waited for the channel refuses it, and a
+    // later one waits for the grant to commit.
+    if control_plane
+        .locked_roster_role(tx.conn(), request.receiver)
+        .await?
+        .is_some()
+    {
         return refuse(OwnerGrantRefusal::Staff);
     }
 
@@ -481,7 +496,7 @@ impl Db {
                 "grant scope does not match its input".into(),
             ));
         }
-        grant(&self.pool, input).await
+        grant(&self.pool, &self.control_plane(), input).await
     }
 
     /// Store grant `action_id`'s notices once. The first call inserts

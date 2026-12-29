@@ -257,6 +257,54 @@ async fn concurrent_copies_of_a_request_grant_once_and_replay() {
     assert_eq!(f.notices(channel).await.len(), 1);
 }
 
+/// A receiver appointed to staff while the grant waits for the channel lock,
+/// after any check the route made, is refused: the grant reads the roster
+/// under the appointment lock in its own transaction.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_receiver_appointed_staff_while_the_grant_waits_is_refused() {
+    let f = fixture().await;
+    let channel = f.channel("appointed", "stream", &[]).await;
+    let receiver = f.person().await;
+
+    let mut holder = f.db.pool.begin().await.expect("begin holder");
+    sqlx::query("SELECT 1 FROM channels WHERE id = $1 FOR UPDATE")
+        .bind(channel)
+        .execute(&mut *holder)
+        .await
+        .expect("hold the channel row");
+    let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .expect("holder pid");
+
+    let grant = f.grant(Uuid::new_v4(), channel, &receiver, None);
+    let appoint_then_release = async {
+        // Wait until the grant is blocked behind the held channel row.
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+        )
+        .bind(holder_pid)
+        .fetch_one(&f.db.pool)
+        .await
+        .expect("read blocked backends")
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        f.db.control_plane()
+            .upsert_relay_operator(&receiver, "moderator", &OPERATOR, true)
+            .await
+            .expect("appoint the receiver");
+        holder.commit().await.expect("release the channel");
+    };
+    let (outcome, ()) = tokio::join!(grant, appoint_then_release);
+
+    assert_eq!(outcome, OwnerGrant::Refused(OwnerGrantRefusal::Staff));
+    assert_eq!(f.role(channel, &receiver).await, None);
+    assert!(f.notices(channel).await.is_empty());
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_request_id_reused_for_another_channel_receiver_or_reason_conflicts() {

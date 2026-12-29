@@ -7,13 +7,13 @@ use std::sync::Arc;
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use buzz_db::Scope;
-use nostr::Keys;
+use nostr::{Keys, Timestamp};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use uuid::Uuid;
 
 use super::super::postgres_tests::{
-    make_nostr_auth_post, nip98_state_with_real_pool, test_operator_keys,
+    make_nostr_auth_post_at, nip98_state_with_real_pool, test_operator_keys,
 };
 use crate::state::AppState;
 use crate::test_support::database_url;
@@ -52,6 +52,18 @@ async fn post(
     receiver: &str,
     body: &Value,
 ) -> (StatusCode, Value) {
+    post_at(state, keys, host, receiver, body, Timestamp::now()).await
+}
+
+/// [`post`] with a credential signed at `created_at`.
+async fn post_at(
+    state: &Arc<AppState>,
+    keys: &Keys,
+    host: &str,
+    receiver: &str,
+    body: &Value,
+    created_at: Timestamp,
+) -> (StatusCode, Value) {
     let path = format!("/members/{receiver}/channel-owner?communityHost={host}");
     let body = body.to_string();
     let request = Request::builder()
@@ -60,7 +72,7 @@ async fn post(
         .header(header::HOST, "admin.example")
         .header(
             header::AUTHORIZATION,
-            make_nostr_auth_post(keys, &path, body.as_bytes()),
+            make_nostr_auth_post_at(keys, &path, body.as_bytes(), created_at),
         )
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body))
@@ -167,9 +179,10 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
         )
         .await
         .expect("make the receiver a moderator");
-    // A later second, so the retry's credential is a new event.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let (status, again) = post(&state, &operator, &host, &receiver.to_hex(), &body).await;
+    // Signed a second earlier, so the retry's credential is a new event.
+    let earlier = Timestamp::from(Timestamp::now().as_secs() - 1);
+    let (status, again) =
+        post_at(&state, &operator, &host, &receiver.to_hex(), &body, earlier).await;
     assert_eq!(
         (status, &again["replayed"]),
         (StatusCode::OK, &Value::from(true)),
@@ -185,4 +198,110 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
         (StatusCode::CONFLICT, &Value::from("target_is_staff")),
         "{refused}"
     );
+}
+
+/// A copy of a by-name request whose receipt commits while this one
+/// resolves the name: the receipt wins over the 404 or 409 this request
+/// would otherwise return.
+async fn a_receipt_committed_during_name_resolution_replays(named: usize) {
+    let (state, host) = state_with(|_| {}).await;
+    let community = state
+        .db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await
+        .expect("lookup")
+        .expect("community")
+        .id;
+    let name = format!("raced-{}", Uuid::new_v4().simple());
+    let new_channel = |name: String| {
+        sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO channels (community_id, name, channel_type, visibility, created_by) \
+             VALUES ($1, $2, 'stream', 'private', $3) RETURNING id",
+        )
+        .bind(community.as_uuid())
+        .bind(name)
+        .bind([9u8; 32].as_slice())
+        .fetch_one(state.db.pool())
+    };
+    // The channel the other copy granted, since renamed.
+    let granted = new_channel(format!("renamed-{}", Uuid::new_v4().simple()))
+        .await
+        .expect("granted channel");
+    for _ in 0..named {
+        new_channel(name.clone()).await.expect("named channel");
+    }
+    let receiver = Keys::generate().public_key();
+    let operator = test_operator_keys();
+    let request_id = Uuid::new_v4();
+    let action_id = Uuid::new_v4();
+
+    // The other copy's transaction: its receipt is written but not
+    // committed, and it holds the channels table so name resolution waits.
+    let mut other = state.db.pool().begin().await.expect("begin other copy");
+    sqlx::query("LOCK TABLE channels IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *other)
+        .await
+        .expect("hold channels");
+    sqlx::query(
+        "INSERT INTO relay_admin_actions ( \
+             id, report_community_id, request_id, actor_pubkey, actor_role, action, \
+             state, step_marker, enforcement_target_pubkey, enforcement_channel_id, \
+             grant_channel_name \
+         ) VALUES ($1, $2, $3, $4, 'operator', 'channel_owner_grant', 'succeeded', \
+             'artifacts_done', $5, $6, $7)",
+    )
+    .bind(action_id)
+    .bind(community.as_uuid())
+    .bind(request_id)
+    .bind(operator.public_key().to_bytes().as_slice())
+    .bind(receiver.to_bytes().as_slice())
+    .bind(granted)
+    .bind(&name)
+    .execute(&mut *other)
+    .await
+    .expect("write the other copy's receipt");
+    let other_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *other)
+        .await
+        .expect("other pid");
+
+    let body = json!({ "requestId": request_id, "channelName": name });
+    let receiver_hex = receiver.to_hex();
+    let request = post(&state, &operator, &host, &receiver_hex, &body);
+    let commit_once_resolving = async {
+        // Name resolution, after the first receipt lookup missed, waits here.
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%c.created_by, c.created_at%'",
+        )
+        .bind(other_pid)
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read blocked backends")
+            == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        other.commit().await.expect("commit the other copy");
+    };
+    let ((status, replayed), ()) = tokio::join!(request, commit_once_resolving);
+    assert_eq!(
+        (status, &replayed["replayed"], &replayed["actionId"]),
+        (StatusCode::OK, &Value::from(true), &json!(action_id)),
+        "{replayed}"
+    );
+}
+
+/// Name resolution's 404, an `ApiError`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_concurrent_receipt_wins_over_a_missing_name() {
+    a_receipt_committed_during_name_resolution_replays(0).await;
+}
+
+/// Name resolution's 409 candidate list, a ready response.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_concurrent_receipt_wins_over_an_ambiguous_name() {
+    a_receipt_committed_during_name_resolution_replays(2).await;
 }
