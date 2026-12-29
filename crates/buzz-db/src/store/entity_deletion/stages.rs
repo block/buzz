@@ -370,11 +370,13 @@ async fn insert_stage(
         metadata["warning"] = warning;
     }
     Ok(sqlx::query_as(
-        "INSERT INTO entity_deletion_stage_history (request_id, target_community_id, stage, metadata_json)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO entity_deletion_stage_history
+             (id, request_id, target_community_id, stage, metadata_json)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING id, request_id, target_community_id, stage, status, is_current,
                    started_at, finished_at, metadata_json, last_error, updated_at",
     )
+    .bind(buzz_core::new_row_id())
     .bind(request_id)
     .bind(stage.community)
     .bind(stage.stage)

@@ -677,14 +677,15 @@ impl Db {
         let mut connection = sqlx::Transaction::begin(connection, None).await?;
         let row = sqlx::query(
             r#"
-            INSERT INTO communities (host)
-            VALUES ($1)
+            INSERT INTO communities (id, host)
+            VALUES ($1, $2)
             ON CONFLICT (lower(host)) DO UPDATE SET host = communities.host
             WHERE communities.deletion_state = 'active'
               AND communities.deleted_at IS NULL
             RETURNING id, host, (xmax = 0) AS created
             "#,
         )
+        .bind(buzz_core::new_row_id())
         .bind(normalized_host)
         .fetch_optional(&mut *connection)
         .await?
@@ -808,12 +809,13 @@ impl Db {
         let row = sqlx::query(
             r#"
             INSERT INTO communities
-                (host, requires_nip_fi, policy_generation, require_relay_membership)
-            VALUES ($1, $2, CASE WHEN $2 THEN 1 ELSE 0 END, $3)
+                (id, host, requires_nip_fi, policy_generation, require_relay_membership)
+            VALUES ($1, $2, $3, CASE WHEN $3 THEN 1 ELSE 0 END, $4)
             ON CONFLICT (lower(host)) DO NOTHING
             RETURNING id, host, requires_nip_fi, require_relay_membership
             "#,
         )
+        .bind(buzz_core::new_row_id())
         .bind(normalized_host)
         .bind(requires_nip_fi)
         .bind(require_relay_membership)

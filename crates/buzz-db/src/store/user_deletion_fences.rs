@@ -232,9 +232,10 @@ pub async fn insert(
     lock_exclusive(tx, &[identity]).await?;
     let owner = source_owner.map(|key| key.to_hex());
     sqlx::query(
-        "INSERT INTO user_deletion_fences (pubkey, scope_community_id, request_id, source_owner_pubkey)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        "INSERT INTO user_deletion_fences (id, pubkey, scope_community_id, request_id, source_owner_pubkey)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
     )
+    .bind(buzz_core::new_row_id())
     .bind(identity.pubkey.to_hex()).bind(identity.scope_id()).bind(request_id).bind(&owner)
     .execute(&mut **tx).await?;
     let saved = read(tx, identity)

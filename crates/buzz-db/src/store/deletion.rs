@@ -193,6 +193,9 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
     "community_deletion_approvals",
     "community_serving_write_leases",
     "product_feedback",
+    // Retired: no release writes it and the purge no longer touches it. It is
+    // dropped by a later contract migration, so a database may still have it
+    // (hidden from the catalog here) or not. Remove this entry with that drop.
     "rate_limit_violations",
     "operator_listener_outbox",
 ];
@@ -201,18 +204,11 @@ const EXCLUDED_SCOPED_TABLES: &[&str] = &[
 /// names the source community and the `SET` clause that clears it. The clause
 /// is a literal so the event-floor source scan
 /// (`tests/observability_source.rs`) can read the column it assigns.
-const PROVENANCE_TABLES: [(&str, &str, &str); 2] = [
-    (
-        "product_feedback",
-        "community_id",
-        "SET community_id = NULL",
-    ),
-    (
-        "rate_limit_violations",
-        "community_id",
-        "SET community_id = NULL",
-    ),
-];
+const PROVENANCE_TABLES: [(&str, &str, &str); 1] = [(
+    "product_feedback",
+    "community_id",
+    "SET community_id = NULL",
+)];
 
 /// Tables the PostgreSQL purge deletes from, child before parent. No foreign
 /// key needs the order, but the list must stay complete
@@ -1039,8 +1035,8 @@ impl DeletionStore {
                   AND deleted_at IS NULL
             ), inserted AS (
                 INSERT INTO community_deletion_requests
-                    (community_id, community_host, requested_by, reason)
-                SELECT id, host, $2, $3 FROM target
+                    (id, community_id, community_host, requested_by, reason)
+                SELECT $4, id, host, $2, $3 FROM target
                 ON CONFLICT (community_id) WHERE stage <> 'aborted' DO NOTHING
                 RETURNING *
             )
@@ -1058,6 +1054,7 @@ impl DeletionStore {
         .bind(target)
         .bind(requested_by)
         .bind(reason)
+        .bind(buzz_core::new_row_id())
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1263,10 +1260,15 @@ impl DeletionStore {
                 })
             })
             .transpose()?;
+        // Rows are keyed by `(request_id, stage, unit_key)`, so the order is
+        // the time each unit first started, with the key breaking ties for
+        // units that started in one transaction. It never reads the table's
+        // identity column, which a later migration drops.
         let checkpoints = sqlx::query(
             "SELECT stage, unit_key, status, lease_generation, attempts, detail, error, \
                     started_at, completed_at \
-             FROM community_deletion_checkpoints WHERE request_id = $1 ORDER BY sequence",
+             FROM community_deletion_checkpoints WHERE request_id = $1 \
+             ORDER BY started_at, stage, unit_key",
         )
         .bind(request_id)
         .fetch_all(&self.pool)
@@ -2333,9 +2335,9 @@ impl DeletionStore {
         // skew is clamped at that boundary; materially future starts are rejected.
         let row: Option<(Uuid, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
             "INSERT INTO storage_taxonomy_sweeps \
-             (started_at, completed_at, listed_objects, unknown_object_count, \
+             (id, started_at, completed_at, listed_objects, unknown_object_count, \
               unknown_key_sample, object_cap) \
-             SELECT LEAST($1, db_now), db_now, $2, $3, $4, $5 \
+             SELECT $6, LEAST($1, db_now), db_now, $2, $3, $4, $5 \
              FROM (SELECT clock_timestamp() AS db_now) clock \
              WHERE $1 <= db_now + interval '5 minutes' \
              RETURNING id, started_at, completed_at",
@@ -2345,6 +2347,7 @@ impl DeletionStore {
         .bind(unknown)
         .bind(sqlx::types::Json(unknown_key_sample))
         .bind(cap)
+        .bind(buzz_core::new_row_id())
         .fetch_optional(&self.pool)
         .await?;
         let (id, started_at, completed_at) = row.ok_or_else(|| {
@@ -3493,8 +3496,8 @@ impl DeletionStore {
             guard_community_write(&mut tx, community).await?;
             let row = sqlx::query(
                 "INSERT INTO community_serving_write_leases \
-             (community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
-             SELECT id, $2, $3, deletion_fence_generation, \
+             (id, community_id, operation, owner, fence_generation, lease_until, actor_pubkey) \
+             SELECT $6, id, $2, $3, deletion_fence_generation, \
                     now() + make_interval(secs => $4), $5 \
              FROM communities WHERE id = $1 AND deletion_state = 'active' \
                AND deleted_at IS NULL \
@@ -3505,6 +3508,7 @@ impl DeletionStore {
             .bind(owner)
             .bind(lease_seconds)
             .bind(actor)
+            .bind(buzz_core::new_row_id())
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -5505,22 +5509,30 @@ pub(crate) mod postgres_tests {
     /// `EXCLUDED_SCOPED_TABLES` hides a table from the catalog, so the list is
     /// pinned against control-plane tables written out here, not derived from
     /// either tenant manifest, and each must still exist with community
-    /// provenance.
+    /// provenance. A retired table stays excluded whether or not a database
+    /// still has it, so it is the one exclusion that may be live or absent.
     async fn assert_deletion_catalog_lists_every_tenant_table() {
-        const COMMUNITY_SCOPED_CONTROL_PLANE_TABLES: [&str; 6] = [
+        const COMMUNITY_SCOPED_CONTROL_PLANE_TABLES: [&str; 5] = [
             "community_deletion_approvals",
             "community_deletion_requests",
             "community_serving_write_leases",
             "operator_listener_outbox",
             "product_feedback",
-            "rate_limit_violations",
         ];
+        const RETIRED_EXCLUDED_TABLES: [&str; 1] = ["rate_limit_violations"];
         let control_plane = BTreeSet::from(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES);
         let excluded = EXCLUDED_SCOPED_TABLES
             .iter()
             .copied()
             .collect::<BTreeSet<_>>();
-        assert_eq!(excluded, control_plane);
+        assert_eq!(
+            excluded,
+            control_plane
+                .iter()
+                .chain(RETIRED_EXCLUDED_TABLES.iter())
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
         for table in EXPECTED_SCOPED_TABLES.iter().chain(PURGE_SCOPED_TABLES) {
             assert!(
                 !control_plane.contains(table),
@@ -5548,6 +5560,7 @@ pub(crate) mod postgres_tests {
         let accounted = EXPECTED_SCOPED_TABLES
             .iter()
             .chain(COMMUNITY_SCOPED_CONTROL_PLANE_TABLES.iter())
+            .chain(RETIRED_EXCLUDED_TABLES.iter())
             .map(|table| (*table).to_owned())
             .collect::<BTreeSet<_>>();
         let unlisted = live.difference(&accounted).collect::<Vec<_>>();
@@ -10132,16 +10145,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .await
             .expect("bindings removed");
         // Overlap the real purge with a real feedback replay. Park the purge
-        // at its next provenance row, after its feedback batch has cleared
-        // and committed the feedback row, so the replay finishes without
-        // waiting for the rest of the purge.
-        let violation: i64 = sqlx::query_scalar(
-            "INSERT INTO rate_limit_violations (community_id) VALUES ($1) RETURNING id",
-        )
-        .bind(community.as_uuid())
-        .fetch_one(&db.pool)
-        .await
-        .expect("seed next provenance row");
+        // at the unit after the feedback one (the relay admin outbox, whose
+        // batch locks its rows), after its feedback batch has cleared and
+        // committed the feedback row, so the replay finishes without waiting
+        // for the rest of the purge.
+        let admin_action = seed_relay_admin_rows(&db, *community.as_uuid()).await[0];
         let replay_created_at: DateTime<Utc> =
             sqlx::query_scalar("SELECT event_created_at FROM product_feedback WHERE id = $1")
                 .bind(feedback_id)
@@ -10149,11 +10157,11 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 .await
                 .expect("original feedback timestamp");
         let mut blocker = db.pool.begin().await.expect("begin purge pause");
-        sqlx::query("SELECT id FROM rate_limit_violations WHERE id = $1 FOR UPDATE")
-            .bind(violation)
+        sqlx::query("SELECT id FROM relay_admin_outbox WHERE action_id = $1 FOR UPDATE")
+            .bind(admin_action)
             .execute(&mut *blocker)
             .await
-            .expect("pause purge at the next provenance row");
+            .expect("pause purge at the next unit");
         // A second replay replaces a feedback row the purge is about to
         // change: it writes a new row version, keeps the community, and
         // commits while the purge's feedback batch waits on it. The batch
@@ -13044,5 +13052,536 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
             .expect("terminal");
         let terminal = store.get(request.id).await.expect("terminal request");
         assert_eq!(terminal.stage, DeletionStage::RetentionPending);
+    }
+
+    // ---- Checkpoint rows are keyed by (request_id, stage, unit_key) ----
+    //
+    // `community_deletion_checkpoints.sequence` is an identity column that no
+    // writer sets and no reader may order by. A later contract migration drops
+    // it and makes `(request_id, stage, unit_key)` the primary key. These tests
+    // bind the production writers and `inspect` to that key: one runs on rows an
+    // older build wrote (explicit `sequence` values), the other on the schema
+    // after the contract migration.
+
+    /// What the contract migration does to the table, in one transaction.
+    const CHECKPOINT_CONTRACT_SQL: &str = "\
+        ALTER TABLE community_deletion_checkpoints \
+            DROP CONSTRAINT community_deletion_checkpoints_pkey; \
+        ALTER TABLE community_deletion_checkpoints DROP COLUMN sequence; \
+        ALTER TABLE community_deletion_checkpoints \
+            ADD PRIMARY KEY (request_id, stage, unit_key); \
+        ALTER TABLE community_deletion_checkpoints \
+            DROP CONSTRAINT community_deletion_checkpoints_request_id_stage_unit_key_key";
+
+    /// Insert one checkpoint the way an older build leaves it. With
+    /// `sequence`, the identity value is set explicitly, as an older build's
+    /// sequence would have assigned it; without, the table has no such column.
+    async fn seed_checkpoint(
+        pool: &sqlx::PgPool,
+        request_id: Uuid,
+        sequence: Option<i64>,
+        (stage, unit_key, status): (&str, &str, &str),
+        detail: serde_json::Value,
+        started_at: chrono::DateTime<Utc>,
+    ) {
+        let sql = if sequence.is_some() {
+            "INSERT INTO community_deletion_checkpoints \
+             (request_id, stage, unit_key, status, lease_generation, detail, started_at, \
+              completed_at, sequence) \
+             OVERRIDING SYSTEM VALUE \
+             VALUES ($1, $2, $3, $4::text, 1, $5, $6, CASE WHEN $4::text = 'completed' THEN $6 END, $7)"
+        } else {
+            "INSERT INTO community_deletion_checkpoints \
+             (request_id, stage, unit_key, status, lease_generation, detail, started_at, \
+              completed_at) \
+             VALUES ($1, $2, $3, $4::text, 1, $5, $6, CASE WHEN $4::text = 'completed' THEN $6 END)"
+        };
+        let mut query = sqlx::query(sql)
+            .bind(request_id)
+            .bind(stage)
+            .bind(unit_key)
+            .bind(status)
+            .bind(detail)
+            .bind(started_at);
+        if let Some(sequence) = sequence {
+            query = query.bind(sequence);
+        }
+        query.execute(pool).await.expect("seed checkpoint");
+    }
+
+    /// `inspect` lists checkpoints by when each unit first started, then by
+    /// stage and unit key, and never by the identity column. The seeded
+    /// identity values run in a different order from the start times, so
+    /// ordering by `sequence` fails this test. Mutation oracle: restore
+    /// `ORDER BY sequence` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn inspect_orders_checkpoints_by_start_time_not_identity() {
+        let (db, store) = store().await;
+        let (request, _) = inventoried_request(&db, &store).await;
+        let base = Utc::now() - chrono::Duration::hours(1);
+        let at = |minutes: i64| base + chrono::Duration::minutes(minutes);
+        // (identity value, stage, unit key, minutes after base)
+        let rows = [
+            (4_000_001, "fenced", "order:late", 3),
+            (4_000_002, "fenced", "order:early", 1),
+            (4_000_003, "fenced", "order:tie-b", 2),
+            (4_000_004, "approved", "order:tie-z", 2),
+            (4_000_005, "fenced", "order:tie-a", 2),
+        ];
+        for (sequence, stage, unit_key, minutes) in rows {
+            seed_checkpoint(
+                &db.pool,
+                request.id,
+                Some(sequence),
+                (stage, unit_key, "started"),
+                serde_json::json!({}),
+                at(minutes),
+            )
+            .await;
+        }
+        let listed: Vec<(String, String)> = store
+            .inspect(request.id)
+            .await
+            .expect("inspect")
+            .checkpoints
+            .into_iter()
+            .filter(|checkpoint| checkpoint.unit_key.starts_with("order:"))
+            .map(|checkpoint| (checkpoint.stage, checkpoint.unit_key))
+            .collect();
+        let expected: Vec<(String, String)> = [
+            ("fenced", "order:early"),
+            ("approved", "order:tie-z"),
+            ("fenced", "order:tie-a"),
+            ("fenced", "order:tie-b"),
+            ("fenced", "order:late"),
+        ]
+        .into_iter()
+        .map(|(stage, unit)| (stage.to_owned(), unit.to_owned()))
+        .collect();
+        assert_eq!(listed, expected);
+    }
+
+    /// A purge resumes over the checkpoint rows another build left, without
+    /// redoing or skipping a unit. The older build had purged part of
+    /// `events` (rows 3 of 7, one `started` row), finished `channel_heads`,
+    /// and finished a table a migration has since dropped. The resumed purge
+    /// finishes `events` on the same row, keeps the finished rows as they
+    /// are, and reports every attempt's rows. With `old_sequence`, the older
+    /// rows carry explicit identity values that the resume must leave alone.
+    async fn assert_purge_resumes_over_older_rows(
+        db: &Db,
+        store: &DeletionStore,
+        old_sequence: bool,
+    ) {
+        let (request, inventory) = inventoried_request(db, store).await;
+        let community = *request.community_id.as_uuid();
+        seed_events_across_partitions(db, community, 7).await;
+        let token = fence_and_drain(store, &request, &inventory).await;
+        sqlx::query(
+            "DELETE FROM events WHERE community_id = $1 AND id IN \
+             (SELECT id FROM events WHERE community_id = $1 ORDER BY id LIMIT 3)",
+        )
+        .bind(community)
+        .execute(&db.pool)
+        .await
+        .expect("older build's committed batch");
+        let long_ago = Utc::now() - chrono::Duration::minutes(30);
+        let stage = DeletionStage::BindingsRemoved.to_string();
+        let older = [
+            (
+                "purge:events",
+                "started",
+                serde_json::json!({"rows": 3, "progress_generation": token.generation}),
+                9_000_001_i64,
+            ),
+            (
+                "purge:channel_heads",
+                "completed",
+                serde_json::json!({"rows": 5, "progress_generation": token.generation}),
+                9_000_002,
+            ),
+            (
+                "purge:ghost_table",
+                "completed",
+                serde_json::json!({"rows": 4}),
+                9_000_003,
+            ),
+        ];
+        for (unit_key, status, detail, sequence) in &older {
+            seed_checkpoint(
+                &db.pool,
+                request.id,
+                old_sequence.then_some(*sequence),
+                (&stage, unit_key, status),
+                detail.clone(),
+                long_ago,
+            )
+            .await;
+        }
+
+        let deleted = store
+            .purge_postgres_in_batches(&token, 2)
+            .await
+            .expect("resumed purge");
+        assert_eq!(deleted["events"], 7, "both attempts' rows are counted");
+        assert_eq!(deleted["channel_heads"], 5, "a finished unit is not redone");
+        assert_eq!(deleted["ghost_table"], 4, "a dropped table's rows are kept");
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1")
+                .bind(community)
+                .fetch_one(&db.pool)
+                .await
+                .expect("count events");
+        assert_eq!(remaining, 0);
+
+        let row = |unit_key: &'static str| {
+            let pool = db.pool.clone();
+            let stage = stage.clone();
+            async move {
+                sqlx::query_as::<_, (String, i32, serde_json::Value)>(
+                    "SELECT status, attempts, detail FROM community_deletion_checkpoints \
+                     WHERE request_id = $1 AND stage = $2 AND unit_key = $3",
+                )
+                .bind(request.id)
+                .bind(stage)
+                .bind(unit_key)
+                .fetch_all(&pool)
+                .await
+                .expect("read checkpoint")
+            }
+        };
+        assert_eq!(
+            row("purge:events").await,
+            vec![(
+                "completed".to_owned(),
+                1,
+                serde_json::json!({"rows": 7, "progress_generation": token.generation})
+            )],
+            "one row per unit, finished in place"
+        );
+        assert_eq!(
+            row("purge:channel_heads").await,
+            vec![(
+                "completed".to_owned(),
+                1,
+                serde_json::json!({"rows": 5, "progress_generation": token.generation})
+            )]
+        );
+        assert_eq!(
+            row("purge:ghost_table").await,
+            vec![("completed".to_owned(), 1, serde_json::json!({"rows": 4}))]
+        );
+        if old_sequence {
+            let sequences: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT unit_key, sequence FROM community_deletion_checkpoints \
+                 WHERE request_id = $1 AND sequence >= 9000000 ORDER BY sequence",
+            )
+            .bind(request.id)
+            .fetch_all(&db.pool)
+            .await
+            .expect("read identity values");
+            assert_eq!(
+                sequences,
+                vec![
+                    ("purge:events".to_owned(), 9_000_001),
+                    ("purge:channel_heads".to_owned(), 9_000_002),
+                    ("purge:ghost_table".to_owned(), 9_000_003),
+                ],
+                "the resume updates older rows in place"
+            );
+        }
+        let inspected = store.inspect(request.id).await.expect("inspect");
+        let units: Vec<&str> = inspected
+            .checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.unit_key.as_str())
+            .collect();
+        let unique: BTreeSet<&str> = units.iter().copied().collect();
+        assert_eq!(units.len(), unique.len(), "{units:?}");
+        assert!(unique.contains("postgres_tombstone_committed"));
+    }
+
+    /// Mixed fleet: an older build's rows, with identity values, resume under
+    /// this build. Mutation oracle: key a writer by anything but
+    /// `(request_id, stage, unit_key)` → a duplicate or a reset row → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn purge_resumes_over_checkpoint_rows_an_older_build_wrote() {
+        let (db, store) = store().await;
+        assert_purge_resumes_over_older_rows(&db, &store, true).await;
+    }
+
+    /// Every other writer: block, unblock, retry, pre-claim block, abort and
+    /// the claim-time catalog failure. Each is driven through its public
+    /// entry point, and the checkpoint units are read back through `inspect`.
+    async fn assert_operator_checkpoint_writers(db: &Db, store: &DeletionStore) {
+        let (request, _) = inventoried_request(db, store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        let claim = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .expect("won claim");
+        store
+            .block(
+                &claim.lease,
+                DeletionStage::Approved,
+                "dependency",
+                "operator repair required",
+            )
+            .await
+            .expect("block");
+        store
+            .unblock(request.id, "operator", "repaired")
+            .await
+            .expect("unblock");
+        let retry = store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim again")
+            .expect("won second claim");
+        store
+            .record_retry(
+                &retry.lease,
+                DeletionStage::Approved,
+                "retry_unit",
+                "boom",
+                Duration::from_secs(0),
+            )
+            .await
+            .expect("record retry");
+        store
+            .block_preclaim_setup(request.id, "pre_claim:service_setup", "setup failed")
+            .await
+            .expect("pre-claim block");
+        store
+            .unblock(request.id, "operator", "setup repaired")
+            .await
+            .expect("second unblock");
+        store
+            .abort(request.id, "operator", "no longer wanted")
+            .await
+            .expect("abort");
+
+        let inspected = store.inspect(request.id).await.expect("inspect");
+        let find = |prefix: &str| {
+            inspected
+                .checkpoints
+                .iter()
+                .filter(|checkpoint| checkpoint.unit_key.starts_with(prefix))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("dependency").len(), 1);
+        assert_eq!(find("dependency")[0].status, "failed");
+        assert_eq!(find("retry_unit").len(), 1);
+        assert_eq!(find("pre_claim:service_setup").len(), 1);
+        assert_eq!(find("operator_unblock:").len(), 2);
+        assert_eq!(find("operator_abort:").len(), 1);
+        let unique: BTreeSet<(&str, &str)> = inspected
+            .checkpoints
+            .iter()
+            .map(|checkpoint| (checkpoint.stage.as_str(), checkpoint.unit_key.as_str()))
+            .collect();
+        assert_eq!(unique.len(), inspected.checkpoints.len());
+    }
+
+    /// The search-index checkpoint statements (`search_index.rs`): purge
+    /// progress and completion in two stages of one request, then the late
+    /// re-sweep's eligibility, claim, and totals. Each runs against the
+    /// current table shape, so a reference to `sequence` fails it after the
+    /// contract migration. The stages reuse one unit key, so the checks compare
+    /// `(stage, unit_key)` and each stage keeps its own total.
+    async fn assert_search_index_checkpoints(db: &Db, store: &DeletionStore) {
+        let (request, inventory) = inventoried_request(db, store).await;
+        let token = fence_and_drain(store, &request, &inventory).await;
+        store.purge_postgres(&token).await.expect("purge postgres");
+        store
+            .record_search_index_purge_progress(&token, DeletionStage::PostgresPurged, 2)
+            .await
+            .expect("first purge batch");
+        store
+            .record_search_index_purge_progress(&token, DeletionStage::PostgresPurged, 1)
+            .await
+            .expect("second purge batch");
+        store
+            .complete_search_index_purge(&token, DeletionStage::PostgresPurged)
+            .await
+            .expect("complete purge in postgres_purged");
+        store
+            .mark_cache_purged(&token, serde_json::json!({"keys": 0}))
+            .await
+            .expect("cache");
+        store
+            .verify_postgres_logically_deleted(&token)
+            .await
+            .expect("verify postgres");
+        store
+            .mark_logically_verified(&token, serde_json::json!({"all": true}))
+            .await
+            .expect("logically verified");
+        store
+            .mark_retention_pending(&token, serde_json::json!({}))
+            .await
+            .expect("retention pending");
+
+        let claim = || async {
+            store
+                .claim_search_index_resweep(
+                    Some(request.id),
+                    &[],
+                    "resweep-executor",
+                    DEFAULT_LEASE_DURATION,
+                    Duration::from_secs(60),
+                )
+                .await
+                .expect("claim re-sweep")
+        };
+        assert!(claim().await.is_none(), "not due yet");
+        sqlx::query(
+            "UPDATE community_deletion_requests \
+             SET completed_at = now() - interval '10 minutes' WHERE id = $1",
+        )
+        .bind(request.id)
+        .execute(&db.pool)
+        .await
+        .expect("age the finished request");
+        let resweep = claim().await.expect("due re-sweep is claimable");
+        store
+            .record_search_index_purge_progress(&resweep.lease, DeletionStage::RetentionPending, 4)
+            .await
+            .expect("re-sweep purge batch");
+        store
+            .complete_search_index_purge(&resweep.lease, DeletionStage::RetentionPending)
+            .await
+            .expect("complete purge in retention_pending");
+        assert_eq!(
+            store
+                .complete_search_index_resweep(&resweep.lease, true)
+                .await
+                .expect("complete re-sweep"),
+            4,
+            "the re-sweep total is its own stage's"
+        );
+        assert!(
+            claim().await.is_none(),
+            "a finished re-sweep is not claimed again"
+        );
+
+        let inspected = store.inspect(request.id).await.expect("inspect");
+        let rows: BTreeMap<(&str, &str), (&str, i64)> = inspected
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.unit_key.starts_with("search_index_"))
+            .map(|checkpoint| {
+                (
+                    (checkpoint.stage.as_str(), checkpoint.unit_key.as_str()),
+                    (
+                        checkpoint.status.as_str(),
+                        checkpoint.detail["rows"].as_i64().unwrap_or(-1),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            BTreeMap::from([
+                (("postgres_purged", "search_index_purge"), ("completed", 3)),
+                (
+                    ("retention_pending", "search_index_purge"),
+                    ("completed", 4)
+                ),
+                (
+                    ("retention_pending", "search_index_resweep"),
+                    ("completed", -1)
+                ),
+            ])
+        );
+        assert!(inspected
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.unit_key.starts_with("search_index_"))
+            .all(|checkpoint| checkpoint.completed_at.is_some()));
+    }
+
+    /// The claim-time catalog failure writes its checkpoint with no identity.
+    /// Run last: it drops a listed table.
+    async fn assert_claim_catalog_failure_checkpoint(db: &Db, store: &DeletionStore) {
+        let (request, _) = inventoried_request(db, store).await;
+        store
+            .approve(request.id, "approver", None)
+            .await
+            .expect("approve");
+        sqlx::query("DROP TABLE search_backfill")
+            .execute(&db.pool)
+            .await
+            .expect("drop a listed table");
+        assert!(store
+            .claim_specific(request.id, "executor", DEFAULT_LEASE_DURATION)
+            .await
+            .expect("claim")
+            .is_none());
+        let inspected = store.inspect(request.id).await.expect("inspect");
+        let failed = inspected
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.unit_key == "claim:catalog_validation")
+            .collect::<Vec<_>>();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, "failed");
+    }
+
+    /// The deletion executor needs no identity column: after the contract
+    /// migration drops `sequence` and makes `(request_id, stage, unit_key)` the
+    /// primary key, every writer and `inspect` still work, the search-index statements run, a resumed purge
+    /// still finishes its rows in place, and the exact contract SQL applies to
+    /// a table that already holds checkpoint rows. Mutation oracle: add
+    /// `sequence` to any checkpoint query → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn checkpoint_writers_and_inspect_need_no_identity_column() {
+        let (db, store, _scratch) = scratch_store("deletion_checkpoint_key").await;
+        // Rows written before the migration keep working after it.
+        let (older, _) = inventoried_request(&db, &store).await;
+        seed_checkpoint(
+            &db.pool,
+            older.id,
+            Some(9_100_001),
+            ("approved", "before:contract", "completed"),
+            serde_json::json!({"kept": true}),
+            Utc::now() - chrono::Duration::minutes(5),
+        )
+        .await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(CHECKPOINT_CONTRACT_SQL.to_owned()))
+            .execute(&db.pool)
+            .await
+            .expect("apply the contract migration");
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'community_deletion_checkpoints' AND column_name = 'sequence'",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .expect("read columns");
+        assert!(
+            columns.is_empty(),
+            "the contract migration dropped sequence"
+        );
+        let kept = store
+            .inspect(older.id)
+            .await
+            .expect("inspect older request");
+        assert!(kept
+            .checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.unit_key == "before:contract"));
+
+        assert_purge_resumes_over_older_rows(&db, &store, false).await;
+        assert_operator_checkpoint_writers(&db, &store).await;
+        assert_search_index_checkpoints(&db, &store).await;
+        assert_claim_catalog_failure_checkpoint(&db, &store).await;
     }
 }

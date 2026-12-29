@@ -2889,6 +2889,82 @@ mod postgres_tests {
         assert_eq!(present, (false, false, false, false, false));
     }
 
+    /// 20261216152000 adds the audit ordinal without touching existing rows:
+    /// a row written before it keeps a NULL ordinal and stays readable.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn migration_adds_a_nullable_audit_ordinal_and_keeps_old_rows() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 20261214201220)
+            .await
+            .expect("apply migrations before the ordinal");
+        sqlx::query(
+            "INSERT INTO relay_operator_audit (actor_pubkey, target_pubkey, op, new_role) \
+             VALUES (decode(repeat('11', 32), 'hex'), decode(repeat('22', 32), 'hex'), 'grant', 'operator')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed an audit row");
+        run_migrations(&pool).await.expect("apply 20261216152000");
+        let (rows, ordinals, unique_index): (i64, i64, bool) = sqlx::query_as(
+            "SELECT count(*), count(target_ordinal), \
+                    to_regclass('idx_relay_operator_audit_target_ordinal') IS NOT NULL \
+             FROM relay_operator_audit",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the audit table");
+        assert_eq!((rows, ordinals, unique_index), (1, 0, true));
+    }
+
+    /// 20261216152000 verifies a prebuilt audit ordinal index: a non-unique
+    /// index with that name is refused, and a valid concurrent prebuild with
+    /// the exact definition is accepted.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn audit_ordinal_migration_verifies_a_prebuilt_unique_index() {
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        run_migrations_through(&pool, 20261214201220)
+            .await
+            .expect("apply migrations before the ordinal");
+        sqlx::query("ALTER TABLE relay_operator_audit ADD COLUMN target_ordinal BIGINT")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE INDEX idx_relay_operator_audit_target_ordinal \
+             ON relay_operator_audit (target_pubkey, target_ordinal)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = run_migrations_through(&pool, 20261216152000)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("idx_relay_operator_audit_target_ordinal invalid or wrong definition"),
+            "{error}"
+        );
+        sqlx::query("DROP INDEX idx_relay_operator_audit_target_ordinal")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE UNIQUE INDEX CONCURRENTLY idx_relay_operator_audit_target_ordinal \
+             ON relay_operator_audit (target_pubkey, target_ordinal) WHERE target_ordinal IS NOT NULL",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        run_migrations_through(&pool, 20261216152000)
+            .await
+            .expect("20261216152000 applies over a verified prebuild");
+    }
+
     /// 0112 verifies a concurrently prebuilt revoked-invite index instead of
     /// failing on it, and refuses one with the wrong definition.
     #[tokio::test]

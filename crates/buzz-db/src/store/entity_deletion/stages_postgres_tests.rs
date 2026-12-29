@@ -57,6 +57,15 @@ async fn stage_storage_accepts_caller_policy_and_rolls_back_invalid_decisions() 
         panic!("expected stage");
     };
     assert_eq!(row.stage, "arbitrary_policy_stage");
+    // The stage writer binds a UUIDv7 id; the database default would be a v4.
+    let version: String = sqlx::query_scalar(
+        "SELECT substr(id::text, 15, 1) FROM entity_deletion_stage_history WHERE id = $1",
+    )
+    .bind(row.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version, "7");
     assert!(store
         .transition_stage(&lease, Some(row.id), |_, _| Ok(StageTransition::Advance {
             previous: row.id,

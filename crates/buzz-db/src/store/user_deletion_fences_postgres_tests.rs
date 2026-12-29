@@ -471,3 +471,25 @@ async fn competing_inserts_wait_then_preserve_or_reject_original_provenance() {
         tx.commit().await.unwrap();
     }
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn fence_writer_binds_a_uuid_v7_id() {
+    let pool = pool().await;
+    let lease = request(&pool).await;
+    let human = user();
+    let mut tx = pool.begin().await.unwrap();
+    lock_request(&mut tx, &lease).await.unwrap();
+    lock_exclusive(&mut tx, &[human]).await.unwrap();
+    let fence = insert(&mut tx, human, &lease, None).await.unwrap();
+    tx.commit().await.unwrap();
+    // The database default would store a version 4 id.
+    let version: String = sqlx::query_scalar(
+        "SELECT substr(id::text, 15, 1) FROM user_deletion_fences WHERE id = $1",
+    )
+    .bind(fence.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(version, "7");
+}

@@ -469,3 +469,105 @@ async fn frozen_scope_without_any_community_still_cleans_global_records() {
         0
     );
 }
+
+/// A grant holds the per-target lock and then waits for the target's roster
+/// row; account deletion used to lock that row first and then wait for the
+/// target lock, so one of the two was aborted with a deadlock. Deletion now
+/// takes the roster and target locks before it selects the row, so it queues
+/// behind the grant and both commit, in order.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_queues_behind_a_grant_of_the_same_operator_without_deadlock() {
+    use crate::store::relay_operators::{acquire_mutation_locks, upsert_locked};
+
+    let f = Fixture::new().await;
+    let target = hex::decode(TARGET).unwrap();
+    let actor = hex::decode(ACTOR).unwrap();
+    sqlx::query("INSERT INTO relay_operators(pubkey,role,added_by) VALUES (decode($1,'hex'),'moderator',decode($2,'hex')),(decode($2,'hex'),'operator',decode($1,'hex'))")
+        .bind(TARGET).bind(ACTOR).execute(&f.pool).await.unwrap();
+
+    // The grant, paused right after it took the per-target lock.
+    let mut grant = f.pool.begin().await.unwrap();
+    acquire_mutation_locks(&mut grant, &target, false)
+        .await
+        .unwrap();
+
+    let store = f.store();
+    let deletion = tokio::spawn(async move {
+        store
+            .run_global_account_batches(
+                &GlobalAccountBatchOptions {
+                    pubkey: TARGET.into(),
+                    actor: ACTOR.into(),
+                    batch_size: 2,
+                    max_items: 100,
+                },
+                ExecutionMode::Delete,
+                &mut Vec::new(),
+            )
+            .await
+    });
+
+    // Resume the grant only once the deletion is queued on an advisory lock.
+    let mut queued = false;
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() \
+             AND wait_event_type = 'Lock' AND wait_event = 'advisory'",
+        )
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            queued = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(queued, "the deletion must queue on the operator locks");
+
+    let granted = async {
+        upsert_locked(&mut grant, &target, "operator", &actor, true).await?;
+        grant.commit().await.map_err(DbError::from)
+    };
+    let granted = tokio::time::timeout(std::time::Duration::from_secs(15), granted)
+        .await
+        .expect("the grant must not hang");
+    let deleted = tokio::time::timeout(std::time::Duration::from_secs(15), deletion)
+        .await
+        .expect("the deletion must not hang")
+        .expect("join deletion");
+
+    // SQLSTATE 40P01 is a deadlock the server resolved by aborting a session.
+    for (who, result) in [("grant", granted), ("deletion", deleted.map(|_| ()))] {
+        if let Err(error) = &result {
+            assert!(
+                !format!("{error:?}").contains("40P01"),
+                "{who} was aborted by a deadlock: {error:?}"
+            );
+        }
+        result.unwrap_or_else(|error| panic!("{who} failed: {error:?}"));
+    }
+
+    let trail: Vec<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT op, target_ordinal FROM relay_operator_audit WHERE target_pubkey = $1 ORDER BY seq",
+    )
+    .bind(&target)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        trail,
+        vec![
+            ("grant".to_owned(), Some(1)),
+            ("revoke".to_owned(), Some(2))
+        ]
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM relay_operators WHERE pubkey = $1")
+            .bind(&target)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, 0);
+}

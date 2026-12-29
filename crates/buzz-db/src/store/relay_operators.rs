@@ -26,29 +26,85 @@ const OPERATOR_LOCK_NAMESPACE: &str = "relay_operator:";
 /// operator invariant is computed against a snapshot no concurrent removal can
 /// invalidate — a per-target lock cannot see a race between two *different*
 /// targets both dropping to zero. Always acquired before any per-target lock,
-/// giving a consistent lock order (deadlock-free: `remove` takes only this
-/// lock, `upsert` takes this then per-target).
+/// and before any `relay_operators` row lock, by [`acquire_mutation_locks`].
 const OPERATOR_ROSTER_LOCK: &str = "relay_operator_roster";
 
-/// Take a transaction-scoped advisory lock keyed by the target pubkey. Held
-/// until the transaction commits or rolls back; serializes the read/upsert/audit
-/// sequence against a concurrent mutation of the same target (see `upsert`).
-async fn acquire_operator_lock(tx: &mut Transaction<'_, Postgres>, pubkey: &[u8]) -> Result<()> {
+/// Take one transaction-scoped advisory lock, held until the transaction ends.
+async fn advisory_xact_lock(tx: &mut Transaction<'_, Postgres>, key: &str) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("{OPERATOR_LOCK_NAMESPACE}{}", hex::encode(pubkey)))
+        .bind(key)
         .execute(&mut **tx)
         .await?;
     Ok(())
 }
 
-/// Take the transaction-scoped roster-wide advisory lock. Serializes all
-/// operator-removing mutations against each other so the last-operator check
-/// sees a stable count.
-pub(crate) async fn acquire_roster_lock(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(OPERATOR_ROSTER_LOCK)
-        .execute(&mut **tx)
-        .await?;
+/// Take the advisory locks a roster mutation of `pubkey` needs. This is the
+/// only place either lock is taken, so every path uses one order: the
+/// roster-wide lock first (when `roster`), then the per-target lock.
+///
+/// * The roster lock serializes operator-removing mutations (demote, delete,
+///   account deletion) against each other so the last-operator check sees a
+///   stable count. A grant or promotion never removes an operator and passes
+///   `roster = false`.
+/// * The per-target lock serializes mutations of one target across the
+///   pre-image read, the roster write and the audit ordinal, which is counted
+///   under it.
+///
+/// Callers MUST call this before locking or selecting the target's
+/// `relay_operators` row: a path that locked the row first and then waited for
+/// the target lock would deadlock with a grant that holds the target lock and
+/// waits for the row.
+pub(crate) async fn acquire_mutation_locks(
+    tx: &mut Transaction<'_, Postgres>,
+    pubkey: &[u8],
+    roster: bool,
+) -> Result<()> {
+    if roster {
+        advisory_xact_lock(tx, OPERATOR_ROSTER_LOCK).await?;
+    }
+    advisory_xact_lock(
+        tx,
+        &format!("{OPERATOR_LOCK_NAMESPACE}{}", hex::encode(pubkey)),
+    )
+    .await
+}
+
+/// Append one `relay_operator_audit` row for `target`.
+///
+/// The ordinal is the successor to the identity column as one target's
+/// chronology key (never `created_at`): it is one more than the number of audit rows the
+/// target already has, counted in this transaction. The caller MUST hold the
+/// per-target advisory lock ([`acquire_mutation_locks`]) so two mutations of
+/// one target cannot count the same rows. Rows written before the ordinal
+/// existed (or by an older relay during a rollout) have a NULL ordinal; they
+/// still count, so a new ordinal is always greater than any row that exists.
+/// Until older writers retire, read one target's trail with `ORDER BY seq`:
+/// an older relay can write a NULL-ordinal row between two numbered ones, so
+/// the ordinal alone is not yet a complete order.
+async fn insert_audit_row(
+    tx: &mut Transaction<'_, Postgres>,
+    actor: &[u8],
+    target: &[u8],
+    op: &str,
+    prev_role: Option<&str>,
+    new_role: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO relay_operator_audit
+            (id, actor_pubkey, target_pubkey, op, prev_role, new_role, target_ordinal)
+        VALUES ($1, $2, $3, $4, $5, $6,
+                (SELECT count(*) + 1 FROM relay_operator_audit WHERE target_pubkey = $3))
+        "#,
+    )
+    .bind(buzz_core::new_row_id())
+    .bind(actor)
+    .bind(target)
+    .bind(op)
+    .bind(prev_role)
+    .bind(new_role)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -105,36 +161,46 @@ pub(crate) async fn upsert(
     .await?;
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
 
-    // A demotion to moderator can drop the effective-operator count; serialize
-    // it against every other operator-removing mutation via the roster-wide
-    // lock BEFORE the per-target lock so the post-mutation count is race-free (a
-    // per-target lock cannot observe a concurrent removal of a *different*
-    // operator). We take the lock whenever the target role is `moderator` —
-    // before the pre-image is known — and only enforce the invariant below once
-    // the pre-image confirms this actually demoted an operator.
-    let demotion_candidate = role == "moderator";
-    if demotion_candidate {
-        acquire_roster_lock(&mut tx).await?;
-    }
+    // A demotion to moderator can drop the effective-operator count, so it
+    // takes the roster-wide lock as well (a per-target lock cannot observe a
+    // concurrent removal of a *different* operator). The role is checked
+    // before the pre-image is known, so every moderator write takes the roster
+    // lock; the invariant below is enforced only once the pre-image confirms
+    // an operator was actually demoted. A grant or promotion never removes an
+    // operator and takes the per-target lock alone.
+    //
+    // The per-target lock serializes concurrent mutations of the SAME target
+    // before the pre-image read. `SELECT ... FOR UPDATE` locks nothing when
+    // the row is absent, so two concurrent first-time grants could both read
+    // `prev_role = NULL`; the loser of the insert race would then overwrite the
+    // winner's row while still auditing `prev_role = NULL`, erasing the first
+    // grant from the history this audit exists to record. Both locks come
+    // before any `relay_operators` row is read or locked, in the single order
+    // `acquire_mutation_locks` defines.
+    acquire_mutation_locks(&mut tx, pubkey, role == "moderator").await?;
+    upsert_locked(&mut tx, pubkey, role, added_by, config_operator_exists).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    // Serialize concurrent mutations of the SAME target before the pre-image
-    // read. `SELECT ... FOR UPDATE` locks nothing when the row is absent, so
-    // two concurrent first-time grants could both read `prev_role = NULL`; the
-    // loser of the insert race would then overwrite the winner's row while
-    // still auditing `prev_role = NULL`, erasing the first grant from the very
-    // history this audit exists to record. A transaction-scoped advisory lock
-    // keyed by the pubkey makes the read/upsert/audit atomic against a
-    // concurrent mutation of the same target. `remove` needs no such lock: its
-    // `DELETE ... RETURNING` takes the row lock and reads the pre-image in one
-    // statement, so there is no absent-row read gap to widen.
-    acquire_operator_lock(&mut tx, pubkey).await?;
+/// The body of [`upsert`] after its locks are held: the caller MUST have called
+/// [`acquire_mutation_locks`] for `pubkey` (with `roster` set for a moderator
+/// role) in this transaction, and commits it.
+pub(crate) async fn upsert_locked(
+    tx: &mut Transaction<'_, Postgres>,
+    pubkey: &[u8],
+    role: &str,
+    added_by: &[u8],
+    config_operator_exists: bool,
+) -> Result<()> {
+    let demotion_candidate = role == "moderator";
 
     // Pre-image read inside the transaction: the role the upsert overwrites,
     // or NULL when the target has no prior row.
     let prev_role: Option<String> =
         sqlx::query_scalar("SELECT role FROM relay_operators WHERE pubkey = $1 FOR UPDATE")
             .bind(pubkey)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
 
     sqlx::query(
@@ -149,21 +215,17 @@ pub(crate) async fn upsert(
     .bind(pubkey)
     .bind(role)
     .bind(added_by)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    sqlx::query(
-        r#"
-        INSERT INTO relay_operator_audit
-            (actor_pubkey, target_pubkey, op, prev_role, new_role)
-        VALUES ($1, $2, 'grant', $3, $4)
-        "#,
+    insert_audit_row(
+        tx,
+        added_by,
+        pubkey,
+        "grant",
+        prev_role.as_deref(),
+        Some(role),
     )
-    .bind(added_by)
-    .bind(pubkey)
-    .bind(prev_role.as_deref())
-    .bind(role)
-    .execute(&mut *tx)
     .await?;
 
     // Enforce the last-operator invariant only when this mutation actually
@@ -173,11 +235,10 @@ pub(crate) async fn upsert(
     // roster is empty. Dropping the tx without committing rolls the demotion and
     // its audit row back.
     let demotion = demotion_candidate && prev_role.as_deref() == Some("operator");
-    if demotion && !config_operator_exists && db_operator_count(&mut tx).await? == 0 {
+    if demotion && !config_operator_exists && db_operator_count(tx).await? == 0 {
         return Err(DbError::LastOperator);
     }
 
-    tx.commit().await?;
     Ok(())
 }
 
@@ -219,8 +280,11 @@ pub(crate) async fn remove_in_transaction(
     config_operator_exists: bool,
 ) -> Result<bool> {
     // Serialize against every other operator-removing mutation before the
-    // delete so the post-delete count reflects a stable roster.
-    acquire_roster_lock(tx).await?;
+    // delete so the post-delete count reflects a stable roster, and take the
+    // per-target lock the audit ordinal is counted under. Account deletion
+    // takes the same locks before it selects the row, so this is a re-entrant
+    // no-op there.
+    acquire_mutation_locks(tx, pubkey, true).await?;
 
     // Capture the pre-image role the delete removes; also gates the audit row
     // so a no-op delete of an absent pubkey writes nothing.
@@ -232,18 +296,7 @@ pub(crate) async fn remove_in_transaction(
 
     let removed = prev_role.is_some();
     if removed {
-        sqlx::query(
-            r#"
-            INSERT INTO relay_operator_audit
-                (actor_pubkey, target_pubkey, op, prev_role, new_role)
-            VALUES ($1, $2, 'revoke', $3, NULL)
-            "#,
-        )
-        .bind(actor)
-        .bind(pubkey)
-        .bind(prev_role.as_deref())
-        .execute(&mut **tx)
-        .await?;
+        insert_audit_row(tx, actor, pubkey, "revoke", prev_role.as_deref(), None).await?;
 
         // Deleting an operator can empty the roster. Dropping the tx here rolls
         // the delete and its audit row back.
@@ -451,7 +504,7 @@ mod postgres_tests {
         // Phase 1 — hold the exact advisory key upsert() takes; a concurrent
         // first grant must make no progress until the key is released.
         let mut holder = pool.begin().await.expect("begin lock holder");
-        acquire_operator_lock(&mut holder, &target)
+        acquire_mutation_locks(&mut holder, &target, false)
             .await
             .expect("hold operator key");
 
@@ -784,7 +837,7 @@ mod postgres_tests {
         // Phase 1 — hold the roster lock; a concurrent delete of a DIFFERENT
         // target must serialize on it and make no progress until released.
         let mut holder = pool.begin().await.expect("begin lock holder");
-        acquire_roster_lock(&mut holder)
+        acquire_mutation_locks(&mut holder, &unique_pubkey(), true)
             .await
             .expect("hold roster lock");
 
@@ -818,5 +871,200 @@ mod postgres_tests {
             .await
             .expect("count operators");
         assert_eq!(remaining, 1, "operator b must remain standing");
+    }
+    /// A target's audit ordinals under concurrent mutation: every mutation gets
+    /// one, they are exactly 1..=N with no repeat, and ordinal order is the
+    /// order the rows were written. `seq` is assigned at insert under the same
+    /// per-target lock, so it is the ground truth for what really happened.
+    /// Without the lock two mutations count the same rows and the unique index
+    /// fails the loser, so a missing lock fails this test.
+    #[tokio::test]
+    #[ignore = "requires Postgres — concurrent audit ordinals are dense and ordered"]
+    async fn concurrent_mutations_write_dense_ordered_audit_ordinals() {
+        let pool = setup_pool().await;
+        let actor = unique_pubkey();
+        let target = unique_pubkey();
+        const MUTATIONS: usize = 24;
+
+        let mut tasks = Vec::new();
+        for n in 0..MUTATIONS {
+            let (pool, actor, target) = (pool.clone(), actor.clone(), target.clone());
+            tasks.push(tokio::spawn(async move {
+                // Grants and revocations interleave; the config operator flag
+                // keeps the last-operator invariant out of this test.
+                match n % 3 {
+                    0 => upsert(&pool, &target, "operator", &actor, true).await,
+                    1 => upsert(&pool, &target, "moderator", &actor, true).await,
+                    _ => remove(&pool, &target, &actor, true).await.map(|_| ()),
+                }
+            }));
+        }
+        for task in tasks {
+            task.await.expect("join mutation").expect("mutation");
+        }
+
+        let rows: Vec<(Option<i64>, i64)> = sqlx::query_as(
+            "SELECT target_ordinal, row_number() OVER (ORDER BY seq) \
+             FROM relay_operator_audit WHERE target_pubkey = $1 ORDER BY seq",
+        )
+        .bind(&target)
+        .fetch_all(&pool)
+        .await
+        .expect("read ordinals");
+        assert!(!rows.is_empty(), "the mutations wrote no audit rows");
+        for (ordinal, written_position) in &rows {
+            assert_eq!(
+                *ordinal,
+                Some(*written_position),
+                "ordinal must equal the row's position in write order: {rows:?}"
+            );
+        }
+    }
+
+    /// `remove` takes the per-target lock (it used to take only the roster
+    /// lock), because the ordinal it writes is counted under that lock.
+    #[tokio::test]
+    #[ignore = "requires Postgres — remove serializes on the per-target operator key"]
+    async fn remove_serializes_on_the_per_target_operator_key() {
+        let pool = setup_pool().await;
+        let actor = unique_pubkey();
+        let target = unique_pubkey();
+        upsert(&pool, &target, "moderator", &actor, true)
+            .await
+            .expect("grant");
+
+        let mut holder = pool.begin().await.expect("begin lock holder");
+        acquire_mutation_locks(&mut holder, &target, false)
+            .await
+            .expect("hold operator key");
+        let (pool2, t2, a2) = (pool.clone(), target.clone(), actor.clone());
+        let mut revoke = tokio::spawn(async move { remove(&pool2, &t2, &a2, true).await });
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(750), &mut revoke).await;
+        assert!(
+            blocked.is_err(),
+            "a revoke must wait for the per-target operator key"
+        );
+        holder.rollback().await.expect("release operator key");
+        let removed = tokio::time::timeout(std::time::Duration::from_secs(10), revoke)
+            .await
+            .expect("revoke must proceed once the key is released")
+            .expect("join revoke")
+            .expect("revoke");
+        assert!(removed);
+        assert_eq!(audit_count(&pool, &target).await, 2);
+    }
+
+    /// Rows written before the ordinal existed, or by an older relay during a
+    /// rollout, have a NULL ordinal. They still count, so the next ordinal
+    /// follows them, and the trail reads in `seq` order: an older relay's row
+    /// between two numbered ones stays between them, which an ordinal-first
+    /// sort would not keep.
+    #[tokio::test]
+    #[ignore = "requires Postgres — NULL-ordinal rows count and keep their seq position"]
+    async fn legacy_audit_rows_without_an_ordinal_keep_their_seq_position() {
+        let pool = setup_pool().await;
+        let actor = unique_pubkey();
+        let target = unique_pubkey();
+        async fn legacy_row(
+            pool: &PgPool,
+            actor: &[u8],
+            target: &[u8],
+            op: &str,
+            prev: Option<&str>,
+            new: Option<&str>,
+        ) {
+            sqlx::query(
+                "INSERT INTO relay_operator_audit \
+                 (actor_pubkey, target_pubkey, op, prev_role, new_role) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(actor)
+            .bind(target)
+            .bind(op)
+            .bind(prev)
+            .bind(new)
+            .execute(pool)
+            .await
+            .expect("insert legacy audit row");
+        }
+        legacy_row(&pool, &actor, &target, "grant", None, Some("moderator")).await;
+        legacy_row(
+            &pool,
+            &actor,
+            &target,
+            "grant",
+            Some("moderator"),
+            Some("operator"),
+        )
+        .await;
+        // The roster row the legacy history left behind.
+        sqlx::query(
+            "INSERT INTO relay_operators (pubkey, role, added_by) VALUES ($1, 'operator', $2)",
+        )
+        .bind(&target)
+        .bind(&actor)
+        .execute(&pool)
+        .await
+        .expect("insert roster row");
+        // A new build writes ordinal 3, an older build then writes a revoke
+        // with no ordinal, and a new build writes the next grant.
+        assert!(remove(&pool, &target, &actor, true).await.expect("revoke"));
+        legacy_row(&pool, &actor, &target, "revoke", Some("operator"), None).await;
+        upsert(&pool, &target, "moderator", &actor, true)
+            .await
+            .expect("grant");
+
+        let rows: Vec<(String, Option<i64>)> = sqlx::query_as(
+            "SELECT op, target_ordinal FROM relay_operator_audit WHERE target_pubkey = $1 \
+             ORDER BY seq",
+        )
+        .bind(&target)
+        .fetch_all(&pool)
+        .await
+        .expect("read trail");
+        assert_eq!(
+            rows,
+            vec![
+                ("grant".to_string(), None),
+                ("grant".to_string(), None),
+                ("revoke".to_string(), Some(3)),
+                ("revoke".to_string(), None),
+                ("grant".to_string(), Some(5)),
+            ],
+            "legacy rows count towards the next ordinal and keep their seq position"
+        );
+    }
+
+    /// A writer that skipped the per-target lock and repeated an ordinal fails
+    /// instead of leaving an ambiguous trail.
+    #[tokio::test]
+    #[ignore = "requires Postgres — duplicate audit ordinals are rejected"]
+    async fn duplicate_audit_ordinals_are_rejected() {
+        let pool = setup_pool().await;
+        let actor = unique_pubkey();
+        let target = unique_pubkey();
+        let insert = |ordinal: Option<i64>| {
+            let (pool, actor, target) = (pool.clone(), actor.clone(), target.clone());
+            async move {
+                sqlx::query(
+                    "INSERT INTO relay_operator_audit \
+                     (actor_pubkey, target_pubkey, op, new_role, target_ordinal) \
+                     VALUES ($1, $2, 'grant', 'moderator', $3)",
+                )
+                .bind(actor)
+                .bind(target)
+                .bind(ordinal)
+                .execute(&pool)
+                .await
+            }
+        };
+        insert(Some(1)).await.expect("first ordinal");
+        assert!(
+            insert(Some(1)).await.is_err(),
+            "a repeated ordinal must fail"
+        );
+        // Legacy rows have no ordinal, and any number of them may coexist.
+        insert(None).await.expect("legacy row");
+        insert(None).await.expect("second legacy row");
     }
 }
