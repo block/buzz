@@ -379,10 +379,9 @@ async fn recorded_notices(
     channel_id: Uuid,
     action_id: Uuid,
 ) -> Result<Option<GrantNotices>> {
-    // scope-lint: manual: binds c.community_id = $1 through the action's community
     let row = sqlx::query(
         "SELECT a.grant_notice_event_id, a.grant_receiver_event_id, \
-                c.deleted_at IS NULL AS live \
+                c.id IS NOT NULL AND c.deleted_at IS NULL AS live \
          FROM relay_admin_actions a \
          LEFT JOIN channels c ON c.community_id = $1 AND c.id = $3 \
          WHERE a.report_community_id = $1 AND a.id = $2 AND a.action = $4",

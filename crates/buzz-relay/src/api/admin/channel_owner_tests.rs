@@ -162,7 +162,9 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
     let operator = test_operator_keys();
     let body = json!({ "requestId": Uuid::new_v4(), "channelId": channel });
 
-    let (status, first) = post(&state, &operator, &host, &receiver.to_hex(), &body).await;
+    // One clock read, so the retry's credential is a distinct event.
+    let now = Timestamp::now();
+    let (status, first) = post_at(&state, &operator, &host, &receiver.to_hex(), &body, now).await;
     assert_eq!(
         (status, &first["replayed"]),
         (StatusCode::OK, &Value::from(false)),
@@ -179,8 +181,7 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
         )
         .await
         .expect("make the receiver a moderator");
-    // Signed a second earlier, so the retry's credential is a new event.
-    let earlier = Timestamp::from(Timestamp::now().as_secs() - 1);
+    let earlier = Timestamp::from(now.as_secs() - 1);
     let (status, again) =
         post_at(&state, &operator, &host, &receiver.to_hex(), &body, earlier).await;
     assert_eq!(
@@ -271,20 +272,25 @@ async fn a_receipt_committed_during_name_resolution_replays(named: usize) {
     let commit_once_resolving = async {
         // Name resolution, after the first receipt lookup missed, waits here.
         while sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM pg_stat_activity \
-             WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%c.created_by, c.created_at%'",
-        )
-        .bind(other_pid)
-        .fetch_one(state.db.pool())
-        .await
-        .expect("read blocked backends")
-            == 0
-        {
-            tokio::task::yield_now().await;
-        }
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%c.created_by, c.created_at%'",
+            )
+            .bind(other_pid)
+            .fetch_one(state.db.pool())
+            .await
+            .expect("read blocked backends")
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
         other.commit().await.expect("commit the other copy");
     };
-    let ((status, replayed), ()) = tokio::join!(request, commit_once_resolving);
+    let ((status, replayed), ()) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        async { tokio::join!(request, commit_once_resolving) },
+    )
+    .await
+    .expect("name resolution should block on the other copy's channels lock, then replay its receipt once it commits");
     assert_eq!(
         (status, &replayed["replayed"], &replayed["actionId"]),
         (StatusCode::OK, &Value::from(true), &json!(action_id)),

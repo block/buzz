@@ -13,7 +13,10 @@
 
 use std::sync::Arc;
 
-use buzz_core::kind::KIND_MEMBER_ADDED_NOTIFICATION;
+use buzz_core::kind::{
+    KIND_MEMBER_ADDED_NOTIFICATION, KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_GROUP_METADATA,
+};
 use buzz_core::TenantContext;
 use buzz_db::channel_owner_grant::{GrantNotices, GRANT_NOTICE_KIND};
 use buzz_db::Scope;
@@ -22,9 +25,16 @@ use tokio_util::sync::CancellationToken;
 
 use super::event::deliver_relay_event;
 use super::side_effects::{
-    emit_group_discovery_events, sign_system_message, sign_typed_membership_notification,
+    emit_group_discovery_events_awaited, sign_system_message, sign_typed_membership_notification,
 };
 use crate::state::AppState;
+
+/// The relay-signed discovery events a grant refreshes.
+const DISCOVERY_KINDS: [u32; 3] = [
+    KIND_NIP29_GROUP_METADATA,
+    KIND_NIP29_GROUP_ADMINS,
+    KIND_NIP29_GROUP_MEMBERS,
+];
 
 /// Delivers [`GRANT_NOTICE_KIND`] items.
 pub struct GrantNoticeHandler {
@@ -89,15 +99,18 @@ impl Handler for GrantNoticeHandler {
         let scope = Scope::Channel(item.community, channel_id);
 
         state.invalidate_membership(&tenant, channel_id, &receiver);
-        // A redelivery republishes the stored notices: discovery ran before
-        // they were stored, and rebuilding it would hand subscribers a new
-        // roster event on every retry.
-        let stored = match state
+        // A redelivery republishes the stored notices and the channel's
+        // current discovery heads: rebuilding discovery would hand
+        // subscribers a new roster event on every retry.
+        let (stored, discovery_published) = match state
             .db
             .channel_owner_grant_notices(scope.clone(), payload.action_id)
             .await
         {
-            Ok(Some(stored)) => stored,
+            Ok(Some(stored)) => match self.republish_discovery(&tenant, scope, channel_id).await {
+                Ok(published) => (stored, published),
+                Err(e) => return retry(e),
+            },
             Ok(None) => match self
                 .store(&tenant, scope, channel_id, &payload, &actor, &receiver)
                 .await
@@ -111,17 +124,44 @@ impl Handler for GrantNoticeHandler {
         // failed publish retries so other pods get them too.
         let channel_published = deliver_relay_event(state, &tenant, &stored.channel).await;
         let receiver_published = deliver_relay_event(state, &tenant, &stored.receiver).await;
-        if channel_published && receiver_published {
+        if discovery_published && channel_published && receiver_published {
             Outcome::Done
         } else {
-            retry("a channel owner grant notice was not published to Redis")
+            retry("a channel owner grant event was not published to Redis")
         }
     }
 }
 
 impl GrantNoticeHandler {
+    /// Republish the channel's live discovery heads, one per kind, as
+    /// stored: no new signature, audit or workflow run.
+    async fn republish_discovery(
+        &self,
+        tenant: &TenantContext,
+        scope: Scope,
+        channel_id: uuid::Uuid,
+    ) -> buzz_db::Result<bool> {
+        let state = &self.state;
+        let mut query = buzz_db::EventQuery::for_community(tenant.community());
+        query.channel_id = Some(channel_id);
+        query.kinds = Some(DISCOVERY_KINDS.iter().map(|&k| k as i32).collect());
+        query.d_tag = Some(channel_id.to_string());
+        let mut events = state.db.query_events(scope, &query).await?;
+        events.sort_by_key(|s| std::cmp::Reverse(s.event.created_at));
+        let mut published = true;
+        for kind in DISCOVERY_KINDS {
+            if let Some(head) = events
+                .iter()
+                .find(|s| u32::from(s.event.kind.as_u16()) == kind)
+            {
+                published &= deliver_relay_event(state, tenant, head).await;
+            }
+        }
+        Ok(published)
+    }
+
     /// Refresh the channel's discovery events, then sign and store the
-    /// grant's notices.
+    /// grant's notices. The flag says whether Redis took all discovery.
     async fn store(
         &self,
         tenant: &TenantContext,
@@ -130,9 +170,9 @@ impl GrantNoticeHandler {
         payload: &Payload,
         actor: &[u8],
         receiver: &[u8],
-    ) -> Result<GrantNotices, Outcome> {
+    ) -> Result<(GrantNotices, bool), Outcome> {
         let state = &self.state;
-        emit_group_discovery_events(tenant, state, channel_id)
+        let discovery_published = emit_group_discovery_events_awaited(tenant, state, channel_id)
             .await
             .map_err(gone_or_retry)?;
         let notice = serde_json::json!({
@@ -174,6 +214,7 @@ impl GrantNoticeHandler {
                 &receiver_notice,
             )
             .await
+            .map(|notices| (notices, discovery_published))
             .map_err(retry)
     }
 }

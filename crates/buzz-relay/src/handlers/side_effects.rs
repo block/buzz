@@ -1756,11 +1756,12 @@ async fn emit_addressable_discovery_event(
     channel_id: Uuid,
     kind: u32,
     relay_pubkey_hex: &str,
+    awaited: bool,
     build_tags: impl FnOnce(
         &buzz_db::channel::ChannelRecord,
         &[MemberRecord],
     ) -> anyhow::Result<Vec<Tag>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_group_state_lock(tenant.community()).await;
     let snapshot = state
@@ -1796,11 +1797,35 @@ async fn emit_addressable_discovery_event(
         .replace(&event)
         .await
         .map_err(|e| anyhow::anyhow!("channel state write failed: {}", e.kind()))?;
-    if was_inserted {
-        let kind_u32 = event_kind_u32(&stored.event);
-        dispatch_persistent_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, None).await;
+    if !was_inserted {
+        return Ok(true);
     }
-    Ok(())
+    let kind_u32 = event_kind_u32(&stored.event);
+    Ok(dispatch_discovery_event(tenant, state, &stored, kind_u32, relay_pubkey_hex, awaited).await)
+}
+
+/// Dispatch a stored discovery event; awaited, whether Redis accepted it.
+async fn dispatch_discovery_event(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored: &buzz_core::StoredEvent,
+    kind_u32: u32,
+    relay_pubkey_hex: &str,
+    awaited: bool,
+) -> bool {
+    if awaited {
+        super::event::dispatch_persistent_event_awaited(
+            tenant,
+            state,
+            stored,
+            kind_u32,
+            relay_pubkey_hex,
+        )
+        .await
+    } else {
+        dispatch_persistent_event(tenant, state, stored, kind_u32, relay_pubkey_hex, None).await;
+        true
+    }
 }
 
 async fn store_group_members_event(
@@ -1845,17 +1870,21 @@ async fn dispatch_group_members_event(
     state: &Arc<AppState>,
     stored: Option<buzz_core::StoredEvent>,
     relay_pubkey_hex: &str,
-) {
-    if let Some(stored) = stored {
-        dispatch_persistent_event(
-            tenant,
-            state,
-            &stored,
-            KIND_NIP29_GROUP_MEMBERS,
-            relay_pubkey_hex,
-            None,
-        )
-        .await;
+    awaited: bool,
+) -> bool {
+    match stored {
+        Some(stored) => {
+            dispatch_discovery_event(
+                tenant,
+                state,
+                &stored,
+                KIND_NIP29_GROUP_MEMBERS,
+                relay_pubkey_hex,
+                awaited,
+            )
+            .await
+        }
+        None => true,
     }
 }
 
@@ -1872,15 +1901,37 @@ pub async fn emit_group_discovery_events(
     state: &Arc<AppState>,
     channel_id: Uuid,
 ) -> anyhow::Result<()> {
+    emit_discovery(tenant, state, channel_id, false)
+        .await
+        .map(drop)
+}
+
+/// [`emit_group_discovery_events`] with each publish awaited, for a caller
+/// that retries delivery. Whether Redis accepted every new event.
+pub(crate) async fn emit_group_discovery_events_awaited(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+) -> anyhow::Result<bool> {
+    emit_discovery(tenant, state, channel_id, true).await
+}
+
+async fn emit_discovery(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    awaited: bool,
+) -> anyhow::Result<bool> {
     let relay_pubkey_hex = hex::encode(state.relay_keypair.public_key().to_bytes());
     let group_id = channel_id.to_string();
 
-    emit_addressable_discovery_event(
+    let metadata = emit_addressable_discovery_event(
         tenant,
         state,
         channel_id,
         KIND_NIP29_GROUP_METADATA,
         &relay_pubkey_hex,
+        awaited,
         |channel, members| {
             // A group is published as mentionable only while the relay routes
             // its mentions (the builder also leaves out archived groups).
@@ -1895,12 +1946,13 @@ pub async fn emit_group_discovery_events(
     )
     .await?;
 
-    emit_addressable_discovery_event(
+    let admins = emit_addressable_discovery_event(
         tenant,
         state,
         channel_id,
         KIND_NIP29_GROUP_ADMINS,
         &relay_pubkey_hex,
+        awaited,
         |channel, members| {
             Ok(buzz_db::channel::group_admins_tags(
                 &group_id,
@@ -1923,9 +1975,10 @@ pub async fn emit_group_discovery_events(
         .await?;
     let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
     member_snapshot.release().await?;
-    dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex).await;
-
-    Ok(())
+    let members =
+        dispatch_group_members_event(tenant, state, stored_members, &relay_pubkey_hex, awaited)
+            .await;
+    Ok(metadata && admins && members)
 }
 
 async fn handle_agent_profile(
@@ -4759,7 +4812,8 @@ pub async fn reconcile_large_channel_member_snapshots(
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
             let stored_members = store_group_members_event(state, &mut member_snapshot).await?;
             member_snapshot.release().await?;
-            dispatch_group_members_event(&tenant, state, stored_members, &relay_pubkey_hex).await;
+            dispatch_group_members_event(&tenant, state, stored_members, &relay_pubkey_hex, false)
+                .await;
             Ok::<bool, anyhow::Error>(true)
         }
         .await;

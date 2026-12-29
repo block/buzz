@@ -13,7 +13,7 @@ use buzz_db::channel_owner_grant::{
 };
 use buzz_db::{EventQuery, Scope};
 use buzz_outbox::{ClaimedItem, Handler, Outcome};
-use nostr::Keys;
+use nostr::{JsonUtil as _, Keys};
 use uuid::Uuid;
 
 use super::channel_owner_grant_notice::GrantNoticeHandler;
@@ -293,58 +293,142 @@ async fn event_ids(state: &Arc<AppState>, tenant: &TenantContext, channel: Uuid)
 }
 
 /// The channel notice reaches Redis but the receiver's notification does
-/// not: the item retries, and the retry republishes the original notices
+/// not: the item retries, and the retry republishes both original notices
 /// without rebuilding the channel's discovery events.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_failed_receiver_publish_retries_with_the_original_events() {
+    use futures_util::StreamExt as _;
+
     let state = state().await;
-    let (tenant, channel, _, _) = granted(&state, "owner-grant-partial").await;
-
-    // A Redis user that may publish to channel topics but not the global
-    // topic the receiver's notification uses.
-    let user = format!("grant-notice-{}", Uuid::new_v4().simple());
-    let mut admin = redis::Client::open(redis_url())
+    let (tenant, channel, _, action_id) = granted(&state, "owner-grant-partial").await;
+    let channel_topic = format!("buzz:{}:channel:{channel}", tenant.community());
+    let global_topic = format!("buzz:{}:global", tenant.community());
+    let mut subscriber = redis::Client::open(redis_url())
         .expect("redis client")
-        .get_multiplexed_async_connection()
+        .get_async_pubsub()
         .await
-        .expect("redis connection");
-    let () = redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(&user)
-        .arg("on")
-        .arg("nopass")
-        .arg("~*")
-        .arg("+@all")
-        .arg("resetchannels")
-        .arg(format!("&buzz:{}:channel:*", tenant.community()))
-        .query_async(&mut admin)
+        .expect("redis subscriber");
+    subscriber
+        .subscribe(&[&channel_topic, &global_topic])
         .await
-        .expect("create the restricted Redis user");
-    let restricted = redis_url().replacen("redis://", &format!("redis://{user}:unused@"), 1);
-    let partial = handler_on(&state, restricted).await;
+        .expect("subscribe");
+    let mut heard = subscriber.into_on_message();
+    let mut drain = async || {
+        let mut ids = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(500), heard.next()).await
+        {
+            let payload: String = message.get_payload().expect("payload");
+            let event = nostr::Event::from_json(payload).expect("event");
+            ids.push((message.get_channel_name().to_owned(), event.id));
+        }
+        ids
+    };
 
+    let login = PublishOnlyLogin::create(
+        &redis_url(),
+        &format!("&buzz:{}:channel:*", tenant.community()),
+    )
+    .await;
     let item = claim(&state, &tenant, channel).await;
-    let outcome = partial.handle(&item).await;
+    let outcome = handler_on(&state, login.url.clone())
+        .await
+        .handle(&item)
+        .await;
     assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
-    let first = event_ids(&state, &tenant, channel).await;
+    let notices = state
+        .db
+        .channel_owner_grant_notices(Scope::Channel(tenant.community(), channel), action_id)
+        .await
+        .expect("notice lookup")
+        .expect("both notices stored");
+    let first = drain().await;
+    assert!(
+        first.contains(&(channel_topic.clone(), notices.channel.event.id)),
+        "the channel notice reached Redis on the first attempt: {first:?}"
+    );
+    assert!(
+        !first.iter().any(|(topic, _)| *topic == global_topic),
+        "the receiver notice was refused: {first:?}"
+    );
+    let stored = event_ids(&state, &tenant, channel).await;
 
     let item = claim(&state, &tenant, channel).await;
     assert!(matches!(
         handler_on(&state, redis_url()).await.handle(&item).await,
         Outcome::Done
     ));
+    let replay = drain().await;
+    for expected in [
+        (channel_topic, notices.channel.event.id),
+        (global_topic, notices.receiver.event.id),
+    ] {
+        assert!(
+            replay.contains(&expected),
+            "the replay republished {expected:?}: {replay:?}"
+        );
+    }
     assert_eq!(
         event_ids(&state, &tenant, channel).await,
-        first,
-        "the retry republishes the stored events and rebuilds no discovery event"
+        stored,
+        "the retry stores no new event and rebuilds no discovery event"
     );
-    let () = redis::cmd("ACL")
-        .arg("DELUSER")
-        .arg(&user)
-        .query_async(&mut admin)
-        .await
-        .expect("remove the restricted Redis user");
+}
+
+/// A Redis login that may only publish to `channels`, removed on drop.
+struct PublishOnlyLogin {
+    client: redis::Client,
+    user: String,
+    url: String,
+}
+
+impl PublishOnlyLogin {
+    async fn create(redis_url: &str, channels: &str) -> Self {
+        let client = redis::Client::open(redis_url).expect("redis client");
+        let user = format!("grant-notice-{}", Uuid::new_v4().simple());
+        let password = Uuid::new_v4().simple().to_string();
+        let mut url = url::Url::parse(redis_url).expect("redis url");
+        url.set_username(&user).expect("username");
+        url.set_password(Some(&password)).expect("password");
+        let mut conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .expect("redis connection");
+        let login = Self {
+            client,
+            user,
+            url: url.into(),
+        };
+        let () = redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&login.user)
+            .arg("on")
+            .arg(format!(">{password}"))
+            .arg("resetkeys")
+            .arg("-@all")
+            .arg("+publish")
+            .arg("+ping")
+            .arg("+hello")
+            .arg("+client|setinfo")
+            .arg("resetchannels")
+            .arg(channels)
+            .query_async(&mut conn)
+            .await
+            .expect("create the publish-only Redis user");
+        login
+    }
+}
+
+impl Drop for PublishOnlyLogin {
+    fn drop(&mut self) {
+        if let Ok(mut conn) = self.client.get_connection() {
+            let _ = redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(&self.user)
+                .exec(&mut conn);
+        }
+    }
 }
 
 /// A grant whose channel is deleted finishes its item rather than retrying
@@ -383,4 +467,140 @@ async fn a_notice_for_a_deleted_channel_finishes() {
     delete(tenant.clone(), channel).await;
     let item = claim(&state, &tenant, channel).await;
     assert!(matches!(dead_redis.handle(&item).await, Outcome::Done));
+}
+
+/// The channel's live relay-signed discovery head ids, by kind.
+async fn discovery_heads(
+    state: &Arc<AppState>,
+    tenant: &TenantContext,
+    channel: Uuid,
+) -> Vec<nostr::EventId> {
+    let mut query = EventQuery::for_community(tenant.community());
+    query.channel_id = Some(channel);
+    query.kinds = Some(vec![39000, 39001, 39002]);
+    query.d_tag = Some(channel.to_string());
+    let mut heads = state
+        .db
+        .query_events(Scope::Channel(tenant.community(), channel), &query)
+        .await
+        .expect("read discovery heads");
+    heads.sort_by_key(|s| s.event.kind.as_u16());
+    heads.iter().map(|s| s.event.id).collect()
+}
+
+/// Redis rejects every publish on the first attempt, including the
+/// awaited discovery events: the item retries, and the recovery publishes
+/// the channel's current discovery heads, a newer roster when membership
+/// changed meanwhile, and both stored notices.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_full_outage_retries_and_recovery_publishes_the_current_discovery() {
+    use futures_util::StreamExt as _;
+
+    let state = state().await;
+    let dead_redis = GrantNoticeHandler::new(state.clone());
+    for membership_changes in [false, true] {
+        let (tenant, channel, _, action_id) =
+            granted(&state, &format!("owner-grant-outage-{membership_changes}")).await;
+        let item = claim(&state, &tenant, channel).await;
+        let outcome = dead_redis.handle(&item).await;
+        assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+        let first = discovery_heads(&state, &tenant, channel).await;
+        assert_eq!(first.len(), 3, "metadata, admins and members are stored");
+        if membership_changes {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+                 VALUES ($1, $2, $3, 'member')",
+            )
+            .bind(tenant.community().as_uuid())
+            .bind(channel)
+            .bind(Keys::generate().public_key().to_bytes().to_vec())
+            .execute(state.db.pool())
+            .await
+            .expect("seat a new member");
+            super::side_effects::emit_group_discovery_events(&tenant, &state, channel)
+                .await
+                .expect("refresh discovery");
+        }
+        let current = discovery_heads(&state, &tenant, channel).await;
+        assert_eq!(
+            current[2] != first[2],
+            membership_changes,
+            "only a membership change replaces the roster"
+        );
+
+        let channel_topic = format!("buzz:{}:channel:{channel}", tenant.community());
+        let global_topic = format!("buzz:{}:global", tenant.community());
+        let mut subscriber = redis::Client::open(redis_url())
+            .expect("redis client")
+            .get_async_pubsub()
+            .await
+            .expect("redis subscriber");
+        subscriber
+            .subscribe(&[&channel_topic, &global_topic])
+            .await
+            .expect("subscribe");
+        let item = claim(&state, &tenant, channel).await;
+        assert!(matches!(
+            handler_on(&state, redis_url()).await.handle(&item).await,
+            Outcome::Done
+        ));
+        let mut heard = subscriber.into_on_message();
+        let mut replay = Vec::new();
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_millis(500), heard.next()).await
+        {
+            let payload: String = message.get_payload().expect("payload");
+            let event = nostr::Event::from_json(payload).expect("event");
+            replay.push((message.get_channel_name().to_owned(), event.id));
+        }
+        let notices = state
+            .db
+            .channel_owner_grant_notices(Scope::Channel(tenant.community(), channel), action_id)
+            .await
+            .expect("notice lookup")
+            .expect("both notices stored");
+        let mut expected: Vec<_> = current
+            .iter()
+            .map(|id| (channel_topic.clone(), *id))
+            .collect();
+        expected.push((channel_topic.clone(), notices.channel.event.id));
+        expected.push((global_topic, notices.receiver.event.id));
+        assert_eq!(
+            replay, expected,
+            "recovery publishes current discovery, then both notices"
+        );
+        assert_eq!(
+            discovery_heads(&state, &tenant, channel).await,
+            current,
+            "recovery signs no new discovery event"
+        );
+    }
+}
+
+/// A purged channel's row is gone, so its stored notices are not live.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_notice_for_a_purged_channel_is_not_live() {
+    let state = state().await;
+    let dead_redis = GrantNoticeHandler::new(state.clone());
+    let (tenant, channel, _, action_id) = granted(&state, "owner-grant-purged").await;
+    let item = claim(&state, &tenant, channel).await;
+    assert!(matches!(
+        dead_redis.handle(&item).await,
+        Outcome::Retry { .. }
+    ));
+    sqlx::query("DELETE FROM channels WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(channel)
+        .execute(state.db.pool())
+        .await
+        .expect("purge the channel row");
+    assert!(matches!(
+        state
+            .db
+            .channel_owner_grant_notices(Scope::Channel(tenant.community(), channel), action_id)
+            .await,
+        Err(buzz_db::DbError::ChannelNotFound(..))
+    ));
 }

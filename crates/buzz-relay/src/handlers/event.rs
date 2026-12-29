@@ -853,7 +853,7 @@ pub(crate) async fn dispatch_persistent_event(
 
     metrics::counter!("buzz_post_commit_dispatch_scheduled_total").increment(1);
     tokio::spawn(async move {
-        let recipients = dispatch_persistent_event_inner(
+        let (recipients, _) = dispatch_persistent_event_inner(
             &tenant,
             &state,
             &stored_event,
@@ -873,7 +873,30 @@ pub(crate) async fn dispatch_persistent_event(
     0
 }
 
-/// Run post-commit delivery/side effects for a stored event.
+/// [`dispatch_persistent_event`] awaited, for a caller that retries when
+/// the first Redis publish failed. Whether Redis accepted it.
+pub(crate) async fn dispatch_persistent_event_awaited(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    stored_event: &StoredEvent,
+    kind_u32: u32,
+    actor_pubkey_hex: &str,
+) -> bool {
+    dispatch_persistent_event_inner(
+        tenant,
+        state,
+        stored_event,
+        kind_u32,
+        actor_pubkey_hex,
+        true,
+        None,
+    )
+    .await
+    .1
+}
+
+/// Run post-commit delivery/side effects for a stored event: the local
+/// recipient count, and whether the first Redis publish succeeded.
 async fn dispatch_persistent_event_inner(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -882,7 +905,7 @@ async fn dispatch_persistent_event_inner(
     actor_pubkey_hex: &str,
     enqueue_audit: bool,
     threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
-) -> usize {
+) -> (usize, bool) {
     // No `crate::conformance` emit here — the spec doesn't have a
     // separate fan-out action. Acceptance was already recorded at the
     // ingest seam (`crates/buzz-relay/src/handlers/ingest.rs`'s
@@ -895,7 +918,8 @@ async fn dispatch_persistent_event_inner(
         Some(channel_id) => EventTopic::Channel(channel_id),
         None => EventTopic::Global,
     };
-    super::artifact_sync::publish_reliably(state, tenant, topic, stored_event).await;
+    let published =
+        super::artifact_sync::publish_reliably(state, tenant, topic, stored_event).await;
 
     let matches = state
         .sub_registry
@@ -930,7 +954,7 @@ async fn dispatch_persistent_event_inner(
             error!(event_id = %event_id_hex, "Failed to serialize event for fan-out: {e}");
             metrics::counter!("buzz_post_commit_dispatch_errors_total", "stage" => "serialize")
                 .increment(1);
-            return 0;
+            return (0, published);
         }
     };
 
@@ -992,7 +1016,7 @@ async fn dispatch_persistent_event_inner(
         });
     }
 
-    match_count
+    (match_count, published)
 }
 
 async fn enqueue_event_created_audit(

@@ -298,7 +298,11 @@ async fn a_receiver_appointed_staff_while_the_grant_waits_is_refused() {
             .expect("appoint the receiver");
         holder.commit().await.expect("release the channel");
     };
-    let (outcome, ()) = tokio::join!(grant, appoint_then_release);
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(grant, appoint_then_release)
+    })
+    .await
+    .expect("the grant should block on the held channel row lock, then finish once it is released");
 
     assert_eq!(outcome, OwnerGrant::Refused(OwnerGrantRefusal::Staff));
     assert_eq!(f.role(channel, &receiver).await, None);
