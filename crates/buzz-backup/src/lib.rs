@@ -181,6 +181,14 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
+/// Whether `error` from [`read_manifest`] means the manifest exists but
+/// couldn't be read (permissions, I/O), rather than a missing or invalid one.
+pub fn is_unreadable(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() != std::io::ErrorKind::NotFound)
+}
+
 /// Every complete backup under `root`, newest first. A folder that isn't a
 /// backup id (such as one still being written) is skipped; an unreadable
 /// root is an error, never an empty list.
@@ -194,9 +202,12 @@ pub fn list(root: &Path) -> Result<Vec<Manifest>> {
         if !is_backup_id(&name) || !entry.file_type()?.is_dir() {
             continue;
         }
-        // A folder without a readable manifest is not a finished backup.
-        if let Ok(manifest) = read_manifest(&entry.path()) {
-            backups.push(manifest);
+        // A folder without a valid manifest is not a finished backup, but
+        // one that can't be read is storage trouble, never an empty list.
+        match read_manifest(&entry.path()) {
+            Ok(manifest) => backups.push(manifest),
+            Err(error) if is_unreadable(&error) => return Err(error),
+            Err(_) => {}
         }
     }
     backups.sort_by(|a, b| b.id.cmp(&a.id));

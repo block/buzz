@@ -100,10 +100,8 @@ fn find(root: &FsPath, id: &str) -> Result<Option<Manifest>, ApiError> {
     };
     match buzz_backup::read_manifest(&dir) {
         Ok(manifest) => Ok(Some(manifest)),
-        Err(error) => match error.downcast_ref::<std::io::Error>() {
-            Some(io) if io.kind() != std::io::ErrorKind::NotFound => Err(storage_unavailable()),
-            _ => Ok(None),
-        },
+        Err(error) if buzz_backup::is_unreadable(&error) => Err(storage_unavailable()),
+        Err(_) => Ok(None),
     }
 }
 

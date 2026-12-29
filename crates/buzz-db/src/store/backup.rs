@@ -57,7 +57,6 @@ impl Db {
             BackupLockMode::Exclusive => "SELECT pg_try_advisory_lock($1)",
             BackupLockMode::Shared => "SELECT pg_try_advisory_lock_shared($1)",
         };
-        // scope-lint: manual: deployment-wide advisory lock touches no table
         let acquired = sqlx::query_scalar::<_, bool>(sql)
             .bind(BACKUP_LOCK_KEY)
             .fetch_one(&mut *connection)
@@ -73,7 +72,6 @@ impl BackupLock {
     /// including those whose `backend_type` this role can't see but which
     /// have a user.
     pub async fn other_sessions(&mut self) -> Result<i64> {
-        // scope-lint: fleet: a backup checks every session on the database
         Ok(sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND pid <> pg_backend_pid() \
@@ -86,7 +84,6 @@ impl BackupLock {
 
     /// The server's `server_version_num`, e.g. `170004`.
     pub async fn server_version_num(&mut self) -> Result<i32> {
-        // scope-lint: manual: reads a server setting, touches no table
         let version: String = sqlx::query_scalar("SHOW server_version_num")
             .fetch_one(&mut self.connection)
             .await?;
@@ -97,7 +94,6 @@ impl BackupLock {
 
     /// The newest successfully applied migration, `None` before any.
     pub async fn schema_version(&mut self) -> Result<Option<i64>> {
-        // scope-lint: fleet: the migration ledger is deployment-wide
         let table: Option<String> =
             sqlx::query_scalar("SELECT to_regclass('public._sqlx_migrations')::text")
                 .fetch_one(&mut self.connection)
@@ -105,7 +101,6 @@ impl BackupLock {
         if table.is_none() {
             return Ok(None);
         }
-        // scope-lint: fleet: the migration ledger is deployment-wide
         Ok(
             sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations WHERE success")
                 .fetch_one(&mut self.connection)
@@ -115,7 +110,6 @@ impl BackupLock {
 
     /// Whether the database holds no relations outside the system schemas.
     pub async fn database_is_empty(&mut self) -> Result<bool> {
-        // scope-lint: fleet: a restore target must be empty everywhere
         Ok(sqlx::query_scalar(
             "SELECT NOT EXISTS (SELECT 1 FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -129,7 +123,6 @@ impl BackupLock {
     /// Deletions stopped between removing stored objects and the Postgres
     /// rows that name them. A backup taken then names files it can't copy.
     pub async fn unfinished_purges(&mut self) -> Result<Vec<String>> {
-        // scope-lint: fleet: a backup checks every community's deletions
         let mut found: Vec<String> = sqlx::query_scalar(
             "SELECT 'community deletion ' || id::text || ' at stage ' || stage \
              FROM community_deletion_requests \
@@ -137,7 +130,6 @@ impl BackupLock {
         )
         .fetch_all(&mut self.connection)
         .await?;
-        // scope-lint: fleet: a backup checks every user deletion
         found.extend(
             sqlx::query_scalar::<_, String>(
                 "SELECT 'user deletion ' || h.request_id::text || ' at stage purge_media (' \
@@ -263,12 +255,10 @@ impl Db {
         exists: bool,
     ) -> Result<VerifyAnswer> {
         let mut tx = self.pool.begin().await?;
-        // scope-lint: manual: deployment-wide advisory lock touches no table
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("buzz.backup.verify:{request_id}"))
             .execute(&mut *tx)
             .await?;
-        // scope-lint: manual: operator-global backup_verify_requests table
         let owner: Option<(String, Vec<u8>, String)> = sqlx::query_as(
             "SELECT backup_id, actor_pubkey, outcome FROM backup_verify_requests \
              WHERE request_id = $1",
@@ -290,7 +280,6 @@ impl Db {
         let outcome = if !exists {
             VerifyOutcome::NotFound
         } else {
-            // scope-lint: manual: operator-global backup_verifications table
             let started = sqlx::query(
                 "INSERT INTO backup_verifications (backup_id, state, request_id, started_at) \
                  VALUES ($1, 'running', $2, now()) \
@@ -311,7 +300,6 @@ impl Db {
                 VerifyOutcome::Running
             }
         };
-        // scope-lint: manual: operator-global backup_verify_requests table
         sqlx::query(
             "INSERT INTO backup_verify_requests (request_id, backup_id, actor_pubkey, outcome) \
              VALUES ($1, $2, $3, $4)",
@@ -334,7 +322,6 @@ impl Db {
         &self,
         backup_ids: &[String],
     ) -> Result<Vec<BackupVerification>> {
-        // scope-lint: manual: operator-global backup_verifications table
         let rows = sqlx::query_as::<_, (String, String, uuid::Uuid, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, serde_json::Value, bool, Option<String>)>(
             "SELECT backup_id, state, request_id, started_at, finished_at, findings, truncated, error \
              FROM backup_verifications WHERE backup_id = ANY($1)",
@@ -376,7 +363,6 @@ impl Db {
         &self,
         lease: std::time::Duration,
     ) -> Result<Option<VerifyClaim>> {
-        // scope-lint: manual: operator-global backup_verifications table
         let claim: Option<(String, i64)> = sqlx::query_as(
             "UPDATE backup_verifications SET generation = generation + 1, \
                claim_until = now() + make_interval(secs => $1) \
@@ -400,7 +386,6 @@ impl Db {
         claim: &VerifyClaim,
         lease: std::time::Duration,
     ) -> Result<bool> {
-        // scope-lint: manual: operator-global backup_verifications table
         let renewed = sqlx::query(
             "UPDATE backup_verifications SET claim_until = now() + make_interval(secs => $3) \
              WHERE backup_id = $1 AND generation = $2 AND state = 'running'",
@@ -423,7 +408,6 @@ impl Db {
         truncated: bool,
         error: Option<&str>,
     ) -> Result<bool> {
-        // scope-lint: manual: operator-global backup_verifications table
         let finished = sqlx::query(
             "UPDATE backup_verifications SET state = $3, finished_at = now(), claim_until = NULL, \
                findings = $4, truncated = $5, error = $6 \

@@ -534,6 +534,12 @@ fn split_password(database_url: &str) -> Result<(url::Url, Option<String>)> {
             url.query_pairs_mut().extend_pairs(rest);
         }
     }
+    // SQLx reads `+` in the query as a space, libpq as a literal `+`; spell
+    // spaces `%20` so both target the same database. A real plus is `%2B`.
+    if let Some(query) = url.query().filter(|q| q.contains('+')) {
+        let query = query.replace('+', "%20");
+        url.set_query(Some(&query));
+    }
     Ok((url, password))
 }
 
@@ -568,5 +574,12 @@ mod tests {
             split_password("postgres://u@h/db?sslmode=require&password=a%26b").unwrap();
         assert_eq!(password.as_deref(), Some("a&b"));
         assert_eq!(url.as_str(), "postgres://u@h/db?sslmode=require");
+
+        let (url, _) = split_password("postgres://u@h/db?dbname=team%20A&password=x").unwrap();
+        assert_eq!(url.query(), Some("dbname=team%20A"));
+        let (url, password) = split_password("postgres://u@h/db?dbname=team+A").unwrap();
+        assert_eq!((url.query(), password), (Some("dbname=team%20A"), None));
+        let (url, _) = split_password("postgres://u@h/db?dbname=a%2Bb").unwrap();
+        assert_eq!(url.query(), Some("dbname=a%2Bb"));
     }
 }

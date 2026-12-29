@@ -289,6 +289,25 @@ fn findings_are_capped() {
 
 #[cfg(unix)]
 #[test]
+fn an_unreadable_manifest_fails_the_list_but_an_invalid_one_is_skipped() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = folder(&[]);
+    let invalid = root.path().join("20261229T224501Z");
+    std::fs::create_dir(&invalid).unwrap();
+    std::fs::write(invalid.join(MANIFEST), b"not json").unwrap();
+    std::fs::create_dir(root.path().join("20261229T224502Z")).unwrap();
+    assert_eq!(list(root.path()).unwrap().len(), 1);
+
+    let locked = dir(&root);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = list(root.path());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = result.unwrap_err();
+    assert!(is_unreadable(&error), "{error:#}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_symlinked_backup_folder_is_not_a_backup() {
     let real = folder(&[]);
     read_manifest(&dir(&real)).unwrap();
