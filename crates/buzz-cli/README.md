@@ -354,7 +354,8 @@ gets `artifact auth kind mismatch`.
 ## Operator commands
 
 `buzz operator` signs relay operator calls with the CLI's key (`--private-key`,
-`BUZZ_PRIVATE_KEY`, or the desktop signer). Each call is one NIP-98 request
+`BUZZ_PRIVATE_KEY`, or the desktop signer). The desktop signer signs only for
+its bound relay origin, so a separate admin host needs an explicit operator key. Each call is one NIP-98 request
 with no automatic retry. `--origin` (or `BUZZ_OPERATOR_ORIGIN`) is the base
 origin, without a path; `--api` picks which API to call:
 

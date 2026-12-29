@@ -130,7 +130,7 @@ pub async fn dispatch(cmd: OperatorCmd, credentials: &Credentials) -> Result<(),
                 }
             };
             let url = api.nip_fi_status(&target)?;
-            let value = api.call(credentials, &url, None, Uuid::nil()).await?;
+            let value = api.read(credentials, &url).await?;
             let code = nip_fi_status_code(&value, &target, &credentials.public_key().to_hex())?;
             print(value)?;
             exit_with(code)
@@ -138,7 +138,7 @@ pub async fn dispatch(cmd: OperatorCmd, credentials: &Credentials) -> Result<(),
         OperatorSub::MembershipPolicy(MembershipPolicySub::Status { community_id, host }) => {
             ensure(api.api == Api::Operator, "policy reads need --api operator")?;
             let url = api.membership_status(community_id, &host)?;
-            let value = api.call(credentials, &url, None, Uuid::nil()).await?;
+            let value = api.read(credentials, &url).await?;
             ensure_membership_status(&value, community_id, &host)?;
             print(value)
         }
@@ -257,8 +257,28 @@ async fn backfill(
     let value = value.ok_or_else(|| {
         CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))
     })?;
-    conclude_backfill(status, &value, request_id)?;
-    print(value)
+    let (shown, concluded) = backfill_report(status, value, request_id);
+    if let Some(value) = shown {
+        print(value)?;
+    }
+    concluded
+}
+
+/// What a backfill answer prints and how the command ends. A control answer
+/// whose request ID matches carries the backfill's current state, so it prints
+/// on every outcome, conflicts and failed validations included.
+fn backfill_report(
+    status: StatusCode,
+    value: Value,
+    request_id: Option<Uuid>,
+) -> (Option<Value>, Result<(), CliError>) {
+    let concluded = conclude_backfill(status, &value, request_id);
+    let shown = match &concluded {
+        Ok(()) => true,
+        Err(CliError::DeliveryUnknown(_)) => false,
+        Err(_) => request_id.is_some(),
+    };
+    (shown.then_some(value), concluded)
 }
 
 /// Accept a backfill answer, or report why it is not a clean one.
@@ -393,22 +413,9 @@ impl Origin {
         Ok(url)
     }
 
-    /// One command call: the parsed answer, or an error naming the contract's code.
-    async fn call(
-        &self,
-        credentials: &Credentials,
-        url: &Url,
-        body: Option<Value>,
-        id: Uuid,
-    ) -> Result<Value, CliError> {
-        let mutation = body.is_some();
-        let (status, value) = signed_exchange(credentials, url, body).await.map_err(|e| {
-            if mutation {
-                unconfirmed(e, &format!("command id {id}"))
-            } else {
-                e
-            }
-        })?;
+    /// One signed read: the parsed answer, or an error naming the relay's code.
+    async fn read(&self, credentials: &Credentials, url: &Url) -> Result<Value, CliError> {
+        let (status, value) = signed_exchange(credentials, url, None).await?;
         if status.is_success() {
             return value.ok_or_else(|| {
                 CliError::Protocol(format!("invalid JSON response (HTTP {})", status.as_u16()))
@@ -418,20 +425,13 @@ impl Origin {
     }
 }
 
-/// Map a command API error answer to a CLI error with its code and message.
-/// The admin host nests `{"error":{"code","message"}}`; the operator origin
-/// answers flat `{"error":"<message>","code"}`.
+/// Map an operator API error answer, flat `{"error":"<message>","code"}`, to a
+/// CLI error with its code and message.
 fn command_error(status: StatusCode, value: Option<&Value>) -> CliError {
     let detail = match value {
         Some(value) => {
-            let error = &value["error"];
-            let (code, message) = if error.is_object() {
-                (error["code"].as_str(), error["message"].as_str())
-            } else {
-                (value["code"].as_str(), error.as_str())
-            };
-            let code = code.unwrap_or("no error code");
-            match message {
+            let code = value["code"].as_str().unwrap_or("no error code");
+            match value["error"].as_str() {
                 Some(message) => format!("{code}: {message}"),
                 None => code.to_owned(),
             }
@@ -630,12 +630,6 @@ mod tests {
 
     #[test]
     fn policy_status_flags_need_one_target() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct Cli {
-            #[command(flatten)]
-            cmd: OperatorCmd,
-        }
         let id = Uuid::new_v4().to_string();
         let base = [
             "buzz",
@@ -644,7 +638,7 @@ mod tests {
             "nip-fi-policy",
             "status",
         ];
-        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra)).is_ok();
+        let parse = |extra: &[&str]| TestCli::try_parse_from(base.iter().chain(extra)).is_ok();
         assert!(parse(&["--operation-id", &id]));
         assert!(parse(&[
             "--community-id",
@@ -748,6 +742,35 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_or_failed_control_prints_the_current_state_and_exits_nonzero() {
+        let id = Uuid::new_v4();
+        let conflict = json!({
+            "requestId": id,
+            "outcome": "conflict",
+            "backfill": { "id": "example.backfill", "state": "completed" },
+        });
+        let failed = json!({
+            "requestId": id,
+            "outcome": "failed",
+            "detail": "row count mismatch",
+            "backfill": { "id": "example.backfill", "validation": { "outcome": "failed" } },
+        });
+        for (status, value) in [(StatusCode::CONFLICT, conflict), (StatusCode::OK, failed)] {
+            let (shown, concluded) = backfill_report(status, value.clone(), Some(id));
+            assert_eq!(shown, Some(value));
+            assert_eq!(crate::error::exit_code(&concluded.unwrap_err()), 5);
+        }
+        let other = json!({ "requestId": Uuid::new_v4(), "outcome": "conflict" });
+        let (shown, concluded) = backfill_report(StatusCode::CONFLICT, other, Some(id));
+        assert_eq!(shown, None);
+        assert_eq!(crate::error::exit_code(&concluded.unwrap_err()), 2);
+        let applied = json!({ "requestId": id, "outcome": "applied" });
+        let (shown, concluded) = backfill_report(StatusCode::OK, applied.clone(), Some(id));
+        assert_eq!(shown, Some(applied));
+        assert!(concluded.is_ok());
+    }
+
+    #[test]
     fn backfill_answers_exit_cleanly_only_for_clean_outcomes() {
         let id = Uuid::new_v4();
         for (outcome, ok) in [
@@ -783,29 +806,11 @@ mod tests {
     }
 
     #[test]
-    fn command_errors_read_the_nested_admin_shape() {
-        let same = json!({ "error": {
-            "code": "same_signer",
-            "message": "the approver must differ from the proposer",
-            "requestId": "r1",
-        } });
-        assert!(matches!(
-            command_error(StatusCode::CONFLICT, Some(&same)),
-            CliError::Conflict(d) if d == "same_signer: the approver must differ from the proposer"
-        ));
-        let denied = json!({ "error": { "code": "forbidden", "message": "not an operator" } });
-        assert!(matches!(
-            command_error(StatusCode::FORBIDDEN, Some(&denied)),
-            CliError::Auth(d) if d == "forbidden: not an operator"
-        ));
-    }
-
-    #[test]
     fn command_errors_keep_the_contract_code() {
-        let reused = json!({ "error": "different intent", "code": "command_id_reused" });
+        let wrong = json!({ "error": "host does not match", "code": "host_mismatch" });
         assert!(matches!(
-            command_error(StatusCode::CONFLICT, Some(&reused)),
-            CliError::Conflict(m) if m == "command_id_reused: different intent"
+            command_error(StatusCode::CONFLICT, Some(&wrong)),
+            CliError::Conflict(m) if m == "host_mismatch: host does not match"
         ));
         assert!(matches!(
             command_error(StatusCode::NOT_FOUND, Some(&json!({ "code": "not_found" }))),
@@ -821,8 +826,9 @@ mod tests {
     async fn authorization_is_a_valid_nip98_header_bound_to_the_body() {
         let keys = Keys::generate();
         let credentials = Credentials::from_keys(keys.clone());
-        let url = Url::parse("https://ops.example/operator/commands/x/propose").unwrap();
-        let body = br#"{"kind":"signer_mode"}"#;
+        let url = Url::parse("https://admin.example/api/admin/v1/backfills/example.backfill/pause")
+            .unwrap();
+        let body = br#"{"requestId":"00000000-0000-4000-8000-000000000001"}"#;
         let (method, header) = authorization(&credentials, &url, Some(body)).await.unwrap();
         assert_eq!(method, Method::POST);
         let event = String::from_utf8(
