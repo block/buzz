@@ -640,6 +640,8 @@ description:
 - [ARCHITECTURE.md](../ARCHITECTURE.md): *Supported Writer Contract* and the
   `buzz-db` crate.
 - [data-backfills.md](data-backfills.md): the backfill specification.
+- [backups.md](backups.md): `backup_verifications`, `backup_verify_requests`
+  and the `BACKUP_LOCK_KEY` advisory lock.
 - [multi-tenant-conformance.md](multi-tenant-conformance.md): tenant-scoping
   obligations.
 - [thread-window-deployment.md](thread-window-deployment.md): the brownfield

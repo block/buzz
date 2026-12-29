@@ -1,0 +1,84 @@
+# Backups
+
+`buzz-admin backup` copies a whole relay deployment: the PostgreSQL database
+and every stored object in the bucket. Git repositories live in the bucket, so
+they come with it; the `/data/git` cache is rebuilt and is not backed up.
+
+## Commands
+
+All three read `BUZZ_BACKUP_DIR`, a folder with one subfolder per backup.
+
+| Command | What it does |
+|---|---|
+| `buzz-admin backup create` | With the relay stopped, writes a new backup named by the UTC time, `YYYYMMDDTHHMMSSZ`. |
+| `buzz-admin backup verify <id>` | Checks the backup without touching any database or bucket. |
+| `buzz-admin backup restore <id>` | Verifies the backup, then restores it into an empty database and an empty bucket. |
+
+A refusal exits with status 2; any other failure exits with 5.
+
+**Create** refuses while any other session is connected to the database, while
+a community or user purge is half done, or when the database's schema isn't
+this build's. It writes to `.<id>.partial` and renames it into place only when
+the backup is complete, and never replaces an existing id.
+
+**Restore** refuses unless the backup's schema version is this build's, no
+other session is connected, the database has no tables and the bucket has no
+objects. The database is restored in one transaction. If copying objects then
+fails, empty both and run restore again. Afterwards, set the secrets listed in
+the manifest's `keepSeparately` (they are never in a backup), start the relay,
+and run `buzz-admin search-index replace` to rebuild OpenSearch.
+
+Compose wraps these as `./run.sh backup` and `./run.sh restore <id>`; the Helm
+chart as `backup.create.run` and `backup.restore.id` (see its README).
+
+## Folder format
+
+| File | Contents |
+|---|---|
+| `manifest.json` | Format version, id, creation time, Buzz build, schema version, PostgreSQL and `pg_dump` versions, object count, size, and `keepSeparately`. Its `id` must equal the folder name. |
+| `database.dump` | `pg_dump -Fc` of the whole database. |
+| `git-repositories.json` | Every repository with its committed manifest digest. |
+| `objects/` | Each bucket object at its key, except `probe/` and `pointers/`. |
+| `SHA256SUMS` | The SHA-256 of every other file, by relative path. |
+
+Verify checks every checksum, refuses symlinks, files outside the folder and
+anything that isn't a regular file, reads the whole dump with
+`pg_restore --file=/dev/null` (no database connection, a clean environment
+and a timeout), and checks that every repository's pointer, manifest and packs
+are present and agree.
+
+## Deletion lock
+
+A backup or restore holds the PostgreSQL advisory lock `BACKUP_LOCK_KEY`
+(`0x6275_7a7a_626b_7570`, `"buzzbkup"`) exclusively. The commands that delete
+stored objects — `deletions run` and `drain`, `user-deletions run --delete`
+and `media-batches --delete` — hold it shared. Either side refuses rather than
+waits.
+
+## Relay admin API
+
+The relay serves backups only when `BUZZ_BACKUP_DIR` is set on it, and mounts
+the folder read-only. Every route needs a signed, explicitly granted Operator.
+
+| Route | Answer |
+|---|---|
+| `GET /backups?cursor=` | `{backups, cursor?}`, newest first, 50 a page. |
+| `GET /backups/{id}` | One backup, plus its `manifest` and its latest verify's `findings` (at most 100) and `truncated`. |
+| `POST /backups/{id}/verify` | Takes `{requestId}`, a non-nil UUID. Answers `{id, requestId, outcome: "started", replayed, backup}`. |
+
+Each backup has `id`, `createdAt`, `buzzVersion`, `postgresVersion`,
+`sizeBytes`, `objectCount`, `location` (relative to the folder) and `verify`:
+`{state: never|running|passed|failed, requestId?, startedAt?, finishedAt?,
+error?}`.
+
+Refusals use the admin error envelope: 409 `backups_not_configured` when the
+variable is unset, 503 `backup_storage_unavailable` when the folder is missing
+or unreadable, 404 `backup_not_found`, 409 `backup_verify_running`, and 409
+`request_id_reused` when the id was first used for another backup or
+operator. A repeated `requestId` replays its first answer, refusals included.
+
+Verify results live in `backup_verifications`, one row per backup, and every
+request in `backup_verify_requests`. Because they are in PostgreSQL, a restore
+rolls them back. Each relay runs at most one verify at a time, holding a
+60-second claim it renews; a relay that dies loses the claim and another takes
+the run over. Only the latest claim's generation can record a result.

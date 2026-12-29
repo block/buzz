@@ -691,3 +691,80 @@ fn tempdir_named(prefix: &str) -> TempDir {
     std::fs::create_dir_all(&p).unwrap();
     TempDir(p)
 }
+
+/// The file `git_backup_seed` leaves for `git_backup_check`:
+/// `BUZZ_E2E_BACKUP_STATE`, holding the owner's nsec, owner hex, repo and SHA.
+fn backup_state() -> PathBuf {
+    PathBuf::from(std::env::var("BUZZ_E2E_BACKUP_STATE").expect("BUZZ_E2E_BACKUP_STATE"))
+}
+
+/// First half of the backup round trip (docs/backups.md): push a repository,
+/// then record what a restored relay must serve. The driver backs the relay
+/// up, restores it into an empty database and bucket, and starts it with an
+/// empty git cache before `git_backup_check` runs (#4469).
+#[tokio::test]
+#[ignore = "requires live relay + MinIO + git; run by the backup driver"]
+async fn git_backup_seed() {
+    use nostr::ToBech32;
+
+    let owner = Keys::generate();
+    admit(&owner).await;
+    let owner_hex = owner.public_key().to_hex();
+    let owner_nsec = owner.secret_key().to_bech32().unwrap();
+    let repo = format!("e2e-backup-{}", std::process::id());
+    let channel = create_test_channel(&owner).await;
+    let announce = EventBuilder::new(Kind::from(30617), "")
+        .tags(vec![
+            Tag::parse(["d", &repo]).unwrap(),
+            Tag::parse(["name", "e2e backup repo"]).unwrap(),
+            Tag::parse(["buzz-channel", &channel]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    post_event(&announce).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let tmp = tempdir();
+    let url = format!("{}/git/{}/{}", relay_http_url(), owner_hex, repo);
+    git(&["clone", "--quiet", &url, "c"], tmp.path(), &owner_nsec);
+    let clone = tmp.path().join("c");
+    std::fs::write(clone.join("README.md"), "before backup\n").unwrap();
+    git(&["add", "."], &clone, &owner_nsec);
+    git(&["commit", "--quiet", "-m", "seed"], &clone, &owner_nsec);
+    git(&["branch", "-M", "main"], &clone, &owner_nsec);
+    git(&["push", "--quiet", "origin", "main"], &clone, &owner_nsec);
+    GitS3Probe::from_env()
+        .require_pointer(&owner_hex, &repo)
+        .await;
+    let sha = git(&["rev-parse", "main"], &clone, &owner_nsec);
+    let state = format!("{owner_nsec}\n{owner_hex}\n{repo}\n{}\n", sha.trim());
+    std::fs::write(backup_state(), state).unwrap();
+}
+
+/// Second half: on the restored relay, a fresh clone sees the seeded commit
+/// and a new push lands on top of it.
+#[tokio::test]
+#[ignore = "requires live relay + MinIO + git; run by the backup driver"]
+async fn git_backup_check() {
+    let state = std::fs::read_to_string(backup_state()).unwrap();
+    let [owner_nsec, owner_hex, repo, sha] = state.lines().collect::<Vec<_>>()[..] else {
+        panic!("bad backup state");
+    };
+    let tmp = tempdir();
+    let url = format!("{}/git/{}/{}", relay_http_url(), owner_hex, repo);
+    git(&["clone", "--quiet", &url, "c"], tmp.path(), owner_nsec);
+    let clone = tmp.path().join("c");
+    assert_eq!(git(&["rev-parse", "main"], &clone, owner_nsec).trim(), sha);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("README.md")).unwrap(),
+        "before backup\n"
+    );
+    std::fs::write(clone.join("README.md"), "after restore\n").unwrap();
+    git(&["commit", "--quiet", "-am", "after"], &clone, owner_nsec);
+    git(&["push", "--quiet", "origin", "main"], &clone, owner_nsec);
+    git(&["clone", "--quiet", &url, "d"], tmp.path(), owner_nsec);
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join("d/README.md")).unwrap(),
+        "after restore\n"
+    );
+}
