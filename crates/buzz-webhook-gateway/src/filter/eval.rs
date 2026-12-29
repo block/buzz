@@ -219,6 +219,30 @@ mod tests {
     }
 
     #[test]
+    fn launchdarkly_example_renders_only_the_selected_field() {
+        let delivery = Delivery::new(
+            "launchdarkly",
+            "flag",
+            &json!({
+                "_id": "audit-42", "kind": "flag", "name": "Example flag",
+                "description": "sensitive targeting details"
+            }),
+        );
+        assert_eq!(
+            compile_filter(r#"event.type == "flag""#)
+                .unwrap()
+                .matches(&delivery, &BUDGET),
+            Ok(true)
+        );
+        assert_eq!(
+            compile_message_expr(r#""Flag changed: " + payload.name"#)
+                .unwrap()
+                .render(&delivery, &BUDGET),
+            Ok("Flag changed: Example flag".to_owned())
+        );
+    }
+
+    #[test]
     fn filters_match_deliveries() {
         let delivery = delivery();
         for (source, expected) in [

@@ -239,6 +239,32 @@ explicit `["join_role", ...]` tag so clients can tell what joining gives:
 `admin_adds` adds `restricted` and `closed` to an open channel, since a
 non-member can neither join it on their own nor write in it.
 
+### Listed channel lookup
+
+Relays advertising `buzz-channel-name` in NIP-11 `supported_extensions`
+accept this one-shot WebSocket REQ after authentication.
+
+```json
+["REQ", "lookup", {"kinds":[39000], "authors":["<relay public key hex>"], "#t":["buzz:channel-name"], "#n":["build-alerts"], "limit":2}]
+```
+
+Send exactly one filter in this form. The `#t` marker together with `#n`
+selects this query mode. The values are query parameters and need not occur
+on the event. Use one name (1–255 characters, no NUL, no display prefix).
+Matching ignores ASCII case and treats wildcards literally.
+
+The relay checks the connection's community, read permission and token scope.
+Only listed, undeleted, unarchived public streams and forums without the
+NIP-29 `closed` flag qualify, even for members. A hit returns the current
+relay-signed kind:39000 `EVENT` followed by `EOSE`. There is no live subscription.
+Verify the signature, author, name, flags, type and UUID before using the result.
+
+The relay sends `CLOSED` with `not-found: no matching listed channel` for
+no visible match or `invalid: ambiguous listed channel name` for multiple
+matches. Missing or stale metadata on an eligible channel is a read error.
+An empty `EOSE` from an older relay, a notice, or any other refusal leaves
+the result unknown. Clients must not cache those responses as misses.
+
 ### Unlisted channels
 
 An **unlisted** open channel works like a link-shared document: anyone in

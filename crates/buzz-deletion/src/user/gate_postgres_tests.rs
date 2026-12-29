@@ -394,9 +394,10 @@ async fn advance_cleanup_fixture(f: &Fixture) {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn final_deletion_requires_one_matching_confirmation() {
+async fn final_deletion_requires_a_matching_confirmation() {
     for case in [
         "lost",
+        "unavailable",
         "conflict",
         "wrong_target",
         "wrong_request",
@@ -411,18 +412,6 @@ async fn final_deletion_requires_one_matching_confirmation() {
         assert_eq!(f.run("waiting", &options).await.unwrap(), 3);
         f.assert_no_more_http().await;
         options.cleanup_verified = true;
-        options.identity = None;
-        assert!(f.run("missing-config", &options).await.is_err());
-        let other_provider = Fixture::new().await;
-        options.identity = other_provider.options().identity;
-        assert!(f
-            .run("changed-provider", &options)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("endpoint changed"));
-        other_provider.assert_no_more_http().await;
-        options.identity = f.options().identity;
         options.next_step = matches!(case, "success" | "absent");
         let (result, ()) = tokio::join!(f.run("delete", &options), async {
             let stream = f
@@ -443,6 +432,9 @@ async fn final_deletion_requires_one_matching_confirmation() {
                     return respond_with_status(stream, "404 Not Found", &body).await;
                 }
                 "lost" => return drop(stream),
+                "unavailable" => {
+                    return respond_with_status(stream, "503 Service Unavailable", &json!({})).await
+                }
                 "conflict" => return respond_with_status(stream, "409 Conflict", &json!({})).await,
                 "wrong_target" => reply["pubkey"] = json!("wrong"),
                 "wrong_request" => reply["request_id"] = json!(Uuid::new_v4()),
@@ -470,10 +462,110 @@ async fn final_deletion_requires_one_matching_confirmation() {
             assert_eq!(f.inspect().await.request.status, "completed");
         } else {
             assert!(result.is_err());
-            assert_ne!(f.inspect().await.request.status, "completed");
-            assert!(f.run("again", &options).await.is_err());
+            let saved = f.inspect().await;
+            let stage = saved
+                .stage_history
+                .iter()
+                .find(|row| row.is_current)
+                .unwrap();
+            assert_eq!(stage.stage, "delete_account");
+            assert_eq!(stage.status, "failed");
+            assert!(stage.last_error.is_some());
+            assert!(stage.metadata_json.get("result").is_none());
+            assert_ne!(
+                stage.metadata_json["waiting"]["reason"],
+                "inspect_account_deletion_outcome"
+            );
+            assert_eq!(saved.request.status, "retry_wait");
+            assert!(saved.execution.next_attempt_at.is_some());
+            assert!(saved.execution.lease_owner.is_none());
+            assert!(f.run("too-early", &options).await.is_err());
+            if matches!(case, "lost" | "unavailable") {
+                sqlx::query(
+                    "UPDATE entity_deletion_requests SET next_attempt_at = now() WHERE id = $1",
+                )
+                .bind(f.id)
+                .execute(f.db.pool())
+                .await
+                .unwrap();
+                if case == "unavailable" {
+                    options.cleanup_verified = false;
+                    assert_eq!(f.run("unverified", &options).await.unwrap(), 3);
+                    f.assert_no_more_http().await;
+                    options.cleanup_verified = true;
+                }
+                finish_final_deletion(&f, &options, case == "lost").await;
+            }
         }
         f.assert_no_more_http().await;
+    }
+}
+
+async fn finish_final_deletion(f: &Fixture, options: &RunOptions, already_absent: bool) {
+    let (result, ()) = tokio::join!(f.run("retry", options), async {
+        let stream = f
+            .accept_post("/adapter/v1/identity/delete-account", &f.subject())
+            .await;
+        let mut body = f.subject();
+        if already_absent {
+            body["error"] = json!("account_not_found");
+            respond_with_status(stream, "404 Not Found", &body).await;
+        } else {
+            body["account_deleted"] = json!(true);
+            respond(stream, &body).await;
+        }
+    });
+    assert_eq!(result.unwrap(), 0);
+    let saved = f.inspect().await;
+    assert_eq!(saved.request.status, "completed");
+    let stage = saved
+        .stage_history
+        .iter()
+        .find(|row| row.stage == "delete_account")
+        .unwrap();
+    assert_eq!(stage.status, "completed");
+    assert!(stage.metadata_json.get("waiting").is_none());
+    if already_absent {
+        assert_eq!(stage.metadata_json["result"], super::account_absent());
+    } else {
+        let mut receipt = f.subject();
+        receipt["account_deleted"] = json!(true);
+        assert_eq!(stage.metadata_json["result"]["deletion_receipt"], receipt);
+    }
+    assert_eq!(f.run("completed", options).await.unwrap(), 0);
+    f.assert_no_more_http().await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn verified_retry_resumes_an_interrupted_final_deletion() {
+    for waiting in [
+        Some(json!({"reason":"inspect_account_deletion_outcome"})),
+        None,
+    ] {
+        let f = at_final_stage().await;
+        let lease = f
+            .store
+            .claim(f.id, "interrupted", Duration::from_secs(30))
+            .await
+            .unwrap()
+            .unwrap();
+        let stage = f
+            .inspect()
+            .await
+            .stage_history
+            .into_iter()
+            .find(|s| s.is_current)
+            .unwrap();
+        assert_eq!(stage.stage, "delete_account");
+        f.store
+            .start_stage_with_waiting(&lease, stage.id, waiting)
+            .await
+            .unwrap();
+        f.store.release(&lease).await.unwrap();
+        let mut options = f.options();
+        options.cleanup_verified = true;
+        finish_final_deletion(&f, &options, true).await;
     }
 }
 
@@ -508,6 +600,17 @@ fn deletion_routes_keep_the_adapter_base_path() {
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn final_deletion_requires_the_original_provider_endpoint() {
+    let other_provider = Fixture::new().await;
+    for identity in [None, other_provider.options().identity] {
+        let f = at_final_stage().await;
+        let mut options = f.options();
+        options.cleanup_verified = true;
+        options.identity = identity;
+        let error = f.run("wrong-config", &options).await.unwrap_err();
+        assert!(error.to_string().contains("changed since the block stage"));
+        f.assert_no_more_http().await;
+        other_provider.assert_no_more_http().await;
+    }
     let unbound = at_final_stage().await;
     sqlx::query("UPDATE entity_deletion_stage_history SET metadata_json = metadata_json #- '{result,provider_endpoint}' WHERE request_id = $1 AND stage = 'gate_user'")
         .bind(unbound.id).execute(unbound.db.pool()).await.unwrap();
