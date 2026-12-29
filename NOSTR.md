@@ -239,6 +239,32 @@ explicit `["join_role", ...]` tag so clients can tell what joining gives:
 `admin_adds` adds `restricted` and `closed` to an open channel, since a
 non-member can neither join it on their own nor write in it.
 
+### Listed channel lookup
+
+Relays advertising `buzz-channel-name` in NIP-11 `supported_extensions`
+accept this one-shot WebSocket REQ after authentication.
+
+```json
+["REQ", "lookup", {"kinds":[39000], "authors":["<relay public key hex>"], "#t":["buzz:channel-name"], "#n":["build-alerts"], "limit":2}]
+```
+
+Send exactly one filter in this form. The `#t` marker together with `#n`
+selects this query mode. The values are query parameters and need not occur
+on the event. Use one name (1–255 characters, no NUL, no display prefix).
+Matching ignores ASCII case and treats wildcards literally.
+
+The relay checks the connection's community, read permission and token scope.
+Only listed, undeleted, unarchived public streams and forums without the
+NIP-29 `closed` flag qualify, even for members. A hit returns the current
+relay-signed kind:39000 `EVENT` followed by `EOSE`. There is no live subscription.
+Verify the signature, author, name, flags, type and UUID before using the result.
+
+The relay sends `CLOSED` with `not-found: no matching listed channel` for
+no visible match or `invalid: ambiguous listed channel name` for multiple
+matches. Missing or stale metadata on an eligible channel is a read error.
+An empty `EOSE` from an older relay, a notice, or any other refusal leaves
+the result unknown. Clients must not cache those responses as misses.
+
 ### Unlisted channels
 
 An **unlisted** open channel works like a link-shared document: anyone in
@@ -546,7 +572,9 @@ While group mentions are on, a message (kind:9 and kind:40002), an edit
 channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
 a mentionable, unarchived group of the same community by its id in
 canonical lowercase hyphenated form; like a `p` mention, this does not
-depend on a channel-scoped token's channels. Anything else is refused
+depend on a channel-scoped token's channels. A DM is a channel here, as it is
+for `p`: a group mention there reaches only those of the group's members who
+are in that DM. Anything else is refused
 before the event is stored with
 `invalid: g tag must name a mentionable group in this community`, the same
 reason whether the group is missing, private, archived, not mentionable
@@ -555,6 +583,18 @@ with `invalid: at most 32 groups may be mentioned in one event`. While
 group mentions are off, and on every other kind, the relay leaves `g` tags
 alone: they mention nobody. Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
+
+For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
+docs/buzz-push.md, Group mentions), push (NIP-PL) treats each member
+of a mentionable group that an event tags with `g`, except the event's
+author, as `p`-tagged: `#p` lease filters match them, a group
+member who is not in a listed channel is woken there as a mentioned
+non-member is, and each member the group adds counts once toward
+`p_tags_max`, beside the event's own `p` tags. Only members who were in the
+group when the relay received the event count: someone who joins the group
+later is never woken for earlier messages, and leaving and rejoining moves
+the start to the rejoin. As for `p`, a mentioned non-member's wake is delivered
+while the channel is still listed.
 
 ### Community maintainers
 

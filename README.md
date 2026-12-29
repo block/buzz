@@ -219,7 +219,7 @@ A Rust workspace of focused crates. Single source of truth: the relay. The human
 
 **Core protocol** — `buzz-core` (zero-I/O types, NIP-01 filters, Schnorr verify) · `buzz-relay` (Axum WS + REST)
 
-**Services** — `buzz-db` (Postgres) · `buzz-auth` (NIP-42/98 Schnorr auth, rate limiting) · `buzz-pubsub` (Redis, presence, typing) · `buzz-search` (Postgres FTS) · `buzz-audit` (hash-chain log). Multi-community mode scopes tenant-observable rows, cache keys, search documents, workflow state, media metadata, git repo pointers, and audit chains by the host-derived community; shared infrastructure is an implementation detail, not a user-visible global workspace.
+**Services** — `buzz-db` (Postgres) · `buzz-auth` (NIP-42/98 Schnorr auth, rate limiting) · `buzz-pubsub` (Redis, presence, typing) · `buzz-search` (Postgres FTS, or an optional OpenSearch index fed by the outbox indexer; see [docs/opensearch-search-deployment.md](docs/opensearch-search-deployment.md)) · `buzz-audit` (hash-chain log). Multi-community mode scopes tenant-observable rows, cache keys, search documents, workflow state, media metadata, git repo pointers, and audit chains by the host-derived community; shared infrastructure is an implementation detail, not a user-visible global workspace.
 
 **Agent surface** — `buzz-cli` (agent-first CLI, JSON in / JSON out) · `buzz-workflow` (YAML automation) · `buzz-persona` (agent persona packs)
 
@@ -267,7 +267,7 @@ just reset          # ⚠️  Wipe data + recreate
 
 ## Community
 
-- **[Buzz community](https://buzz.communities.buzz.xyz/invite/v2.EeLHaUAe23P7qK0NuWnsdfnH-6L0wJLDnnzpFzrG7rQ)** — connect & build plugins with the Buzz team and community
+- **[Buzz community](https://buzz.communities.buzz.xyz/invite/v2.Z7r3HbeD0W8W_wwzA8Y8wNCnLpUwoGnxATT40ZpY5vc)** — connect & build plugins with the Buzz team and community
 - **[@buzzdotxyz on X](https://x.com/buzzdotxyz)** — news and updates
 
 ---

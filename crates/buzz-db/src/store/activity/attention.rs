@@ -15,15 +15,3 @@ pub(super) fn earns_attention_sql(tags: &str) -> String {
                OR tag->>0 = '{IMPORT_SOURCE_TAG}')"
     )
 }
-
-/// An SQL condition, true when the event whose `tags` column is `tags` is not
-/// a historically imported message: the same answer as
-/// `!buzz_core::attention::is_imported`. `tags` must be a trusted column
-/// expression, never input.
-pub(super) fn not_imported_sql(tags: &str) -> String {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM jsonb_array_elements(
-            CASE WHEN jsonb_typeof({tags}) = 'array' THEN {tags} ELSE '[]'::jsonb END) AS tag
-            WHERE tag->>0 = '{IMPORT_SOURCE_TAG}')"
-    )
-}

@@ -724,6 +724,10 @@ async fn match_nothing_reads_take_no_connection() {
         ("limit 0", page(0)),
         ("max_limit 0", with(|q| q.max_limit = Some(0))),
         ("empty kinds", with(|q| q.kinds = Some(vec![]))),
+        (
+            "ephemeral kinds",
+            with(|q| q.kinds = Some(vec![20001, 24260])),
+        ),
         ("empty authors", with(|q| q.authors = Some(vec![]))),
         ("empty ids", with(|q| q.ids = Some(vec![]))),
         ("empty #e", with(|q| q.e_tags = Some(vec![]))),

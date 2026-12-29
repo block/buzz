@@ -676,7 +676,9 @@ suppress mentions of the user, broadcasts, or DMs.
 
 **Writes.** Only an explicit user follow or unfollow writes an entry, with
 `at` set to the time of that action, into the acting installation's own
-slot. Sending a reply, opening a thread, or any automatic interest MUST NOT
+slot. If the merged entry it replaces has the same or a later `at`, the new
+`at` SHOULD instead be one more than that, so the action the user took last
+wins. Sending a reply, opening a thread, or any automatic interest MUST NOT
 write or re-stamp an entry. A client MUST NOT remove an entry to express
 automatic; a later explicit choice supersedes it. A client MUST NOT copy
 another slot's entries into its own and MUST NOT change `at` on an entry it

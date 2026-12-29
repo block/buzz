@@ -111,14 +111,17 @@ pub(super) async fn run_command(
             .run_global_account_batches(
                 &GlobalAccountBatchOptions {
                     pubkey,
-                    actor: args
-                        .actor
-                        .ok_or_else(|| anyhow::anyhow!("global cleanup requires --actor"))?,
+                    actor: Some(
+                        args.actor
+                            .ok_or_else(|| anyhow::anyhow!("global cleanup requires --actor"))?,
+                    ),
                     batch_size: args.batch_size,
                     max_items: args.max_items,
+                    preview_skip_communities: Vec::new(),
                 },
                 mode,
                 &mut std::io::stdout(),
+                None,
             )
             .await?)
     } else {
@@ -168,7 +171,7 @@ pub(super) fn configured_signer() -> Result<Option<nostr::Keys>> {
 
 // This catches local configuration; an offline CLI cannot attest every relay's
 // deployed config. Do not treat absence here as proof of authority revocation.
-fn configured_operator(target: &str) -> Result<bool> {
+pub(super) fn configured_operator(target: &str) -> Result<bool> {
     let list = std::env::var("RELAY_OPERATOR_PUBKEYS").unwrap_or_default();
     let owner = std::env::var("RELAY_OWNER_PUBKEY").unwrap_or_default();
     configured_operator_in(target, &list, &owner)

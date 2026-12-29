@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -1959,6 +1960,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -3231,11 +3237,8 @@ async fn handle_bridge_search(
             }
             // Defense-in-depth: apply the full per-event visibility gate, which
             // covers author-only kinds, the persona shared-gate (kind:30175), and
-            // result-gated kinds. Kind:30175 is not in the FTS positive allowlist
-            // today (migration 8 indexes only 0,9,40002,45001,45003), so this
-            // branch cannot currently return unshared persona content — but the
-            // check here ensures that a future FTS allowlist change cannot silently
-            // reopen the bypass.
+            // result-gated kinds, so no search backend's choice of kinds can
+            // return an event the reader may not see.
             if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
                 continue;
             }
@@ -8510,6 +8513,12 @@ pub(crate) mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn nip_fi_buzz_v1_follows_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/follows?limit=1", b"").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn nip_fi_buzz_v1_write_wire_contract() {
         let body = serde_json::to_vec(&serde_json::json!({"intents":[{
             "type":"mark_through", "target":{"channel_id":uuid::Uuid::new_v4()},
@@ -9094,13 +9103,19 @@ pub(crate) mod postgres_tests {
         use crate::nip_fi_test_hooks::http_ban_recheck_hook::arm;
         use axum::http::{header, StatusCode};
 
-        for case in ["banned", "owner_banned", "unavailable"] {
-            for route in ["buzz_v1", "git_settings"] {
+        for case in ["banned", "owner_banned", "unavailable", "timeout"] {
+            let routes: &[&str] = if case == "timeout" {
+                &["preview"]
+            } else {
+                &["buzz_v1", "git_settings"]
+            };
+            for &route in routes {
                 let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
                 let mut state = (*fixture).clone();
                 let config = Arc::make_mut(&mut state.config);
                 config.require_relay_membership = true;
                 config.buzz_v1_enabled = true;
+                config.push_enabled = route == "preview";
                 state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
                 let state = Arc::new(state);
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
@@ -9130,7 +9145,10 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 let refuse = tokio::spawn(async move {
                     arrived.await.expect("ban reread reached");
-                    if case == "banned" {
+                    if case == "timeout" {
+                        // Hold the owner check until the outer preview deadline fires.
+                        return;
+                    } else if case == "banned" {
                         db.ban_community_member(
                             Scope::Home(community),
                             &agent_bytes,
@@ -9158,10 +9176,16 @@ pub(crate) mod postgres_tests {
 
                 let path = match route {
                     "buzz_v1" => "/buzz/v1/me/activity".to_owned(),
+                    "preview" => "/buzz/v1/push/eligible".to_owned(),
                     _ => format!("/git/{}/repo/default-branch", owner.public_key().to_hex()),
                 };
                 let url = format!("https://{host}{path}");
-                let mut headers = make_nip98_headers(&agent, &url, "GET", b"");
+                let (method, payload): (&str, &[u8]) = if route == "preview" {
+                    ("POST", b"{}")
+                } else {
+                    ("GET", b"")
+                };
+                let mut headers = make_nip98_headers(&agent, &url, method, payload);
                 headers.insert(
                     buzz_auth::CLIENT_ATTACHED_HEADER,
                     format!("Bearer {}", signed_agent_assertion(&agent, &owner))
@@ -9171,11 +9195,11 @@ pub(crate) mod postgres_tests {
                 let ((status, headers, body), records, lines) =
                     crate::nip_fi_shadow::tests::enforce_records_during(oneshot_request_full(
                         state.clone(),
-                        "GET",
+                        method,
                         &path,
                         &host,
                         headers,
-                        b"",
+                        payload,
                     ))
                     .await;
                 refuse.await.expect("refusal task");
@@ -9185,9 +9209,14 @@ pub(crate) mod postgres_tests {
                 let (expected, reason) = match case {
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
+                    "timeout" => ("", None),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
-                assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                if case == "timeout" {
+                    assert!(!headers.contains_key(header::RETRY_AFTER));
+                } else {
+                    assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                }
                 if let Some(reason) = reason {
                     assert!(
                         lines.len() == 1 && lines[0].contains(&format!("reason=\"{reason}\"")),
@@ -9500,6 +9529,11 @@ pub(crate) mod postgres_tests {
         } else if path.starts_with("/buzz/v1/me/mentions") {
             // The feed carries only rows and where they continue.
             assert_eq!(value, serde_json::json!({"rows": [], "next": null}));
+        } else if path.starts_with("/buzz/v1/me/follows") {
+            assert_eq!(
+                value,
+                serde_json::json!({"follows": [], "next": 0, "more": false, "reset": false})
+            );
         } else {
             assert_eq!(value["rows"], serde_json::json!([]));
             assert_eq!(value["removed"], serde_json::json!([]));

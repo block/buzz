@@ -35,11 +35,12 @@ use tokio_util::sync::CancellationToken;
 /// Publish the search outbox's depth and index lag every
 /// [`buzz_search::outbox_metrics::SAMPLE_INTERVAL`], starting at a random
 /// point in the first interval so a fleet restart does not sample in step.
-/// Only while `leading`: the relay holding the indexer lease samples for
-/// the fleet, over the indexer's pool, so other relays never connect to it.
+/// Only while this relay holds the indexer lease (see `QueueGauges`): it
+/// samples for the fleet, over the indexer's pool, so other relays never
+/// connect to it.
 async fn sample_search_outbox(
     outbox: buzz_db::search_outbox::SearchOutboxStore,
-    leading: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gauges: buzz_search::outbox_metrics::QueueGauges,
 ) {
     let interval = buzz_search::outbox_metrics::SAMPLE_INTERVAL;
     tokio::time::sleep(interval.mul_f64(rand::random::<f64>())).await;
@@ -47,10 +48,7 @@ async fn sample_search_outbox(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
-        if !leading.load(std::sync::atomic::Ordering::Relaxed) {
-            continue;
-        }
-        if let Err(error) = buzz_search::outbox_metrics::record(&outbox).await {
+        if let Err(error) = gauges.sample(&outbox).await {
             warn!(error_kind = %error.kind(), "search outbox sample failed");
         }
     }
@@ -1303,10 +1301,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     if let Some((indexer, pool)) = search_indexer {
-        let leading = indexer.leading();
+        let gauges = indexer.queue_gauges();
         tokio::spawn(indexer.run());
         info!("search indexer started");
-        tokio::spawn(sample_search_outbox(pool.search_outbox_store(), leading));
+        tokio::spawn(sample_search_outbox(pool.search_outbox_store(), gauges));
     }
 
     // Outbox workers share one stop signal and one drain deadline: shutdown
@@ -4512,16 +4510,14 @@ fn search_indexer_flags_getter(
 fn search_backend_getter(
     feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
 ) -> buzz_search::BackendGetter {
-    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    use settings::{SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
     let flags = Arc::clone(feature_flags);
     Arc::new(move || {
         let context = buzz_relay::settings::flags::EvaluationContext::for_process();
         let settings = flags.settings();
-        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
-            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
-            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
-            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
-        };
-        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+        (
+            settings.get(&SEARCH_BACKEND_MODE, &context).0,
+            settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context),
+        )
     })
 }

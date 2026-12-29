@@ -799,7 +799,7 @@ pub static SEARCH_INDEXER_WORKERS: Startup<usize> = startup(
         };
         crate::config::parse_search_indexer_workers(raw)
     }),
-    "OpenSearch indexer workers, 1 to 32, at most half the primary pool.",
+    "OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2).",
 );
 pub static SEARCH_INDEXER_BATCH_SIZE: Startup<i64> = startup(
     "BUZZ_SEARCH_INDEXER_BATCH_SIZE",
@@ -1013,6 +1013,18 @@ pub static PUSH_ENABLED: Startup<bool> = startup(
     PUSH,
     strict_bool!("BUZZ_PUSH_ENABLED", false),
     "Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL.",
+);
+pub static PUSH_SKIP_AGENTS_ONLY_ENABLED: Startup<bool> = startup(
+    "BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED",
+    PUSH,
+    Parse::Lenient(false, exactly_true),
+    "Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to NIP-PL v2 leases that set skip_aware.",
+);
+pub static PUSH_LEASE_V2_ADVERTISED: Startup<bool> = startup(
+    "BUZZ_PUSH_LEASE_V2_ADVERTISED",
+    PUSH,
+    Parse::Lenient(false, exactly_true),
+    "Set to exactly true to list buzz-push-lease-v2 in NIP-11. Keep off until every node behind the origin accepts NIP-PL lease v2. This token only signals lease support. Clients must check buzz-v1-push-eligible separately for signed preview lookups. Disable advertisement before rollback.",
 );
 pub static PUSH_EXECUTOR_KEY_ID: Startup<Text> = startup(
     "BUZZ_PUSH_EXECUTOR_KEY_ID",
@@ -1289,18 +1301,9 @@ pub static SCHEDULED_SENDS_ACCEPTING: Live<bool> = Live {
     doc: "Accept new scheduled messages.",
 };
 
-/// Where search reads go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackendMode {
-    /// PostgreSQL only.
-    Postgres,
-    /// PostgreSQL, with a sample mirrored to OpenSearch.
-    Shadow,
-    /// OpenSearch.
-    OpenSearch,
-}
-
-impl SettingEnum for BackendMode {
+/// Where search reads go. The variants' order is the provider's integer
+/// encoding.
+impl SettingEnum for buzz_search::BackendSetting {
     const VARIANTS: &'static [(&'static str, Self)] = &[
         ("postgres", Self::Postgres),
         ("shadow", Self::Shadow),
@@ -1324,11 +1327,11 @@ impl SettingEnum for BackendMode {
     }
 }
 
-pub static SEARCH_BACKEND_MODE: Live<Choice<BackendMode>> = Live {
+pub static SEARCH_BACKEND_MODE: Live<Choice<buzz_search::BackendSetting>> = Live {
     env: "BUZZ_SEARCH_BACKEND",
     alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND"),
     key: "buzz.relay.search.backend",
-    default: Choice(BackendMode::Postgres),
+    default: Choice(buzz_search::BackendSetting::Postgres),
     scope: Scope::Process,
     check: crate::settings::registry::any,
     group: SEARCH,
@@ -1884,6 +1887,8 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &GIT_HOOK_HMAC_SECRET,
     &SERVE_GIT_WEB_GUI,
     &PUSH_ENABLED,
+    &PUSH_SKIP_AGENTS_ONLY_ENABLED,
+    &PUSH_LEASE_V2_ADVERTISED,
     &PUSH_EXECUTOR_KEY_ID,
     &PUSH_GATEWAY_DELIVERY_URL,
     &PUSH_GATEWAY_TIMEOUT_MS,

@@ -206,7 +206,8 @@ pub(crate) async fn remove(
     .await?;
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
 
-    let removed = remove_in_transaction(&mut tx, pubkey, actor, config_operator_exists).await?;
+    let removed =
+        remove_in_transaction(&mut tx, pubkey, actor, config_operator_exists, None).await?;
     tx.commit().await?;
     Ok(removed)
 }
@@ -217,6 +218,7 @@ pub(crate) async fn remove_in_transaction(
     pubkey: &[u8],
     actor: &[u8],
     config_operator_exists: bool,
+    deletion_request_id: Option<uuid::Uuid>,
 ) -> Result<bool> {
     // Serialize against every other operator-removing mutation before the
     // delete so the post-delete count reflects a stable roster.
@@ -235,13 +237,14 @@ pub(crate) async fn remove_in_transaction(
         sqlx::query(
             r#"
             INSERT INTO relay_operator_audit
-                (actor_pubkey, target_pubkey, op, prev_role, new_role)
-            VALUES ($1, $2, 'revoke', $3, NULL)
+                (actor_pubkey, target_pubkey, op, prev_role, new_role, deletion_request_id)
+            VALUES ($1, $2, 'revoke', $3, NULL, $4)
             "#,
         )
         .bind(actor)
         .bind(pubkey)
         .bind(prev_role.as_deref())
+        .bind(deletion_request_id)
         .execute(&mut **tx)
         .await?;
 

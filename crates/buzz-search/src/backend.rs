@@ -193,11 +193,7 @@ impl OpenSearchBackend {
     /// a concurrent switch flip can never route a `has:` query to Postgres.
     pub(crate) fn serving(&self, query: &SearchQuery) -> Result<Option<&IndexTarget>, SearchError> {
         let (setting, _) = self.selection.read();
-        if !query.has.is_empty() {
-            if setting != BackendSetting::OpenSearch {
-                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
-            }
-            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+        if admit_has_search(query, Some(setting))? {
             return Ok(Some(&self.index));
         }
         Ok(
@@ -211,18 +207,14 @@ impl OpenSearchBackend {
     /// Postgres or shadow fallback.
     pub(crate) fn route(&self, query: &SearchQuery) -> Result<Route<'_>, SearchError> {
         let (setting, shadow_percent) = self.selection.read();
-        if !query.has.is_empty() {
-            if setting != BackendSetting::OpenSearch {
-                return Err(SearchError::Unsupported("search_has requires OpenSearch"));
-            }
-            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+        if admit_has_search(query, Some(setting))? {
             return Ok(Route::OpenSearch(&self.index));
         }
         if setting == BackendSetting::Postgres {
             return Ok(Route::Postgres);
         }
         if let Some(reason) = postgres_only(query) {
-            skipped(setting, reason);
+            skipped(setting, reason.label());
             return Ok(Route::Postgres);
         }
         if setting == BackendSetting::OpenSearch {
@@ -255,6 +247,27 @@ impl OpenSearchBackend {
     }
 }
 
+/// The [`SearchError::Unsupported`] message of a `has:` search that
+/// OpenSearch does not serve.
+pub(crate) const HAS_REQUIRES_OPENSEARCH: &str = "search_has requires OpenSearch";
+
+/// Whether `query` is a `has:` search, which only OpenSearch serves. Refuses
+/// one while `setting` (`None` without OpenSearch) is not OpenSearch, or
+/// whose kinds or syntax keep it off the index.
+pub(crate) fn admit_has_search(
+    query: &SearchQuery,
+    setting: Option<BackendSetting>,
+) -> Result<bool, SearchError> {
+    if query.has.is_empty() {
+        return Ok(false);
+    }
+    if setting != Some(BackendSetting::OpenSearch) {
+        return Err(SearchError::Unsupported(HAS_REQUIRES_OPENSEARCH));
+    }
+    validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
+    Ok(true)
+}
+
 /// Validate that a filter with `search_has` does not combine `has:` with
 /// unindexed kinds or Postgres-only search syntax (`"`, `-word`, `OR`).
 pub fn validate_search_has_filter(
@@ -263,27 +276,46 @@ pub fn validate_search_has_filter(
     mode: SearchMode,
 ) -> Result<(), SearchError> {
     match postgres_only_parts(kinds, q, mode) {
-        Some("unindexed_kinds") => Err(SearchError::Unsupported(
+        Some(PostgresOnly::UnindexedKinds) => Err(SearchError::Unsupported(
             "search_has is only supported for searchable message kinds",
         )),
-        Some("unsupported_syntax") => Err(SearchError::Unsupported(
+        Some(PostgresOnly::UnsupportedSyntax) => Err(SearchError::Unsupported(
             "search_has cannot be combined with phrase, exclusion, or OR syntax",
         )),
-        Some(_) => Err(SearchError::Unsupported("search_has requires OpenSearch")),
         None => Ok(()),
     }
 }
 
+/// Why a search must run on Postgres whatever the setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostgresOnly {
+    /// It can return a kind the index does not hold, or names no kinds.
+    UnindexedKinds,
+    /// It is a full-text search using syntax only Postgres reads; see
+    /// [`uses_search_syntax`].
+    UnsupportedSyntax,
+}
+
+impl PostgresOnly {
+    /// The `reason` label of `buzz_search_opensearch_skipped_total`.
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnindexedKinds => "unindexed_kinds",
+            Self::UnsupportedSyntax => "unsupported_syntax",
+        }
+    }
+}
+
 /// Why `query` must run on Postgres whatever the setting, if it must.
-fn postgres_only(query: &SearchQuery) -> Option<&'static str> {
+fn postgres_only(query: &SearchQuery) -> Option<PostgresOnly> {
     postgres_only_parts(query.kinds.as_deref(), &query.q, query.mode)
 }
 
-fn postgres_only_parts(kinds: Option<&[i32]>, q: &str, mode: SearchMode) -> Option<&'static str> {
+fn postgres_only_parts(kinds: Option<&[i32]>, q: &str, mode: SearchMode) -> Option<PostgresOnly> {
     if !index_holds_kinds_slice(kinds) {
-        Some("unindexed_kinds")
+        Some(PostgresOnly::UnindexedKinds)
     } else if mode == SearchMode::FullText && uses_search_syntax(q) {
-        Some("unsupported_syntax")
+        Some(PostgresOnly::UnsupportedSyntax)
     } else {
         None
     }
@@ -301,11 +333,6 @@ fn uses_search_syntax(text: &str) -> bool {
         || text
             .split_whitespace()
             .any(|word| word.starts_with('-') || word.eq_ignore_ascii_case("or"))
-}
-
-#[cfg(test)]
-fn index_holds_kinds(query: &SearchQuery) -> bool {
-    index_holds_kinds_slice(query.kinds.as_deref())
 }
 
 /// Whether the index holds every kind `kinds` can return: it names kinds,
@@ -674,21 +701,6 @@ mod tests {
 
     #[test]
     fn only_searches_of_indexed_kinds_reach_the_index() {
-        let query = |kinds: Option<Vec<i32>>| SearchQuery {
-            community: buzz_core::CommunityId::from_uuid(uuid::Uuid::nil()),
-            q: "word".into(),
-            channel_scope: crate::ChannelScope::Any,
-            kinds,
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: crate::SearchMode::FullText,
-            sort: crate::SearchSort::Relevance,
-            from: None,
-            has: Vec::new(),
-        };
         for (kinds, indexed) in [
             (Some(vec![9]), true),
             (Some(vec![9, 40002, 40008, 45001, 45003]), true),
@@ -700,7 +712,7 @@ mod tests {
             (None, false),
         ] {
             assert_eq!(
-                index_holds_kinds(&query(kinds.clone())),
+                index_holds_kinds_slice(kinds.as_deref()),
                 indexed,
                 "{kinds:?}"
             );

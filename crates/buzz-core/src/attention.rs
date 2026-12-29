@@ -1,19 +1,21 @@
 //! Whether a message earns a person's attention.
 //!
-//! A message that earns attention can make a conversation unread, count as a
-//! mention, pull the people it tags or answers into its thread and bring back
-//! a hidden DM. One that does not is still stored, delivered and shown; it
-//! only notifies no one. A thread's unread and push do not use the rule yet.
+//! A message that earns attention can make a conversation or thread unread,
+//! count as a mention, pull the people it tags or answers into its thread and
+//! bring back a hidden DM. Other messages are still stored, delivered and shown.
 //!
 //! Today two signed tags keep a message quiet:
 //!
 //! - `["audience","agents"]`: a message meant only for agents, such as
-//!   coordination between them. It stays quiet even when it tags a person,
-//!   because agents use it exactly when people need not look. Any other
-//!   `audience` value, or none, is for everyone.
+//!   coordination between them. It is excluded from activity even when it tags
+//!   a person. Any other `audience` value, or none, is for everyone.
 //! - `["buzz:import-source", ...]`: a historically imported message written via
 //!   `/buzz/v1/imports`. Imported history is stored and searchable like any
 //!   other message, but never earns attention or surfaces as unread.
+//!
+//! With agents-only push filtering enabled, opted-in leases skip agents-only
+//! messages unless they mention the reader. Agents-only thread titles stay
+//! quiet even with a mention. See `docs/buzz-v1-activity.md#push`.
 //!
 //! The `/buzz/v1` activity state and DM resurfacing ask this one function, so
 //! they cannot drift apart. The stored-state reads in
