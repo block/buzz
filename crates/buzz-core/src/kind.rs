@@ -556,6 +556,9 @@ pub const KIND_MEMBERSHIP_SNAPSHOT: u32 = 39008;
 /// NIP-CL: request-bound public membership overlay; query-time only, never stored.
 pub const KIND_MEMBERSHIP_PUBLIC: u32 = 39009;
 
+/// NIP-SR: the requesting key's own deployment staff role; query-time only, never stored.
+pub const KIND_STAFF_ROLE: u32 = 39012;
+
 /// Workflow definition (parameterized replaceable, d=workflow_uuid).
 pub const KIND_WORKFLOW_DEF: u32 = 30620;
 
@@ -858,6 +861,7 @@ pub const ALL_KINDS: &[u32] = &[
     KIND_THREAD_WINDOW_BOUNDS,
     KIND_MEMBERSHIP_SNAPSHOT,
     KIND_MEMBERSHIP_PUBLIC,
+    KIND_STAFF_ROLE,
     KIND_PRESENCE_UPDATE,
     KIND_TYPING_INDICATOR,
     KIND_AGENT_PRESENCE,
@@ -1050,6 +1054,7 @@ pub const fn is_relay_only_kind(kind: u32) -> bool {
             | KIND_THREAD_WINDOW_BOUNDS
             | KIND_MEMBERSHIP_SNAPSHOT
             | KIND_MEMBERSHIP_PUBLIC
+            | KIND_STAFF_ROLE
             | KIND_SCHEDULE_STATUS
             | KIND_READ_STATE_CHANGED
     )
@@ -1215,6 +1220,13 @@ mod tests {
         assert_eq!(KIND_MEMBERSHIP_PUBLIC, 39009);
         assert!(is_relay_only_kind(KIND_MEMBERSHIP_PUBLIC));
         assert!(ALL_KINDS.contains(&KIND_MEMBERSHIP_PUBLIC));
+    }
+
+    #[test]
+    fn staff_role_is_relay_only() {
+        assert_eq!(KIND_STAFF_ROLE, 39012);
+        assert!(is_relay_only_kind(KIND_STAFF_ROLE));
+        assert!(ALL_KINDS.contains(&KIND_STAFF_ROLE));
     }
 
     #[test]

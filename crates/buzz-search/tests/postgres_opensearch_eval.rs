@@ -16,6 +16,7 @@ use std::sync::Arc;
 use buzz_core::channel::{ChannelType, ChannelVisibility};
 use buzz_core::CommunityId;
 use buzz_db::channel::ChannelUpdate;
+use buzz_db::search_index::{IndexGeneration, IndexState};
 use buzz_db::{Db, Scope, SearchStore};
 use buzz_search::eval::{
     canary_messages, CanaryAuthor, Engine, Evaluator, Invariant, InvariantOptions, InvariantReport,
@@ -23,7 +24,7 @@ use buzz_search::eval::{
     STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::{SearchIndex, MAPPING_VERSION};
 use buzz_search::SearchService;
 use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::{json, Value};
@@ -48,9 +49,9 @@ struct World {
 
 impl World {
     async fn new() -> Self {
-        let (pool, _) = search_suite::setup().await;
-        let index = search_suite::test_index().await;
+        let pool = search_suite::setup().await;
         let db = Db::from_pool(pool.clone());
+        let (base, index) = search_suite::test_index(&db).await;
         let host = format!("{}.eval.example", Uuid::new_v4().simple());
         let community = search_suite::mk_community(&pool, &host).await;
         let (person, agent) = (Keys::generate(), Keys::generate());
@@ -66,7 +67,7 @@ impl World {
             .expect("insert user");
         }
         let mut world = Self {
-            indexer: Indexer::new(db.clone(), index.clone()),
+            indexer: Indexer::new(db.clone(), base),
             service: SearchService::with_opensearch(
                 SearchStore::from_pool(pool.clone()),
                 index.clone(),
@@ -691,14 +692,23 @@ where
         .expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    SearchIndex::new(&OpenSearchConfig {
-        url,
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: "fake-".into(),
-        index_settings: Default::default(),
+    opensearch_at(&url)
+}
+
+/// A client of the cluster at `url`, aimed at an index as at a recorded
+/// generation, so a search of it reaches `url`.
+fn opensearch_at(url: &str) -> SearchIndex {
+    let base = search_suite::opensearch_client_at(url, "eval-");
+    let names = base.generation_names(1);
+    base.at(&IndexGeneration {
+        generation: 1,
+        index_name: names.index_name,
+        write_alias: names.write_alias,
+        mapping_version: MAPPING_VERSION as i32,
+        state: IndexState::Active,
+        created_age: None,
+        promoted_age: None,
     })
-    .expect("client")
 }
 
 /// While OpenSearch answers the first search, that search's message is
@@ -865,7 +875,8 @@ async fn analyzed(index: &str, analyzer: &str, text: &str) -> Vec<String> {
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn the_index_folds_and_stems_as_the_probes_assume() {
-    let index = search_suite::test_index().await;
+    let pool = search_suite::setup().await;
+    let (_, index) = search_suite::test_index(&Db::from_pool(pool.clone())).await;
     let names = index.message_indexes().await.expect("list indexes");
     let [name] = names.as_slice() else {
         panic!("one test index: {names:?}");
@@ -892,4 +903,5 @@ async fn the_index_folds_and_stems_as_the_probes_assume() {
     let folded = analyzed(name, "message", &accented.join(" ")).await;
     assert_eq!(folded, expected);
     index.delete().await.expect("delete test index");
+    search_suite::teardown(pool).await;
 }

@@ -1,6 +1,6 @@
 # buzz-webhook-gateway
 
-Receives webhooks from Buildkite, GitHub, PagerDuty, and internal services,
+Receives webhooks from Buildkite, GitHub, LaunchDarkly, PagerDuty, and internal services,
 verifies them, and delivers a message to the channel selected by the payload
 or to each channel whose subscription matches.
 
@@ -20,11 +20,13 @@ use the private listener on port 8081, configurable with `BUZZ_WEBHOOK_PRIVATE_A
 Readiness returns HTTP 503 during shutdown or when PostgreSQL fails to respond within
 one second.
 
-On the owner API, `PUT /v1/integrations/{id}` replaces the complete set of CEL
-expressions. Send a new `operation_id`, a higher `revision`, and the desired
+On the owner API, `PUT /v1/integrations/{id}` edits the CEL expressions.
+Send a new `operation_id`, a higher `revision`, and the desired
 `channel_expr`, `message_expr`, `message_data_expr`, and `group_key_expr`.
-Omitting an expression or sending `null` clears it. Caller-selected delivery
-requires `channel_expr`. Other settings, including `provider`, `community_host`,
+Omitting one of these four or sending `null` clears it. `mentions_expr` and
+`thread_key_expr` keep their stored value when omitted, so a client that does
+not know them cannot erase them. Send `null` to clear one, or a new expression
+to replace it. Caller-selected delivery requires `channel_expr`. Other settings, including `provider`, `community_host`,
 `delivery_mode`, and `group_key_action`, are rejected in this request.
 
 ## Configure an individually owned integration
@@ -44,7 +46,7 @@ gateway. Intake requires that Host, and the owner API advertises it in
 setting is absent, intake and delivery URLs use the integration's community host.
 Set `BUZZ_WEBHOOK_PROVIDER_HOSTS` to a JSON map such as
 `{"internal":"internal-hooks.example.org"}` to override the hostname for a
-provider (`buildkite`, `github`, `pagerduty`, or `internal`). That provider's integrations
+provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, or `internal`). That provider's integrations
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
@@ -62,7 +64,7 @@ establish individual ownership.
 The signed-in owner can list their configurations in this community with
 `GET /v1/integrations`. It returns `integrations` with `id`, `source_agent`,
 `provider`, `delivery_url`, and `settings` with `revision` and `config`. The config
-includes delivery mode, group action and the four CEL expressions. It contains no
+includes delivery mode, group action and the CEL expressions. It contains no
 signing secret. Pages fit within 64 KiB, and `settings` is `null` if a single
 configuration exceeds that limit. Pass the `next` UUID as `?after=…` on the next
 request and include it in the signed URL. Both listing and deletion verify current ownership with the relay.
@@ -94,7 +96,7 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite and GitHub registrations require a secret on creation. For PagerDuty, create the
+Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty, create the
 registration first and give PagerDuty the returned webhook URL. Once PagerDuty
 provides the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
 the next revision. Internal services can supply a secret at registration or add
@@ -309,6 +311,34 @@ that key target its original message. Each integration and channel has its
 own groups. Idle groups expire after the gateway retention period (14 days by
 default). Omitting `group_key_expr` posts each match as a new message.
 
+Two more optional expressions shape a delivery's event:
+
+- `mentions_expr` evaluates to a list of strings, or null. Each entry is a
+  64-character hex pubkey or an `npub1...`. Each person becomes a
+  `["p", <hex>]` tag on the event the delivery produces as a root or a thread
+  reply, so clients notify them. An edit carries no `p` tags. The message text does not change.
+  The gateway does not resolve usernames: the caller looks up pubkeys itself.
+  It does not check pubkeys against channel membership. Any other entry,
+  including a username or a pubkey that is not a valid secp256k1 x-only point, is skipped and never fails the delivery. The gateway
+  counts entries in `webhook_gateway_mentions_total{outcome}` (`tagged`,
+  `invalid`, `dropped_by_signer`). The list is deduplicated and capped at 50. The gateway computes
+  it once, at fan-out, and stores the pubkeys on the message, so every resend
+  signs the same event. With remote custody, the custodian receives
+  `mention_pubkeys` in the `sign-message` request and must sign exactly those
+  `p` tags. A custodian that signs no `p` tags is still accepted; see the
+  remote signing contract.
+- `thread_key_expr` evaluates to a string, or null. A non-empty key posts the
+  delivery as a reply (kind 9 with an `e` tag marked `reply`) under the root
+  message of the group that has this key in the same integration and channel,
+  whatever `group_key_action` is. A card that updates in place can therefore
+  collect replies. The reply waits until that root is delivered, as follow-ups
+  do. It joins no group of its own, and `group_key_expr` is ignored for it. To
+  keep the root ahead of the reply, the gateway fans out the deliveries of an
+  integration with `thread_key_expr` one at a time, in the order received. If
+  no live group has the key (it never existed, or it expired), the gateway
+  does not post. The message ends as `failed` with an error that starts with
+  `skipped:`. A null or empty key leaves the delivery unchanged.
+
 For caller-selected routing, set `delivery_mode` to `caller_selects_channel`,
 `channel_expr` to `payload.destination_channel_id`, and `message_expr` to
 `payload.message`. For example, a verified webhook body of
@@ -363,6 +393,11 @@ endpoint to support joining provider-selected destinations.
 
 The post carries a channel `h` tag and a `nonce` containing the operation UUID
 or its lowercase SHA-256 digest. Grouped replies also send `post.root_event_id`.
+A post with mentions also sends `post.mention_pubkeys`, a list of hex pubkeys.
+The signed event must carry one `["p", <hex>]` tag per entry, in the same order,
+and no other `p` tag. A post without mentions and an edit must carry no `p` tag.
+A custodian that predates this field signs no `p` tags. The gateway still
+accepts its event, drops the mentions, and counts them as `dropped_by_signer`.
 Edits send an `edit` object with `target_event_id`, `content`, and its own
 `operation_id`, and receive the signed event under `edit`.
 When present, either object also carries `message_data_json`. The signed event
@@ -421,6 +456,9 @@ docker exec buzz-postgres psql -U buzz -d buzz_gateway \
 
 ## Experimental channel-name fallback
 
+Upgrade all community relays first. Check that each relay advertises
+`buzz-channel-name` in NIP-11 `supported_extensions` and serves the
+[listed channel lookup](../../NOSTR.md#listed-channel-lookup).
 Run the gateway migrations before starting the new binary. To enable the
 fallback for one signed `internal` integration, set both
 `BUZZ_WEBHOOK_CHANNEL_NAMES_INTEGRATION` (integration UUID) and
@@ -434,14 +472,16 @@ A present `channel_id` always takes precedence. An invalid one fails delivery.
 Only if absent does the gateway use a string `channel_name`, such as
 `"#build-alerts"`. Matching ignores one leading # and ASCII case. The first
 match must be a unique, visible, listed, active public stream or forum.
+Channels with admin-only adds carry the NIP-29 `closed` flag and are excluded.
 Missing or ambiguous names fail during processing after intake. Check the
 delivery timeline. The intake acknowledgement alone does not prove delivery.
 
-The first lookup scans signed metadata and confirms the matching event by
-UUID before saving the binding. Later sends use that UUID for the same
-community, integration, agent and normalized name, even after a rename
-or reuse of the old name. The normal membership and posting checks still
-apply. To target the replacement explicitly, supply its UUID. The gateway never
+On a cold miss the gateway requests signed metadata by name and verifies the
+relay signature, name and visibility before saving the binding. Later sends use
+that UUID for the same community, integration, agent and normalized name, even
+after a rename or reuse of the old name. The normal membership and posting
+checks still apply. To target the replacement explicitly, supply its UUID. The
+gateway never
 automatically redirects alerts to a new channel with the same name.
 
 For a name-only sender, verify the replacement UUID and posting permissions
@@ -467,16 +507,13 @@ destination. A name is a routing hint, not an authorization check.
 The gateway keeps up to 1,024 positive bindings per process. Concurrent
 requests for the same new name share a successful lookup in that process.
 A cache miss checks PostgreSQL first. Each process remembers up to 64
-recent lookup failures (missing, ambiguous or over the scan limit) for
-five seconds. Transient failures are never cached. During that window a newly created
-channel may still appear missing. Distinct unknown names can each trigger
-a full scan. Prefer IDs for high-volume senders with many distinct
-destinations.
+recent missing or ambiguous names for five seconds. During that window a
+newly created channel may still appear missing. The gateway retries transient
+failures, including an older relay's empty response and missing or stale signed
+metadata, without caching them.
 
 Each lookup has eight seconds, including time waiting for other lookups.
-A scan is limited to 50 pages of 200 events and fails closed if the last
-page is full. Multi-page misses are scanned once more. A first binding depends on the relay’s latest
-published metadata. No check makes the read and a concurrent rename atomic.
+No check makes the read and a concurrent rename atomic.
 Use a UUID for sensitive destinations or when a precise binding is required.
 
 ## Channel-owned subscriptions
@@ -597,12 +634,32 @@ can use `event.type`, `payload.pipeline`, and `payload.build`.
 Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
 and appear as failed deliveries in Buildkite's log.
 
+LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
+signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw
+`X-LD-Signature` HMAC-SHA256 hex digest and rejects unsigned deliveries. It
+accepts only change-history entries with `kind` equal to `flag`, uses their
+authenticated `_id` for deduplication, and sets `event.type` to `flag`. Other
+entry kinds return `400 invalid_delivery`. LaunchDarkly does not sign a dispatch timestamp;
+deduplication is limited to the gateway's delivery retention window.
+
+Choose fields carefully: flag targeting rules and change descriptions may contain
+sensitive data. For a non-sensitive flag name, a subscription filter
+`event.type == "flag"` and message expression `"Flag changed: " + payload.name`
+post only the name. Confirm that field is appropriate for the destination channel.
+See [LaunchDarkly webhook documentation](https://launchdarkly.com/docs/home/integrations/webhooks)
+for the signing and payload contract.
+
 PagerDuty integrations use `"provider":"pagerduty"`. Sign the body with
 `X-PagerDuty-Signature: v1=<hex HMAC-SHA256>`. The delivery ID is
 `event.id`, and the event type is `event.event_type`, for example
 `incident.triggered`.
 
-Internal services use `"provider":"internal"`. Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
+Internal services use `"provider":"internal"`. Use the delivery URL as issued.
+The integration ID must be a lowercase, hyphenated UUID with no percent escapes
+so path-based access rules and the gateway agree on the URL. Other spellings
+of the same ID return 404.
+
+Send `X-Internal-Signature: v1=<hex HMAC-SHA256>`,
 computed over the exact request body with the integration's secret. During rotation,
 the header can carry up to eight comma-separated `v1=<hex>` signatures.
 
@@ -669,3 +726,12 @@ the new lock key. For Helm, scale the gateway to `replicaCount: 0`, wait for all
 gateway pods to exit, then upgrade the image and restore the replica count.
 Apply the same sequence when rolling back across this change. Admission,
 rotation, and deletion coordinate only when every replica uses the same key.
+
+### Upgrade before configuring `thread_key_expr` or `mentions_expr`
+
+Finish rolling out every replica before you set `thread_key_expr` or
+`mentions_expr` on any integration. A replica from before this change claims
+queued thread replies as ordinary messages and posts them unthreaded, with no
+`e` or `p` tags. Its fan-out also evaluates `group_key_expr` and ignores
+`thread_key_expr`. Before you roll back after adopting either expression,
+send `null` for both on every integration and wait until the queued messages drain.

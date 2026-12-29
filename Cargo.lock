@@ -1450,6 +1450,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "buzz-auth",
  "buzz-core",
  "buzz-persona",
  "buzz-sdk",
@@ -1789,7 +1790,7 @@ dependencies = [
 
 [[package]]
 name = "buzz-relay"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arc-swap",

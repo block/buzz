@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -1959,6 +1960,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -3074,8 +3080,24 @@ fn search_hit_accepted(
     true
 }
 
+/// Later pages one search filter may read to replace the hits it drops. Each
+/// is another search, so this bounds what a filter that drops nearly every hit
+/// can cost; past it the page is returned short.
+const MAX_SEARCH_REFILLS: u32 = 4;
+
+/// How long after the request starts a refill may still begin. One read can
+/// take as long as a whole search may (15 seconds on OpenSearch, 20 on
+/// Postgres), so this keeps the relay answering before the desktop's 30
+/// second request timeout; past it the page is returned short.
+const SEARCH_REFILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Handle search filters by routing to Postgres FTS, then fetching full events
 /// from DB. Supports a bridge-only `page` extension over the FTS result set.
+///
+/// Clients take a page shorter than `limit` as the last one, so hits dropped
+/// here (deleted since they were indexed, or refused by a check below) are
+/// replaced from the pages that follow. A later page still returns the hits
+/// taken from it, so clients drop repeats by event id.
 #[allow(clippy::too_many_arguments)]
 async fn handle_bridge_search(
     state: &AppState,
@@ -3087,6 +3109,7 @@ async fn handle_bridge_search(
     reader_pubkey_hex: &str,
     pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let started = tokio::time::Instant::now();
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
@@ -3163,7 +3186,7 @@ async fn handle_bridge_search(
 
         let git_reader =
             crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
-        let search_query = buzz_search::SearchQuery {
+        let mut search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
             channel_scope: filter_channel_scope,
@@ -3184,68 +3207,82 @@ async fn handle_bridge_search(
             has: search_has,
         };
 
-        let search_result = state
-            .search
-            .search_with_git_reader(&search_query, git_reader.clone())
-            .await
-            .map_err(|e| search_read_error("search error", &e))?;
+        let mut emitted: u32 = 0;
+        for _ in 0..=MAX_SEARCH_REFILLS {
+            let search_result = state
+                .search
+                .search_with_git_reader(&search_query, git_reader.clone())
+                .await
+                .map_err(|e| search_read_error("search error", &e))?;
 
-        // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
-        // arrays from the FTS layer — no hex decode.
-        let hit_keys: Vec<_> = search_result
-            .hits
-            .iter()
-            .map(|h| (h.event_id, h.created_at))
-            .collect();
+            // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
+            // arrays from the FTS layer — no hex decode.
+            let hit_keys: Vec<_> = search_result
+                .hits
+                .iter()
+                .map(|h| (h.event_id, h.created_at))
+                .collect();
 
-        if hit_keys.is_empty() {
-            continue;
-        }
-
-        let stored_events = state
-            .search
-            .hydrate_hits(
-                &state.db,
-                Scope::Community(tenant.community()),
-                "bridge_search_hydrate",
-                &hit_keys,
-                git_reader,
-                &search_result,
-            )
-            .await
-            .map_err(|e| db_read_error("search fetch error", &e))?;
-
-        // Build lookup map to preserve FTS ordering.
-        let event_map: std::collections::HashMap<[u8; 32], &buzz_core::StoredEvent> = stored_events
-            .iter()
-            .map(|ev| (ev.event.id.to_bytes(), ev))
-            .collect();
-
-        for (id_array, _) in &hit_keys {
-            let stored = match event_map.get(id_array) {
-                Some(ev) => ev,
-                None => continue,
-            };
-            if !search_hit_accepted(filter, stored, accessible_channels, reader_pubkey_hex) {
-                continue;
+            if hit_keys.is_empty() {
+                break;
             }
-            // Defense-in-depth: apply the full per-event visibility gate, which
-            // covers author-only kinds, the persona shared-gate (kind:30175), and
-            // result-gated kinds. Kind:30175 is not in the FTS positive allowlist
-            // today (migration 8 indexes only 0,9,40002,45001,45003), so this
-            // branch cannot currently return unshared persona content — but the
-            // check here ensures that a future FTS allowlist change cannot silently
-            // reopen the bypass.
-            if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
-                continue;
+
+            let stored_events = state
+                .search
+                .hydrate_hits(
+                    &state.db,
+                    Scope::Community(tenant.community()),
+                    "bridge_search_hydrate",
+                    &hit_keys,
+                    git_reader.clone(),
+                    &search_result,
+                )
+                .await
+                .map_err(|e| db_read_error("search fetch error", &e))?;
+
+            // Build lookup map to preserve FTS ordering.
+            let event_map: std::collections::HashMap<[u8; 32], &buzz_core::StoredEvent> =
+                stored_events
+                    .iter()
+                    .map(|ev| (ev.event.id.to_bytes(), ev))
+                    .collect();
+
+            for (id_array, _) in &hit_keys {
+                if emitted >= limit {
+                    break;
+                }
+                let stored = match event_map.get(id_array) {
+                    Some(ev) => ev,
+                    None => continue,
+                };
+                if !search_hit_accepted(filter, stored, accessible_channels, reader_pubkey_hex) {
+                    continue;
+                }
+                // Defense-in-depth: apply the full per-event visibility gate, which
+                // covers author-only kinds, the persona shared-gate (kind:30175), and
+                // result-gated kinds, so no search backend's choice of kinds can
+                // return an event the reader may not see.
+                if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
+                    continue;
+                }
+                // Dedup across filters.
+                if !seen_ids.insert(*id_array) {
+                    continue;
+                }
+                if let Ok(v) = serde_json::to_value(&stored.event) {
+                    events.push(v);
+                    emitted += 1;
+                }
             }
-            // Dedup across filters.
-            if !seen_ids.insert(*id_array) {
-                continue;
+
+            // A short page of hits is the last one.
+            if emitted >= limit
+                || hit_keys.len() < limit as usize
+                || started.elapsed() >= SEARCH_REFILL_WINDOW
+            {
+                break;
             }
-            if let Ok(v) = serde_json::to_value(&stored.event) {
-                events.push(v);
-            }
+            search_query.page = search_query.page.saturating_add(1);
         }
     }
 
