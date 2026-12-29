@@ -155,6 +155,15 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
                 .as_deref(),
             Some("owner")
         );
+        assert_eq!(
+            state
+                .db
+                .get_member_role(Scope::Channel(community, channel), &admin_key)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("admin")
+        );
         assert!(state
             .db
             .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())

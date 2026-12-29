@@ -111,6 +111,7 @@ pub enum DbError {
     /// The signer is banned or timed out in the community.
     #[error("access denied: the signer is banned or timed out")]
     SignerRestricted(crate::moderation::RestrictionState),
+    /// The signer lacks the relay membership this community requires.
     #[error("access denied: the signer must be a relay member")]
     SignerSeatRequired,
 

@@ -1280,8 +1280,9 @@ pub async fn remove_member(
     let is_self_remove = pubkey == actor_pubkey;
 
     // Ownership is immutable and the target-role hint is re-read under the
-    // lock; neither may be queried while holding it (second pool connection). Resolved up front so every *mutable* authorization read can
-    // sit behind the serialization point below.
+    // lock; neither may be queried while holding it (second pool connection).
+    // Resolved up front so every *mutable* authorization read can sit behind
+    // the serialization point below.
     let authority = if is_self_remove {
         RemovalAuthority::default()
     } else {
