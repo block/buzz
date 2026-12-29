@@ -221,7 +221,7 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .expect("a relay starts on an active index of a newer version");
 
     // The active generation cannot be retired.
-    let refused = generations::retire(&db, &index, 1)
+    let refused = generations::retire(&db, &index, 1, false)
         .await
         .expect_err("the active generation is never retired");
     assert!(matches!(refused, GenerationError::Refused(_)), "{refused}");
@@ -333,7 +333,9 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .expect("move alias");
     assert!(response.status_code().is_success());
     assert_eq!(
-        generations::retire(&db, &index, 1).await.expect("retire"),
+        generations::retire(&db, &index, 1, false)
+            .await
+            .expect("retire"),
         Retired::Now
     );
     assert!(!raw_exists(&unsupported_index).await);
@@ -356,7 +358,7 @@ async fn an_unsupported_mapping_version_is_rebuilt_by_replace_and_retire() {
         .expect("delete decoy");
     assert!(response.status_code().is_success());
     assert_eq!(
-        generations::retire(&db, &index, 1)
+        generations::retire(&db, &index, 1, false)
             .await
             .expect("retire again"),
         Retired::Already
@@ -536,7 +538,9 @@ async fn a_lost_index_is_reported_until_an_operator_replaces_it() {
         "{refused}"
     );
     assert_eq!(
-        generations::retire(&db, &index, 1).await.expect("retire"),
+        generations::retire(&db, &index, 1, false)
+            .await
+            .expect("retire"),
         Retired::Now
     );
     assert!(!raw_exists(&legacy).await);

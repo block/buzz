@@ -391,25 +391,6 @@ pub async fn replace(
     })
 }
 
-/// Options for [`retire_with`].
-#[derive(Debug, Clone, Copy)]
-pub struct RetireOptions {
-    /// Skip waiting for [`Self::drain_window`] after `promote`.
-    pub skip_drain_window: bool,
-    /// How long after `promote` (on the Postgres clock) `retire` refuses to
-    /// delete the demoted index.
-    pub drain_window: Duration,
-}
-
-impl Default for RetireOptions {
-    fn default() -> Self {
-        Self {
-            skip_drain_window: false,
-            drain_window: RETIRE_DRAIN_WINDOW,
-        }
-    }
-}
-
 /// What [`retire`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Retired {
@@ -421,22 +402,14 @@ pub enum Retired {
 
 /// Delete `retiring` generation `generation`'s index, and mark it retired
 /// once the cluster answers that the index is gone. Refuses the active
-/// generation, any generation not replaced/demoted first, or a promoted-out
-/// generation whose [`RETIRE_DRAIN_WINDOW`] has not yet elapsed.
+/// generation, any generation not replaced/demoted first, or (unless
+/// `skip_drain_window`) a promoted-out generation whose
+/// [`RETIRE_DRAIN_WINDOW`] has not yet elapsed on the Postgres clock.
 pub async fn retire(
     db: &Db,
     index: &SearchIndex,
     generation: i64,
-) -> Result<Retired, GenerationError> {
-    retire_with(db, index, generation, RetireOptions::default()).await
-}
-
-/// [`retire`] with explicit [`RetireOptions`].
-pub async fn retire_with(
-    db: &Db,
-    index: &SearchIndex,
-    generation: i64,
-    options: RetireOptions,
+    skip_drain_window: bool,
 ) -> Result<Retired, GenerationError> {
     let store = db.search_index_store();
     let Some(recorded) = store.get(generation).await? else {
@@ -454,16 +427,16 @@ pub async fn retire_with(
             )))
         }
     }
-    if !options.skip_drain_window {
+    if !skip_drain_window {
         if let Some(elapsed) = store.retiring_promoted_age(generation).await? {
-            if elapsed < options.drain_window {
-                let remaining = options.drain_window.saturating_sub(elapsed);
+            if elapsed < RETIRE_DRAIN_WINDOW {
+                let remaining = RETIRE_DRAIN_WINDOW.saturating_sub(elapsed);
                 return Err(GenerationError::Refused(format!(
                     "generation {generation} was demoted {}s ago; wait {}s more for the {}s \
                      drain window to elapse, or pass --skip-drain-window",
                     elapsed.as_secs(),
                     remaining.as_secs().max(1),
-                    options.drain_window.as_secs()
+                    RETIRE_DRAIN_WINDOW.as_secs()
                 )));
             }
         }
