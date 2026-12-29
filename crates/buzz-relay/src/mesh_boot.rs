@@ -763,8 +763,6 @@ mod tests {
         assert_eq!(get(CURRENT_METRIC, "mesh_initial_reconcile"), None);
     }
 
-    /// Blocker fix (Wren review of 8b077fdb): absent `BUZZ_MESH`, the mesh is
-    /// OFF — an env-untouched image upgrade must not bind or write Redis.
     /// Peers pick the older format for a relay that does not list these, so a
     /// missing entry would go unnoticed.
     #[test]
@@ -781,6 +779,8 @@ mod tests {
         }
     }
 
+    /// Blocker fix (Wren review of 8b077fdb): absent `BUZZ_MESH`, the mesh is
+    /// OFF — an env-untouched image upgrade must not bind or write Redis.
     #[test]
     fn mesh_defaults_off_when_env_absent() {
         // `Config::from_env` in the test env has no BUZZ_MESH set unless a
