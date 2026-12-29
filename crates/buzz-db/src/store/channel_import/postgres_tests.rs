@@ -600,7 +600,8 @@ async fn imported_media_is_projected_into_the_reference_index() {
     .await
     .expect("commit import with media");
 
-    let rows: Vec<(DateTime<Utc>, Vec<u8>, String, String, i16)> = sqlx::query_as(
+    type ReferenceRow = (DateTime<Utc>, Vec<u8>, String, String, i16);
+    let rows: Vec<ReferenceRow> = sqlx::query_as(
         "SELECT event_created_at, event_id, sha256, url_base, source_mask \
          FROM media_references WHERE community_id = $1 \
          ORDER BY event_created_at, sha256",
