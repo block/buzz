@@ -287,6 +287,16 @@ impl Fixture {
         bridge_query(self.state.clone(), community, &community.owner, filter).await
     }
 
+    /// The relay's state with `search_backend` allowed in every community.
+    fn with_backend_choice(&self) -> AppState {
+        let mut state = (*self.state).clone();
+        state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+            crate::settings::SEARCH_BACKEND_CHOICE_ENABLED.key,
+            crate::settings::flags::Value::Bool(true),
+        )]));
+        state
+    }
+
     async fn delete(&self) {
         let _ = self.index.delete().await;
     }
@@ -1639,11 +1649,7 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
         }
     }
 
-    let mut state = (*f.state).clone();
-    state.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
-        crate::settings::SEARCH_BACKEND_CHOICE_ENABLED.key,
-        crate::settings::flags::Value::Bool(true),
-    )]));
+    let state = f.with_backend_choice();
     // On, but with one engine there is nothing to choose.
     let mut postgres_only = state.clone();
     postgres_only.search = Arc::new(SearchService::new(buzz_db::SearchStore::from_pool(
@@ -1754,5 +1760,62 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
         .filter(|name| name.starts_with("buzz_search_"))
         .collect();
     assert!(counted.is_empty(), "{counted:?}");
+    f.delete().await;
+}
+
+/// A search that names its engine fills its page as any other does, and from
+/// that engine: here the relay serves from Postgres, which holds the messages
+/// under another word than the index does.
+/// Mutation: read only the first page of a named search, or read the pages
+/// after it from the serving engine → RED.
+#[tokio::test]
+#[ignore = "requires Postgres, Redis and OpenSearch"]
+async fn deleted_messages_do_not_end_a_search_that_names_its_engine_early() {
+    let f = Fixture::on_opensearch().await;
+    let community = f.community().await;
+    f.set_backend(0);
+    let state = Arc::new(f.with_backend_choice());
+    let (in_postgres, in_index) = (word("pg"), word("os"));
+    let h = Tag::parse(["h", &community.private.to_string()]).unwrap();
+    let now = nostr::Timestamp::now().as_secs();
+    let mut newest_first = Vec::new();
+    for age in 1..=5 {
+        let message = f
+            .publish(
+                &community,
+                EventBuilder::new(Kind::Custom(9), &in_postgres)
+                    .tag(h.clone())
+                    .custom_created_at(nostr::Timestamp::from(now - age)),
+            )
+            .await;
+        f.index_as(&community, &message, &in_index, community.private)
+            .await;
+        newest_first.push(message.id);
+    }
+    // The whole first page is deleted; the index still holds it.
+    for id in &newest_first[..2] {
+        f.publish(
+            &community,
+            EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(*id))
+                .tag(h.clone()),
+        )
+        .await;
+    }
+
+    let filter = json!({"kinds": [9], "search": in_index, "search_sort": "newest", "limit": 2,
+                        "search_backend": "opensearch"});
+    let (status, body) = bridge_query(state, &community, &community.owner, filter).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let answer: Value = serde_json::from_slice(&body).expect("answer");
+    assert_eq!(answer["search_backend"], "opensearch");
+    let ids: Vec<_> = answer["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["id"].as_str().expect("id").to_owned())
+        .collect();
+    let live: Vec<_> = newest_first[2..4].iter().map(|id| id.to_hex()).collect();
+    assert_eq!(ids, live);
     f.delete().await;
 }
