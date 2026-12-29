@@ -4,19 +4,20 @@
 
 ### Before you upgrade from 0.3.0
 
-This release adds more than 80 migrations. Some of them remove database triggers and columns that relay 0.3.0 still needs. **Do not run 0.3.0 and 0.4.0 at the same time.** A rolling update from 0.3.0 is not supported.
+This release adds more than 80 migrations. Some of them remove database triggers and columns that relay 0.3.0 still needs. **Do not run 0.3.0 and 0.4.0 at the same time.** A rolling update from 0.3.0 is not supported. Plan for downtime and do these steps in order.
 
-1. **Back up the database.** 0.3.0 does not work on a database that 0.4.0 has migrated. To go back to 0.3.0, restore the backup.
-2. **Stop every relay and every `buzz-admin` job.** With Helm, scale the relay Deployment to 0. With Compose, stop the `relay` service.
-3. **Count the moderation rows that have no channel:**
+1. **Close the relay to clients** at your proxy or load balancer. Keep it closed until step 7.
+2. **Stop everything that writes to the database:** every relay, every `buzz-admin` job, and any script, import or restore of your own. With Helm, scale the relay Deployment to 0. With Compose, stop the `relay` service. If you set `READ_DATABASE_URL`, remove it until step 7, so that no relay reads from a replica during the upgrade.
+3. **Back up the database now,** after the stop, and check that you can restore the backup. 0.3.0 does not start on a database that 0.4.0 has migrated, so this backup is the only way back to 0.3.0. A backup from before the stop can miss the last messages.
+4. **Count the moderation rows that have no channel:**
 
    ```sql
    SELECT (SELECT count(*) FROM moderation_reports WHERE channel_id IS NULL) AS reports,
           (SELECT count(*) FROM moderation_actions WHERE channel_id IS NULL) AS actions;
    ```
 
-   If both counts are 0, go to step 5. If not, do step 4 first. Otherwise migration `20261210222100` fails and 0.4.0 does not start.
-4. **Stop at `ghcr.io/block/buzz:sha-bc6f615` and run one backfill there.**
+   If both counts are 0, go to step 6. No relay is running, so no new row can appear. If not, do step 5 first. Otherwise migration `20261210222100` fails and 0.4.0 does not start.
+5. **Stop at `ghcr.io/block/buzz:sha-bc6f615` and run one backfill there.** Start one relay, still closed to clients.
    - Set `BUZZ_ADMIN_HOST` (for example `localhost:3000`) and put your operator pubkey in `RELAY_OPERATOR_PUBKEYS`. `RELAY_OWNER_PUBKEY` alone is not enough: the relay answers 403. `BUZZ_AUTOMATIC_BACKFILLS` does not start this backfill.
    - Start that image with auto-migration on, as usual. Then run this inside the relay container, with the operator's private key in a file:
 
@@ -24,17 +25,21 @@ This release adds more than 80 migrations. Some of them remove database triggers
      buzz-admin backfills --origin http://localhost:3000 --key-file <file> start moderation.home_channel.v1
      ```
 
-   - Run the same command with `show` in place of `start` until `state` is `completed`. The count from step 3 must now be 0 for both tables.
+   - Run the same command with `show` in place of `start` until `state` is `completed`. If it waits on a community deletion, or `state` is `failed`, follow the steps for migration `20261210222000` in the [chart upgrade notes](https://github.com/block/buzz/blob/relay-v0.4.0/deploy/charts/buzz/README.md#upgrades).
+   - Run [`check-moderation-home-channel-ready.sql`](https://github.com/block/buzz/blob/relay-v0.4.0/scripts/maintenance/check-moderation-home-channel-ready.sql) with `psql -X -A -t -q -f`. Continue only when it prints `completed|0|0`.
    - Stop that relay again.
-5. **Start 0.4.0** with `BUZZ_AUTO_MIGRATE=true` (the Helm default), or run `buzz-admin migrate` from the 0.4.0 image first.
+6. **Start 0.4.0** with `BUZZ_AUTO_MIGRATE=true` (the Helm default), or run `buzz-admin migrate` from the 0.4.0 image first. Keep it closed to clients.
+7. **Check it, then open it.** Wait until the relay is healthy. If you removed `READ_DATABASE_URL`, wait until every replica has caught up with the primary, then set it again and restart the relay. Then open the relay to clients. If you restore the backup after this point, you lose everything written since.
 
-**If 0.4.0 already failed on migration `20261210222100`:** no data is lost. Stop it, start `sha-bc6f615` with `BUZZ_AUTO_MIGRATE=false`, run the backfill from step 4, then start 0.4.0 with auto-migration on.
+These steps replace the "required stops" in the other guides, except the one in step 5. Those stops keep an older relay or job from writing to the new schema. Here nothing older is running. Never start an older relay or job on this database again. If you run rolling images between 0.3.0 and 0.4.0, or cannot stop everything, follow the required stops in the [chart upgrade notes](https://github.com/block/buzz/blob/relay-v0.4.0/deploy/charts/buzz/README.md#upgrades) and the [trigger retirement guide](https://github.com/block/buzz/blob/relay-v0.4.0/docs/trigger-retirement-deployment.md) instead.
+
+**If 0.4.0 already failed on migration `20261210222100`:** the failed migration loses no data. Stop 0.4.0 and start `sha-bc6f615` with `BUZZ_AUTO_MIGRATE=false`. Run the backfill and the check from step 5, stop that relay, then start 0.4.0 with auto-migration on.
+
+**Unused tables:** migration `20261209173346` drops `delivery_log` and `subscriptions`, with any rows in them. The relay does not use them. Export them first if you need them.
 
 **Large databases:** index builds on existing tables have a time limit, usually 5 or 30 seconds. If a migration stops on that limit, build the index it names with `CREATE INDEX CONCURRENTLY`, using the statement in the migration file, and start the relay again.
 
-If you run rolling images between 0.3.0 and 0.4.0, follow the required stops in the [chart upgrade notes](https://github.com/block/buzz/blob/relay-v0.4.0/deploy/charts/buzz/README.md#upgrades) instead.
-
-**If you turn on the `/buzz/v1` API (`BUZZ_V1_ENABLED=true`):** read its [rollout steps](https://github.com/block/buzz/blob/relay-v0.4.0/docs/buzz-v1-activity.md#rollout) first. They include a one-time activity backfill that must run before any client uses the API.
+**If you turn on the `/buzz/v1` API (`BUZZ_V1_ENABLED=true`):** read its [rollout steps](https://github.com/block/buzz/blob/relay-v0.4.0/docs/buzz-v1-activity.md#rollout-1) before you start 0.4.0. They include an optional activity backfill. Run it before any client uses the API, or skip it: run later, it can move read positions.
 
 ### After you upgrade: remove reactions and edits that old deletions left live
 
