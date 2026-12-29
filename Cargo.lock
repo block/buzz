@@ -1459,6 +1459,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "buzz-auth",
  "buzz-core",
  "buzz-git-carrier",
  "buzz-persona",

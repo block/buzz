@@ -2381,6 +2381,25 @@ mod postgres_tests {
         }
     }
 
+    /// The test OpenSearch cluster: `BUZZ_TEST_OPENSEARCH_URL`, or the local one.
+    pub(crate) fn test_opensearch_url() -> String {
+        std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string())
+    }
+
+    /// A client for the unauthenticated cluster at `url` that names its
+    /// indexes with `prefix`.
+    pub(crate) fn opensearch_client(url: &str, prefix: &str) -> SearchIndex {
+        SearchIndex::new(&OpenSearchConfig {
+            url: url.into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix.into(),
+            index_settings: Default::default(),
+        })
+        .expect("OpenSearch test client")
+    }
+
     fn test_database_url() -> String {
         std::env::var("BUZZ_TEST_DATABASE_URL")
             .or_else(|_| std::env::var("DATABASE_URL"))
@@ -3923,8 +3942,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
     async fn community_purge_deletes_and_verifies_opensearch_documents() {
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let (db, mut services, claim) = claimed_test_deletion("deletion-search-purge").await;
         db.enable_search_outbox()
             .await
@@ -3943,14 +3961,7 @@ mod postgres_tests {
         );
 
         let prefix = format!("buzz-test-{}-", Uuid::new_v4().simple());
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix,
-            index_settings: Default::default(),
-        })
-        .expect("create OpenSearch test client");
+        let index = opensearch_client(&opensearch_url, &prefix);
         index.ensure().await.expect("ensure test index");
 
         let target = claim.request.community_id;
@@ -4131,8 +4142,7 @@ mod postgres_tests {
     async fn execute_stage_wires_opensearch_preflight_purge_and_verification() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
             .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
@@ -4224,14 +4234,7 @@ mod postgres_tests {
         // would: the sweep of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
         let gate = ListingGate::start(opensearch_url).await;
-        let configured = SearchIndex::new(&OpenSearchConfig {
-            url: gate.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix,
-            index_settings: Default::default(),
-        })
-        .expect("construct SearchIndex");
+        let configured = opensearch_client(&gate.url, &prefix);
         let generation = buzz_db::search_index::register_first(
             db.pool(),
             configured.generation_names(1),
@@ -4419,21 +4422,13 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
     async fn bluegreen_community_purge_deletes_from_every_live_generation() {
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let (scratch, scratch_name) = scratch_test_db("deletion_bluegreen_purge").await;
         let (db, mut services, claim) =
             claimed_test_deletion_in(scratch, "deletion-bluegreen-purge").await;
 
         let prefix = format!("buzz-deletion-bg-{}-", Uuid::new_v4().simple());
-        let configured = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.clone(),
-            index_settings: Default::default(),
-        })
-        .expect("construct SearchIndex");
+        let configured = opensearch_client(&opensearch_url, &prefix);
 
         // Record gen 1 (`active`, version 4) with complete backfill and start
         // gen 2 (`building`, the newest version).

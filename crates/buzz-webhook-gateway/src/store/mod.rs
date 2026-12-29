@@ -8,7 +8,7 @@ mod memory;
 mod outbox;
 
 pub use integration_config::{
-    DeliveryMode, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
+    DeliveryMode, ExpressionsEdit, GroupKeyAction, IntegrationConfig, IntegrationExpressions,
 };
 
 /// The in-memory reference store, for tests here and in `tests/`. Not for production use.
@@ -17,7 +17,7 @@ pub use memory::MemoryStore;
 pub(crate) use outbox::initial_state as initial_message_state;
 pub use outbox::{
     storable, ClaimedMessage, FanoutCommit, FanoutOutcome, FollowUp, MessageGroup, MessageKey,
-    NewMessage, OutboxStore,
+    NewMessage, OutboxStore, NO_THREAD_GROUP,
 };
 
 use async_trait::async_trait;
@@ -33,6 +33,7 @@ use uuid::Uuid;
 pub enum Provider {
     Buildkite,
     Github,
+    Launchdarkly,
     Pagerduty,
     Internal,
 }
@@ -43,6 +44,7 @@ impl Provider {
         match self {
             Provider::Buildkite => "buildkite",
             Provider::Github => "github",
+            Provider::Launchdarkly => "launchdarkly",
             Provider::Pagerduty => "pagerduty",
             Provider::Internal => "internal",
         }
@@ -53,6 +55,7 @@ impl Provider {
         match value {
             "buildkite" => Some(Provider::Buildkite),
             "github" => Some(Provider::Github),
+            "launchdarkly" => Some(Provider::Launchdarkly),
             "pagerduty" => Some(Provider::Pagerduty),
             "internal" => Some(Provider::Internal),
             _ => None,
@@ -124,10 +127,10 @@ pub enum Mutation {
         provider: Provider,
         config: IntegrationConfig,
     },
-    /// Replace only the four CEL expressions on an existing integration.
+    /// Edit only the CEL expressions on an existing integration.
     ReplaceExpressions {
         binding: Option<OwnerEdit>,
-        expressions: IntegrationExpressions,
+        expressions: ExpressionsEdit,
     },
     PutSecret {
         binding: Option<OwnerEdit>,
@@ -654,7 +657,7 @@ pub fn transition(
         (Mutation::CreateIntegration { .. }, Some(_)) => return Err(ApplyOutcome::Conflict),
         (_, None) => return Err(ApplyOutcome::NotFound),
         (Mutation::ReplaceExpressions { expressions, .. }, Some(mut existing)) => {
-            existing.config.expressions = expressions.clone();
+            existing.config.expressions = expressions.applied_to(&existing.config.expressions);
             existing
         }
         (Mutation::PutSecret { .. }, Some(existing)) => existing,

@@ -15,7 +15,12 @@ fn filter(viewer: &Keys) -> Value {
         "#t":["dm","forum","stream","system","workflow"],"membership_snapshot":1}])
 }
 
-fn proof(key: &Keys, host: &str, body: &Value, payload: bool) -> (String, nostr::Event) {
+pub(in crate::api::bridge) fn proof(
+    key: &Keys,
+    host: &str,
+    body: &Value,
+    payload: bool,
+) -> (String, nostr::Event) {
     proof_at(key, host, "/query", body, payload)
 }
 
@@ -53,7 +58,7 @@ fn proof_at(
     )
 }
 
-async fn post(
+pub(in crate::api::bridge) async fn post(
     state: Arc<AppState>,
     host: &str,
     body: Value,
@@ -85,7 +90,8 @@ async fn post(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-async fn setup() -> (Arc<AppState>, String, buzz_core::CommunityId, Keys) {
+pub(in crate::api::bridge) async fn setup() -> (Arc<AppState>, String, buzz_core::CommunityId, Keys)
+{
     let fixture = super::super::postgres_tests::bridge_handler_test_state()
         .await
         .expect("isolated Postgres/Redis fixture");

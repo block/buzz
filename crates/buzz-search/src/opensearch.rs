@@ -38,10 +38,10 @@ mod relevance;
 
 pub use config::{AwsSigV4, IndexSettings, OpenSearchConfig};
 pub use index::WriteAlias;
-pub(crate) use mapping::supported_versions_text;
 use mapping::Mapping;
 #[cfg(feature = "test-support")]
 pub use mapping::TEST_MAPPING_VERSION;
+pub(crate) use mapping::{supported_versions_text, HAS_REQUIRES_NEWER_MAPPING};
 pub use mapping::{supports_mapping_version, SUPPORTED_MAPPING_VERSIONS};
 
 use std::collections::VecDeque;
@@ -647,9 +647,7 @@ impl SearchIndex {
         };
         let mapping = self.mapping()?;
         if !query.has.is_empty() && !mapping.supports_has() {
-            return Err(SearchError::Unsupported(
-                "search_has requires mapping version 6 or newer",
-            ));
+            return Err(SearchError::Unsupported(HAS_REQUIRES_NEWER_MAPPING));
         }
         let text = normalized_search_text(&query.q);
         if text.is_none() && query.has.is_empty() {
@@ -680,12 +678,7 @@ impl SearchIndex {
         // A partly failed search is an error, not fewer hits. Serverless
         // reports `_shards` as all zeros, so there only `timed_out` can
         // catch it.
-        if body["timed_out"] == true {
-            return Err(SearchError::Timeout("search timed out"));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine("search shards failed".into()));
-        }
+        refuse_partial(&body, "search", OnTimeout::Timeout("search timed out"))?;
         let hits = body["hits"]["hits"]
             .as_array()
             .into_iter()
@@ -742,14 +735,7 @@ impl SearchIndex {
             .await
             .map_err(transport_error)?;
         let body = checked("purge_scan", response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine("community purge scan timed out".into()));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "community purge scan shards failed".into(),
-            ));
-        }
+        refuse_partial(&body, "community purge scan", OnTimeout::Engine)?;
         let invalid = || SearchError::Engine("unexpected community purge hit shape".into());
         body["hits"]["hits"]
             .as_array()
@@ -768,29 +754,13 @@ impl SearchIndex {
     /// and `track_total_hits: true` so it works identically on Managed
     /// OpenSearch and OpenSearch Serverless.
     pub async fn count_documents(&self) -> Result<u64, SearchError> {
-        let response = self
-            .client
-            .search(SearchParts::Index(&[&self.index]))
-            .body(json!({
-                "size": 0,
-                "track_total_hits": true,
-                "query": { "match_all": {} }
-            }))
-            .send()
-            .await
-            .map_err(transport_error)?;
-        let body = checked("count", response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine("index document count timed out".into()));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "index document count shards failed".into(),
-            ));
-        }
-        body["hits"]["total"]["value"]
-            .as_u64()
-            .ok_or_else(|| SearchError::Engine("missing hit total in document count".into()))
+        self.count_matching(
+            "count",
+            json!({ "match_all": {} }),
+            "index document count",
+            "document count",
+        )
+        .await
     }
 
     /// Count indexed documents remaining for `community`. Returns `0` when
@@ -802,31 +772,42 @@ impl SearchIndex {
         if self.missing().await? {
             return Ok(0);
         }
+        self.count_matching(
+            "purge_count",
+            json!({ "term": { "community": community.as_uuid().to_string() } }),
+            "community purge count",
+            "purge count",
+        )
+        .await
+    }
+
+    /// Count the documents `query` matches with `_search` (`size: 0`,
+    /// `track_total_hits: true`). `op` names the call in an HTTP error,
+    /// `context` names the count in its timeout and shard errors, and
+    /// `total_context` in the error for an answer without a hit total.
+    async fn count_matching(
+        &self,
+        op: &'static str,
+        query: Value,
+        context: &str,
+        total_context: &str,
+    ) -> Result<u64, SearchError> {
         let response = self
             .client
             .search(SearchParts::Index(&[&self.index]))
             .body(json!({
                 "size": 0,
                 "track_total_hits": true,
-                "query": { "term": { "community": community.as_uuid().to_string() } }
+                "query": query
             }))
             .send()
             .await
             .map_err(transport_error)?;
-        let body = checked("purge_count", response).await?;
-        if body["timed_out"] == true {
-            return Err(SearchError::Engine(
-                "community purge count timed out".into(),
-            ));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "community purge count shards failed".into(),
-            ));
-        }
+        let body = checked(op, response).await?;
+        refuse_partial(&body, context, OnTimeout::Engine)?;
         body["hits"]["total"]["value"]
             .as_u64()
-            .ok_or_else(|| SearchError::Engine("missing hit total in purge count".into()))
+            .ok_or_else(|| SearchError::Engine(format!("missing hit total in {total_context}")))
     }
 
     /// Whether a search of this index returns `community`'s `event`: one
@@ -879,19 +860,40 @@ impl SearchIndex {
         };
         // Serverless reports `_shards` as all zeros, so there only
         // `timed_out` can catch a partial answer.
-        if body["timed_out"] == true {
-            return Err(SearchError::Timeout("visibility search timed out"));
-        }
-        if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
-            return Err(SearchError::Engine(
-                "visibility search shards failed".into(),
-            ));
-        }
+        refuse_partial(
+            &body,
+            "visibility search",
+            OnTimeout::Timeout("visibility search timed out"),
+        )?;
         body["hits"]["total"]["value"]
             .as_u64()
             .map(|hits| Some(hits > 0))
             .ok_or_else(|| SearchError::Engine("missing hit total in visibility search".into()))
     }
+}
+
+/// How [`refuse_partial`] reports a search that ended at its own timeout.
+enum OnTimeout {
+    /// As [`SearchError::Timeout`] with this message.
+    Timeout(&'static str),
+    /// As [`SearchError::Engine`]: "`context` timed out".
+    Engine,
+}
+
+/// Refuse a partial `_search` answer: one that ended at its own timeout
+/// (reported as `on_timeout` says) or failed on any shard ("`context`
+/// shards failed").
+fn refuse_partial(body: &Value, context: &str, on_timeout: OnTimeout) -> Result<(), SearchError> {
+    if body["timed_out"] == true {
+        return Err(match on_timeout {
+            OnTimeout::Timeout(message) => SearchError::Timeout(message),
+            OnTimeout::Engine => SearchError::Engine(format!("{context} timed out")),
+        });
+    }
+    if body["_shards"]["failed"].as_u64().unwrap_or(0) > 0 {
+        return Err(SearchError::Engine(format!("{context} shards failed")));
+    }
+    Ok(())
 }
 
 fn document_id(community: CommunityId, event_id: &[u8; 32]) -> String {
@@ -933,6 +935,20 @@ fn split_items<'a>(
         &documents[range.start.min(count)..range.end.min(count)],
         &removed[range.start.saturating_sub(count)..range.end.saturating_sub(count)],
     )
+}
+
+/// A client for the unauthenticated cluster at `url` that names its
+/// indexes with `prefix`.
+#[cfg(test)]
+pub(crate) fn test_client(url: &str, prefix: &str) -> SearchIndex {
+    SearchIndex::new(&OpenSearchConfig {
+        url: url.into(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.into(),
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch test client")
 }
 
 #[cfg(test)]
@@ -991,14 +1007,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = test_client(&url, DEFAULT_INDEX_PREFIX);
         let documents = [large_document(1), large_document(2), large_document(3)];
 
         let outcome = index
@@ -1081,14 +1090,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = test_client(&url, DEFAULT_INDEX_PREFIX);
         let outcome = index
             .write(
                 CommunityId::from_uuid(uuid::Uuid::nil()),
@@ -1199,14 +1201,7 @@ mod tests {
             .expect("bind");
         let url = format!("http://{}", listener.local_addr().expect("address"));
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        let client = SearchIndex::new(&OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: DEFAULT_INDEX_PREFIX.into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let client = test_client(&url, DEFAULT_INDEX_PREFIX);
         // The name the canned response acknowledges.
         let names = SearchIndex::adopted_names("buzz-messages-v3-g2");
         let index = client.at(&IndexGeneration {

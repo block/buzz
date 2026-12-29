@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -1959,6 +1960,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -3231,11 +3237,8 @@ async fn handle_bridge_search(
             }
             // Defense-in-depth: apply the full per-event visibility gate, which
             // covers author-only kinds, the persona shared-gate (kind:30175), and
-            // result-gated kinds. Kind:30175 is not in the FTS positive allowlist
-            // today (migration 8 indexes only 0,9,40002,45001,45003), so this
-            // branch cannot currently return unshared persona content — but the
-            // check here ensures that a future FTS allowlist change cannot silently
-            // reopen the bypass.
+            // result-gated kinds, so no search backend's choice of kinds can
+            // return an event the reader may not see.
             if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
                 continue;
             }
