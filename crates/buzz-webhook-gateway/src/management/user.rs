@@ -123,6 +123,8 @@ struct CreateIntegration {
     channel_expr: Option<String>,
     message_data_expr: Option<String>,
     group_key_expr: Option<String>,
+    mentions_expr: Option<String>,
+    thread_key_expr: Option<String>,
     #[serde(default)]
     group_key_action: Option<GroupKeyAction>,
 }
@@ -423,6 +425,8 @@ async fn create(
             message_expr: Some(request.message_expr),
             message_data_expr: request.message_data_expr,
             group_key_expr: request.group_key_expr,
+            mentions_expr: request.mentions_expr,
+            thread_key_expr: request.thread_key_expr,
         },
         group_key_action: request.group_key_action.unwrap_or_default(),
     };
