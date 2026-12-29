@@ -560,10 +560,9 @@ sanitized.
 relay image. Each run checks the relay's core jobs once (NIP-11, connect and
 NIP-42 auth, channel create, publish, fan-out, history, access control and
 cleanup), prints a JSON report and exits: 0 when every check passed, 1 when
-one failed, 2 when the probe could not run or report. The probe ships in the
-relay image, so it needs an explicit `image.tag` or `image.digest`: the chart
-fails to render when both are empty, because the default `Chart.AppVersion`
-image predates the probe.
+one failed, 2 when the probe could not run or report. Relay images include the
+probe from release 0.4.0. If `image.tag` or `image.digest` names an image
+without it, the CronJob's container cannot start.
 
 - The probe connects to `acceptance.relayUrl`, or to `relayUrl` when that is
   empty. Each run creates one private channel with a 1 h TTL and deletes it.
@@ -588,9 +587,9 @@ image predates the probe.
   `$(HOST_IP)` expands to the node IP, for example `$(HOST_IP):8125` for a
   node-local agent. Every series carries `probe_revision`, the relay's NIP-11
   `relay_version`, and each `acceptance.tags` entry. `probe_revision` names the
-  probe's own image (`image.digest`, else `image.tag`), not the relay build the
-  run reached: during a rollout, or with `acceptance.relayUrl` set, the probe
-  can reach pods of another build. `acceptance.tags` keys must be lowercase
+  probe's own image (`image.digest`, else `image.tag`, else
+  `Chart.AppVersion`), not the relay build the run reached: during a rollout, or
+  with `acceptance.relayUrl` set, the probe can reach pods of another build. `acceptance.tags` keys must be lowercase
   (`a-z`, `0-9`, `_`, `.`, `/`, `-`, starting with a letter, with no `__` and
   no trailing `_`), because Datadog lowercases keys, collapses `__` and trims
   `_`. They can't reuse the

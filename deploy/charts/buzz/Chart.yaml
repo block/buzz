@@ -25,6 +25,8 @@ annotations:
   artifacthub.io/changes: |
     - kind: changed
       description: Default the relay image to release 0.4.0. An upgrade from relay 0.3.0 needs downtime and a backup, so read Upgrades in the chart README first.
+    - kind: changed
+      description: The acceptance probe (acceptance.enabled) no longer needs image.tag or image.digest, because relay 0.4.0 includes it.
   artifacthub.io/license: Apache-2.0
 
 # Optional eval-only subcharts. Production deploys disable both and point
