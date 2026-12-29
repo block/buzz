@@ -28,8 +28,12 @@ fails, empty both and run restore again. Afterwards, set the secrets listed in
 the manifest's `keepSeparately` (they are never in a backup), start the relay,
 and run `buzz-admin search-index replace` to rebuild OpenSearch.
 
-Compose wraps these as `./run.sh backup` and `./run.sh restore <id>`; the Helm
-chart as `backup.create.run` and `backup.restore.id` (see its README).
+Compose wraps these as `./run.sh backup` and `./run.sh restore <id> [--yes]`.
+Compose restore verifies the backup first, then, once confirmed, deletes and
+recreates the project's own Postgres, object storage and Redis volumes before
+restoring (see `deploy/compose/README.md`). The Helm chart wraps them as
+`backup.create.run` and `backup.restore.id` (see its README); there the operator
+supplies an empty database and bucket.
 
 ## Folder format
 

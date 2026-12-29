@@ -44,25 +44,71 @@ backup_create() {
   backup_admin "" create
 }
 
+# The named volumes of this Compose project that hold relay state, so a test
+# project never touches another install's data.
+state_volumes() {
+  local project volume
+  project="$(compose config | sed -n 's/^name: //p' | head -n 1)"
+  for volume in buzz-postgres-data buzz-minio-data buzz-redis-data; do
+    docker volume ls --quiet \
+      --filter "label=com.docker.compose.project=${project}" \
+      --filter "label=com.docker.compose.volume=${volume}"
+  done
+}
+
 backup_restore() {
-  local id="$1"
+  local id="" yes=false arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --yes) yes=true ;;
+      *) id="${arg}" ;;
+    esac
+  done
   if [[ ! "${id}" =~ ^[0-9]{8}T[0-9]{6}Z$ ]]; then
-    echo "Backup ids look like 20261229T140000Z; got: ${id}" >&2
+    echo "Usage: ./run.sh restore <backup-id> [--yes]; ids look like 20261229T140000Z" >&2
     exit 1
   fi
   if [[ ! -d "backups/${id}" ]]; then
     echo "No backup at deploy/compose/backups/${id}" >&2
     exit 1
   fi
+  # Verify first, while everything still runs: a bad backup changes nothing.
+  backup_admin ":ro" verify "${id}"
+
+  local volumes
+  volumes="$(state_volumes)"
+  if [[ -n "${volumes}" ]]; then
+    # Redis goes too: its caches and rate limits describe the data being
+    # replaced, and a rolled-back relay must not trust them.
+    cat <<MSG
+Restoring ${id} deletes this install's database, object storage and Redis
+data, in these Docker volumes:
+${volumes}
+MSG
+    if [[ "${yes}" != true ]]; then
+      if [[ ! -t 0 ]]; then
+        echo "Refusing to delete data without a terminal; pass --yes to confirm." >&2
+        exit 1
+      fi
+      read -r -p "Type yes to delete them and restore: " answer
+      if [[ "${answer}" != yes ]]; then
+        echo "Nothing changed." >&2
+        exit 1
+      fi
+    fi
+  fi
+
   compose stop relay
-  # Brings up the bundled database and bucket, creating them if their volumes
-  # are gone. Nothing is deleted: restore refuses a non-empty database or
-  # bucket, so remove the buzz-prod_buzz-postgres-data and
-  # buzz-prod_buzz-minio-data volumes first when restoring over a used install.
-  compose up -d --wait postgres minio
+  if [[ -n "${volumes}" ]]; then
+    compose rm --stop --force postgres minio redis
+    # shellcheck disable=SC2086 # one volume name per line
+    docker volume rm ${volumes} >/dev/null
+  fi
+  compose up -d --wait postgres minio redis
   compose run --rm --no-deps minio-init
   backup_admin ":ro" restore "${id}"
-  # Reached only when every step above succeeded (set -e).
+  # Reached only when every step above succeeded (set -e). A failed run leaves
+  # the relay stopped; running restore again recreates the volumes.
   compose up -d --wait relay
 }
 
@@ -140,7 +186,7 @@ case "${1:-help}" in
     ;;
   restore)
     require_env
-    backup_restore "${2:?Usage: ./run.sh restore <backup-id>}"
+    backup_restore "${@:2}"
     ;;
   add-member)
     docker compose exec relay /usr/local/bin/buzz-admin add-member --pubkey "${2:?Usage: ./run.sh add-member <npub-or-hex> [--role member|admin]}" "${@:3}"
@@ -166,8 +212,10 @@ Commands:
   config        Render merged compose config
   backup-hint   Print the production backup checklist
   backup        Stop the relay, write a backup to ./backups/<id>, start it again
-  restore <id>  Stop the relay, restore ./backups/<id> into an empty database
-                and bucket, then start the relay
+  restore <id> [--yes]
+                Verify ./backups/<id>, then (after confirming) stop the relay,
+                recreate the database, object storage and Redis volumes,
+                restore into them and start the relay
 
   add-member <npub-or-hex> [--role member|admin]
                 Add a relay member (default role: member)

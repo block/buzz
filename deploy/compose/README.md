@@ -69,11 +69,14 @@ Run `./run.sh backup-hint` for the backup checklist.
 again, even when the backup fails. The backup does not include the secrets in
 `.env`; keep those separately.
 
-`./run.sh restore <id>` stops the relay, brings up the bundled database and
-bucket, restores `backups/<id>` into them and starts the relay only when every
-step succeeded. Restore refuses a database or bucket that already holds data.
-To restore over a used install, first run `./run.sh stop` and remove the
-`buzz-prod_buzz-postgres-data` and `buzz-prod_buzz-minio-data` volumes.
+`./run.sh restore <id>` first verifies `backups/<id>` while everything still
+runs; a damaged backup stops it with nothing changed. It then lists the
+Postgres, object storage and Redis volumes of this Compose project it will
+delete and asks you to type `yes` (`--yes` skips the question; without a
+terminal it refuses unless given). It stops the relay, recreates those volumes,
+restores the backup and starts the relay only when every step succeeded. Redis
+is cleared because its caches describe the replaced data. If a step fails, the
+relay stays stopped; run the same command again.
 
 Set `BUZZ_COMPOSE_BACKUPS=true` to let the relay list and verify these backups
 from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
