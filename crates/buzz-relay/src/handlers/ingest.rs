@@ -1239,13 +1239,14 @@ pub(crate) fn non_member_may_post(visibility: &str, join_role: &str, admin_adds:
 }
 
 /// The kind-9 channel write gates (token scope, membership or open channel,
-/// not archived) for a channel other than the event's own `h`.
+/// not archived) for a channel other than the event's own `h`. Returns the
+/// channel row it checked.
 pub(crate) async fn check_channel_write(
     tenant: &TenantContext,
     state: &AppState,
     auth: &IngestAuth,
     ch_id: Uuid,
-) -> Result<(), IngestError> {
+) -> Result<Option<buzz_db::channel::ChannelRecord>, IngestError> {
     check_token_channel_access(auth, ch_id).map_err(IngestError::Rejected)?;
     let channel = load_channel_for_write(tenant, state, ch_id).await?;
     check_channel_membership(
@@ -1257,10 +1258,10 @@ pub(crate) async fn check_channel_write(
         ChannelWrite::Post,
     )
     .await?;
-    if channel.is_some_and(|ch| ch.archived_at.is_some()) {
+    if channel.as_ref().is_some_and(|ch| ch.archived_at.is_some()) {
         return Err(IngestError::Rejected("invalid: channel is archived".into()));
     }
-    Ok(())
+    Ok(channel)
 }
 
 /// Load the channel row for the write gates. A missing row is `Ok(None)`, and
@@ -3815,7 +3816,8 @@ async fn ingest_event_in_mode(
         let base =
             crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
         validate_event_imeta(tenant, state, &event, &base).await?;
-        let result = super::artifact::accept(state, tenant, &event, &auth).await?;
+        let result =
+            super::artifact::accept(state, tenant, &event, &auth, channel_row.as_ref()).await?;
         if let Some(ch_id) = channel_id {
             emit(
                 tracer,
@@ -8463,7 +8465,13 @@ mod postgres_tests {
                 true,
             );
             let moved = revision(target, "move", Some(create.id.to_hex()));
-            let result = super::super::artifact::accept(&failing, &tenant, &moved, &auth).await;
+            let home = healthy
+                .db
+                .get_channel_for_event_write(buzz_db::Scope::Channel(community, target))
+                .await
+                .map_err(db_err)?;
+            let result =
+                super::super::artifact::accept(&failing, &tenant, &moved, &auth, Some(&home)).await;
             restricted.close().await;
             Ok::<_, sqlx::Error>(result)
         }

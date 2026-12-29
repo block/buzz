@@ -165,7 +165,9 @@ channel is edited.
 A system channel exists only to control who can read some data, for example
 config that only an agent and its owner can read. It has the channel type
 `system`. In every other way it is an ordinary channel: it has members, roles,
-messages and labels.
+messages and labels. The one difference in who may write is for artifacts: only
+members add them, and only owners and admins move them out (see "Access" in
+[NIP-AR](NIP-AR.md)).
 
 **Create.** A kind:9007 with `["channel_type", "system"]` creates a system
 channel. It is private unless the kind:9007 also has `["visibility", "open"]`.

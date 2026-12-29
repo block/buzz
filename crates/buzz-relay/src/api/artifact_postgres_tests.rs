@@ -662,6 +662,72 @@ async fn writes_use_channel_gates_for_home_and_move_source() {
     assert_eq!((status, without_event_id(body)), owner_missing);
 }
 
+/// A nonmember of an open system channel may edit, delete and restore its
+/// artifact in place, but may not take it out or add another beside it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn system_channel_artifacts_enter_by_members_and_leave_by_admins() {
+    let f = Fixture::new().await;
+    let system = Uuid::new_v4();
+    let peer_private = Uuid::new_v4();
+    for (id, kind, visibility, owner) in [
+        (system, "system", "open", &f.owner),
+        (peer_private, "stream", "private", &f.peer),
+    ] {
+        sqlx::query("INSERT INTO channels(community_id,id,name,visibility,channel_type,created_by) VALUES($1,$2,$2::text,$3::channel_visibility,$4::channel_type,$5)")
+            .bind(f.community.as_uuid()).bind(id).bind(visibility).bind(kind).bind(owner.public_key().as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+        sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,'owner')")
+            .bind(f.community.as_uuid()).bind(id).bind(owner.public_key().as_bytes().as_slice()).execute(&f.pool).await.unwrap();
+    }
+    let refused = |(status, body): (axum::http::StatusCode, Value), reason: &str| {
+        assert!(!status.is_success(), "{status}: {body}");
+        assert!(body.to_string().contains(reason), "{body}");
+    };
+    const ARRIVAL: &str = "restricted: only members can add artifacts to this channel";
+    const MOVE_OUT: &str =
+        "restricted: only owners and admins can move artifacts out of this channel";
+
+    let d = Uuid::new_v4();
+    let create = f.revision_as(&f.owner, system, d, "create", None);
+    f.publish(&create).await;
+    let edit = f.revision_as(&f.peer, system, d, "update", Some(&create));
+    f.publish(&edit).await;
+    let trash = f.revision_as(&f.peer, system, d, "delete", Some(&edit));
+    f.publish(&trash).await;
+    let head = f.revision_as(&f.peer, system, d, "restore", Some(&trash));
+    f.publish(&head).await;
+
+    // Neither a create nor a move from the nonmember's own channel gets in.
+    let second = f.revision_as(&f.peer, system, Uuid::new_v4(), "create", None);
+    refused(f.try_publish(&second).await, ARRIVAL);
+    let own = Uuid::new_v4();
+    let own_create = f.revision_as(&f.peer, peer_private, own, "create", None);
+    f.publish(&own_create).await;
+    let arrive = f.revision_as(&f.peer, system, own, "move", Some(&own_create));
+    refused(f.try_publish(&arrive).await, ARRIVAL);
+
+    let take = f.revision_as(&f.peer, peer_private, d, "move", Some(&head));
+    refused(f.try_publish(&take).await, MOVE_OUT);
+    let set_role = |role: &'static str| {
+        let (pool, community, peer) = (f.pool.clone(), f.community, f.peer.public_key());
+        let state = f.state.clone();
+        async move {
+            sqlx::query("INSERT INTO channel_members(community_id,channel_id,pubkey,role) VALUES($1,$2,$3,$4::member_role) ON CONFLICT (community_id,channel_id,pubkey) DO UPDATE SET role=EXCLUDED.role")
+                .bind(community.as_uuid()).bind(system).bind(peer.as_bytes().as_slice()).bind(role).execute(&pool).await.unwrap();
+            state
+                .membership_cache
+                .seed_member((community, system, peer.to_bytes().to_vec()), true);
+        }
+    };
+    // A member adds artifacts but still cannot take one out.
+    set_role("member").await;
+    f.publish(&second).await;
+    f.publish(&arrive).await;
+    refused(f.try_publish(&take).await, MOVE_OUT);
+    set_role("admin").await;
+    f.publish(&take).await;
+}
+
 /// Drop the per-event id so rejections of different events compare exactly.
 fn without_event_id(mut body: Value) -> Value {
     if let Some(object) = body.as_object_mut() {

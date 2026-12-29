@@ -73,6 +73,13 @@ Write permission means permission to post a kind-9 message in the channel, inclu
 | Create, update, delete, or restore | Write in the home channel. |
 | Move | Write in both source and destination. |
 
+A [NIP-CL](NIP-CL.md) system channel exists to hold its data, so two operations there need more than write permission:
+
+- **Adding an artifact**, by `create` or by a `move` into the channel, requires active membership. A nonmember who may write in an open system channel can update, delete and restore the artifacts already there.
+- **Moving an artifact out** requires channel authority over the source: its owner or admin, or the person who owns an agent that is its owner.
+
+Relays reject either with a `restricted:` reason. The reason for a refused move is given only to a sender who can write in the source; anyone else gets the answer for a missing artifact.
+
 These rules apply to every type and do not depend on who created the artifact. DM participants are peers. The relay determines channel type from the stored channel, not from an artifact tag.
 
 Relationship tags organize work without changing access. Linking a task to a project does not move it or share it. References to repositories or other services retain those services' access and action permissions. Errors MUST NOT disclose inaccessible artifact details.

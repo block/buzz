@@ -655,7 +655,7 @@ fn check_deletion_privacy_k_tag(event: &Event, target_kind: u32) -> anyhow::Resu
 /// owner or admin, or the owning human of an active owner-role agent in the
 /// channel, even when that human is not a member (this diverges from
 /// kind:9001 intentionally).
-async fn actor_has_channel_authority(
+pub(crate) async fn actor_has_channel_authority(
     state: &Arc<AppState>,
     community_id: buzz_core::CommunityId,
     channel_id: Uuid,
