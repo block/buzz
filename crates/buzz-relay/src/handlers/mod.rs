@@ -102,6 +102,8 @@ pub mod reminder_delivery;
 #[cfg(test)]
 mod reminder_delivery_postgres_tests;
 #[cfg(test)]
+mod remove_owned_agents_postgres_tests;
+#[cfg(test)]
 mod remove_user_postgres_tests;
 /// NIP-56 report (kind:1984) validation + moderation queue persistence.
 pub mod report;

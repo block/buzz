@@ -436,6 +436,23 @@ pub async fn huddle_started_link_exists_in_transaction(
     ephemeral_channel_id: Uuid,
     creator_pubkey: &[u8],
 ) -> Result<bool> {
+    huddle_link_in_transaction(
+        tx,
+        Some(parent_channel_id),
+        ephemeral_channel_id,
+        creator_pubkey,
+    )
+    .await
+}
+
+/// Membership removal knows the backing channel but not its parent.
+/// Audio admission must still require a link from the specified parent.
+pub(crate) async fn huddle_link_in_transaction(
+    tx: &mut CommunityTx,
+    parent_channel_id: Option<Uuid>,
+    ephemeral_channel_id: Uuid,
+    creator_pubkey: &[u8],
+) -> Result<bool> {
     let community_id = tx.community();
     let uuid_needle = format!("%{}%", ephemeral_channel_id);
     let candidates: Vec<String> = sqlx::query_scalar(
@@ -444,7 +461,7 @@ pub async fn huddle_started_link_exists_in_transaction(
         FROM events
         WHERE deleted_at IS NULL
           AND community_id = $1
-          AND channel_id = $2
+          AND ($2::uuid IS NULL OR channel_id = $2)
           AND kind = $3
           AND pubkey = $4
           AND octet_length(content) <= $5

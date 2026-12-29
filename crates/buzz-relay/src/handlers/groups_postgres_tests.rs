@@ -1183,7 +1183,7 @@ async fn a_workflow_send_message_is_refused_in_a_group() {
 /// create's initial members, while the same steps in a stream store them.
 /// The group's `channel_created` notice is unchanged.
 /// Mutation: drop the `group` skip from `emit_member_notice`, or make
-/// `persist_put_user`, `persist_remove_user`, `handle_leave_request`,
+/// `persist_put_user`, `persist_remove_user`,
 /// `handle_create_group` or `join_channel_as_self` pass `false` for it → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
