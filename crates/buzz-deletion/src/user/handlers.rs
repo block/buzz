@@ -272,8 +272,7 @@ async fn purge_global(
     );
     let mode = options.mode();
     if options.delete {
-        // Only this process's configuration is visible here. The coverage
-        // warning asks the operator to confirm every relay's before verifying.
+        // Only this process's configuration is visible here, not every relay's.
         ensure!(
             !super::account_batches::configured_operator(subject)?,
             "target is a config-backed operator; remove that authority from every relay configuration, then rerun"

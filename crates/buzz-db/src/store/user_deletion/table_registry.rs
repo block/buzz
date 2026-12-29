@@ -266,8 +266,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
 pub const COVERAGE_GAPS_MESSAGE: &str = "Automated cleanup has known gaps in these tables. \
      We haven't checked whether this user has data there.";
 
-/// Note on global tables a plan approved before `purge_global` leaves behind.
-pub const GLOBAL_NOT_IN_PLAN_NOTE: &str = "This plan was approved before purge_global. \
+/// Note on global tables a saved plan without `purge_global` leaves behind.
+pub const GLOBAL_NOT_IN_PLAN_NOTE: &str = "This saved plan does not include global cleanup. \
      Run `buzz-admin user-deletions account-batches --global` for this user.";
 
 /// Tables whose coverage is partial or pending, for the operator warning on a
@@ -279,7 +279,7 @@ pub fn coverage_gaps() -> Value {
     coverage_gaps_for(true)
 }
 
-/// The operator warning for a plan. A plan approved before `purge_global`
+/// The operator warning for a plan. A saved plan without `purge_global`
 /// (`global_cleanup` false) also lists the deployment-wide tables it skips.
 pub fn coverage_gaps_for(global_cleanup: bool) -> Value {
     let mut tables: Vec<Value> = TABLE_POLICIES
