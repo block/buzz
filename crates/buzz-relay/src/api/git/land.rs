@@ -1464,9 +1464,12 @@ mod tests {
         );
     }
 
-    // Debug builds assert the observer contract. With assertions off, missing
-    // trace facts must neither panic nor look like a verified empty history.
-    #[cfg(not(debug_assertions))]
+    // Missing trace facts must trip the observer assertion in debug builds.
+    // With assertions off, the decision must report unavailable signatures.
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "an observed decision traces its facts")
+    )]
     #[test]
     fn missing_signature_trace_is_unavailable() {
         #[derive(Default)]
