@@ -29,8 +29,8 @@ pub struct Lookup {
     pub community: uuid::Uuid,
     /// The physical index looked in.
     pub index: String,
-    /// Its generation, or `None` for the index from before generations.
-    pub generation: Option<i64>,
+    /// Its generation.
+    pub generation: i64,
     /// Whether that index still takes writes, and still exists.
     pub index_state: LookedUpIndex,
     /// When the lookup started, before it read Postgres.
@@ -52,8 +52,6 @@ pub enum LookedUpIndex {
     Retiring,
     /// Deleted: only Postgres can answer.
     Retired,
-    /// The index from before generations, with none recorded yet.
-    Unrecorded,
 }
 
 /// One message of a [`Lookup`].
@@ -140,7 +138,7 @@ pub enum IndexedMessage {
 /// Postgres is read first, so a message is `Missing` only if the index still
 /// lacked it after its row was read. A failed index read is an `Error` on
 /// every message, beside what Postgres holds. Refuses a name that is no
-/// recorded index.
+/// recorded index, and a missing name while no generation is active.
 pub async fn lookup(
     db: &Db,
     index: &SearchIndex,
@@ -200,17 +198,13 @@ pub async fn lookup(
     })
 }
 
-/// The recorded index named `name`, or the active one. As a relay's searches
-/// do, it falls back to the configured index while no generation is recorded.
+/// The recorded index named `name`, or the active one.
 async fn find_index(
     db: &Db,
     index: &SearchIndex,
     name: Option<&str>,
-) -> Result<(SearchIndex, Option<i64>, LookedUpIndex), GenerationError> {
+) -> Result<(SearchIndex, i64, LookedUpIndex), GenerationError> {
     let generations = db.search_index_store().all().await?;
-    if generations.is_empty() && name.is_none_or(|name| name == index.index_name()) {
-        return Ok((index.clone(), None, LookedUpIndex::Unrecorded));
-    }
     let found = generations.iter().find(|generation| match name {
         Some(name) => generation.index_name == name,
         None => generation.state == IndexState::Active,
@@ -228,7 +222,7 @@ async fn find_index(
         IndexState::Retiring => LookedUpIndex::Retiring,
         IndexState::Retired => LookedUpIndex::Retired,
     };
-    Ok((index.at(generation), Some(generation.generation), state))
+    Ok((index.at(generation), generation.generation, state))
 }
 
 fn indexed_message(found: Option<&Comparison>) -> IndexedMessage {

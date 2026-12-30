@@ -24,11 +24,12 @@ use buzz_search::opensearch::{
 use nostr::{Event, Keys};
 use uuid::Uuid;
 
-use opensearch_support::{channel, channel_message, delete, sync_db, sync_index};
+use opensearch_support::{
+    channel, channel_message, delete, new_prefix, opensearch_client, sync_db,
+};
 
-fn names(base: &SearchIndex, version: i32, generation: i64) -> GenerationNames {
-    // `{prefix}messages-v{version}-…`, as the indexer names them.
-    let (prefix, _) = base.index_name().split_once("messages-v").expect("name");
+/// `{prefix}messages-v{version}-…`, as the indexer names them.
+fn names(prefix: &str, version: i32, generation: i64) -> GenerationNames {
     let index_name = format!(
         "{prefix}messages-v{version}-g{generation}-{}",
         Uuid::new_v4().simple()
@@ -40,17 +41,17 @@ fn names(base: &SearchIndex, version: i32, generation: i64) -> GenerationNames {
 }
 
 /// Record a first generation of mapping `version` and create its index.
-async fn first_generation(db: &Db, base: &SearchIndex, version: i32) -> SearchIndex {
+async fn first_generation(db: &Db, prefix: &str, version: i32) -> SearchIndex {
     sqlx::query("DELETE FROM search_index_generations")
         .execute(db.pool())
         .await
         .expect("clear generations");
     let generation = db
         .search_index_store()
-        .register_first(names(base, version, 1), version, false)
+        .register_first(names(prefix, version, 1), version)
         .await
         .expect("record the index");
-    let index = base.at(&generation);
+    let index = opensearch_client(prefix).at(&generation);
     index.ensure().await.expect("create index");
     db.search_index_store()
         .mark_created(generation.generation)
@@ -61,11 +62,7 @@ async fn first_generation(db: &Db, base: &SearchIndex, version: i32) -> SearchIn
 
 /// Run the production indexer until the queue is empty, then stop it.
 async fn drain(db: &Db, base: &SearchIndex, index: &SearchIndex) {
-    let indexer = tokio::spawn(
-        Indexer::new(db.clone(), base.clone())
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let indexer = tokio::spawn(Indexer::new(db.clone(), base.clone()).run());
     tokio::time::timeout(Duration::from_secs(30), async {
         while search_outbox::depth(db.pool()).await.expect("depth") > 0 {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -130,10 +127,11 @@ fn states(found: &Lookup) -> Vec<(RowStatus, bool, bool, IndexedMessage)> {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
     let db = sync_db().await;
-    let (base, _) = sync_index().await;
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     for (n, version) in SUPPORTED_MAPPING_VERSIONS.iter().enumerate() {
         let community = search_suite::mk_community(db.pool(), &format!("lookup{n}.example")).await;
-        let index = first_generation(&db, &base, *version).await;
+        let index = first_generation(&db, &prefix, *version).await;
         let (keys, agent, linked) = (Keys::generate(), Keys::generate(), Keys::generate());
         let channel = channel(&db, community, &keys).await;
         for keys in [&agent, &linked] {
@@ -245,7 +243,7 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
             .await
             .expect("lookup");
         assert_eq!(found.index, index.index_name());
-        assert_eq!(found.generation, Some(1));
+        assert_eq!(found.generation, 1);
         assert_eq!(found.index_state, LookedUpIndex::Active);
         let asked_ids: Vec<String> = asked.iter().map(|event| event.id.to_hex()).collect();
         let found_ids: Vec<&String> = found.messages.iter().map(|m| &m.event_id).collect();
@@ -324,9 +322,10 @@ async fn a_lookup_tells_what_postgres_the_queue_and_the_index_hold() {
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_index_that_cannot_answer_is_an_error_not_a_missing_message() {
     let db = sync_db().await;
-    let (base, prefix) = sync_index().await;
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     let community = search_suite::mk_community(db.pool(), "unreachable.example").await;
-    let index = first_generation(&db, &base, MAPPING_VERSION as i32).await;
+    let index = first_generation(&db, &prefix, MAPPING_VERSION as i32).await;
     let keys = Keys::generate();
     let channel = channel(&db, community, &keys).await;
     let event = channel_message(&keys, channel, 9, "word", &[], -60);
@@ -344,7 +343,7 @@ async fn an_index_that_cannot_answer_is_an_error_not_a_missing_message() {
         url: "http://127.0.0.1:1".into(),
         basic_auth: None,
         aws_sigv4: None,
-        index_prefix: prefix,
+        index_prefix: prefix.clone(),
         index_settings: Default::default(),
     })
     .expect("client");
@@ -363,7 +362,7 @@ async fn an_index_that_cannot_answer_is_an_error_not_a_missing_message() {
     // Replaced, the index still answers when named, and the new active one,
     // not created yet, does not.
     let old = index.index_name().to_string();
-    let new = names(&base, MAPPING_VERSION as i32, 2);
+    let new = names(&prefix, MAPPING_VERSION as i32, 2);
     let replaced = db
         .search_index_store()
         .replace(
@@ -394,13 +393,14 @@ async fn an_index_that_cannot_answer_is_an_error_not_a_missing_message() {
 }
 
 /// A lookup refuses a name that is no recorded index and more than 100 ids,
-/// counts a repeated id once, and before any generation is recorded looks
-/// where searches do.
+/// counts a repeated id once, and before any generation is recorded has no
+/// index to look in.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn a_lookup_refuses_unknown_indexes_and_oversized_requests() {
     let db = sync_db().await;
-    let (base, _) = sync_index().await;
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     let community = search_suite::mk_community(db.pool(), "refused.example").await;
     let look =
         async |ids: &[[u8; 32]], name: Option<&str>| lookup(&db, &base, community, ids, name).await;
@@ -408,11 +408,21 @@ async fn a_lookup_refuses_unknown_indexes_and_oversized_requests() {
         .execute(db.pool())
         .await
         .expect("clear generations");
-    let found = look(&[[1; 32]], None).await.expect("lookup");
-    assert_eq!(found.index_state, LookedUpIndex::Unrecorded);
-    assert_eq!(found.index, base.index_name());
+    let unrecorded = names(&prefix, MAPPING_VERSION as i32, 1).index_name;
+    for (name, reason) in [
+        (None, "no active generation is recorded".to_string()),
+        (
+            Some(unrecorded.as_str()),
+            format!("no generation is recorded for index {unrecorded}"),
+        ),
+    ] {
+        match look(&[[1; 32]], name).await {
+            Err(GenerationError::Refused(said)) => assert_eq!(said, reason),
+            other => panic!("{name:?}: {other:?}"),
+        }
+    }
 
-    let index = first_generation(&db, &base, MAPPING_VERSION as i32).await;
+    let index = first_generation(&db, &prefix, MAPPING_VERSION as i32).await;
     let many: Vec<[u8; 32]> = (0..101).map(|n| [n; 32]).collect();
     let refused = |result: Result<Lookup, GenerationError>| {
         assert!(
@@ -422,7 +432,7 @@ async fn a_lookup_refuses_unknown_indexes_and_oversized_requests() {
     };
     refused(look(&many, None).await);
     refused(look(&[], None).await);
-    refused(look(&many[..1], Some(base.index_name())).await);
+    refused(look(&many[..1], Some(&unrecorded)).await);
     let mut repeated = many[..100].to_vec();
     repeated.push([0; 32]);
     let found = look(&repeated, None).await.expect("lookup");

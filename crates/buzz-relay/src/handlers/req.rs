@@ -1,5 +1,7 @@
 //! REQ handler — subscribe, deliver historical events, then EOSE.
 
+mod channel_name;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -119,6 +121,21 @@ pub async fn handle_admitted_req(
             }
         }
     };
+    // A listed-name lookup checks visibility and token scope in the point
+    // read itself. Don't first enumerate every channel visible to the user.
+    if filters.iter().any(buzz_core::channel_lookup::has_marker) {
+        channel_name::handle(
+            &sub_id,
+            owner,
+            &filters,
+            token_channel_ids.as_deref(),
+            &conn,
+            &state,
+            &mut access,
+        )
+        .await;
+        return;
+    }
     let pubkey_bytes = pubkey.to_vec();
 
     // A live mention subscription (see `crate::addressed`): validate it and
@@ -372,7 +389,7 @@ pub async fn handle_admitted_req(
             }
         };
         // One-shot like search: accepting it replaces the ID's old holder.
-        let Some(owner) = claim_admitted_search(&sub_id, owner, &conn, &state).await else {
+        let Some(owner) = claim_admitted_one_shot(&sub_id, owner, &conn, &state).await else {
             return;
         };
         unless_cancelled(
@@ -503,7 +520,7 @@ pub async fn handle_admitted_req(
                 return;
             }
         };
-        let Some(owner) = claim_admitted_search(&sub_id, owner, &conn, &state).await else {
+        let Some(owner) = claim_admitted_one_shot(&sub_id, owner, &conn, &state).await else {
             return;
         };
         let search = async {
@@ -657,6 +674,11 @@ pub async fn handle_admitted_req(
                     conn.tenant.community(),
                     &state.relay_keypair.public_key(),
                 );
+                // A mentions read cuts its page at the limit in SQL, so every
+                // tag constraint must apply before it (see the helper).
+                if addressed {
+                    push_remaining_tag_values(&mut params, filter);
+                }
                 params.git_reader = git_metadata_reader(
                     params.kinds.as_deref(),
                     &pubkey,
@@ -1004,13 +1026,12 @@ pub(crate) async fn confirm_requested_channel_access(
         .collect())
 }
 
-/// Map the legacy `(accessible_channels, include_global)` pair onto the
-/// [`buzz_search::ChannelScope`] enum that the Postgres-FTS search layer takes.
+/// Map the `(accessible_channels, include_global)` pair onto the
+/// [`buzz_search::ChannelScope`] enum that the search layer takes.
 ///
 /// `None` means "don't call search at all" — the empty-accessible &&
-/// !include_global case, where the caller short-circuits to EOSE exactly as the
-/// old `build_search_channel_scope_filter` returned `None`. The four cases are
-/// 1-to-1 with the table in [`buzz_search::ChannelScope`]'s docs:
+/// !include_global case, where the caller short-circuits to EOSE. The four
+/// cases are 1-to-1 with the table in [`buzz_search::ChannelScope`]'s docs:
 ///
 /// | accessible | include_global | `ChannelScope` |
 /// |---|---|---|
@@ -1682,6 +1703,46 @@ fn filter_to_query_params(
     }
 }
 
+/// Push every tag constraint of `filter` that `filter_to_query_params` leaves
+/// to the NIP-01 post-filter into `query`'s SQL, so it applies before `LIMIT`.
+/// A mentions read (the `buzz:mentions` filter) cuts its page at the limit
+/// in SQL, so a constraint evaluated only afterwards, such as an extra `#t`
+/// value, would leave a page short while older matches exist, and a client
+/// would stop paging.
+///
+/// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
+/// value in the set), through the same GIN-prefiltered containment as
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e`, `#a` and a
+/// single `#p`, which `filter_to_query_params` already matches; a `#d` it
+/// already pushed; and a multi-value `#p`, which the post-filter reads
+/// without a workflow's owner attribution, so a plain tag match would not be
+/// the same predicate.
+pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
+    for (key, values) in &filter.generic_tags {
+        let name = key.to_string();
+        let pushed = match key.as_char() {
+            'h' | 'e' | 'a' => true,
+            'p' if key.is_lowercase() => true,
+            'd' if key.is_lowercase() => {
+                query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
+            }
+            _ => false,
+        };
+        if pushed
+            || values.is_empty()
+            || query
+                .tag_values
+                .iter()
+                .any(|(existing, _)| *existing == name)
+        {
+            continue;
+        }
+        query
+            .tag_values
+            .push((name, values.iter().map(|value| value.to_string()).collect()));
+    }
+}
+
 /// `#t` (channel type and labels) and `#P` (creator) values to match in SQL
 /// before `LIMIT`, when every filter kind is a relay-signed group-state kind
 /// (39000–39003). Without this, a page of the newest group-state events is
@@ -2115,14 +2176,14 @@ async fn claim_search_subscription(
     state: &AppState,
 ) -> Option<u64> {
     let owner = super::close::admit(sub_id, conn).await.ok()?;
-    claim_admitted_search(sub_id, owner, conn, state).await
+    claim_admitted_one_shot(sub_id, owner, conn, state).await
 }
 
-/// Claim `sub_id` for the one-shot search or huddle-liveness REQ admitted with
+/// Claim `sub_id` for a one-shot REQ admitted with
 /// `owner`, under the lifecycle lock. Accepting it retires whatever holds the
-/// ID (NIP-01 replacement), even though neither registers for fan-out. `None`
+/// ID (NIP-01 replacement), even though it never registers for fan-out. `None`
 /// once the connection is closing or this request was superseded.
-async fn claim_admitted_search(
+async fn claim_admitted_one_shot(
     sub_id: &str,
     owner: u64,
     conn: &ConnectionState,
@@ -3591,7 +3652,7 @@ mod tests {
             &state,
         )
         .await;
-        let late_search = claim_admitted_search("y", pending, &conn, &state).await;
+        let late_search = claim_admitted_one_shot("y", pending, &conn, &state).await;
         assert_eq!((late, late_search), (None, None));
         assert!(!registered(&state, &conn, "y"));
         assert_eq!(refcount(a).await, 0);
@@ -5954,5 +6015,39 @@ mod tests {
                 assert!(rx.try_recv().is_err(), "the late frame was not queued");
             }
         }
+    }
+
+    /// The tags a mentions read pushes into SQL are the ones the post-filter
+    /// would otherwise run after `LIMIT`: an extra `#t` or any other letter,
+    /// not the channel scope, `#e`, `#a`, a `#p` (single or multi-value,
+    /// which keeps the owner-attribution rule) or an already pushed `#d`.
+    /// Mutation: push `#p`, `#e` or `#h`, or drop the existing-key check → RED.
+    #[test]
+    fn remaining_tag_values_are_the_ones_left_to_the_post_filter() {
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::nil());
+        let relay = nostr::Keys::generate().public_key();
+        let filter: Filter = serde_json::from_value(serde_json::json!({
+            "kinds": [9],
+            "#p": ["a", "b"], "#h": [uuid::Uuid::nil().to_string()],
+            "#e": ["e"], "#a": ["a"], "#t": ["topic", "other"], "#x": ["y"], "#T": ["Z"],
+        }))
+        .unwrap();
+        let mut query = filter_to_query_params(&filter, None, community, &relay);
+        let before = query.tag_values.clone();
+        push_remaining_tag_values(&mut query, &filter);
+        let mut pushed: Vec<_> = query.tag_values[before.len()..].to_vec();
+        pushed.sort();
+        assert_eq!(
+            pushed,
+            vec![
+                ("T".to_owned(), vec!["Z".to_owned()]),
+                ("t".to_owned(), vec!["other".to_owned(), "topic".to_owned()]),
+                ("x".to_owned(), vec!["y".to_owned()]),
+            ]
+        );
+        // Pushing twice adds nothing.
+        let count = query.tag_values.len();
+        push_remaining_tag_values(&mut query, &filter);
+        assert_eq!(query.tag_values.len(), count);
     }
 }

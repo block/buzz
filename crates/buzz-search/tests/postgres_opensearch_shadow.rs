@@ -441,7 +441,7 @@ async fn a_promotion_before_the_check_does_not_move_it_to_the_new_index() {
         write_alias: format!("{}-write", index.index_name()),
     };
     registry
-        .register_first(names(&searched), MAPPING_VERSION as i32, true)
+        .register_first(names(&searched), MAPPING_VERSION as i32)
         .await
         .expect("record the first index");
     let event = message_at(&Keys::generate(), "promotedword", 0);

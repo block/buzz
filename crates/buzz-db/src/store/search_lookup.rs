@@ -54,14 +54,14 @@ pub struct EditRecord {
 
 impl SearchOutboxStore {
     /// Read the distinct `events` of `community` in one read-only snapshot,
-    /// in the order given. Queued updates count when they reach the index of `generation`:
-    /// the untagged ones, which go to every index written now, and the ones
-    /// tagged with it. `None` is the index from before generations.
+    /// in the order given. Queued updates count when they reach the index of
+    /// `generation`: the untagged ones, which go to every index written now,
+    /// and the ones tagged with it.
     pub async fn lookup(
         &self,
         community: CommunityId,
         events: &[[u8; 32]],
-        generation: Option<i64>,
+        generation: i64,
     ) -> Result<Vec<MessageRecord>> {
         let conn = crate::observability::acquire_writer(&self.pool, self.operation).await?;
         let mut tx = sqlx::Transaction::begin(

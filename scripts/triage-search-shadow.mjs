@@ -63,7 +63,7 @@ const FILTER_FIELDS = {
 };
 const ROW_STATUSES = new Set(["live", "deleted", "absent"]);
 const INDEX_STATUSES = new Set(["present", "missing", "error"]);
-const INDEX_STATES = new Set(["building", "active", "retiring", "retired", "unrecorded"]);
+const INDEX_STATES = new Set(["building", "active", "retiring", "retired"]);
 const FIELD_NAME = /^[a-z][a-z0-9_]{0,39}$/;
 
 const isTime = (value) => typeof value === "string" && !Number.isNaN(Date.parse(value));

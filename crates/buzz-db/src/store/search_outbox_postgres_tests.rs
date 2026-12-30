@@ -1053,7 +1053,6 @@ async fn backfill_steps_walk_every_event_once_across_equal_timestamps() {
             write_alias: "test-walk-g1-write".into(),
         },
         4,
-        true,
     )
     .await
     .expect("register gen 1");
@@ -1114,7 +1113,6 @@ async fn backfill_step_is_fenced_by_current_backfill_generation() {
             write_alias: "test-v4-g1-write".into(),
         },
         4,
-        true,
     )
     .await
     .expect("register gen 1");

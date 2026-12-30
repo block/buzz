@@ -1137,3 +1137,23 @@ test("select repeats every binary sharing a helper and the tests a root includes
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("Rust tests behind another OS's cfg never run on the Linux runner", () => {
+  const source = [
+    '#[cfg(target_os = "macos")]',
+    "#[test]",
+    "fn mac_only() {}",
+    "",
+    '#[cfg(target_os = "linux")]',
+    "#[test]",
+    "fn linux_only() {}",
+    "",
+  ].join("\n");
+  assert.deepEqual(
+    rustTests(source).map(({ name, ignored }) => [name, ignored]),
+    [
+      ["mac_only", true],
+      ["linux_only", false],
+    ],
+  );
+});
