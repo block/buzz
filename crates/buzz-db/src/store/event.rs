@@ -4093,6 +4093,8 @@ mod e_tag_filter_shape_tests {
     /// change the SQL text, or each count is its own statement that is planned
     /// again on every call. Holds for the `#p` join and plain reads, for
     /// access scope and explicit `#h`, in both the page SELECT and the COUNT.
+    /// The one exception is a large access-scoped page, which has its own text
+    /// (see `only_a_large_access_scoped_page_unnests_its_channels`).
     /// A plain explicit `#h` page within the candidate budget unnests the
     /// bind and reads each channel; over it, the page is the set read.
     #[test]
@@ -4143,7 +4145,8 @@ mod e_tag_filter_shape_tests {
     /// Only a page with a large access scope hides the set from the planner,
     /// for plain, `#p` and `#e` reads. An explicit `#h` set never does (the
     /// subquery would become a join), nor does a COUNT, and every size on one
-    /// side of the limit shares one SQL text.
+    /// side of the limit shares one SQL text. The sizes are literals: a lower
+    /// limit made some `#p` reads slower, so moving it needs new measurements.
     /// Mutation: drop either test in `unnests_channel_scope`, or its branch in
     /// `build_query_events_sql` → RED.
     #[test]
@@ -4170,9 +4173,9 @@ mod e_tag_filter_shape_tests {
                     )
                 };
                 let unnested = format!(" OR {prefix}channel_id IN (SELECT unnest($");
-                let (small, _) = sql(UNNESTED_CHANNEL_SCOPE_MIN - 1);
+                let (small, _) = sql(5_999);
                 assert!(!small.contains(&unnested), "{small}");
-                let (large, count) = sql(UNNESTED_CHANNEL_SCOPE_MIN);
+                let (large, count) = sql(6_000);
                 assert_eq!(large.contains(&unnested), include_global, "{large}");
                 assert_eq!(
                     large.contains(&format!("{prefix}channel_id = ANY($")),
@@ -4180,7 +4183,7 @@ mod e_tag_filter_shape_tests {
                     "{large}"
                 );
                 assert!(!count.contains("unnest("), "{count}");
-                assert_eq!(large, sql(UNNESTED_CHANNEL_SCOPE_MIN + 1).0);
+                assert_eq!(large, sql(6_001).0);
             }
         }
     }
