@@ -3052,6 +3052,18 @@ mod span_route_tests {
             fields.once("search_profile_names", "db.query.shape"),
             Some("words=0 verified=false page=1 limit=1")
         );
+
+        let reader = crate::git_visibility::Reader {
+            pubkey: [7; 32],
+            channel_ids: None,
+        };
+        let (result, fields) =
+            named_records(search.search_git_visible(&search_query, reader)).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            fields.once("search", "db.query.shape"),
+            Some("kinds=1 mode=FullText sort=Newest words=0 git_reader page=1 limit=1")
+        );
     }
 
     /// A production routed read dropped while it waits on its reader

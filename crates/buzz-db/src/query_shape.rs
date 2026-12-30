@@ -215,9 +215,11 @@ impl fmt::Display for SearchQueryShape<'_> {
             from,
             has,
         } = self.query;
+        // An empty list filters nothing here; in an event read it matches nothing.
+        let kinds = kinds.as_deref().filter(|kinds| !kinds.is_empty());
         let PageBounds { page, per_page, .. } = page_bounds(self.query);
 
-        write_kinds(f, kinds.as_deref())?;
+        write_kinds(f, kinds)?;
         write!(f, " mode={mode:?} sort={sort:?} words={}", Words(q))?;
         if let Some(authors) = authors {
             write!(f, " authors={}", Count(authors.len()))?;
@@ -282,7 +284,7 @@ mod tests {
             q.kinds = Some(vec![45010]);
             q.pubkey = Some(vec![7; 32]);
             q.d_tag_values = Some(vec![Uuid::from_u128(1).to_string()]);
-            q.channel_ids = Some(vec![Uuid::from_u128(2); 11_400]);
+            q.channel_ids = Some(vec![Uuid::from_u128(2); 10_001]);
             q.limit = Some(1);
         });
         assert_eq!(
@@ -354,6 +356,19 @@ mod tests {
         assert_eq!(EventFilterShape(&q).to_string(), "kinds=any until");
     }
 
+    #[test]
+    fn event_shape_shows_the_git_visibility_test() {
+        assert_eq!(
+            shape(|q| {
+                q.git_reader = Some(crate::git_visibility::Reader {
+                    pubkey: [7; 32],
+                    channel_ids: Some(vec![Uuid::from_u128(1)]),
+                });
+            }),
+            "kinds=any git_reader limit=<=100"
+        );
+    }
+
     /// Where the SQL uses only one of two fields, so does the shape.
     #[test]
     fn event_shape_follows_the_sql_precedence() {
@@ -365,6 +380,10 @@ mod tests {
                 q.global_only = true;
             }),
             "kinds=any d_tag=1 channel=1 limit=<=100"
+        );
+        assert_eq!(
+            shape(|q| q.global_only = true),
+            "kinds=any channel=global limit=<=100"
         );
     }
 
@@ -393,6 +412,9 @@ mod tests {
              since page=1 limit=<=100"
         );
         assert!(shape(&query, true).contains(" since git_reader page=1 "));
+
+        query.kinds = Some(Vec::new());
+        assert!(shape(&query, false).starts_with("kinds=any mode="));
 
         // The page the SQL asks for, not the one the caller sent.
         (query.page, query.per_page) = (0, 0);
