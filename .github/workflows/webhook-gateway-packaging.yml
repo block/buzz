@@ -123,7 +123,14 @@ jobs:
             docker push --platform "linux/$arch" "$ref"
           done
           ref="$IMAGE:sha-$GITHUB_SHA"
-          docker buildx imagetools create -t "$ref" "$ref-amd64" "$ref-arm64"
+          # sha-* tags do not sort in commit order and can come from any branch, so
+          # main builds also get main-<UTC commit time>-<sha7>, as in docker.yml.
+          tags=(-t "$ref")
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            commit_time=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d%H%M%S "$GITHUB_SHA")
+            tags+=(-t "$IMAGE:main-$commit_time-${GITHUB_SHA:0:7}")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$ref-amd64" "$ref-arm64"
           digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -er .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Image: \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"

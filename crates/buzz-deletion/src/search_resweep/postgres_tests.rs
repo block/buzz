@@ -7,12 +7,14 @@ use buzz_db::deletion::{
 };
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::Db;
-use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
+use buzz_search::opensearch::SearchIndex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{resweep_search_index, SEARCH_INDEX_RESWEEP_DELAY};
-use crate::postgres_tests::{claimed_test_deletion, empty_storage_manifest};
+use crate::postgres_tests::{
+    claimed_test_deletion, empty_storage_manifest, test_opensearch_url, unrecorded_index,
+};
 use crate::{purge_search_index, run_loop, LoopMode, Services, RETRY_DELAY};
 
 /// A deletion at `postgres_purged` whose community and a bystander each
@@ -49,15 +51,10 @@ fn document(text: &str) -> SearchDocument {
 
 impl Fixture {
     async fn postgres_purged(prefix: &str, target_documents: u8) -> Self {
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string()),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: format!("buzz-test-{}-", Uuid::new_v4().simple()),
-            index_settings: Default::default(),
-        })
-        .expect("create OpenSearch test client");
+        let index = unrecorded_index(
+            &test_opensearch_url(),
+            &format!("buzz-test-{}-", Uuid::new_v4().simple()),
+        );
         index.ensure().await.expect("ensure test index");
         Self::postgres_purged_in(prefix, target_documents, index).await
     }
@@ -129,8 +126,7 @@ impl Fixture {
         self.index.refresh().await.expect("refresh");
     }
 
-    /// Documents for `community` in the configured index itself, not through
-    /// the read alias, which may also cover a recorded generation.
+    /// Documents for `community` in the fixture's index itself.
     async fn count(&self, community: CommunityId) -> u64 {
         self.index
             .at_index(self.index.index_name())
@@ -259,7 +255,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
 /// Bulk writes that land after verification passed, in any index the purge
 /// covers, are removed by the drain's re-sweep once the request has been
 /// finished long enough, counted on its checkpoint, and reported. Mutation oracles: drop the re-sweep's
-/// purge, or purge only the configured index → a planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
+/// purge, or purge only the recorded generations → a planted document survives; drop the warning → RED; purge without the community filter → the bystander is gone.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn resweep_removes_documents_written_after_verification() {
@@ -274,8 +270,8 @@ async fn resweep_removes_documents_written_after_verification() {
         "a finished search purge does not show as running"
     );
 
-    // Timed-out indexer bulk requests land after verification: one in the
-    // configured index, one in a generation recorded by a later rebuild.
+    // Timed-out indexer bulk requests land after verification: one in an
+    // index nothing records, one in a generation recorded by a later rebuild.
     fixture
         .write(fixture.target, &[document("late resweep target")])
         .await;
@@ -284,7 +280,6 @@ async fn resweep_removes_documents_written_after_verification() {
         fixture.db.pool(),
         fixture.index.generation_names(1),
         buzz_search::opensearch::MAPPING_VERSION as i32,
-        false,
     )
     .await
     .expect("record an index generation");

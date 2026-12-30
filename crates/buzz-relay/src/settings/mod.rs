@@ -762,7 +762,7 @@ pub static OPENSEARCH_AWS_SIGV4_SERVICE: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE"),
-    "Sign OpenSearch requests with AWS SigV4 for this service (es or aoss).",
+    "Sign OpenSearch requests with AWS SigV4 for this service: es (Amazon OpenSearch Service). Serverless (aoss) is not supported.",
 );
 pub static OPENSEARCH_AWS_REGION: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_AWS_REGION",
@@ -774,13 +774,13 @@ pub static OPENSEARCH_INDEX_SHARDS: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_SHARDS",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_INDEX_SHARDS"),
-    "Primary shards of each new index; unset takes the cluster's default. Not with aoss.",
+    "Primary shards of each new index; unset takes the cluster's default.",
 );
 pub static OPENSEARCH_INDEX_REPLICAS: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_REPLICAS",
     SEARCH,
     utf8_optional!("BUZZ_OPENSEARCH_INDEX_REPLICAS"),
-    "Replicas of each new index; unset takes the cluster's default. Not with aoss.",
+    "Replicas of each new index; unset takes the cluster's default.",
 );
 pub static OPENSEARCH_INDEX_REFRESH_INTERVAL: Startup<Option<String>> = startup(
     "BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL",
@@ -815,7 +815,7 @@ pub static SEARCH_INDEXER_WORKERS: Startup<usize> = startup(
         };
         crate::config::parse_search_indexer_workers(raw)
     }),
-    "OpenSearch indexer workers, 1 to 32, at most half the primary pool.",
+    "OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2).",
 );
 pub static SEARCH_INDEXER_BATCH_SIZE: Startup<i64> = startup(
     "BUZZ_SEARCH_INDEXER_BATCH_SIZE",
@@ -1306,18 +1306,9 @@ pub static SCHEDULED_SENDS_ACCEPTING: Live<bool> = Live {
     doc: "Accept new scheduled messages.",
 };
 
-/// Where search reads go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BackendMode {
-    /// PostgreSQL only.
-    Postgres,
-    /// PostgreSQL, with a sample mirrored to OpenSearch.
-    Shadow,
-    /// OpenSearch.
-    OpenSearch,
-}
-
-impl SettingEnum for BackendMode {
+/// Where search reads go. The variants' order is the provider's integer
+/// encoding.
+impl SettingEnum for buzz_search::BackendSetting {
     const VARIANTS: &'static [(&'static str, Self)] = &[
         ("postgres", Self::Postgres),
         ("shadow", Self::Shadow),
@@ -1341,11 +1332,11 @@ impl SettingEnum for BackendMode {
     }
 }
 
-pub static SEARCH_BACKEND_MODE: Live<Choice<BackendMode>> = Live {
+pub static SEARCH_BACKEND_MODE: Live<Choice<buzz_search::BackendSetting>> = Live {
     env: "BUZZ_SEARCH_BACKEND",
     alias: Some("BUZZ_FEATURE_FLAG_BUZZ_RELAY_SEARCH_BACKEND"),
     key: "buzz.relay.search.backend",
-    default: Choice(BackendMode::Postgres),
+    default: Choice(buzz_search::BackendSetting::Postgres),
     scope: Scope::Process,
     check: crate::settings::registry::any,
     group: SEARCH,
