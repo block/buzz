@@ -103,3 +103,44 @@ async fn validate_cleanup_stage(
     }
     Ok(())
 }
+
+/// Verify the worker still owns the request-wide `purge_global` stage for the
+/// approved target. Hold the parent lock through the batch commit.
+async fn validate_global_stage(
+    tx: &mut sqlx::PgConnection,
+    lease: &crate::entity_deletion::EntityLease,
+    stage_id: uuid::Uuid,
+    target: &str,
+) -> crate::Result<()> {
+    use crate::store::entity_deletion::{lock_owned, validate_approved_inventory};
+    let request = lock_owned(tx, lease).await?;
+    validate_approved_inventory(tx, &request).await?;
+    let inventory = UserDeletionInventory::read(&request)?;
+    let inputs = inventory.inputs(&request.target, None)?;
+    if !inventory.global_cleanup {
+        return Err(crate::DbError::DeletionSafety(
+            "approved plan predates purge_global".into(),
+        ));
+    }
+    if request.status != "running" || normalize_user_deletion_pubkey(&request.target)? != target {
+        return Err(crate::DbError::DeletionSafety(
+            "purge_global target or status changed".into(),
+        ));
+    }
+    let matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM entity_deletion_stage_history
+         WHERE id=$1 AND request_id=$2 AND stage='purge_global' AND is_current
+         AND status='running' AND target_community_id IS NULL AND metadata_json->'inputs'=$3)",
+    )
+    .bind(stage_id)
+    .bind(lease.request_id)
+    .bind(inputs)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !matches {
+        return Err(crate::DbError::DeletionSafety(
+            "purge_global is not current or outside approved scope".into(),
+        ));
+    }
+    Ok(())
+}

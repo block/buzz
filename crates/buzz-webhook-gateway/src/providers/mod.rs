@@ -13,8 +13,12 @@ pub mod github;
 mod hmac_signature;
 /// Internal service webhook verification.
 pub mod internal;
+/// LaunchDarkly webhook verification.
+pub mod launchdarkly;
 /// PagerDuty v3 webhook verification.
 pub mod pagerduty;
+/// Rootly webhook verification.
+pub mod rootly;
 
 /// Upper bound on a provider delivery id; longer values are malformed.
 pub const MAX_DELIVERY_ID_BYTES: usize = 256;
@@ -79,8 +83,10 @@ pub fn adapter(provider: Provider) -> &'static dyn ProviderAdapter {
     match provider {
         Provider::Buildkite => &buildkite::Buildkite,
         Provider::Github => &github::GitHub,
+        Provider::Launchdarkly => &launchdarkly::LaunchDarkly,
         Provider::Internal => &internal::InternalProvider,
         Provider::Pagerduty => &pagerduty::PagerDuty,
+        Provider::Rootly => &rootly::Rootly,
     }
 }
 

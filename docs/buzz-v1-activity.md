@@ -89,7 +89,7 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
+| `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message, tagged you, or arrived in a DM you are in, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
 | `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
@@ -122,14 +122,17 @@ not this API.
     [scheduled](#scheduled-messages) time or an agent wrote it
     ([relayed](#relayed-messages)).
   - thread: someone else's reply arrived after your read position, and you
-    were last part of it (posted, were replied to, were tagged, by a reply that
-    [earns attention](#what-earns-attention)) within 30 days, or you follow it,
-    however long ago that was. Or you flagged it unread.
+    were last part of it (posted, were replied to, were tagged, or were a
+    member of its DM, on a reply that [earns attention](#what-earns-attention))
+    within 30 days, or you follow it, however long ago that was. Or you
+    flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
-    is still unread and still counted: a mention gets through a mute.
+    is still unread and still counted: a mention gets through a mute. Muting a
+    conversation does not mute its threads; in a muted DM, thread replies that
+    earn attention still make their thread unread and count in `totals.thread`.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
   you follow is `default`.
 - **`follow`** is `"followed"` on a thread you follow, and on a mention of you
@@ -158,7 +161,8 @@ or counted in `totals.mention`, and does not bring back a hidden DM (NIP-DV).
 That holds even when it tags you: agents use this tag exactly when people need
 not look. Any other `audience` value, or none, is for everyone. A reply for
 agents only does not make anyone but its author part of its thread: tagging
-you, or answering your message, puts no thread on your list.
+you, answering your message, or arriving in a DM you are in puts no thread on
+your list.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
@@ -803,8 +807,10 @@ not shown.
 Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
 `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
 relay skips messages tagged `["audience","agents"]` unless they mention
-the lease author directly with a `p` tag. Group membership and workflow
-owner attribution do not count as direct mentions. An
+the lease author with a `p` tag or, on a lease that opted into groups
+([`buzz-push-groups`](buzz-push.md#group-mentions-buzz-push-groups)), with a
+`g` tag naming a group the author counts as a member of. Workflow owner
+attribution does not count as a mention. An
 agents-only thread title stays quiet even when it mentions the reader.
 Subscriptions, including the phone's DM mute choices, still determine
 which messages can match. Already queued wakes keep their delivery rules.
@@ -831,6 +837,20 @@ checks before completion may get no preview. A completed retry can also
 reflect an ambiguous gateway response, so eligibility proves neither
 acceptance nor delivery. The request shares one two-second deadline from
 host policy through final authorization. Timeout returns HTTP 503.
+
+A lease that opted into groups also counts a group mention here, as it counts
+a `p` mention: it admits a listed-channel message the reader is not a member of
+and exempts the message from the agents-only rule, except a thread title. The
+message must be of a kind that mentions groups, sit in a channel, be written by
+someone else and carry a `g` tag that names, in canonical lowercase hyphenated
+form, a group the reader was in when the relay received it, and the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch must be on. Delivery reads the same rule. A
+`g` tag for any other group counts for nothing, even when another subscription
+woke the phone for the message.
+
+A lease without `skip_aware` gets an empty result, unless it opted into
+groups. Then it gets only the candidates that carry such a group mention, with
+no agents-only rule applied, since the relay never skips its wakes.
 
 Present only returned candidates that the phone has not already shown. An
 empty result, a failed lookup or a missing extension after opt-in gives no
@@ -955,9 +975,9 @@ does not search the log for unread messages.
   and no message transaction holds or waits for a shared row. The same write
   moves the author's read position (not for a
   [scheduled](#scheduled-messages) or [relayed](#relayed-messages) message)
-  and, for a reply that earns
-  attention, marks the thread as one the parent's author and the people tagged
-  are part of. Only a relay with
+  and, for a reply that earns attention, marks the thread as one the parent's
+  author, the people tagged, and (in a DM) every current member are part of.
+  Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -1023,8 +1043,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   are written separately from the shared rows and before them, and nothing
   rebuilds them. If that write is lost (the process was killed before it ran,
   or eight attempts failed), the author may see earlier messages as unread,
-  and a person replied to or tagged in it is not added to its thread: the
-  thread is missing from their list until its next reply. The mention row is
+  and a person replied to, tagged in it, or in its DM is not added to its
+  thread: the thread is missing from their list until its next reply. The mention row is
   unaffected. These writes have no durable record; making them durable, or
   rebuildable from the log, is follow-up work.
 - **A lost write of a shared row is repaired by the next read, with a
@@ -1059,6 +1079,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
   tagged or answered them stays listed until its 30 days pass, or the
   operator backfill rebuilds the person's rows; the rule applies to new
   writes.
+- A DM thread whose replies that earn attention arrived before DM members
+  were added on write, and that you never posted in, were replied to in, or
+  were tagged in, stays off your list until its next reply that earns
+  attention.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only 512 threads for a stale one: those the person
   follows, then the most recently engaged. For a person on more, a thread
@@ -1091,8 +1115,13 @@ These are accepted. Each is rare, and the counters above watch the first two.
   the author's read position to both.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
-- At most 64 people tagged by one message, and 1,024 people per channel per
-  write interval, are marked part of a thread.
+- At most 64 people tagged by one message (extra tags are dropped silently),
+  and 1,024 `(person, thread)` pairs per channel per write interval (and at
+  most 1,024 DM `(member, thread)` pairs per channel per write interval,
+  ordered by thread root then member), are marked part of a thread;
+  `buzz_db_activity_people_writes_dropped_total` counts each staged pair
+  dropped above the channel cap and increments once per committed DM write
+  whose member expansion truncates.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read

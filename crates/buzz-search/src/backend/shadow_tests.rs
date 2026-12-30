@@ -131,14 +131,7 @@ impl Cluster {
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.expect("serve cluster");
         });
-        let mut index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "test-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("index client");
+        let mut index = crate::opensearch::test_client(&url, "test-");
         index.check_preparation = preparation;
         let mut backend = OpenSearchBackend::new(index, Selection::Fixed(BackendSetting::Shadow));
         backend.set_shadow_deadline(DEADLINE);
@@ -329,7 +322,7 @@ async fn every_missed_id_is_logged_under_its_cause() {
     );
     let checks = cluster.checks();
     assert_eq!(checks.len(), 1, "one request for every id");
-    assert_eq!(checks[0].0, "/test-messages-v4/_search");
+    assert_eq!(checks[0].0, "/test-messages-v6-g1/_search");
     assert_eq!(checks[0].1["size"], 7);
 }
 
@@ -739,7 +732,7 @@ async fn the_line_describes_the_search_without_its_text_or_people() {
             let line = cluster.line(&logs, &query, &[(id(1), NOW)]).await;
             assert_eq!(line["per_page"], per_page, "{line}");
             assert_eq!(line["filters"], filters, "{line}");
-            assert_eq!(line["index_name"], "test-messages-v4", "{line}");
+            assert_eq!(line["index_name"], "test-messages-v6-g1", "{line}");
             let searched_at = line["searched_at"].as_str().expect("searched_at");
             let searched_at =
                 chrono::DateTime::parse_from_rfc3339(searched_at).expect("RFC 3339 time");

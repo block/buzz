@@ -8,7 +8,7 @@ use buzz_core::{thread_window::Request, TenantContext};
 use buzz_db::thread_window::{AuxQuery, ScanBudget};
 use serde_json::{json, Value};
 
-use super::{event_in_accessible_channel, WINDOW_AUX_DELETE_KINDS, WINDOW_AUX_KINDS};
+use super::{event_in_accessible_channel, WINDOW_AUX_KINDS};
 use crate::{
     api::{api_error, internal_error},
     state::AppState,
@@ -18,6 +18,13 @@ type Error = (StatusCode, Json<Value>);
 /// Shared deadline across all thread-window filters in a /query request.
 pub(super) const DEADLINE: Duration = Duration::from_secs(8);
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Second-hop kinds: deletions targeting aux events (delete-of-a-reaction).
+/// The scan returns removed aux events as targets too, so unlike the channel
+/// window this hop reports the deletions that removed them.
+const WINDOW_AUX_DELETE_KINDS: [u32; 2] = [
+    buzz_core::kind::KIND_DELETION,
+    buzz_core::kind::KIND_NIP29_DELETE_EVENT,
+];
 /// One ledger shared by all opted-in filters, including replica fallback.
 #[derive(Default)]
 pub(super) struct Budget {
