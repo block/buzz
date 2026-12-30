@@ -34,7 +34,7 @@ pub const DEFAULT_PARITY_MAX_DEFICIT_RATIO: f64 = 0.01;
 /// parity guard, so small indexes are not blocked by normal refresh lag.
 pub const DEFAULT_PARITY_MIN_TOLERANCE: u64 = 10;
 
-/// Why a generation change was not made.
+/// Why a `buzz-admin search-index` command was not carried out.
 #[derive(Debug, thiserror::Error)]
 pub enum GenerationError {
     /// Reading or writing the recorded generations failed.
@@ -43,7 +43,7 @@ pub enum GenerationError {
     /// The cluster failed or refused a request.
     #[error("search cluster: {0}")]
     Search(#[from] SearchError),
-    /// The recorded state does not allow the change; nothing changed.
+    /// The request or the recorded state does not allow it; nothing changed.
     #[error("{0}")]
     Refused(String),
 }

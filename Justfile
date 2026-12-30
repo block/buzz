@@ -86,7 +86,7 @@ build-release:
     cargo build --workspace --release
 
 # Run repo lint, formatting, and repository policy checks
-check: fmt-check clippy sqlx-boundary-check migration-lint scope-lint-check web-check security-review-check file-size-check
+check: fmt-check clippy sqlx-boundary-check migration-lint scope-lint-check web-check security-review-check file-size-check search-triage-check
 
 # Fail when a crate outside buzz-db and the standalone push and webhook gateways depends
 # on SQLx, or turns on buzz-db's test-support feature, outside its
@@ -122,6 +122,10 @@ security-review-check:
 file-size-check:
     node --test scripts/check-file-sizes-core.test.mjs
     node web/scripts/check-file-sizes.mjs
+
+# Test how missed shadow searches get their cause (scripts/triage-search-shadow.mjs).
+search-triage-check:
+    node --test scripts/triage-search-shadow.test.mjs
 
 # Format all Rust code
 fmt:

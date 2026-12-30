@@ -43,6 +43,8 @@ pub mod error;
 pub mod generations;
 /// The OpenSearch indexer worker.
 pub mod indexer;
+/// What Postgres and the index hold for messages a search missed.
+pub mod lookup;
 /// The OpenSearch message index.
 pub mod opensearch;
 /// Gauges over the indexer's queue.

@@ -188,6 +188,8 @@ jobs:
         run: node --test scripts/flake-check.test.mjs
       - name: File size policy
         run: just file-size-check
+      - name: Search shadow triage tests
+        run: just search-triage-check
 
   dead-token-guard:
     name: Dead Token Reference Guard
