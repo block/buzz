@@ -1140,6 +1140,36 @@ async fn a_timed_out_backfill_start_command_executes_with_its_failure_counted() 
     }
 }
 
+/// A refused `backfill_start` answers in each host's own envelope: flat
+/// `{"error": message, "code": code}` on the operator origin, nested on the
+/// admin host.
+/// Mutation: build the flat body as `{"error": code, "message": ...}` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_refused_backfill_start_uses_each_hosts_error_body() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_backfill_refused_body", &a).await;
+    let body = json!({ "kind": "backfill_start", "intent": { "id": "test.commands.not-built" } });
+    let path = format!("/operator/commands/{}/propose", Uuid::new_v4());
+    let (status, flat) = op(&state, &a, "POST", &path, Some(body.clone())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{flat}");
+    assert_eq!(flat["code"], "backfill_not_in_build", "{flat}");
+    assert!(
+        flat["error"]
+            .as_str()
+            .is_some_and(|m| m.contains("no definition")),
+        "{flat}"
+    );
+    assert_eq!(flat.as_object().unwrap().len(), 2, "{flat}");
+
+    let path = format!("/commands/{}/propose", Uuid::new_v4());
+    let (status, nested) = admin(&state, &a, "POST", &path, Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{nested}");
+    let error = nested["error"].as_object().expect("nested error");
+    assert_eq!(error["code"], "backfill_not_in_build", "{nested}");
+    assert_eq!(error["message"], flat["error"], "{nested}");
+}
+
 /// A signer removed while a `backfill_start` capture times out no longer
 /// counts: the resumed completion re-checks both signers, refuses, and rolls
 /// back, leaving no attempt or audit row and a mode-2 command still pending.

@@ -253,12 +253,8 @@ pub(crate) async fn start_for_command(
     completion: Box<CommandCompletion>,
     intent: &Value,
 ) -> Result<(Box<CommandCompletion>, Value), (StatusCode, Json<Value>)> {
-    let flat = |error: ApiError| {
-        (
-            error.status,
-            Json(serde_json::json!({ "error": error.code, "message": error.message })),
-        )
-    };
+    let flat =
+        |error: ApiError| crate::api::commands::refuse(error.status, error.code, error.message);
     let id = intent["id"]
         .as_str()
         .and_then(|id| BackfillId::new(id.to_owned()).ok())
