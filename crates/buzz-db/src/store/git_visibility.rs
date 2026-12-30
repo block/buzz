@@ -343,19 +343,31 @@ fn push_resolve_coordinate(q: &mut QueryBuilder<Postgres>, event: &str) {
               OR (count(value) > 0 AND EXISTS (SELECT 1 FROM conflicting_thread_roots))
               OR count(*) <> count(value)
               OR count(DISTINCT value) > 1 THEN NULL
-            WHEN count(value) > 0 THEN min(value)
-            WHEN EXISTS (SELECT 1 FROM nodes WHERE stamp IS NULL AND kind = ANY("
+            -- A descendant's address cannot resolve a repository event or
+            -- a comment that names a repository kind in its k/K hint.
+            WHEN EXISTS (
+                SELECT 1 FROM nodes source
+                WHERE source.stamp IS NULL
+                  AND (source.kind = ANY("
     ));
     q.push_bind(NIP34_KINDS.to_vec());
     q.push(
-        ")) THEN NULL
-          WHEN EXISTS (
-            SELECT 1 FROM nodes source
-            CROSS JOIN LATERAL jsonb_array_elements(source.tags) AS hint(tag)
-            WHERE source.stamp IS NULL AND source.kind = 1111 AND hint.tag->>0 IN ('k', 'K') AND hint.tag->>1 = ANY(",
+        ") OR (source.kind = 1111 AND EXISTS (
+                      SELECT 1 FROM jsonb_array_elements(source.tags) AS hint(tag)
+                      WHERE hint.tag->>0 IN ('k', 'K') AND hint.tag->>1 = ANY(",
     );
     q.push_bind(NIP34_KINDS.map(|kind| kind.to_string()).to_vec());
-    q.push(")) THEN NULL ELSE '' END FROM coordinates)");
+    q.push(
+        "))))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM coordinates coord WHERE coord.id = source.id
+                         OR EXISTS (SELECT 1 FROM reach
+                                    WHERE child = source.id AND parent = coord.id)
+                  )
+            ) THEN NULL
+            WHEN count(value) > 0 THEN min(value)
+            ELSE '' END FROM coordinates)",
+    );
 }
 
 /// Stamp the audience scope after a repository candidate's insert, before
@@ -474,6 +486,38 @@ fn push_live_access(q: &mut QueryBuilder<Postgres>) {
 }
 
 impl Db {
+    /// Check that the live event was stamped as ordinary at insert. A missing,
+    /// unresolved, or repository-scoped row cannot feed a room workflow.
+    pub async fn event_has_ordinary_repo_stamp(
+        &self,
+        scope: crate::Scope,
+        event: &nostr::Event,
+    ) -> Result<bool> {
+        let (community, channel) = scope.channel_key()?;
+        let seconds = i64::try_from(event.created_at.as_secs())
+            .map_err(|_| crate::DbError::InvalidTimestamp(i64::MAX))?;
+        let created_at = DateTime::<Utc>::from_timestamp(seconds, 0)
+            .ok_or(crate::DbError::InvalidTimestamp(seconds))?;
+        let mut conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let row = sqlx::query(
+            "SELECT 1 FROM events
+             WHERE community_id = $1 AND id = $2 AND created_at = $3 AND channel_id = $4
+               AND deleted_at IS NULL AND repo_coordinate = ''",
+        )
+        .persistent(false)
+        .bind(community.as_uuid())
+        .bind(event.id.as_bytes().as_slice())
+        .bind(created_at)
+        .bind(channel)
+        .fetch_optional(&mut *conn)
+        .await?;
+        Ok(row.is_some())
+    }
+
     /// Return the sessions in this repository event's current audience.
     pub async fn repository_event_recipients(
         &self,
@@ -528,7 +572,12 @@ impl Db {
             q.push(" WHERE ");
             push_live_access(&mut q);
         }
-        let mut tx = self.pool.begin().await?;
+        let conn = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Authorization,
+        )
+        .await?;
+        let mut tx = sqlx::Transaction::begin(conn, None).await?;
         sqlx::query(crate::event::TIGHTEN_STATEMENT_TIMEOUT_SQL)
             .bind(crate::event::READ_STATEMENT_TIMEOUT)
             .bind(true)

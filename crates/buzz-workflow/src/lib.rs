@@ -448,6 +448,21 @@ impl WorkflowEngine {
             return Ok(());
         }
 
+        // Room workflows can publish their inputs. A repository-capable
+        // event may have a narrower audience even when it has a room ID.
+        if buzz_db::git_visibility::can_carry_repo_scope(kind_u32 as i32)
+            && !self
+                .db
+                .event_has_ordinary_repo_stamp(
+                    Scope::Channel(community_id, channel_id),
+                    &event.event,
+                )
+                .await
+                .map_err(WorkflowError::from)?
+        {
+            return Ok(());
+        }
+
         let trigger_ctx = build_trigger_context(event);
 
         let trigger_ctx_json: serde_json::Value = match serde_json::to_value(&trigger_ctx) {
@@ -2800,10 +2815,14 @@ steps:
 
         let owner_message = event(&owner, KIND_STREAM_MESSAGE, vec![]);
         let outsider_message = event(&outsider, KIND_STREAM_MESSAGE, vec![]);
+        let channel_scope = Scope::Channel(community, channel_id);
         for (message, signer) in [
             (&owner_message, &owner_bytes),
             (&outsider_message, &outsider_bytes),
         ] {
+            db.insert_event(channel_scope.clone(), &message.event)
+                .await
+                .expect("store reaction target");
             engine.on_event(community, message).await.expect("message");
             assert_eq!(
                 latest_cause(message_wf).await,
@@ -2817,6 +2836,10 @@ steps:
         ] {
             let target_tag = nostr::Tag::parse(["e", &target.event.id.to_hex()]).expect("e tag");
             let reaction = event(reactor, KIND_REACTION, vec![target_tag]);
+            let (reaction, _) = db
+                .insert_event(channel_scope.clone(), &reaction.event)
+                .await
+                .expect("store reaction");
             engine
                 .on_event(community, &reaction)
                 .await

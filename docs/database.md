@@ -537,7 +537,9 @@ refuses (`42P16`). So a pgschema deployment takes two steps before apply:
 commit the column and its `NOT VALID` check, then, in a separate transaction,
 `VALIDATE CONSTRAINT events_repo_coordinate_shape`. The validation scans
 `events` under `SHARE UPDATE EXCLUSIVE`, so writes continue (Rule 3), but it
-sets no `statement_timeout` and runs as long as the scan. Relays that only
+sets no `statement_timeout`. Schedule validation away from monthly partition
+creation. The lock lasts until the validation transaction commits and can
+delay autovacuum and partition creation or cause lock timeouts. Relays that only
 auto-migrate keep the check `NOT VALID` until a later migration validates it.
 The test launchers run both steps with `scripts/add-partitioned-columns.sql`.
 

@@ -122,6 +122,105 @@ async fn repository_scope_is_stamped_and_missing_roots_can_resolve_on_read() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn unresolved_nip34_ancestor_prevents_reply_stamping() {
+    assert_unresolved_root_hides_reply(unaddressed_issue(), true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unresolved_nip34_ancestor_prevents_unstamped_reply_reads() {
+    assert_unresolved_root_hides_reply(unaddressed_issue(), false).await;
+}
+
+fn unaddressed_issue() -> EventBuilder {
+    EventBuilder::new(Kind::Custom(1621), "Issue without a repository address")
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unresolved_nip34_ancestor_comment_hint_cannot_borrow_reply_address() {
+    let comment = EventBuilder::new(Kind::Custom(1111), "Comment without a repository address")
+        .tag(Tag::parse(["K", "1621"]).unwrap());
+    assert_unresolved_root_hides_reply(comment, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn unresolved_nip34_ancestor_comment_hint_prevents_unstamped_reply_reads() {
+    let comment = EventBuilder::new(Kind::Custom(1111), "Comment without a repository address")
+        .tag(Tag::parse(["k", "1621"]).unwrap());
+    assert_unresolved_root_hides_reply(comment, false).await;
+}
+
+async fn assert_unresolved_root_hides_reply(root: EventBuilder, root_first: bool) {
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "unresolved_nip34").await;
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "unresolved-nip34.example")
+        .await
+        .unwrap()
+        .id;
+    let keys = Keys::generate();
+    let address = format!("30617:{}:example", keys.public_key().to_hex());
+    let announcement = EventBuilder::new(Kind::Custom(30617), "Public repository")
+        .tag(Tag::parse(["d", "example"]).unwrap())
+        .sign_with_keys(&keys)
+        .unwrap();
+    let ordinary = EventBuilder::new(Kind::Custom(1111), "Ordinary comment")
+        .sign_with_keys(&keys)
+        .unwrap();
+    let root = root.sign_with_keys(&keys).unwrap();
+    let reply = EventBuilder::new(Kind::TextNote, "Reply claiming the public repository")
+        .tags([
+            Tag::parse(["e", &root.id.to_hex(), "", "root"]).unwrap(),
+            Tag::parse(["a", &address]).unwrap(),
+        ])
+        .sign_with_keys(&keys)
+        .unwrap();
+    let related_events = if root_first {
+        [&root, &reply]
+    } else {
+        [&reply, &root]
+    };
+    for event in [&announcement, &ordinary].into_iter().chain(related_events) {
+        assert!(
+            db.insert_event(Scope::Home(community), event)
+                .await
+                .unwrap()
+                .1
+        );
+    }
+    let stamp = |id: nostr::EventId| {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT repo_coordinate FROM events WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(id.to_bytes().to_vec())
+        .fetch_one(&pool)
+    };
+    assert_eq!(stamp(ordinary.id).await.unwrap().as_deref(), Some(""));
+    assert_eq!(stamp(root.id).await.unwrap(), None);
+    assert_eq!(stamp(reply.id).await.unwrap(), None);
+
+    let mut query = EventQuery::for_community(community);
+    query.git_reader = Some(Reader {
+        pubkey: Keys::generate().public_key().to_bytes(),
+        channel_ids: None,
+    });
+    query.ids = Some(vec![announcement.id.to_bytes().to_vec()]);
+    assert_eq!(db.count_events(query.scope(), &query).await.unwrap(), 1);
+    query.ids = Some(vec![reply.id.to_bytes().to_vec()]);
+    assert!(db
+        .query_events(query.scope(), &query)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(db.count_events(query.scope(), &query).await.unwrap(), 0);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn ref_state_addresses_stamp_the_ref_state_coordinate() {
     let (pool, _database) =
         test_support::ScratchDb::migrated(&test_support::database_url(), "repo_ref_state").await;
@@ -205,7 +304,8 @@ async fn distinct_ancestry_budget_accepts_shared_parents_and_rejects_cycles() {
             )
             .bind(community.as_uuid())
             .bind(id(n))
-            .bind(if n == 1 { 1621 } else { 1 })
+            // The second issue resolves through the first issue's address.
+            .bind(if n <= 2 { 1621 } else { 1 })
             .bind(tags)
             .bind(keys.public_key().to_bytes().to_vec())
             .execute(&mut *tx)
@@ -213,6 +313,7 @@ async fn distinct_ancestry_budget_accepts_shared_parents_and_rejects_cycles() {
             .unwrap();
         }
         for (n, expected) in [
+            (2, Some(coordinate.as_str())),
             (21, Some(coordinate.as_str())),
             (128, Some(coordinate.as_str())),
             (129, None),

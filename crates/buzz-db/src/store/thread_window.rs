@@ -229,7 +229,13 @@ impl Db {
                 request.channel
             )));
         }
+        let path = if request.cursor.is_some() {
+            "thread_window_cursor"
+        } else {
+            "thread_window_head"
+        };
         if request.include_aux {
+            Self::record_route(path, "writer", "auxiliary_snapshot");
             let mut tx = ReadSession::begin_writer_snapshot(&self.pool).await?;
             set_deadline(&mut tx).await?;
             let window = select_window(&mut tx, community, request, budget).await?;
@@ -241,11 +247,6 @@ impl Db {
             ));
         }
         let cursor = request.cursor.as_ref().map(cursor_key).transpose()?;
-        let path = if cursor.is_some() {
-            "thread_window_cursor"
-        } else {
-            "thread_window_head"
-        };
         if let RouteDecision::Replica(mut tx, _, reason) = self
             .route_read(
                 path,

@@ -279,6 +279,9 @@ This covers events written by an older relay during a rolling upgrade and
 allows a reply to become visible in history once its root arrives. The relay
 withholds an event while it cannot confirm the scope. Deploy the new readers
 everywhere before relying on private discussion in a mixed-version community.
+Rolling back a reader reopens the same gap. Older readers do not check
+repository access for notes, deletions, reactions or NIP-22 comments
+(kinds 1, 5, 7 and 1111).
 
 The relay checks up to 128 distinct events, including the event being classified.
 A shared ancestor counts once. A stamped ancestor counts as one event and

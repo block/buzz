@@ -1283,6 +1283,17 @@ impl Db {
         reader: Option<&crate::git_visibility::Reader>,
     ) -> Result<(crate::thread::ChannelWindow, ReadSession)> {
         let (community, channel) = scope.channel_key()?;
+        let path = if cursor.is_some() {
+            "channel_cursor"
+        } else {
+            "channel_head"
+        };
+        let reason = if reader.is_some() {
+            "git_visibility"
+        } else {
+            "auxiliary_snapshot"
+        };
+        Self::record_route(path, "writer", reason);
         let mut tx = ReadSession::begin_writer_snapshot(&self.pool).await?;
         let window = select_channel_window(
             &mut tx,

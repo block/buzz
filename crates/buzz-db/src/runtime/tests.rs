@@ -2890,6 +2890,18 @@ async fn routed_reads_are_confined_to_the_requested_community() {
     //      accessible — so only the community predicate can exclude B.
     let both = [chan_a, chan_b];
     let rows = db
+        .query_feed_mentions_routed(
+            Scope::User(cid_a, mentioned.public_key()),
+            "sep_feed",
+            &both,
+            None,
+            50,
+        )
+        .await
+        .expect("routed mentions");
+    assert_a_only(&rows, "a-replica-only", "query_feed_mentions_routed");
+
+    let rows = db
         .query_feed_mentions(Scope::User(cid_a, mentioned.public_key()), &both, None, 50)
         .await
         .expect("primary mentions");
@@ -4046,6 +4058,8 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     .expect("set replica statement_timeout");
     let db = fx.routed_db().await;
     let q = fx.e_tag_query();
+    let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
+    let channels = [fx.channel];
 
     // Healthy control: the replica serves before it is locked.
     let rows = db
@@ -4056,6 +4070,11 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
         contents(&rows).contains(&"replica-reply"),
         "fixture must route to replica"
     );
+    let rows = db
+        .query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
+        .await
+        .expect("healthy mentions");
+    assert_eq!(contents(&rows), vec!["replica-reply"]);
 
     let mut locker = fx.replica.begin().await.expect("begin locker");
     sqlx::query("LOCK TABLE events, relay_members IN ACCESS EXCLUSIVE MODE")
@@ -4102,8 +4121,12 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     // The routed reads with their own SQL (feed, thread, channel window,
     // relay membership) fall back to the writer on replica failure, but not
     // on a cancel: the writer would repeat the same expensive work.
-    let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
-    let channels = [fx.channel];
+    cancelled(
+        db.query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
+            .await
+            .map(drop),
+        "query_feed_mentions_routed",
+    );
     cancelled(
         db.query_feed_needs_action_routed(
             Scope::User(fx.cid, mentioned),
