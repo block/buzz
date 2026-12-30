@@ -2380,30 +2380,50 @@ mod postgres_tests {
             STRANGERS as usize + 3
         );
 
+        // Prepared by name: an EXPLAIN with bound values always plans for those
+        // values, so it would never show the generic plan.
         let mut connection = pool.acquire().await.expect("connection");
+        let scope = format!("'{}'::uuid", community.as_uuid());
+        let authors: Vec<String> = authors
+            .iter()
+            .map(|author| format!("'\\x{}'::bytea", hex::encode(author)))
+            .collect();
+        let reads = [
+            (
+                "push_members",
+                MEMBERS_WITH_PUSH_LEASES_SQL,
+                format!("{scope}, ARRAY['{live}'::uuid]"),
+            ),
+            (
+                "push_leases_of",
+                ACTIVE_MATCH_LEASES_OF_SQL,
+                format!("{scope}, ARRAY[{}]", authors.join(", ")),
+            ),
+        ];
+        for (name, sql, _) in &reads {
+            sqlx::query(sqlx::AssertSqlSafe(format!("PREPARE {name} AS {sql}")))
+                .execute(&mut *connection)
+                .await
+                .expect("prepare");
+        }
         for mode in ["force_custom_plan", "force_generic_plan"] {
             sqlx::query("SELECT set_config('plan_cache_mode', $1, false)")
                 .bind(mode)
                 .execute(&mut *connection)
                 .await
                 .expect("plan mode");
-            let explain = |sql: &str| {
-                sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"))
-            };
-            let members: serde_json::Value =
-                sqlx::query_scalar(explain(MEMBERS_WITH_PUSH_LEASES_SQL))
-                    .bind(community.as_uuid())
-                    .bind(vec![live])
-                    .fetch_one(&mut *connection)
-                    .await
-                    .expect("explain members");
-            let leases: serde_json::Value = sqlx::query_scalar(explain(ACTIVE_MATCH_LEASES_OF_SQL))
-                .bind(community.as_uuid())
-                .bind(&authors)
+            for (name, _, arguments) in &reads {
+                let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) EXECUTE {name}({arguments})"
+                )))
                 .fetch_one(&mut *connection)
                 .await
-                .expect("explain leases");
-            for plan in [members, leases] {
+                .expect("explain");
+                assert_eq!(
+                    plan.to_string().contains("community_id = $1)"),
+                    mode == "force_generic_plan",
+                    "{name} did not use the {mode} plan: {plan:#}"
+                );
                 let root = &plan[0]["Plan"];
                 let buffers = ["Shared Hit Blocks", "Shared Read Blocks"]
                     .iter()
@@ -2411,7 +2431,7 @@ mod postgres_tests {
                     .sum::<i64>();
                 assert!(
                     buffers <= MAX_BUFFERS,
-                    "{mode}: {buffers} buffers for a channel of four: {plan:#}"
+                    "{name}, {mode}: {buffers} buffers for a channel of four: {plan:#}"
                 );
             }
         }
