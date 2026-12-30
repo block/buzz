@@ -1103,6 +1103,36 @@ async fn service_operator_makes_only_its_role_calls() {
     assert_eq!(put.0, StatusCode::FORBIDDEN, "{}", put.1);
 }
 
+/// With no configured operator keys, the relay owner is an operator by
+/// fallback, so a roster operator can't also give that key the service role.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_owner_fallback_key_is_refused_the_service_role() {
+    let (state, _scratch) = relay("cmd_service_owner", &Keys::generate()).await;
+    let owner = Keys::generate();
+    let mut fallback = (*state).clone();
+    let config = Arc::make_mut(&mut fallback.config);
+    config.relay_operator_pubkeys = Vec::new();
+    config.relay_owner_pubkey = Some(owner.public_key().to_hex());
+    let state = Arc::new(fallback);
+    let (b, _c) = operators(&state).await;
+    let (status, body) = propose(
+        &state,
+        &b,
+        Uuid::new_v4(),
+        "service_operator_grant",
+        json!({"pubkey": owner.public_key().to_hex()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "config_backed", "{body}");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM service_operators")
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
 /// A `backfill_start` command whose capture times out executes with a
 /// failed receipt and counts the attempt, as a direct start does, in both
 /// modes (mode 2 resumes the approval it lost with the capture).

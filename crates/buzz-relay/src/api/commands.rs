@@ -760,6 +760,8 @@ async fn execute(
         Kind::OperatorRemove => roster_remove(state, &mut completion, &intent).await?,
         Kind::ServiceOperatorGrant => {
             let pubkey = intent_pubkey(&intent)?;
+            // A config-backed key already has full operator access.
+            reject_config_backed(state, &pubkey)?;
             let granted = completion
                 .grant_service_operator(&pubkey, &config_keys(state))
                 .await
