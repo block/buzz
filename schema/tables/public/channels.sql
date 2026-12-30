@@ -82,6 +82,11 @@ CREATE INDEX idx_channels_ttl_expiry ON channels (ttl_deadline)
 -- Not UNIQUE — the same channel id may exist under more than one community.
 CREATE INDEX idx_channels_id_live ON channels (id) INCLUDE (community_id)
     WHERE deleted_at IS NULL;
+-- Each live channel's type, so the lookup of a person's channels
+-- (MEMBER_CHANNELS_SQL in crates/buzz-db/src/store/channel_members.rs) does not
+-- read the table.
+CREATE INDEX idx_channels_live_type ON channels (community_id, id, channel_type)
+    WHERE deleted_at IS NULL;
 -- Two listed channels in a community never share a name, ignoring case. A
 -- listed channel is an open, not unlisted stream or forum that is not deleted;
 -- an archived one still counts. Created by migration 0083; the relay maps a

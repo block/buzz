@@ -291,7 +291,10 @@ async fn membership_snapshot_468_channels_size_independent_of_other_members_and_
         if let Some(children) = node["Plans"].as_array() {
             nodes.extend(children);
         }
-        if node["Index Name"] == "idx_channel_members_pubkey" {
+        if matches!(
+            node["Index Name"].as_str(),
+            Some("idx_channel_members_pubkey" | "idx_channel_members_pubkey_channel")
+        ) {
             viewer_index = true;
         }
         if node["Relation Name"] == "channel_members" {
@@ -304,7 +307,7 @@ async fn membership_snapshot_468_channels_size_independent_of_other_members_and_
             assert!(
                 matches!(
                     node["Index Name"].as_str(),
-                    Some("channels_pkey" | "idx_channels_id_live")
+                    Some("channels_pkey" | "idx_channels_id_live" | "idx_channels_live_type")
                 ),
                 "{plan}"
             );

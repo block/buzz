@@ -2036,6 +2036,20 @@ pub async fn get_member_channel_ids(
         .implicit)
 }
 
+/// [`get_member_channels_read_at`]'s statement. This runs before most reads, so
+/// `idx_channel_members_pubkey_channel` and `idx_channels_live_type` hold every
+/// column it names and it reads neither table. A new column here needs to be in
+/// them too.
+const MEMBER_CHANNELS_SQL: &str = "
+    SELECT c.id, c.channel_type::text
+    FROM channels c
+    WHERE c.community_id = $1 AND c.deleted_at IS NULL
+      AND c.id = ANY(ARRAY(
+        SELECT cm.channel_id FROM channel_members cm
+        WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
+          AND cm.role::text <> 'writer'
+      ))";
+
 /// Every channel where the pubkey is an active member with read authority (not
 /// a writer), split by type, with
 /// when its connection was checked out. Its implicit half is
@@ -2056,22 +2070,11 @@ pub async fn get_member_channels_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.channel_type::text
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND c.id = ANY(ARRAY(
-            SELECT cm.channel_id FROM channel_members cm
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-              AND cm.role::text <> 'writer'
-          ))
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(pubkey)
-    .fetch_all(&mut *connection)
-    .await?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(MEMBER_CHANNELS_SQL)
+        .bind(community_id.as_uuid())
+        .bind(pubkey)
+        .fetch_all(&mut *connection)
+        .await?;
     Ok(ReadAt {
         value: rows.into_iter().collect(),
         read_at,
@@ -2162,7 +2165,7 @@ pub struct ReadableNamedOnlyChannel {
 /// community where most channels are open still has the listed arm read most of
 /// them:
 /// - the non-legacy channels where the pubkey is an active member: the
-///   member ids come from `idx_channel_members_pubkey`, and `channels` is read
+///   member ids come from an index on the pubkey, and `channels` is read
 ///   by primary key for just those. The ids go in as an array on purpose. Joined
 ///   plainly, the planner reads every channel of the community first, since
 ///   few are non-legacy and `NOT IN` cannot use an index;
@@ -3744,6 +3747,108 @@ mod postgres_tests {
         PgPool::connect(&crate::test_support::database_url())
             .await
             .expect("connect to test DB")
+    }
+
+    /// The lookup of a person's channels reads no table page: both halves come
+    /// from their covering index.
+    /// Mutation: drop `idx_channel_members_pubkey_channel` or
+    /// `idx_channels_live_type`, or name a column in `MEMBER_CHANNELS_SQL` that
+    /// they lack → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn member_channels_are_read_from_indexes_alone() {
+        fn scans(node: &serde_json::Value, out: &mut Vec<(String, String, Option<u64>)>) {
+            if let Some(relation) = node["Relation Name"].as_str() {
+                out.push((
+                    relation.to_owned(),
+                    format!(
+                        "{} {}",
+                        node["Node Type"].as_str().unwrap_or_default(),
+                        node["Index Name"].as_str().unwrap_or_default()
+                    ),
+                    node["Heap Fetches"].as_u64(),
+                ));
+            }
+            for child in node["Plans"].as_array().into_iter().flatten() {
+                scans(child, out);
+            }
+        }
+
+        // Its own database: an old snapshot elsewhere must not keep VACUUM from
+        // marking the pages all-visible.
+        let (pool, _scratch) =
+            ScratchDb::migrated(&crate::test_support::database_url(), "member_channels").await;
+        let community = make_test_community(&pool).await;
+        let viewer = random_pubkey();
+        sqlx::query(
+            "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by, deleted_at) \
+             SELECT $1, md5(n::text)::uuid, 'channel-'||n, \
+                    CASE WHEN n % 5 = 0 THEN 'system' ELSE 'stream' END::channel_type, 'private', $2, \
+                    CASE WHEN n = 20 THEN now() END \
+             FROM generate_series(1, 5000) n",
+        )
+        .bind(community)
+        .bind(&viewer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // The viewer is in every 20th channel; each channel has other members.
+        // Of the viewer's 250, channel 20 is deleted, they left channel 40 and
+        // are only a writer in channel 60.
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) \
+             SELECT $1, md5(n::text)::uuid, sha256(k::text::bytea), 'member', NULL::timestamptz \
+             FROM generate_series(1, 5000) n, generate_series(1, 4) k \
+             UNION ALL \
+             SELECT $1, md5(n::text)::uuid, $2, \
+                    CASE WHEN n = 60 THEN 'writer' ELSE 'member' END::member_role, \
+                    CASE WHEN n = 40 THEN now() END \
+             FROM generate_series(20, 5000, 20) n",
+        )
+        .bind(community)
+        .bind(&viewer)
+        .execute(&pool)
+        .await
+        .unwrap();
+        for table in ["channels", "channel_members"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let read = get_member_channels_read_at(&pool, CommunityId::from_uuid(community), &viewer)
+            .await
+            .unwrap()
+            .value;
+        assert_eq!(read.implicit.len() + read.named_only.len(), 247);
+
+        let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN (ANALYZE, FORMAT JSON) {MEMBER_CHANNELS_SQL}"
+        )))
+        .bind(community)
+        .bind(&viewer)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut found = Vec::new();
+        scans(&plan[0]["Plan"], &mut found);
+        found.sort();
+        let index_only = |relation: &str, index: &str| {
+            (
+                relation.to_owned(),
+                format!("Index Only Scan {index}"),
+                Some(0),
+            )
+        };
+        assert_eq!(
+            found,
+            [
+                index_only("channel_members", "idx_channel_members_pubkey_channel"),
+                index_only("channels", "idx_channels_live_type"),
+            ],
+            "{plan}"
+        );
     }
 
     #[tokio::test]

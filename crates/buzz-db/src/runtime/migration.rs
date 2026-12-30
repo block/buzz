@@ -1695,8 +1695,9 @@ mod postgres_tests {
         );
         // Hot-path indexes both bootstrap paths must build with the same shape:
         // the e-tag containment index serves channel catch-up reads
-        // (`store/event.rs`), and the operator listener indexes serve the
-        // outbox's due and recovery scans.
+        // (`store/event.rs`), the operator listener indexes serve the outbox's
+        // due and recovery scans, and the last two serve the lookup of a
+        // person's channels (`store/channel_members.rs`).
         async fn index_definition(pool: &PgPool, index: &str) -> Option<String> {
             sqlx::query_scalar(
                 "SELECT pg_get_indexdef(c.oid) FROM pg_class c \
@@ -1721,6 +1722,11 @@ mod postgres_tests {
                 "(lease_until, created_at, id)",
             ),
             ("operator_listener_outbox_created_at", ""),
+            (
+                "idx_channel_members_pubkey_channel",
+                "(community_id, pubkey, channel_id, role)",
+            ),
+            ("idx_channels_live_type", "(community_id, id, channel_type)"),
         ] {
             let desired_def = index_definition(&desired, index).await;
             let migrated_def = index_definition(&migrated, index).await;
