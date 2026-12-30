@@ -296,10 +296,10 @@ Changing who is on a team is a change to the channel's membership, under the cha
 
 - a member of the channel, other than a guest or a `writer`, can add someone who is not yet in the channel as a member, bot or guest, and can make a guest a member or bot. Both are subject to that person's add policy: a policy of only their owner admits these changes by their owner alone, and a policy of nobody rejects every one by someone else, including their owner;
 - only an owner or admin can add someone as an admin or make any other role change, up or down, and only an owner can add someone as an owner or change an owner's role;
-- only an owner or admin can remove someone else, except that a member can remove an agent they own;
+- only an owner or admin can remove someone else, except that a member can remove an agent they own, and an agent's owner who is an owner, admin or member of the channel can remove it even when it is an owner;
 - a guest or a `writer` (the write-only role, granted only by an owner or admin) can add and remove no one;
 - anyone can leave;
-- the channel's last owner cannot leave, be removed, or be demoted.
+- the channel's last owner cannot leave, be removed, or be demoted, except that its owner can remove a last-owner agent as above, becoming an owner in the same change.
 
 ### Team instructions
 
@@ -371,6 +371,7 @@ In every case the client keeps only channels whose type is `system`, whose kind:
 | --- | --- | --- | --- | --- |
 | `buzz.agent.settings` | agent config | `Agent settings` | | `{"version": 1, "agentType": "<string>", "settings": { ... }}` |
 | `buzz.agent.instructions` | agent config | `Agent instructions` | | `{"version": 1, "text": "<string>"}` |
+| `buzz.agent.models` | agent config | `Agent models` | | `{"version": 1, "agentType": "<string>", "models": [{"id": "<string>", "label": "<string>", "provider": "<string>", "efforts": ["<string>"]}]}` |
 | `buzz.team` | team config | the team name | `["team", "<team-id>"]` | `{"version": 1, "name": "<string>", "instructions": "<string>"}` |
 
 A config channel holds at most one artifact of each of its types. Its `d` is the UUIDv5 of the type name in the namespace of the channel's UUID, so two clients creating the same artifact collide on `d` and one create fails. The client whose create fails fetches the current revision and edits it; it MUST NOT choose a different `d`. A client accepts a config artifact only when its `d`, `type`, and `h` match the config channel it was read from. A `buzz.team` artifact has no member list; members come from the channel (see "Membership").
@@ -386,6 +387,8 @@ The agent attention channel is the exception to this section: it holds one `buzz
 **Settings.** `settings` is a JSON object of the agent's launch configuration. Its fields are defined by the client and harness that launch the agent, not by this NIP. It MUST NOT contain credentials, secrets, machine-local paths, or device state. A client MUST NOT launch an agent with a setting it does not support silently replaced by a default; it shows the error instead.
 
 **Agent type.** `agentType` is a string that names the agent type the settings are for. Its values are defined by the client, and clients compare them as exact strings. A writer MUST include it. A reader treats settings without `agentType` as being for the agent's current type. A client MUST NOT launch an agent with settings for a different agent type; it shows the error instead. Changing an agent's type is an edit that writes the new `agentType`. A client that reads a current revision naming a type other than the agent's MAY change the agent to that type when it supports it.
+
+**Models.** `buzz.agent.models` lists the models the agent's host last found for `agentType`, so that a client on another device can suggest them when it edits `buzz.agent.settings`. The host writes it, signed with the agent's key. `id` and `label` are required and MUST be nonblank. `provider` and `efforts` are optional. When present, `provider` MUST be nonblank and `efforts` MUST be an array of distinct nonblank strings. The pair (`provider` if present, `id`) MUST be unique within `models`. The artifact MUST NOT contain credentials, secrets, or machine-local paths. It is only a suggestion: a client MUST let the user enter a value that is not listed, and MUST NOT use the list to refuse or change settings. A client MUST ignore the artifact unless the agent signed its current revision and its `agentType` is the agent's current type. An absent, invalid, deleted, or unavailable `buzz.agent.models` artifact MUST NOT block a start, whatever "Artifact state" says of other config artifacts.
 
 **Size.** A config artifact's `content` MUST NOT exceed 131,072 bytes after JSON encoding, and `buzz.agent.settings` content MUST NOT exceed 65,535 bytes. The signed event MUST also fit within the relay's advertised event-size limits. Writers check these limits on the encoded content and the signed event, reject an edit that exceeds them, and MUST NOT truncate.
 

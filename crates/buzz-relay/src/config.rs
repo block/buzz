@@ -352,7 +352,8 @@ pub struct Config {
     /// and the settings of new indexes: `BUZZ_OPENSEARCH_INDEX_SHARDS`,
     /// `BUZZ_OPENSEARCH_INDEX_REPLICAS`, `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL`).
     /// When set, admitted messages are queued in the search outbox and the
-    /// indexer keeps the index up to date; searches still use Postgres.
+    /// indexer keeps the index up to date; `BUZZ_SEARCH_BACKEND` decides
+    /// whether searches read it.
     pub opensearch: Option<buzz_search::opensearch::OpenSearchConfig>,
 
     /// Search indexer workers on the lease-holding instance
@@ -850,31 +851,25 @@ impl Config {
         let operator_listener_delivery_urls =
             env.get(&settings::OPERATOR_LISTENERS).map_err(get)?;
         let storage_usage_delivery_url = env.get(&settings::STORAGE_USAGE_URL).map_err(get)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::parse_parts(
-            env.get(&settings::OPENSEARCH_URL).map_err(get)?,
-            env.get(&settings::OPENSEARCH_USERNAME).map_err(get)?,
-            env.get(&settings::OPENSEARCH_PASSWORD).map_err(get)?,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let aws_region = match env.get(&settings::AWS_REGION).map_err(get)? {
-            Some(region) if !region.trim().is_empty() => Some(region),
-            _ => env.get(&settings::AWS_DEFAULT_REGION).map_err(get)?,
-        };
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_aws_sigv4(
-            opensearch,
-            env.get(&settings::OPENSEARCH_AWS_SIGV4_SERVICE)
-                .map_err(get)?,
-            env.get(&settings::OPENSEARCH_AWS_REGION).map_err(get)?,
-            aws_region,
-        )
-        .map_err(ConfigError::InvalidValue)?;
-        let opensearch = buzz_search::opensearch::OpenSearchConfig::with_index_settings(
-            opensearch,
-            env.get(&settings::OPENSEARCH_INDEX_SHARDS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REPLICAS).map_err(get)?,
-            env.get(&settings::OPENSEARCH_INDEX_REFRESH_INTERVAL)
-                .map_err(get)?,
-        )
+        let opensearch_settings = [
+            &settings::OPENSEARCH_URL,
+            &settings::OPENSEARCH_USERNAME,
+            &settings::OPENSEARCH_PASSWORD,
+            &settings::AWS_REGION,
+            &settings::AWS_DEFAULT_REGION,
+            &settings::OPENSEARCH_AWS_SIGV4_SERVICE,
+            &settings::OPENSEARCH_AWS_REGION,
+            &settings::OPENSEARCH_INDEX_SHARDS,
+            &settings::OPENSEARCH_INDEX_REPLICAS,
+            &settings::OPENSEARCH_INDEX_REFRESH_INTERVAL,
+        ];
+        let opensearch = buzz_search::opensearch::OpenSearchConfig::from_lookup(|name| {
+            let setting = opensearch_settings
+                .iter()
+                .find(|setting| setting.name == name)
+                .ok_or_else(|| format!("{name} is not declared as a startup setting"))?;
+            env.get(setting)
+        })
         .map_err(ConfigError::InvalidValue)?;
         let search_indexer_workers = env.get(&settings::SEARCH_INDEXER_WORKERS).map_err(get)?;
         let search_indexer_batch_size =
@@ -1517,10 +1512,6 @@ mod tests {
         let url = ("BUZZ_OPENSEARCH_URL", "http://localhost:9200");
         let shards = ("BUZZ_OPENSEARCH_INDEX_SHARDS", "3");
         let refresh = ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "5s");
-        let aoss = [
-            ("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss"),
-            ("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1"),
-        ];
         let index_settings = config(&[
             url,
             shards,
@@ -1544,21 +1535,16 @@ mod tests {
             "zero shards is a startup error"
         );
         assert!(config(&[shards]).is_err(), "index settings need a URL");
+        let serverless = config(&[
+            url,
+            ("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE", "aoss"),
+            ("BUZZ_OPENSEARCH_AWS_REGION", "us-east-1"),
+        ])
+        .expect_err("OpenSearch Serverless is a startup error");
         assert!(
-            config(&[url, shards, aoss[0], aoss[1]]).is_err(),
-            "shards with aoss signing is a startup error"
+            format!("{serverless:#}").contains("BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE must be es"),
+            "{serverless:#}"
         );
-        let serverless = config(&[url, refresh, aoss[0], aoss[1]])
-            .expect("aoss signing with a refresh interval alone")
-            .opensearch
-            .expect("opensearch enabled")
-            .index_settings;
-        assert_eq!(
-            (serverless.shards, serverless.replicas),
-            (None, None),
-            "Serverless takes no counts"
-        );
-        assert_eq!(serverless.refresh_interval, "5s");
         assert!(
             config(&[url, ("BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL", "-1")]).is_err(),
             "refresh -1 is a startup error"
