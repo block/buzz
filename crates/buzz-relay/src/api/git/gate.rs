@@ -173,6 +173,7 @@ pub(super) async fn push(
     brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     attested: bool,
+    trace_checks: bool,
 ) -> Result<Decision, axum::response::Response> {
     let legacy = match authority.role {
         Some(role) => buzz_core::git_perms::evaluate_push(updates, role, &authority.rules),
@@ -194,6 +195,7 @@ pub(super) async fn push(
         scan,
         authority.open,
         attested,
+        trace_checks,
     )
     .await
     .map_err(|e| {
@@ -311,6 +313,7 @@ pub(super) async fn decide(
     scan: gate::Scan,
     open: bool,
     attested: bool,
+    trace_checks: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
     let subjects: Vec<_> = updates
@@ -363,9 +366,29 @@ pub(super) async fn decide(
         };
         vec![prior; updates.len()]
     };
-    assemble(
+    let mut decision = assemble(
         &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open, attested,
-    )
+    )?;
+    if trace_checks {
+        decision.checks.requirements = updates
+            .iter()
+            .map(|u| {
+                let wanted = required_checks(&policy, u)
+                    .into_iter()
+                    .map(|c| {
+                        let keys = c.producers.into_iter().map(String::from).collect();
+                        (c.name.to_string(), c.context, keys)
+                    })
+                    .collect();
+                (u.ref_name.clone(), wanted)
+            })
+            .collect();
+        decision.checks.statements = rows
+            .into_iter()
+            .filter(|row| !matches!(row.evidence.body, EvidenceBody::Approval { .. }))
+            .collect();
+    }
+    Ok(decision)
 }
 
 /// The pusher as the land read it.
@@ -478,7 +501,6 @@ fn assemble(
     }
 
     let mut posts = Vec::new();
-    let mut statements = Vec::new();
     for row in rows {
         let e = &row.evidence;
         let seq = u64::try_from(row.seq)
@@ -519,21 +541,7 @@ fn assemble(
             status,
         });
         post_seqs.push(seq);
-        statements.push(row.clone());
     }
-    let requirements = updates
-        .iter()
-        .map(|u| {
-            let wanted = required_checks(policy, u)
-                .into_iter()
-                .map(|c| {
-                    let keys = c.producers.into_iter().map(String::from).collect();
-                    (c.name.to_string(), c.context, keys)
-                })
-                .collect();
-            (u.ref_name.clone(), wanted)
-        })
-        .collect();
     let (mut approvals, mut approval_seqs) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
         // Under NIP-FI every approval is a human slot (`reviews`, and the
@@ -624,10 +632,7 @@ fn assemble(
     Ok(Decision {
         verdict,
         counted,
-        checks: CheckInputs {
-            requirements,
-            statements,
-        },
+        checks: CheckInputs::default(),
         heads,
     })
 }

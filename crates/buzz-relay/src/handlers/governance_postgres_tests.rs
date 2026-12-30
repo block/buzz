@@ -470,6 +470,52 @@ async fn evidence_rows(state: &crate::state::AppState, tenant: &buzz_core::Tenan
     .unwrap()
 }
 
+/// A no-op leaves no event id in the audit log. A stale first submission
+/// of that status is indistinguishable from a retry.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn accepted_check_noops_survive_the_freshness_window() {
+    use CheckStatus::*;
+    let (state, tenant, keys, subject) = fixture().await;
+    let statement = |run, status, at| {
+        Evidence {
+            body: EvidenceBody::CheckRun {
+                name: "ci".into(),
+                run,
+                status,
+            },
+            ..subject.clone()
+        }
+        .builder()
+        .unwrap()
+        .custom_created_at(nostr::Timestamp::from(at))
+        .sign_with_keys(&keys)
+        .unwrap()
+    };
+    let submit = |event| ingest_event(&state, &tenant, event, auth(&keys));
+    let now = nostr::Timestamp::now().as_secs();
+    let terminal = statement(2, Passed, now);
+    let at = now - 121;
+    let duplicate = statement(2, Passed, at);
+    let late = statement(2, Pending, at);
+    assert_ne!(terminal.id, duplicate.id);
+    assert!(submit(terminal).await.unwrap().accepted);
+    assert_eq!(evidence_rows(&state, &tenant).await, 1);
+
+    // A new run at the same timestamp must still be rejected.
+    assert!(matches!(
+        submit(statement(3, Pending, at)).await,
+        Err(super::ingest::IngestError::Rejected(reason)) if reason.contains("stale evidence")
+    ));
+    let duplicate = submit(duplicate).await.map(|r| r.accepted);
+    let late = submit(late).await.map(|r| r.accepted);
+    assert!(
+        matches!(duplicate, Ok(true)) && matches!(late, Ok(true)),
+        "duplicate pass: {duplicate:?}, late pending: {late:?}"
+    );
+    assert_eq!(evidence_rows(&state, &tenant).await, 1);
+}
+
 /// Within a run, a re-signed status and a late pending are accepted and
 /// append nothing; a contradicting terminal is refused; a lower run is
 /// history. A new version 1 check result is refused.

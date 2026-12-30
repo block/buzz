@@ -1927,6 +1927,7 @@ mod external_infra {
                         brought.per_ref.as_deref(),
                         scan.verdict,
                         issuer_until.is_some(),
+                        self.state.land_tracer.enabled(),
                     )
                     .await
                 },

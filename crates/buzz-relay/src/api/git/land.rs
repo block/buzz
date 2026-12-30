@@ -1030,7 +1030,7 @@ struct Trace<'a> {
     community: String,
     repo: String,
     actor: String,
-    decided: std::cell::RefCell<Vec<(String, trace::LandVerdict, Counted)>>,
+    decided: std::cell::RefCell<Vec<(String, trace::LandVerdict)>>,
 }
 
 mod trace_id {
@@ -1079,6 +1079,10 @@ impl<'a> Trace<'a> {
         checks: Option<&CheckInputs>,
         authority: trace::Authority,
     ) {
+        if !self.tracer.enabled() {
+            return;
+        }
+        let empty = Counted::default();
         for (git_ref, base, tip) in &self.refs {
             let verdict = if denials.iter().any(|d| &d.ref_name == git_ref) {
                 trace::LandVerdict::Deny
@@ -1088,13 +1092,8 @@ impl<'a> Trace<'a> {
                 // The push lands whole or not at all.
                 trace::LandVerdict::Deny
             };
-            let c = counted.get(git_ref).cloned().unwrap_or_default();
-            self.decided
-                .borrow_mut()
-                .push((git_ref.clone(), verdict, c.clone()));
-            if !self.tracer.enabled() {
-                continue;
-            }
+            let c = counted.get(git_ref).unwrap_or(&empty);
+            self.decided.borrow_mut().push((git_ref.clone(), verdict));
             self.record(LandAction::Decide {
                 push: self.push.clone(),
                 repo: buzz_conformance::OpaqueId(self.repo.clone()),
@@ -1204,7 +1203,7 @@ impl<'a> Trace<'a> {
                 .map(|v| buzz_conformance::OpaqueId(v.to_string()))
                 .collect()
         };
-        for (git_ref, verdict, _) in self.decided.borrow().iter() {
+        for (git_ref, verdict) in self.decided.borrow().iter() {
             self.record(LandAction::Receipt {
                 push: self.push.clone(),
                 git_ref: git_ref.clone(),

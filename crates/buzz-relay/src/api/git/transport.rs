@@ -2546,6 +2546,7 @@ async fn finalize_push_inner(
                 scan.verdict,
                 // A verified assertion admitted the push only in Enforce.
                 ctx.issuer_until.is_some(),
+                state.land_tracer.enabled(),
             )
             .await
         },
