@@ -796,8 +796,8 @@ fn build_query_events_sql(
     // A per-channel read scopes each lateral to one channel of the set.
     if per_channel.is_some() {
         qb.push(" AND channel_id = c.ch");
-    } else if unnests_channel_scope(q) {
-        push_unnested_channel_scope(&mut qb, col_prefix, q);
+    } else if let Some(ids) = unnested_channel_scope(q) {
+        push_unnested_channel_scope(&mut qb, ids);
     } else {
         push_channel_scope(&mut qb, col_prefix, q);
     }
@@ -1536,43 +1536,48 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
 /// Unnesting the set hides its ids from the planner, at a cost: each partition
 /// with a row to test hashes the set again, 1 to 2 ms at that size. So a read
 /// that Postgres already ran from a cached generic plan, which plans nothing,
-/// gets a few milliseconds slower (a `#p` page) up to about 16 ms (an author's
-/// page from every partition).
+/// can get slower: up to about 25 ms for a page that reads every partition.
 ///
-/// Below this size, JIT can cost more than the planning it saves: the hashes
-/// raise the estimated cost of a `#p` read of every partition over the JIT
-/// threshold. At 4,000 channels that read was slower in total; at 6,000 every
-/// page planned with its values was as fast or faster.
+/// The gain grows with the set. From this size up, every eligible page shape
+/// timed was faster when planned with its values, with JIT on and off, but for
+/// one: with JIT on, a Git visibility read compiles for seconds in either form,
+/// and the hashes make that about 12% longer. Smaller sets take less time to
+/// plan and keep the array test.
+///
+/// The hash must fit in `work_mem * hash_mem_multiplier`, or Postgres scans the
+/// whole set for each row. The Postgres 16 defaults (4 MB, 2) hold about
+/// 200,000 ids; 1 MB holds about 50,000.
 const UNNESTED_CHANNEL_SCOPE_MIN: usize = 6_000;
 
-/// Whether a page read of `q` hides its access scope from the planner
+/// The access scope of a page read that hides it from the planner
 /// ([`push_unnested_channel_scope`]).
 ///
 /// Only an access scope qualifies: it is `<channel-less> OR <in set>`, and the
 /// `OR` keeps the subquery a hashed filter. In an explicit `#h` set the
 /// subquery stands alone, so Postgres turns it into a join, and a page that
-/// took 13 ms took 1.9 s. COUNT keeps [`push_channel_scope`] at any size: it
-/// reads every match, so the row estimate decides its plan.
-fn unnests_channel_scope(q: &EventQuery) -> bool {
-    q.channel_ids_include_global
-        && q.channel_ids
-            .as_ref()
-            .is_some_and(|ids| ids.len() >= UNNESTED_CHANNEL_SCOPE_MIN)
+/// took 13 ms took 1.9 s.
+///
+/// A `#p` page keeps the array test: the hashes raise its estimated cost, which
+/// can turn on JIT or replace its nested loops with a scan of every partition.
+/// So does [`count_events_sql`], which reads every match, so the row estimate
+/// decides its plan. A COUNT that falls back to a page read is a page here.
+fn unnested_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
+    let ids = q.channel_ids.as_deref()?;
+    let eligible = q.channel_ids_include_global
+        && q.p_tag_hex.is_none()
+        && ids.len() >= UNNESTED_CHANNEL_SCOPE_MIN;
+    eligible.then_some(ids)
 }
 
 // scope-lint: manual: pushes a channel_id test only; the subquery reads only the bound array
 /// [`push_channel_scope`] for a large access scope
-/// ([`unnests_channel_scope`]): the same rows, from a set the planner does not
+/// ([`unnested_channel_scope`]): the same rows, from a set the planner does not
 /// estimate id by id.
-fn push_unnested_channel_scope(
-    qb: &mut QueryBuilder<sqlx::Postgres>,
-    col_prefix: &str,
-    q: &EventQuery,
-) {
+fn push_unnested_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, ids: &[Uuid]) {
     qb.push(" AND (")
-        .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")))
-        .push(format!(" OR {col_prefix}channel_id IN (SELECT unnest("))
-        .push_bind(q.channel_ids.clone().unwrap_or_default())
+        .push(crate::channel_less_sql("channel_id"))
+        .push(" OR channel_id IN (SELECT unnest(")
+        .push_bind(ids.to_vec())
         .push("::uuid[])))");
 }
 
@@ -4143,22 +4148,23 @@ mod e_tag_filter_shape_tests {
     }
 
     /// Only a page with a large access scope hides the set from the planner,
-    /// for plain, `#p` and `#e` reads. An explicit `#h` set never does (the
-    /// subquery would become a join), nor does a COUNT, and every size on one
-    /// side of the limit shares one SQL text. The sizes are literals: a lower
-    /// limit made some `#p` reads slower, so moving it needs new measurements.
-    /// Mutation: drop either test in `unnests_channel_scope`, or its branch in
+    /// for plain and `#e` reads. An explicit `#h` set never does (the subquery
+    /// would become a join), nor does a `#p` page (its plan can get slower) or
+    /// `count_events_sql`, and every size on one side of the limit shares one
+    /// SQL text. The sizes are literals: moving the limit needs new timings.
+    /// Mutation: drop any test in `unnested_channel_scope`, or its branch in
     /// `build_query_events_sql` → RED.
     #[test]
     fn only_a_large_access_scoped_page_unnests_its_channels() {
         type Shape = fn(&mut EventQuery);
-        let shapes: [(&str, Shape); 3] = [
-            ("", |_| ()),
-            ("e.", |q| q.p_tag_hex = Some("ab".repeat(32))),
-            ("", |q| q.e_tags = Some(vec!["cd".repeat(32)])),
+        let shapes: [(bool, Shape); 3] = [
+            (true, |_| ()),
+            (false, |q| q.p_tag_hex = Some("ab".repeat(32))),
+            (true, |q| q.e_tags = Some(vec!["cd".repeat(32)])),
         ];
-        for (prefix, shape) in shapes {
+        for (eligible, shape) in shapes {
             for include_global in [true, false] {
+                let unnests = eligible && include_global;
                 let sql = |n: usize| {
                     let mut q = EventQuery::for_community(CommunityId::from_uuid(Uuid::nil()));
                     shape(&mut q);
@@ -4172,16 +4178,12 @@ mod e_tag_filter_shape_tests {
                         count_events_sql(&q, false).sql().as_str().to_owned(),
                     )
                 };
-                let unnested = format!(" OR {prefix}channel_id IN (SELECT unnest($");
+                let unnested = "channel_id IN (SELECT unnest($";
                 let (small, _) = sql(5_999);
-                assert!(!small.contains(&unnested), "{small}");
+                assert!(!small.contains(unnested), "{small}");
                 let (large, count) = sql(6_000);
-                assert_eq!(large.contains(&unnested), include_global, "{large}");
-                assert_eq!(
-                    large.contains(&format!("{prefix}channel_id = ANY($")),
-                    !include_global,
-                    "{large}"
-                );
+                assert_eq!(large.contains(unnested), unnests, "{large}");
+                assert_eq!(large.contains("channel_id = ANY($"), !unnests, "{large}");
                 assert!(!count.contains("unnest("), "{count}");
                 assert_eq!(large, sql(6_001).0);
             }
@@ -4667,8 +4669,8 @@ mod postgres_tests {
 
     /// A page whose access scope is large enough to unnest returns exactly the
     /// rows in the reader's channels and the channel-less rows, newest first,
-    /// for plain, `#p` and `#e` reads, and never a row in another channel. The
-    /// set stays a hashed filter: no join, and no scan of the set per row.
+    /// for plain and `#e` reads, and never a row in another channel. The set
+    /// stays a hashed filter: no join, and no scan of the set per row.
     /// Mutation: return `<channel-less>` alone or drop the scope in
     /// `push_unnested_channel_scope`, or push its subquery without the `OR` → RED.
     #[tokio::test]
@@ -4681,7 +4683,6 @@ mod postgres_tests {
         let readable = make_test_channel(&pool, community_uuid, None).await;
         let hidden = make_test_channel(&pool, community_uuid, None).await;
         let author = Keys::generate();
-        let target = "ab".repeat(32);
         let root = "cd".repeat(32);
         let now = Utc::now().timestamp() as u64;
         let mut expected = Vec::new();
@@ -4693,10 +4694,7 @@ mod postgres_tests {
             (5, Scope::Channel(community, readable), true),
         ] {
             let event = EventBuilder::new(Kind::Custom(9), format!("{age} s old"))
-                .tags([
-                    Tag::parse(["p", target.as_str()]).expect("p tag"),
-                    Tag::parse(["e", root.as_str()]).expect("e tag"),
-                ])
+                .tags([Tag::parse(["e", root.as_str()]).expect("e tag")])
                 .custom_created_at(nostr::Timestamp::from(now - age))
                 .sign_with_keys(&author)
                 .expect("sign");
@@ -4712,10 +4710,9 @@ mod postgres_tests {
         ids.push(readable);
 
         let mut conn = pool.acquire().await.expect("acquire");
-        for shape in ["plain", "#p", "#e"] {
+        for shape in ["plain", "#e"] {
             let q = EventQuery {
                 kinds: Some(vec![9]),
-                p_tag_hex: (shape == "#p").then(|| target.clone()),
                 e_tags: (shape == "#e").then(|| vec![root.clone()]),
                 channel_ids: Some(ids.clone()),
                 ..EventQuery::for_community(community)
