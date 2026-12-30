@@ -124,7 +124,7 @@ jq -r '.shapes[] | .shape as $s | .probes as $n | .engines | to_entries[]
 | Rule | Meaning |
 | --- | --- |
 | `exact_text_first` | Searching a message's whole text finds it first |
-| `filter_subset` | Filtered hits satisfy the filter, and are found without it too |
+| `filter_subset` | Of the hits without a filter, the filter keeps those that satisfy it, and no others |
 | `newest_same_set` | Sorted by newest, both engines find the same messages, in order |
 | `short_beats_scattered` | A short message with both words ranks above a long one where they are far apart |
 
@@ -137,6 +137,9 @@ expected:
   `https:` apart from the rest in a query, but not in a message.
 - A check is `inconclusive` when a search matches 500 messages or more, since
   neither engine returns more than that.
+
+Each check on live messages starts from one message, and fails if the search
+doesn't find that message. One changed during the check is `inconclusive`.
 
 A check whose search fails twice is `inconclusive` too, and the run goes on. One
 such check on the canary keeps its verdict from being `pass`, so run it again.

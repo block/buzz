@@ -1,7 +1,7 @@
 //! Rules any sound engine follows. Breaking one is a defect to explain, not
 //! a matter of taste.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use buzz_db::search::{AuthorFilter, AuthorKind};
@@ -34,12 +34,13 @@ const FIRST_HITS: u32 = 10;
 pub enum Invariant {
     /// Searching a message's whole text finds it, or a copy of it, first.
     ExactTextFirst,
-    /// Filtered hits satisfy the filter and are among the unfiltered hits.
+    /// The filtered hits are those unfiltered hits that satisfy the filter.
     /// On the canary they are exactly the expected ones.
     FilterSubset,
     /// Sorted by newest, both engines return the same messages, newest
-    /// first. On live messages, OpenSearch returns at least Postgres's: it
-    /// also matches other forms of a word.
+    /// first. On live messages, each returns the one the search came from,
+    /// and OpenSearch at least Postgres's: it also matches other forms of a
+    /// word.
     NewestSameSet,
     /// A short message with both words ranks above a long one with the same
     /// words far apart. Canary only.
@@ -257,6 +258,7 @@ impl Checks {
 }
 
 const CUT_PAGE: &str = "too many matches to see them all";
+const CHANGED: &str = "the message changed during the check";
 
 impl Evaluator<'_> {
     /// Check every rule on `engines`, on the canary and on live messages.
@@ -513,11 +515,25 @@ impl Evaluator<'_> {
                     continue;
                 }
             };
+            let mut unfiltered = unfiltered;
+            let mut filtered = Vec::new();
             for filter in Filter::around(target) {
                 let search = filter.apply(everything, self.relay);
-                let finding = match self.search(engine, &search, checks).await? {
-                    Ok(filtered) => filter_subset(&unfiltered, &filtered, &filter),
-                    Err(failed) => failed,
+                filtered.push((filter, self.search(engine, &search, checks).await?));
+            }
+            // Read after every search, so a message changed between two of
+            // them isn't one the filter lost or added.
+            let pages = filtered
+                .iter_mut()
+                .filter_map(|(_, page)| page.as_mut().ok());
+            let target = self
+                .recheck(key(target), pages.chain([&mut unfiltered]))
+                .await?;
+            for (filter, page) in filtered {
+                let finding = match (page, &target) {
+                    (Err(failed), _) => failed,
+                    (Ok(_), Err(_)) => Finding::unknown(CHANGED),
+                    (Ok(page), Ok(target)) => filter_subset(&unfiltered, &page, &filter, target),
                 };
                 add(checks, finding);
             }
@@ -537,25 +553,20 @@ impl Evaluator<'_> {
         for &engine in engines {
             pages.insert(engine, self.search(engine, &newest, checks).await?);
         }
-        let postgres = match pages.get(&Engine::Postgres) {
-            // Read after every engine has searched, so a message deleted
-            // between two searches isn't one the later engine missed.
-            Some(Ok(page)) => {
-                let keys: Vec<_> = page.hits.iter().map(key).collect();
-                Some(Ok((page, self.listed(&keys).await?)))
-            }
-            Some(Err(failed)) => Some(Err(failed)),
-            None => None,
-        };
+        // Read after every engine has searched, so a message deleted between
+        // two searches isn't one the later engine missed.
+        let found = pages.values_mut().filter_map(|page| page.as_mut().ok());
+        let now = self.recheck(key(target), found).await?;
         for (&engine, page) in &pages {
-            let finding = match (page, &postgres) {
-                (Err(failed), _) => failed.clone(),
-                (Ok(page), Some(Ok((postgres, readable)))) if engine == Engine::OpenSearch => {
-                    newest_holds(page, postgres, readable)
+            let finding = match (page, &now, pages.get(&Engine::Postgres)) {
+                (Err(failed), _, _) => failed.clone(),
+                (Ok(_), Err(_), _) => Finding::unknown(CHANGED),
+                (Ok(page), Ok(target), None) => newest_holds(page, None, target),
+                (Ok(page), Ok(target), Some(Ok(postgres))) => {
+                    newest_holds(page, Some(postgres), target)
                 }
                 // There is nothing to compare OpenSearch's hits with.
-                (Ok(_), Some(Err(failed))) => (*failed).clone(),
-                (Ok(page), _) => newest_first(page),
+                (Ok(_), _, Some(Err(failed))) => failed.clone(),
             };
             checks.add(
                 Invariant::NewestSameSet,
@@ -582,7 +593,7 @@ impl Evaluator<'_> {
         };
         Ok(match self.recheck(key(target), [&mut page]).await? {
             Ok(target) => exact_text_first(&page, &target),
-            Err(_) => Finding::unknown("the message changed during the check"),
+            Err(_) => Finding::unknown(CHANGED),
         })
     }
 }
@@ -723,11 +734,20 @@ fn exact_filter(unfiltered: &Page, filtered: &Page, expected: &HashSet<[u8; 32]>
     }
 }
 
-fn filter_subset(unfiltered: &Page, filtered: &Page, filter: &Filter) -> Finding {
+/// On live messages the filtered hits are the unfiltered ones that satisfy
+/// the filter, `target`, which both searches came from, among them. An edit
+/// between two searches can add or remove a match, so an edited message
+/// breaks neither.
+fn filter_subset(
+    unfiltered: &Page,
+    filtered: &Page,
+    filter: &Filter,
+    target: &EvalMessage,
+) -> Finding {
     if !filtered.complete(FULL_PAGE) {
         return Finding::unknown(CUT_PAGE);
     }
-    let all = unfiltered.ids();
+    let (all, kept) = (unfiltered.ids(), filtered.ids());
     let mut wrong = Vec::new();
     let mut extra = Vec::new();
     for hit in &filtered.hits {
@@ -743,7 +763,21 @@ fn filter_subset(unfiltered: &Page, filtered: &Page, filter: &Filter) -> Finding
     } else if !extra.is_empty() {
         Finding::fail("found only with the filter", extra)
     } else {
-        Finding::PASS
+        let missing: Vec<_> = unfiltered
+            .hits
+            .iter()
+            .chain([target])
+            .filter(|hit| filter.keeps(hit) && !hit.edited && !kept.contains(&hit.event_id))
+            .map(|hit| hit.event_id)
+            .collect();
+        if !missing.is_empty() {
+            Finding::fail("the filter loses a message it should keep", missing)
+        } else if !all.contains(&target.event_id) {
+            // An engine that finds nothing satisfies any filter.
+            Finding::unknown("the message is not found without the filter")
+        } else {
+            Finding::PASS
+        }
     }
 }
 
@@ -768,26 +802,25 @@ fn exact_newest(page: &Page, expected: &HashSet<[u8; 32]>) -> Finding {
     newest_first(page)
 }
 
-/// Every Postgres hit that was never edited is an OpenSearch hit. Edits
-/// differ rightly: Postgres searches a message's first text and OpenSearch
-/// its latest. `readable` holds the Postgres hits as they are now.
-fn newest_holds(
-    opensearch: &Page,
-    postgres: &Page,
-    readable: &HashMap<[u8; 32], EvalMessage>,
-) -> Finding {
-    if !opensearch.complete(FULL_PAGE) || !postgres.complete(FULL_PAGE) {
+/// `page` holds `target`, which the search came from, and every hit of
+/// `postgres` that was never edited. Edits differ rightly: Postgres searches
+/// a message's first text and OpenSearch its latest.
+fn newest_holds(page: &Page, postgres: Option<&Page>, target: &EvalMessage) -> Finding {
+    if !page.complete(FULL_PAGE) || postgres.is_some_and(|page| !page.complete(FULL_PAGE)) {
         return Finding::unknown(CUT_PAGE);
     }
-    let found = opensearch.ids();
+    let found = page.ids();
+    if !found.contains(&target.event_id) {
+        return Finding::fail("not found", Vec::new());
+    }
     let missing: Vec<_> = postgres
-        .hits
-        .iter()
+        .into_iter()
+        .flat_map(|page| &page.hits)
+        .filter(|hit| !hit.edited && !found.contains(&hit.event_id))
         .map(|hit| hit.event_id)
-        .filter(|id| !found.contains(id) && readable.get(id).is_some_and(|hit| !hit.edited))
         .collect();
     if missing.is_empty() {
-        newest_first(opensearch)
+        newest_first(page)
     } else {
         Finding::fail("messages Postgres finds are missing", missing)
     }
@@ -915,15 +948,36 @@ mod tests {
     #[test]
     fn a_live_filter_must_hold_for_every_hit_and_add_none() {
         let filter = Filter::From(AuthorKind::Person);
-        let outcome = |filtered: &Page| filter_subset(&page(&[1, 2]), filtered, &filter).outcome;
-        assert_eq!(outcome(&page(&[1])), Outcome::Pass);
+        let outcome =
+            |filtered: &Page| filter_subset(&page(&[1, 2]), filtered, &filter, &person(1)).outcome;
+        assert_eq!(outcome(&page(&[2, 1])), Outcome::Pass);
         let mut agent = page(&[1, 2]);
         agent.hits[1].author = AuthorKind::Agent;
         assert_eq!(outcome(&agent), Outcome::Fail);
-        let mut found_late = page(&[1, 3]);
+        let mut found_late = page(&[1, 2, 3]);
         assert_eq!(outcome(&found_late), Outcome::Fail, "not found unfiltered");
-        found_late.hits[1].edited = true;
+        found_late.hits[2].edited = true;
         assert_eq!(outcome(&found_late), Outcome::Pass, "edited meanwhile");
+    }
+
+    #[test]
+    fn a_live_filter_must_keep_every_hit_it_fits() {
+        let filter = Filter::From(AuthorKind::Person);
+        let outcome = |unfiltered: &Page, filtered: &[u8], filter: &Filter| {
+            filter_subset(unfiltered, &page(filtered), filter, &person(1)).outcome
+        };
+        let mut both = page(&[1, 2]);
+        assert_eq!(outcome(&both, &[], &filter), Outcome::Fail);
+        assert_eq!(outcome(&both, &[2], &filter), Outcome::Fail);
+        assert_eq!(outcome(&both, &[1], &filter), Outcome::Fail);
+        both.hits[1].edited = true;
+        assert_eq!(outcome(&both, &[1], &filter), Outcome::Pass, "edited");
+        // An engine that finds nothing at all.
+        assert_eq!(outcome(&page(&[]), &[], &filter), Outcome::Fail);
+        // This filter rightly leaves the message out, if it was ever in.
+        let agents = Filter::From(AuthorKind::Agent);
+        assert_eq!(outcome(&both, &[], &agents), Outcome::Pass);
+        assert_eq!(outcome(&page(&[]), &[], &agents), Outcome::Inconclusive);
     }
 
     #[test]
@@ -941,22 +995,28 @@ mod tests {
 
     #[test]
     fn newest_needs_complete_pages_every_postgres_hit_and_the_order() {
-        let mut edited = person(4);
-        edited.edited = true;
-        let all = [person(1), person(2), edited]
-            .map(|message| (message.event_id, message))
-            .into_iter()
-            .collect();
-        let outcome =
-            |opensearch: &Page, postgres: &Page| newest_holds(opensearch, postgres, &all).outcome;
+        let outcome = |opensearch: &Page, postgres: &Page| {
+            newest_holds(opensearch, Some(postgres), &person(2)).outcome
+        };
         assert_eq!(outcome(&page(&[3, 2, 1]), &page(&[2, 1])), Outcome::Pass);
-        assert_eq!(outcome(&page(&[2]), &page(&[4, 2])), Outcome::Pass);
+        let mut edited = page(&[4, 2]);
+        assert_eq!(outcome(&page(&[2]), &edited), Outcome::Fail);
+        edited.hits[0].edited = true;
+        assert_eq!(outcome(&page(&[2]), &edited), Outcome::Pass);
         assert_eq!(outcome(&page(&[2]), &page(&[2, 1])), Outcome::Fail);
         assert_eq!(outcome(&page(&[1, 2]), &page(&[2, 1])), Outcome::Fail);
         let mut cut = page(&[2, 1]);
         cut.raw = 500;
         assert_eq!(outcome(&cut, &page(&[2, 1])), Outcome::Inconclusive);
         assert_eq!(outcome(&page(&[2]), &cut), Outcome::Inconclusive);
+        // Neither engine may lose the message the search came from.
+        assert_eq!(outcome(&page(&[]), &page(&[])), Outcome::Fail);
+        let alone = |page: &Page| newest_holds(page, None, &person(2)).outcome;
+        assert_eq!(alone(&page(&[2, 1])), Outcome::Pass);
+        assert_eq!(alone(&page(&[1, 2])), Outcome::Fail);
+        assert_eq!(alone(&page(&[1])), Outcome::Fail);
+        assert_eq!(alone(&page(&[])), Outcome::Fail);
+        assert_eq!(alone(&cut), Outcome::Inconclusive);
         assert_eq!(
             exact_newest(&page(&[2]), &ids(&[1, 2])).outcome,
             Outcome::Fail

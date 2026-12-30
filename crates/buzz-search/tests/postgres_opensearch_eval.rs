@@ -743,15 +743,27 @@ async fn failing_opensearch(
     index: &SearchIndex,
     fails: impl Fn(usize) -> bool + Clone + Send + Sync + 'static,
 ) -> (SearchIndex, Arc<AtomicUsize>) {
+    proxied_opensearch(index, move |search| std::future::ready(fails(search))).await
+}
+
+/// The same, where `fails` can take its time before the search is made.
+async fn proxied_opensearch<F, Fut>(
+    index: &SearchIndex,
+    fails: F,
+) -> (SearchIndex, Arc<AtomicUsize>)
+where
+    F: Fn(usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = bool> + Send,
+{
     let real = search_suite::opensearch_url();
     let searches = Arc::new(AtomicUsize::new(0));
     let asked = searches.clone();
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let search = searches.fetch_add(1, Ordering::SeqCst);
-        let refused = fails(search);
+        let refused = fails.clone();
         let url = format!("{}{}", real.trim_end_matches('/'), request.uri());
         async move {
-            if refused {
+            if refused(search).await {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
             }
             let body = axum::body::to_bytes(request.into_body(), usize::MAX);
@@ -912,6 +924,92 @@ async fn a_canary_that_cannot_be_looked_up_is_inconclusive() {
     };
     assert_eq!(report.counts.iter().filter(live).count(), 1);
     world.close().await;
+}
+
+/// An engine that finds nothing breaks no filter and no order, and finds no
+/// message of ours either.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn an_engine_that_finds_nothing_passes_no_live_check() {
+    let world = World::new().await;
+    world.seed().await;
+    let empty = fake_opensearch(&[], |_| async {}).await;
+    let report = world.invariants_with(empty).await;
+    for invariant in Invariant::ALL {
+        if invariant == Invariant::ShortBeatsScattered {
+            continue;
+        }
+        let counts = report.counts.iter().find(|c| {
+            (c.invariant, c.source, c.engine) == (invariant, Source::Live, Engine::OpenSearch)
+        });
+        let counts = counts.expect("live checks");
+        assert!(counts.pass == 0 && counts.fail > 0, "{counts:?}");
+    }
+    world.close().await;
+}
+
+/// A message deleted or edited between two searches is in one page and not
+/// in the other, which is no engine's fault.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_message_changed_during_a_live_check_is_no_failure() {
+    let world = Arc::new(World::new().await);
+    let text = "the deploy of brambleqa waits for tolberqa";
+    let changed = world.post(&world.person, world.channel, text, DAY).await;
+    world
+        .post(&world.person, world.channel, text, 2 * DAY)
+        .await;
+    world.index_all().await;
+    let sql = |sql: &'static str| {
+        let world = world.clone();
+        async move {
+            sqlx::query(sql)
+                .bind(world.community.as_uuid())
+                .bind(changed.to_vec())
+                .execute(&world.pool)
+                .await
+                .expect("change the message");
+        }
+    };
+    let undo = "DELETE FROM events WHERE community_id = $1 AND kind = 40003 AND $2 IS NOT NULL";
+    let undelete = "UPDATE events SET deleted_at = NULL WHERE community_id = $1 AND id = $2";
+
+    let (index, asked) = failing_opensearch(&world.index, |_| false).await;
+    let failed = |report: &InvariantReport| -> Vec<_> {
+        let problems = report.problems.iter();
+        problems
+            .filter(|problem| problem.outcome == Outcome::Fail)
+            .cloned()
+            .collect()
+    };
+    assert_eq!(failed(&world.invariants_with(index).await), []);
+    for delete in [true, false] {
+        for at in 0..asked.load(Ordering::SeqCst) {
+            let of = world.clone();
+            let (index, _) = proxied_opensearch(&world.index, move |search| {
+                let world = of.clone();
+                async move {
+                    if search == at && delete {
+                        sqlx::query("UPDATE events SET deleted_at = now() WHERE id = $1")
+                            .bind(changed.to_vec())
+                            .execute(&world.pool)
+                            .await
+                            .expect("delete");
+                    } else if search == at {
+                        world.edit(changed).await;
+                    }
+                    false
+                }
+            })
+            .await;
+            let report = world.invariants_with(index).await;
+            assert_eq!(failed(&report), [], "delete {delete} at search {at}");
+            assert_eq!(report.stopped, None);
+            sql(undo).await;
+            sql(undelete).await;
+        }
+    }
+    world.index.delete().await.expect("delete test index");
 }
 
 /// Half the results would be of one index and half of another.
