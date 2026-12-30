@@ -71,8 +71,27 @@ pub struct LabelDefinition {
     /// Applied before a new repository becomes writable.
     pub default: Option<String>,
     /// Optional highest grant level permitted for repositories carrying each value.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_max_grant",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub max_grant: BTreeMap<String, GrantAction>,
+}
+
+// NIP-GG requires strings here. Serde also accepts externally tagged
+// objects for unit variants when deserializing GrantAction directly.
+fn deserialize_max_grant<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, GrantAction>, D::Error> {
+    use serde::de::IntoDeserializer;
+
+    BTreeMap::<String, String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(value, level)| {
+            GrantAction::deserialize(level.into_deserializer()).map(|action| (value, action))
+        })
+        .collect()
 }
 
 /// Effective protected labels for a repository: its explicit `labels:<repo>`

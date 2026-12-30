@@ -57,8 +57,10 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
   resolved to.
 - Content is JSON of at most 65,536 bytes. A relay MUST reject content with a
   duplicate object key at any depth, an unknown field, an unknown `type` or
-  `op`, or a `version` other than `1`. Two clients must never read different
-  meanings from the same bytes.
+  `op`, or a `version` not defined for that kind and body type. Version `2`
+  is for `9061` check runs (`check_run`) only. Other client commands and
+  approvals use version `1`. Two clients must never read different meanings
+  from the same bytes.
 - Each named tag appears exactly once with exactly one value. A relay MUST
   reject a missing, repeated or malformed one, and any tag not listed for the
   kind. The three client kinds may carry an optional NIP-OA `auth` tag.
@@ -66,8 +68,12 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
   attestation under [NIP-OA](NIP-OA.md). The relay still applies the
   normal authorization checks, including any recorded owner link.
 - A relay MUST reject a command or evidence whose `created_at` is more than
-  120 seconds from its own clock. The exception is resubmitting an event it
-  already accepted, which it answers as accepted without applying it again.
+  120 seconds from its own clock, with two exceptions. A relay MUST answer
+  `OK true` for an event it already accepted. It MUST also answer `OK true`
+  for a check status that repeats a recorded status or reports `pending`
+  after a terminal status for the same producer, check, bound subject and
+  run, even if the event ID is new. Neither exception appends an audit row
+  or applies the event again.
 - The relay MUST reject all three client kinds from a credential that is
   limited to particular channels.
 

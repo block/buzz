@@ -820,7 +820,7 @@ async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() 
     f.link(&f.agent, Some(&f.owner)).await;
     f.role(f.channel, &f.owner, Some("admin")).await;
 
-    // A second channel + repo so we can test wildcard per-repo capping and `bind:<repo>`.
+    // A second channel + repo so we can test wildcard per-repo capping.
     let other_channel = create_channel(&f.state, &f.tenant, &f.owner, &[]).await;
     f.role(other_channel, &f.owner, Some("admin")).await;
     let other_repo = repo(&f.state, &f.tenant, &f.owner, other_channel).await;
@@ -836,7 +836,7 @@ async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() 
     .await
     .expect("prod labels");
 
-    // 1. Repo-scoped admission: manage above push ceiling on f.repo is refused; push succeeds.
+    // 1. Repo-scoped admission: manage above push ceiling on f.repo is refused.
     denied(
         f.submit(&f.grant_event(
             &f.owner,
@@ -848,13 +848,6 @@ async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() 
         .await,
         "repo-scoped manage grant above push ceiling must be refused at admission",
     );
-    f.grant(&f.owner, &f.scope(), GrantAction::Push).await;
-    f.grant(
-        &f.owner,
-        &GrantScope::Repo(other_repo.clone()),
-        GrantAction::Manage,
-    )
-    .await;
 
     // 2. Wildcard '*' manage grant is admitted uncapped and capped per repo at use.
     f.grant(&f.owner, &GrantScope::Community, GrantAction::Manage)
@@ -870,6 +863,15 @@ async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() 
         "wildcard manage grant stays admin on uncapped dev repo"
     );
 
+    // Only now add repo grants, which would mask a missing wildcard above.
+    f.grant(&f.owner, &f.scope(), GrantAction::Push).await;
+    f.grant(
+        &f.owner,
+        &GrantScope::Repo(other_repo.clone()),
+        GrantAction::Manage,
+    )
+    .await;
+
     // 3. repo_admin governance writes: agent with manage grant capped at push is
     // refused on both rules:<repo> and bind:<repo>, while uncapped repo and direct
     // channel admin succeed.
@@ -884,9 +886,14 @@ async fn delegation_cap_enforced_at_admission_wildcards_and_repo_admin_writes() 
         .await,
         "manage grant capped at push must be refused on rules:<repo>",
     );
+    // Both signers administer the destination directly. Only the capped
+    // authority on the current channel can deny the agent's bind.
+    let destination = create_channel(&f.state, &f.tenant, &f.owner, &[]).await;
+    f.role(destination, &f.owner, Some("admin")).await;
+    f.role(destination, &f.agent, Some("admin")).await;
     let bind_body = format!(
         r#"{{"version":1,"body":{{"type":"bind","channel":"{}"}}}}"#,
-        other_channel
+        destination
     );
     denied(
         govern(

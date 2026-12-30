@@ -397,7 +397,7 @@ pub(super) async fn decide(
         .chain(approvers.keys().cloned())
         .collect();
     let owners = git_land::owner_edges(tx, &keys.into_iter().collect::<Vec<_>>()).await?;
-    assemble(
+    let mut decision = assemble(
         &policy,
         repo,
         &pusher,
@@ -414,7 +414,27 @@ pub(super) async fn decide(
             attested,
             observed: authority.observed,
         },
-    )
+    )?;
+    if authority.observed {
+        decision.checks.requirements = updates
+            .iter()
+            .map(|u| {
+                let wanted = required_checks(&policy, u)
+                    .into_iter()
+                    .map(|c| {
+                        let keys = c.producers.into_iter().map(String::from).collect();
+                        (c.name.to_string(), c.context, keys)
+                    })
+                    .collect();
+                (u.ref_name.clone(), wanted)
+            })
+            .collect();
+        decision.checks.statements = rows
+            .into_iter()
+            .filter(|row| !matches!(row.evidence.body, EvidenceBody::Approval { .. }))
+            .collect();
+    }
+    Ok(decision)
 }
 
 /// How the decision is read: whether the community admits non-members,
@@ -570,7 +590,6 @@ fn assemble(
     }
 
     let mut posts = Vec::new();
-    let mut statements = Vec::new();
     for row in rows {
         let e = &row.evidence;
         let seq = u64::try_from(row.seq)
@@ -611,21 +630,7 @@ fn assemble(
             status,
         });
         post_seqs.push(seq);
-        statements.push(row.clone());
     }
-    let requirements = updates
-        .iter()
-        .map(|u| {
-            let wanted = required_checks(policy, u)
-                .into_iter()
-                .map(|c| {
-                    let keys = c.producers.into_iter().map(String::from).collect();
-                    (c.name.to_string(), c.context, keys)
-                })
-                .collect();
-            (u.ref_name.clone(), wanted)
-        })
-        .collect();
     let (mut approvals, mut approval_rows) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
         // Under NIP-FI every approval is a human slot (`reviews`, and the
@@ -752,10 +757,7 @@ fn assemble(
     Ok(Decision {
         verdict,
         counted,
-        checks: CheckInputs {
-            requirements,
-            statements,
-        },
+        checks: CheckInputs::default(),
         heads,
     })
 }

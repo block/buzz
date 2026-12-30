@@ -198,20 +198,11 @@ pub async fn prepare(
     if replay {
         return Ok((evidence, None));
     }
-    let now: i64 =
-        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
-            .fetch_one(tx.conn())
-            .await?;
-    let timestamp = i64::try_from(event.created_at.as_secs())
-        .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
-    if now.abs_diff(timestamp) > 120 {
-        return Err(DbError::InvalidData("invalid: stale evidence".into()));
-    }
     if let EvidenceBody::CheckRun { name, run, status } = &evidence.body {
         // The statuses this producer already recorded for this run of the
         // check on the same bound subject. The exclusive fence serializes
-        // this read with the append. It runs before the subject limit, so a
-        // retry of a recorded result is a no-op even on a full head.
+        // this read with the append. No-ops add no audit row, so recognize
+        // them before checking freshness and the subject limit.
         let recorded: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT e->'body'->>'status' FROM (
                  SELECT detail->'evidence' AS e FROM audit_log
@@ -249,6 +240,15 @@ pub async fn prepare(
                 "invalid: check run already finished".into(),
             ));
         }
+    }
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+            .fetch_one(tx.conn())
+            .await?;
+    let timestamp = i64::try_from(event.created_at.as_secs())
+        .map_err(|_| DbError::InvalidData("invalid evidence time".into()))?;
+    if now.abs_diff(timestamp) > 120 {
+        return Err(DbError::InvalidData("invalid: stale evidence".into()));
     }
     {
         // At most 256 subjects per signer and judged object: the merge in
