@@ -112,6 +112,10 @@ pub async fn summarize_request(
 pub(super) struct FinalSummary {
     pub remaining: Vec<Value>,
     skipped_unimplemented: Vec<String>,
+    /// The approved plan predates `purge_global` (workflow version 2 or 3), so
+    /// database operator roles, listener registrations and feedback with no
+    /// community still need the standalone global command.
+    global_cleanup_not_in_plan: bool,
 }
 
 /// Refresh only outstanding owned deletions. The operator can invoke the same
@@ -125,6 +129,8 @@ pub(super) async fn final_review(
 ) -> anyhow::Result<FinalSummary> {
     use anyhow::ensure;
     let saved = store.inspect(lease.request_id).await?;
+    let global_cleanup_not_in_plan =
+        !buzz_db::user_deletion::UserDeletionInventory::read(&saved.request)?.global_cleanup;
     let mut remaining = Vec::new();
     let mut skipped = Vec::new();
     for stage in &saved.stage_history {
@@ -167,5 +173,6 @@ pub(super) async fn final_review(
     Ok(FinalSummary {
         remaining,
         skipped_unimplemented: skipped,
+        global_cleanup_not_in_plan,
     })
 }

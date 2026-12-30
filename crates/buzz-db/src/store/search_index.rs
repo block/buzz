@@ -18,9 +18,8 @@ use sqlx::{PgExecutor, PgPool, Row};
 
 use crate::Result;
 
-/// The generation backfill progress from before generations existed (a NULL
-/// `search_backfill.generation`) belongs to: the index the relay adopted as
-/// its first generation.
+/// The number of the first generation, which the indexer records on a fresh
+/// deployment.
 pub const FIRST_GENERATION: i64 = 1;
 
 /// Where a generation stands.
@@ -65,7 +64,7 @@ pub struct IndexGeneration {
     pub mapping_version: i32,
     /// Where it stands.
     pub state: IndexState,
-    /// How long ago the index was created or adopted, on the Postgres clock;
+    /// How long ago the index was created, on the Postgres clock;
     /// `None` until then.
     pub created_age: Option<Duration>,
     /// How long ago this generation was promoted from `building` to `active`,
@@ -157,20 +156,17 @@ pub async fn all(pool: &PgPool) -> Result<Vec<IndexGeneration>> {
 }
 
 /// Record the first generation as active, unless one is recorded already,
-/// and return the active generation. `adopted` says the index exists (it
-/// was created before generations were recorded), so its creation time is
-/// now; otherwise the caller creates the index and then calls
-/// [`mark_created`].
+/// and return the active generation. The caller creates the index and then
+/// calls [`mark_created`].
 pub async fn register_first(
     pool: &PgPool,
     names: GenerationNames,
     mapping_version: i32,
-    adopted: bool,
 ) -> Result<IndexGeneration> {
     sqlx::query(
         "INSERT INTO search_index_generations \
-             (generation, index_name, write_alias, mapping_version, state, index_created_at) \
-         SELECT $1, $2, $3, $4, 'active', CASE WHEN $5 THEN now() END \
+             (generation, index_name, write_alias, mapping_version, state) \
+         SELECT $1, $2, $3, $4, 'active' \
          WHERE NOT EXISTS (SELECT 1 FROM search_index_generations) \
          ON CONFLICT DO NOTHING",
     )
@@ -178,7 +174,6 @@ pub async fn register_first(
     .bind(&names.index_name)
     .bind(&names.write_alias)
     .bind(mapping_version)
-    .bind(adopted)
     .execute(pool)
     .await?;
     active(pool).await?.ok_or_else(|| {
@@ -188,7 +183,7 @@ pub async fn register_first(
     })
 }
 
-/// Record that `generation`'s index now exists, starting its settle time.
+/// Record that `generation`'s index now exists.
 /// Keeps an earlier time. Returns `false` if the generation is no longer
 /// writable (`active` or `building`), e.g. because `abort` retired it while
 /// the index was being created.
@@ -606,9 +601,8 @@ impl SearchIndexStore {
         &self,
         names: GenerationNames,
         mapping_version: i32,
-        adopted: bool,
     ) -> Result<IndexGeneration> {
-        register_first(&self.pool, names, mapping_version, adopted).await
+        register_first(&self.pool, names, mapping_version).await
     }
 
     /// See [`mark_created`].

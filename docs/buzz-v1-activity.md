@@ -89,7 +89,7 @@ those views draw; filter and re-sort the rows on the client.
 | `kind` | `id` | Listed when | `preview` |
 |---|---|---|---|
 | `channel`, `dm`, `solo` | channel UUID | you are a current member of the channel. `dm` is a DM channel, `solo` a channel labelled `buzz.solo`, `channel` the rest | newest top-level message |
-| `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message or tagged you, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
+| `thread` | root event id | the thread has a reply that earns attention, its channel is one you are in, and you are part of it: you replied, or a reply that [earns attention](#what-earns-attention) answered your message, tagged you, or arrived in a DM you are in, within the last 30 days; or you followed it, muted it or flagged it unread | newest reply |
 | `mention` | the mentioning event id | a message of an eligible kind in a channel you are in tags you with `p`, arrived within `retention_seconds`, is not deleted, is not yours and [earns attention](#what-earns-attention) | the message itself |
 
 `root_id` is present on thread rows and on mentions inside a thread. Names,
@@ -119,16 +119,20 @@ not this API.
     reads the conversation, without moving the conversation's position. A newer
     message from someone else is unread as usual. The preview itself can be your
     own, when the relay sent it for you at its
-    [scheduled](#scheduled-messages) time.
+    [scheduled](#scheduled-messages) time or an agent wrote it
+    ([relayed](#relayed-messages)).
   - thread: someone else's reply arrived after your read position, and you
-    were last part of it (posted, were replied to, were tagged, by a reply that
-    [earns attention](#what-earns-attention)) within 30 days, or you follow it,
-    however long ago that was. Or you flagged it unread.
+    were last part of it (posted, were replied to, were tagged, or were a
+    member of its DM, on a reply that [earns attention](#what-earns-attention))
+    within 30 days, or you follow it, however long ago that was. Or you
+    flagged it unread.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
   - A `muted` conversation or thread is never unread. A mention row inside it
-    is still unread and still counted: a mention gets through a mute.
+    is still unread and still counted: a mention gets through a mute. Muting a
+    conversation does not mute its threads; in a muted DM, thread replies that
+    earn attention still make their thread unread and count in `totals.thread`.
 - **`state`** is `default` or `muted`. A thread you unfollowed is `muted`; one
   you follow is `default`.
 - **`follow`** is `"followed"` on a thread you follow, and on a mention of you
@@ -157,7 +161,8 @@ or counted in `totals.mention`, and does not bring back a hidden DM (NIP-DV).
 That holds even when it tags you: agents use this tag exactly when people need
 not look. Any other `audience` value, or none, is for everyone. A reply for
 agents only does not make anyone but its author part of its thread: tagging
-you, or answering your message, puts no thread on your list.
+you, answering your message, or arriving in a DM you are in puts no thread on
+your list.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
@@ -446,17 +451,25 @@ again.
     either the feed's `next` is null or `ids` also names, after it, one you
     hold.
 - **While connected, apply new messages to the rows yourself**, from the
-  events you already receive. A message becomes its conversation's preview and
-  makes the row unread when it is top-level or a reply broadcast to the
-  channel, is not yours, is not tagged `["audience","agents"]`, and the
-  conversation is not muted. A reply that is not yours and is not tagged
-  `["audience","agents"]` does the same for its thread's row. A message of yours
-  becomes the preview too, and reads the row if this client sent it. If it came
-  from elsewhere, leave `unread` as it is: a post from another device read the
-  row, but one the relay sent at its [scheduled](#scheduled-messages) time did
-  not. Only the relay knows which, so if the row is unread, read `since` about
-  a second later. A message that tags you is a mention only when it earns
-  attention.
+  events you already receive. A message becomes its conversation's preview when
+  it is top-level or a depth-1 reply broadcast to the channel, and a reply
+  becomes its thread's preview; one tagged `["audience","agents"]` becomes
+  neither. Either also makes that row unread, unless it is yours or the row is
+  muted; the preview changes regardless. A message that tags you is a mention
+  only when it earns attention.
+  - For a [relayed message](#relayed-messages) of yours, leave `unread` as it
+    is on every device, including the one that sent it. If you already list
+    every row the message affects, skip the `since` check for this message.
+    If any of them is not listed, read `since` about a second later to find
+    it, unless the message is tagged `["audience","agents"]`: a thread that
+    one adds to your list can wait for the next normal sync.
+    An older relay may still advance your read position. The next normal
+    sync picks up that change.
+  - For other messages of yours, mark the row read if this client sent it.
+    Otherwise leave `unread` as it is. A live post from another device read
+    the row, but one the relay sent at its [scheduled](#scheduled-messages)
+    time did not. Only the relay knows which, so if the row is unread, read
+    `since` about a second later.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -526,6 +539,31 @@ again.
 - **Mark read only when the person reads.** A client sends `mark_through`
   when the person opens or scrolls a conversation or thread, never as a side
   effect of following, unfollowing or moving state over.
+- **Mark through the newest message the person was shown, by arrival.** Apps
+  list messages in the order they were written, so the last one is not always
+  the newest to arrive: an author's clock can be wrong, a message can be sent
+  late, and two can share a second. A row is read once its `preview`, the newest
+  to arrive, is read. When the person reaches the bottom, send `mark_through`
+  for the last message there that is an anchor of that channel or thread
+  ([Writes](#writes)); any other is `blocked` and reads nothing. If the person
+  was also shown the `preview.id` message, send that one too, in either order:
+  the position keeps the later arrival. If they were not shown it, do not send
+  it. The row then stays unread, however old the message's `created_at`.
+
+  Both marks belong to the same read of that channel or thread. The
+  `preview.id` you hold can be missing before the first read or stale after
+  a reconnect or deletion. Check the row returned by that read's `POST` or
+  the next `since` during the same visit. If the person saw the preview
+  during that read and you have not marked it, mark through it too, even
+  when `unread` is false. A muted row can still have an unread mention.
+  Stop checking when the person leaves the channel or thread.
+
+  If the person marks that scope unread on this device (with or without
+  a `message_id`) or a returned row shows a later rewind (`unread_from`),
+  stop checking for that read immediately. Discard any unsent extra mark,
+  even if queued. Recheck both conditions just before sending it. For
+  a mark already sent with an unknown outcome, follow the retry order in
+  [Writes](#writes).
 
 All of this is client code. The relay serves the reads; it does not make them.
 For Buzz's own clients that is buzz-app for the desktop and web app, and
@@ -555,11 +593,12 @@ The two keep independent read positions.
 - **`mark_through`** moves the read position forward to that message's arrival
   and clears a manual unread. It never moves back: an anchor that arrived at or
   before the current position changes only the flag. A channel anchor is a
-  message of the channel's timeline (top-level, or a broadcast reply); a thread
-  anchor is the thread's root or one of its replies. To mark a row read, send
-  its `preview.id`. A thread mark that reaches the broadcast reply deciding its
-  conversation's unread (its preview, or the newest message from someone else
-  behind your own scheduled preview) also reads the conversation (see `unread`).
+  message of the channel's timeline (top-level, or a depth-1 broadcast reply); a
+  thread anchor is the thread's root or one of its replies. A "Mark as read"
+  command, which reads a row without showing it, sends its `preview.id`. A
+  thread mark that reaches the broadcast reply deciding its conversation's
+  unread (its preview, or the newest message from someone else behind your own
+  scheduled preview) also reads the conversation (see `unread`).
 - **`mark_read`** reads one message of the scope (an anchor as for
   `mark_through`) without moving the read position: a mention of you stops
   being unread on every device, and the rest of the scope stays as it was.
@@ -718,6 +757,18 @@ unread, for what others sent after `read_through`. `mark_through` with its
 `preview.id` reads it as usual. Clients cannot tell it from a live post: it is
 your own signed event, unchanged.
 
+<a id="relayed-messages"></a>
+A message an agent wrote and sent through your account does not move your read
+position either, and otherwise acts the same way. It is a kind 9 signed by you
+with exactly one `["relayed-from", "<agent pubkey>"]` tag, the key in 64
+lowercase hex characters; further tag elements are ignored. The relay does not
+check whose agent it is, because the tag affects only its signer's own position.
+
+For example, someone posts a reply that [earns attention](#what-earns-attention)
+after your account starts. You have never read or joined the thread. An agent
+then posts your first reply through your account. The thread appears in your
+list as unread because of the earlier reply. Your agent's reply is the preview.
+
 The response is `{"outcomes":[...],"rows":[...]}`. Each intent commits on its
 own and returns `applied`, `blocked` (missing or forbidden, deliberately the
 same) or `invalid`, in request order. An ambiguous timeout or storage failure
@@ -745,13 +796,21 @@ user actually saw. `mark_through` takes the greatest; only
 relay process's clock: it is not commit order, processes can differ by their
 clock skew, and messages with the identical stamp are read together.
 
+The relay never uses author times to guess what else the person saw. A message
+that arrived after the anchor stays unread, even if it is dated earlier and sits
+above the anchor in the list. A position is a single time, so a mark reads every
+message that arrived up to its anchor, including a backdated one the person was
+not shown.
+
 ### Push
 
 Only a v2 lease that opts in with `skip_aware: true` can lose a wake to
 `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` (off by default). At match time the
 relay skips messages tagged `["audience","agents"]` unless they mention
-the lease author directly with a `p` tag. Group membership and workflow
-owner attribution do not count as direct mentions. An
+the lease author with a `p` tag or, on a lease that opted into groups
+([`buzz-push-groups`](buzz-push.md#group-mentions-buzz-push-groups)), with a
+`g` tag naming a group the author counts as a member of. Workflow owner
+attribution does not count as a mention. An
 agents-only thread title stays quiet even when it mentions the reader.
 Subscriptions, including the phone's DM mute choices, still determine
 which messages can match. Already queued wakes keep their delivery rules.
@@ -778,6 +837,20 @@ checks before completion may get no preview. A completed retry can also
 reflect an ambiguous gateway response, so eligibility proves neither
 acceptance nor delivery. The request shares one two-second deadline from
 host policy through final authorization. Timeout returns HTTP 503.
+
+A lease that opted into groups also counts a group mention here, as it counts
+a `p` mention: it admits a listed-channel message the reader is not a member of
+and exempts the message from the agents-only rule, except a thread title. The
+message must be of a kind that mentions groups, sit in a channel, be written by
+someone else and carry a `g` tag that names, in canonical lowercase hyphenated
+form, a group the reader was in when the relay received it, and the relay's
+`BUZZ_MENTIONABLE_GROUPS` switch must be on. Delivery reads the same rule. A
+`g` tag for any other group counts for nothing, even when another subscription
+woke the phone for the message.
+
+A lease without `skip_aware` gets an empty result, unless it opted into
+groups. Then it gets only the candidates that carry such a group mention, with
+no agents-only rule applied, since the relay never skips its wakes.
 
 Present only returned candidates that the phone has not already shown. An
 empty result, a failed lookup or a missing extension after opt-in gives no
@@ -854,6 +927,12 @@ upgraded yet, after another device has upgraded, does not carry over once
 the person has marked or flagged unread on the upgraded device: the
 carryover is closed by the time the older device upgrades and sends it.
 
+When you post, your read position now moves to your message
+([Writes](#writes)), so earlier unread messages in that channel timeline or
+thread are read. NIP-RS left them unread. A message the relay sends at its
+[scheduled](#scheduled-messages) time does not move it, nor does a
+[relayed](#relayed-messages) one.
+
 Only the guard is relay code, in this repository. Reading the NIP-RS state and
 sending the `carry_unread` intents is client code: in buzz-app for the desktop
 and web app, and in buzz-mobile for the mobile app. Both hold and decrypt
@@ -895,9 +974,10 @@ does not search the log for unread messages.
   transactions of 64 channels each. A busy channel costs one write per interval per relay process,
   and no message transaction holds or waits for a shared row. The same write
   moves the author's read position (not for a
-  [scheduled](#scheduled-messages) message) and, for a reply that earns
-  attention, marks the thread as one the parent's author and the people tagged
-  are part of. Only a relay with
+  [scheduled](#scheduled-messages) or [relayed](#relayed-messages) message)
+  and, for a reply that earns attention, marks the thread as one the parent's
+  author, the people tagged, and (in a DM) every current member are part of.
+  Only a relay with
   `BUZZ_V1_ENABLED` on does this. A relay with it off, and any other process
   that stores messages (`buzz-admin`, for one), does none of it, so the API
   costs nothing until it is turned on.
@@ -963,8 +1043,8 @@ These are accepted. Each is rare, and the counters above watch the first two.
   are written separately from the shared rows and before them, and nothing
   rebuilds them. If that write is lost (the process was killed before it ran,
   or eight attempts failed), the author may see earlier messages as unread,
-  and a person replied to or tagged in it is not added to its thread: the
-  thread is missing from their list until its next reply. The mention row is
+  and a person replied to, tagged in it, or in its DM is not added to its
+  thread: the thread is missing from their list until its next reply. The mention row is
   unaffected. These writes have no durable record; making them durable, or
   rebuildable from the log, is follow-up work.
 - **A lost write of a shared row is repaired by the next read, with a
@@ -999,6 +1079,10 @@ These are accepted. Each is rare, and the counters above watch the first two.
   tagged or answered them stays listed until its 30 days pass, or the
   operator backfill rebuilds the person's rows; the rule applies to new
   writes.
+- A DM thread whose replies that earn attention arrived before DM members
+  were added on write, and that you never posted in, were replied to in, or
+  were tagged in, stays off your list until its next reply that earns
+  attention.
 - A read looks for a missing thread row in every thread on the person's
   list, but checks only 512 threads for a stale one: those the person
   follows, then the most recently engaged. For a person on more, a thread
@@ -1027,11 +1111,17 @@ These are accepted. Each is rare, and the counters above watch the first two.
   update it. Where it is missing, the row is read for the head's author, as
   before, until someone else posts there.
 - The operator backfill (Rollout) cannot tell a scheduled reply from a live
-  one, so it moves its author's read position to it.
+  one, and does not look for [relayed](#relayed-messages) ones, so it moves
+  the author's read position to both.
 - A `since` read walks all of the person's thread rows, live or not. They
   grow with every thread a person has ever been part of.
-- At most 64 people tagged by one message, and 1,024 people per channel per
-  write interval, are marked part of a thread.
+- At most 64 people tagged by one message (extra tags are dropped silently),
+  and 1,024 `(person, thread)` pairs per channel per write interval (and at
+  most 1,024 DM `(member, thread)` pairs per channel per write interval,
+  ordered by thread root then member), are marked part of a thread;
+  `buzz_db_activity_people_writes_dropped_total` counts each staged pair
+  dropped above the channel cap and increments once per committed DM write
+  whose member expansion truncates.
 - A thread stops being unread 30 days after you were last part of
   it, without a `since` change.
 - 64 KiB write body; 1 MiB response, plus room for 1,000 rows' read
