@@ -16,19 +16,28 @@
 //! text parses as SQL. A `const` passed by name to a `sqlx` query call is
 //! SQL too, whatever its text looks like.
 //!
-//! The text argument of a `sqlx` query call is SQL as a whole when the walk
-//! can resolve it to static text: a literal, an `include_str!` file, a
-//! `concat!` of literals, a `const` or `static` of one of those (when every
-//! const or static with its name is, and no `use … as` gives an item that
-//! name), a `let` that is not `mut` of one of
-//! those, or an `if` or `match` whose branches are all one of those (or
-//! `return`). The walk still visits the argument, so a query run inside it
-//! is found too. Any other argument
-//! (a function call, a field, a parameter) is a dynamic site.
+//! The text argument of a `sqlx` query call (or of `AssertSqlSafe` in one) is
+//! SQL as a whole when the walk can resolve it to static text: a literal, an
+//! `include_str!` file, a `concat!` or `format!` of static parts, a call of a
+//! crate-local `macro_rules!` macro, a `const` or `static` of one of those
+//! (the one with that name in the file, and no `use … as` gives an item
+//! that name), a `let` that is not `mut` and is bound once in the function,
+//! or an `if` or `match` whose branches are all one of those (or `return`). The `expand` module
+//! lists what joins. The walk still visits the argument, so a query run inside
+//! it is found too. Any other argument (a function call, a field, a
+//! parameter) is a dynamic site.
 //!
-//! A `concat!` of string literals is one text, checked as a whole. A
-//! `concat!` with any other part is a dynamic site when it is the text of a
-//! `sqlx` query call or its first part looks like SQL.
+//! A `concat!`, `format!` or local macro call that joins to static text is one
+//! statement, checked as a whole where it is written; the literals inside it
+//! are not statements of their own. The body of a `macro_rules!` macro is a
+//! template, not SQL: its text is checked where a call expands it. A call
+//! that does not expand is a dynamic site when the macro's body names SQL, or
+//! when a `sqlx` call sends it. A `concat!` with a part that does not join
+//! is a dynamic site when it is the text of a `sqlx` query call or its first
+//! part looks like SQL.
+//!
+//! The walk runs twice, so a name or macro may be declared after, or in
+//! another module than, the statement that uses it.
 //!
 //! The walk also records every string literal, `include_str!` file and path
 //! segment it reads as a [`Mention`], whether or not it is SQL, for guards
@@ -53,14 +62,18 @@
 //! path (its type, `Migrator::new`, `with_migrations` or a struct literal)
 //! or a `use` of `sqlx::migrate` or `Migrator` is an error.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ExprCall, ExprMethodCall, Item, ItemMod, LitStr, Macro, Meta, Token};
+
+use crate::expand::{self, ConstDef, Globals, MacroDef, Texts, BLOCK_GLOB};
 
 /// Something the lint must check or see annotated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,16 +191,28 @@ pub struct Scan {
 }
 
 /// Walks the crate whose `src/lib.rs` is at `lib`.
+///
+/// The walk runs twice. The first learns every `const` and `macro_rules!`
+/// macro, so the second can expand a name or macro that is declared after
+/// (or in another module than) the statement that uses it (see
+/// the `expand` module).
 pub fn scan(lib: &Path) -> Scan {
+    let (_, mut globals) = walk(lib, Rc::default());
+    globals.finish();
+    walk(lib, Rc::new(globals)).0
+}
+
+fn walk(lib: &Path, globals: Rc<Globals>) -> (Scan, Globals) {
     let mut scan = Scan::default();
-    let mut queue = vec![(lib.to_path_buf(), module_dir(lib))];
+    let mut collected = Globals::default();
+    let mut queue = vec![(lib.to_path_buf(), module_dir(lib), Vec::<String>::new())];
     let mut seen = BTreeSet::new();
     let mut executed = BTreeSet::new();
     let mut consts = Vec::new();
     let mut resolved = BTreeSet::new();
     let mut opaque = BTreeSet::new();
     let mut unresolved = Vec::new();
-    while let Some((file, dir)) = queue.pop() {
+    while let Some((file, dir, module)) = queue.pop() {
         if !seen.insert(file.clone()) {
             continue;
         }
@@ -210,6 +235,7 @@ pub fn scan(lib: &Path) -> Scan {
         let mut walker = Walker {
             file: file.clone(),
             dirs: vec![dir],
+            module,
             sites: Vec::new(),
             mentions: Vec::new(),
             items: Vec::new(),
@@ -219,12 +245,18 @@ pub fn scan(lib: &Path) -> Scan {
             errors: Vec::new(),
             fragment: 0,
             functions: Vec::new(),
+            blocks: 0,
             executed: BTreeSet::new(),
             consts: Vec::new(),
             resolved: BTreeSet::new(),
             opaque: BTreeSet::new(),
             unresolved: Vec::new(),
             in_migrator_static: false,
+            globals: Rc::clone(&globals),
+            collected: Globals::default(),
+            quiet: 0,
+            template: 0,
+            forced: false,
         };
         walker.visit_file(&parsed);
         scan.annotations
@@ -238,6 +270,7 @@ pub fn scan(lib: &Path) -> Scan {
         resolved.extend(walker.resolved);
         opaque.extend(walker.opaque);
         unresolved.extend(walker.unresolved);
+        collected.merge(walker.collected);
     }
     // A const that a sqlx call sends is SQL, even when its text does not
     // look like it.
@@ -255,7 +288,7 @@ pub fn scan(lib: &Path) -> Scan {
     }
     scan.sites
         .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
-    scan
+    (scan, collected)
 }
 
 /// Where `mod x;` declared in `file` looks for `x.rs` and `x/mod.rs`.
@@ -287,6 +320,9 @@ struct Walker {
     file: PathBuf,
     /// Directories that `mod x;` resolves against, innermost last.
     dirs: Vec<PathBuf>,
+    /// The module the file or inline module being visited sits in, from
+    /// the crate root.
+    module: Vec<String>,
     sites: Vec<Site>,
     mentions: Vec<Mention>,
     /// The names of the functions, consts and statics being visited,
@@ -296,7 +332,7 @@ struct Walker {
     /// The line ranges of skipped test-only items: comments there are not
     /// read.
     tests: Vec<(usize, usize)>,
-    modules: Vec<(PathBuf, PathBuf)>,
+    modules: Vec<(PathBuf, PathBuf, Vec<String>)>,
     errors: Vec<String>,
     /// Above zero while visiting the arguments of a `QueryBuilder` call.
     /// Text there is a fragment of a dynamic statement, which needs a
@@ -304,6 +340,9 @@ struct Walker {
     fragment: usize,
     /// The functions being visited, innermost last.
     functions: Vec<Function>,
+    /// How many blocks the walk is inside (a `{ }` of a function body or of
+    /// any expression): an item or `use` there is not an item of the module.
+    blocks: usize,
     /// Names passed as the text of a `sqlx` query call.
     executed: BTreeSet<String>,
     /// Consts whose text does not look like SQL, with the site each would
@@ -319,29 +358,52 @@ struct Walker {
     unresolved: Vec<(String, Site)>,
     /// True while visiting the private `static MIGRATOR` in [`MIGRATOR_HOME`].
     in_migrator_static: bool,
+    /// What the first walk learned (see [`scan`]).
+    globals: Rc<Globals>,
+    /// What this walk learns, for the second.
+    collected: Globals,
+    /// Above zero while visiting text that is part of a statement the lint
+    /// joined whole, or a macro template: a literal there is a mention but
+    /// not a statement of its own.
+    quiet: usize,
+    /// Above zero while visiting the body of a `macro_rules!` macro: an
+    /// `include_str!` file there is still a statement, as no call joins it.
+    template: usize,
+    /// The next macro the walk cannot expand is a dynamic site: a `sqlx`
+    /// call sends it.
+    forced: bool,
 }
 
 /// What the lint knows about the function it is in.
-struct Function {
+pub(crate) struct Function {
     /// Its first statement is `scope.fleet_key()?;`.
     fleet: bool,
     /// The bindings in scope: the parameters, then those of each block
     /// being visited, innermost last.
     scopes: Vec<HashMap<String, Binding>>,
+    /// Names bound more than once anywhere in the function (parameters,
+    /// `let`s, patterns, closures): a use of one may mean any of them, so
+    /// the lint does not read its value.
+    rebound: HashSet<String>,
 }
 
 /// What the lint knows about a binding.
-struct Binding {
+pub(crate) struct Binding {
     /// Its value is a `QueryBuilder`: `push` arguments on it are fragments.
     builder: bool,
     /// Its value as static text: only for a `let` that is not `mut` (see
     /// [`Walker::static_texts`]).
-    texts: Option<Vec<(Span, String)>>,
+    pub(crate) texts: Option<Vec<(Span, String)>>,
 }
 
 impl Function {
-    fn binding(&self, name: &str) -> Option<&Binding> {
+    pub(crate) fn binding(&self, name: &str) -> Option<&Binding> {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    /// True when `name` is bound more than once in the function.
+    pub(crate) fn rebound(&self, name: &str) -> bool {
+        self.rebound.contains(name)
     }
 
     /// True when `name` is a `QueryBuilder` at this point of the walk.
@@ -429,10 +491,24 @@ impl Walker {
         let arg = strip_reference(arg);
         let span = syn::spanned::Spanned::span(arg);
         match arg {
-            Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
-                let span = syn::spanned::Spanned::span(&mac.mac);
-                self.concat(span, mac.mac.tokens.clone(), true);
-            }
+            Expr::Macro(mac) if self.expandable(&mac.mac) => match self.static_texts(arg) {
+                Some(texts) => {
+                    self.resolved_mentions(&mac.mac, &texts);
+                    for (span, text) in texts {
+                        self.site(span, SiteKind::Sql(text));
+                    }
+                }
+                None if self.is_builtin(&mac.mac, "concat") => {
+                    let span = syn::spanned::Spanned::span(&mac.mac);
+                    self.concat(span, mac.mac.tokens.clone(), true);
+                }
+                None => {
+                    // The walk reports a macro it cannot expand.
+                    self.forced = true;
+                    self.visit_expr(arg);
+                    self.forced = false;
+                }
+            },
             Expr::Path(path) => {
                 let Some(last) = path.path.segments.last() else {
                     return;
@@ -455,8 +531,14 @@ impl Walker {
                     }
                 }
             }
-            // `AssertSqlSafe(…)` is a dynamic site of its own.
-            Expr::Call(call) if is_call_to(call, "AssertSqlSafe") => self.visit_expr(arg),
+            // `AssertSqlSafe(…)` sends its text as is: static text is SQL
+            // like any other, and the rest is a dynamic site of its own.
+            Expr::Call(call) if is_call_to(call, "AssertSqlSafe") => {
+                match call.args.first().filter(|_| call.args.len() == 1) {
+                    Some(inner) if self.static_texts(inner).is_some() => self.executed_text(inner),
+                    _ => self.visit_expr(arg),
+                }
+            }
             other => {
                 match self.static_texts(other) {
                     Some(texts) => self.sent(texts),
@@ -482,57 +564,91 @@ impl Walker {
         }
     }
 
-    /// The texts `expr` can be, when each is static: a literal, a `concat!`
-    /// of literals, an `include_str!` file, or an `if`, `match` or block
-    /// whose every value is one of those.
+    /// The texts `expr` can be, when each is static (see the `expand` module).
     fn static_texts(&self, expr: &Expr) -> Option<Vec<(Span, String)>> {
-        match strip_reference(expr) {
-            Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(text),
-                ..
-            }) => Some(vec![(text.span(), text.value())]),
-            Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
-                match concat_text(mac.mac.tokens.clone()) {
-                    Concat::Text(text) => Some(vec![(syn::spanned::Spanned::span(&mac.mac), text)]),
-                    Concat::Mixed(_) => None,
-                }
-            }
-            Expr::Macro(mac) if mac.mac.path.is_ident("include_str") => {
-                let path = syn::parse2::<LitStr>(mac.mac.tokens.clone()).ok()?;
-                let dir = self.file.parent().unwrap_or(Path::new(""));
-                let text = fs::read_to_string(dir.join(path.value())).ok()?;
-                Some(vec![(path.span(), text)])
-            }
-            Expr::If(choice) => {
-                let mut texts = self.block_texts(&choice.then_branch)?;
-                let (_, other) = choice.else_branch.as_ref()?;
-                texts.extend(self.static_texts(other)?);
-                Some(texts)
-            }
-            Expr::Match(choice) => {
-                let mut texts = Vec::new();
-                for arm in &choice.arms {
-                    texts.extend(self.static_texts(&arm.body)?);
-                }
-                Some(texts)
-            }
-            Expr::Block(block) => self.block_texts(&block.block),
-            // A branch that leaves sends nothing.
-            Expr::Return(_) => Some(Vec::new()),
-            _ => None,
+        Texts {
+            globals: &self.globals,
+            file: &self.file,
+            module: &self.module,
+            function: self.functions.last(),
+            caller: None,
         }
+        .eval(expr)
     }
 
-    fn block_texts(&self, block: &syn::Block) -> Option<Vec<(Span, String)>> {
-        match block.stmts.last()? {
-            syn::Stmt::Expr(expr, None) => self.static_texts(expr),
-            _ => None,
+    /// Like [`Self::static_texts`] for the value of an item, which names no
+    /// binding of the function it sits in.
+    fn item_texts(&self, expr: &Expr) -> Option<Vec<(Span, String)>> {
+        Texts {
+            globals: &self.globals,
+            file: &self.file,
+            module: &self.module,
+            function: None,
+            caller: None,
         }
+        .eval(expr)
+    }
+
+    /// True when `mac` is a bare call of the built-in `name` that nothing in
+    /// the crate may have replaced (see [`Globals::builtin_shadowed`]).
+    fn is_builtin(&self, mac: &Macro, name: &str) -> bool {
+        mac.path.is_ident(name) && !self.shadowed(name)
+    }
+
+    /// True when `mac` is the built-in `include_str!`: a bare call that
+    /// nothing may have replaced, or one written `std::` or `core::`, which
+    /// no crate item can shadow.
+    fn is_include_str(&self, mac: &Macro) -> bool {
+        let segments: Vec<String> = mac
+            .path
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        self.is_builtin(mac, "include_str")
+            || (segments.len() == 2
+                && matches!(segments[0].as_str(), "std" | "core")
+                && segments[1] == "include_str")
+    }
+
+    /// True when a bare `name!` of a built-in macro may not be the built-in.
+    fn shadowed(&self, name: &str) -> bool {
+        self.globals
+            .builtin_shadowed(&self.file, &self.module, name)
+    }
+
+    /// True for the macros whose text the lint joins: `concat!`, `format!`
+    /// and the crate's own `macro_rules!` macros.
+    fn expandable(&self, mac: &Macro) -> bool {
+        expand::macro_name(mac).is_some_and(|name| {
+            name == "concat" || name == "format" || self.globals.is_macro(&name)
+        })
+    }
+
+    /// Records what a macro call whose text resolved names. A built-in
+    /// `concat!` is one reference, by its joined text, so a name split
+    /// across its parts is still found and a whole one is counted once.
+    /// Any other macro is read by its arguments, as before it was expanded.
+    fn resolved_mentions(&mut self, mac: &Macro, texts: &[(Span, String)]) {
+        if !self.is_builtin(mac, "concat") {
+            return self.quiet_tokens(mac.tokens.clone());
+        }
+        let joined: Vec<&str> = texts.iter().map(|(_, text)| text.as_str()).collect();
+        let span = syn::spanned::Spanned::span(mac);
+        self.mention(span, joined.join("\n"));
+    }
+
+    /// Reads macro arguments for mentions only: their text is part of a
+    /// statement joined whole, or of a template.
+    fn quiet_tokens(&mut self, tokens: TokenStream) {
+        self.quiet += 1;
+        self.tokens(tokens);
+        self.quiet -= 1;
     }
 
     fn literal(&mut self, span: Span, value: String) {
         self.mention(span, value.clone());
-        if self.fragment == 0 && is_sql(&value) {
+        if self.fragment == 0 && self.quiet == 0 && is_sql(&value) {
             self.site(span, SiteKind::Sql(value));
         }
     }
@@ -568,6 +684,7 @@ impl Walker {
         self.functions.push(Function {
             fleet: starts_with_fleet_key(sig, block),
             scopes: vec![params],
+            rebound: rebound_names(&self.globals, sig, block),
         });
         self.items.push(sig.ident.to_string());
         visit(self);
@@ -578,7 +695,7 @@ impl Walker {
     /// A `concat!` with these arguments. `executed` is true when a `sqlx`
     /// query call sends it.
     fn concat(&mut self, span: Span, tokens: TokenStream, executed: bool) {
-        if self.fragment > 0 && !executed {
+        if (self.fragment > 0 || self.quiet > 0) && !executed {
             return;
         }
         match concat_text(tokens) {
@@ -601,13 +718,28 @@ impl Walker {
     /// A `const` or `static` whose text a `sqlx` call may send by name. It
     /// is resolved when its text is static; its text that does not look
     /// like SQL becomes a site if a call sends it.
-    fn constant(&mut self, name: &syn::Ident, expr: &Expr, mutable: bool) {
+    fn constant(&mut self, name: &syn::Ident, expr: &Expr, mutable: bool, associated: bool) {
         let name = name.to_string();
         if mutable {
+            self.collected.opaque.insert(name.clone());
             self.opaque.insert(name);
             return;
         }
-        let sites = match self.static_texts(expr) {
+        // An associated const is reached as `Self::X` or `T::X`, which the
+        // lint does not follow, so a bare name never means one.
+        if !associated {
+            self.collected
+                .consts
+                .entry(name.clone())
+                .or_default()
+                .push(ConstDef {
+                    file: self.file.clone(),
+                    module: self.module.clone(),
+                    local: self.blocks > 0,
+                    expr: expr.clone(),
+                });
+        }
+        let sites = match self.item_texts(expr) {
             Some(texts) => texts
                 .into_iter()
                 .filter(|(_, text)| !is_sql(text))
@@ -615,7 +747,7 @@ impl Walker {
                 .collect(),
             None => match expr {
                 // The walk reports a mixed `concat!` that looks like SQL.
-                Expr::Macro(mac) if mac.mac.path.is_ident("concat") => {
+                Expr::Macro(mac) if self.is_builtin(&mac.mac, "concat") => {
                     match concat_text(mac.mac.tokens.clone()) {
                         Concat::Mixed(first) if !first.as_deref().is_some_and(is_sql) => {
                             let span = syn::spanned::Spanned::span(&mac.mac);
@@ -665,7 +797,7 @@ impl Walker {
                         self.literal(literal.span(), literal.value());
                     }
                 }
-                TokenTree::Ident(ident) if ident == "concat" => {
+                TokenTree::Ident(ident) if ident == "concat" && !self.shadowed("concat") => {
                     // concat ! ( … )
                     if let (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(group))) =
                         (tokens.get(index + 1), tokens.get(index + 2))
@@ -679,7 +811,9 @@ impl Walker {
                 TokenTree::Ident(ident) if ident == "AssertSqlSafe" => {
                     self.site(ident.span(), SiteKind::Dynamic("AssertSqlSafe"));
                 }
-                TokenTree::Ident(ident) if ident == "include_str" => {
+                TokenTree::Ident(ident)
+                    if ident == "include_str" && !self.shadowed("include_str") =>
+                {
                     // include_str ! ( "path" )
                     if let Some(TokenTree::Group(group)) = tokens.get(index + 2) {
                         let stream = group.stream();
@@ -697,7 +831,15 @@ impl Walker {
         let dir = self.file.parent().unwrap_or(Path::new(""));
         let target = dir.join(path);
         match fs::read_to_string(&target) {
-            Ok(text) => self.literal(span, text),
+            Ok(text) => {
+                // A file a macro template includes is read where it is
+                // written: the lint cannot tell which call sends it, and a
+                // call is not text it can join.
+                let quiet = std::mem::take(&mut self.quiet);
+                self.quiet = if self.template > 0 { 0 } else { quiet };
+                self.literal(span, text);
+                self.quiet = quiet;
+            }
             Err(error) => self.errors.push(format!(
                 "{}:{}: cannot read {}: {error}",
                 self.file.display(),
@@ -756,6 +898,36 @@ fn sqlx_imports(tree: &syn::UseTree, root: bool, sqlx: bool, found: &mut Vec<(Sp
         syn::UseTree::Group(group) => {
             for item in &group.items {
                 sqlx_imports(item, root, sqlx, found);
+            }
+        }
+    }
+}
+
+/// The names a `use` tree brings into scope (`use a::{b, c as d, e::{self}}`
+/// is `b`, `d`, `e`), and `*` for a glob, each with the first segment of its
+/// path (empty for `use name;`). `root` is that segment once it is read.
+fn use_names(
+    tree: &syn::UseTree,
+    parent: Option<&syn::Ident>,
+    root: Option<&str>,
+    names: &mut Vec<(String, String)>,
+) {
+    let first = root.unwrap_or_default().to_owned();
+    match tree {
+        syn::UseTree::Path(path) => {
+            let ident = path.ident.to_string();
+            let root = root.unwrap_or(&ident);
+            use_names(&path.tree, Some(&path.ident), Some(root), names);
+        }
+        syn::UseTree::Name(name) if name.ident == "self" => {
+            names.extend(parent.map(|parent| (parent.to_string(), first)));
+        }
+        syn::UseTree::Name(name) => names.push((name.ident.to_string(), first)),
+        syn::UseTree::Rename(rename) => names.push((rename.rename.to_string(), first)),
+        syn::UseTree::Glob(_) => names.push(("*".to_owned(), first)),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                use_names(item, parent, root, names);
             }
         }
     }
@@ -831,9 +1003,11 @@ impl<'ast> Visit<'ast> for Walker {
         match &module.content {
             Some((_, items)) => {
                 self.dirs.push(dir.join(&name));
+                self.module.push(name.clone());
                 for item in items {
                     self.visit_item(item);
                 }
+                self.module.pop();
                 self.dirs.pop();
             }
             None => {
@@ -849,7 +1023,9 @@ impl<'ast> Visit<'ast> for Walker {
                     }
                 };
                 let child_dir = module_dir(&file);
-                self.modules.push((file, child_dir));
+                let mut module = self.module.clone();
+                module.push(name.clone());
+                self.modules.push((file, child_dir, module));
             }
         }
     }
@@ -866,7 +1042,9 @@ impl<'ast> Visit<'ast> for Walker {
             }
             None => false,
         };
+        self.blocks += 1;
         visit::visit_block(self, block);
+        self.blocks -= 1;
         if scoped {
             if let Some(function) = self.functions.last_mut() {
                 function.scopes.pop();
@@ -935,6 +1113,7 @@ impl<'ast> Visit<'ast> for Walker {
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
+        let forced = std::mem::take(&mut self.forced);
         if let Some(last) = mac
             .path
             .segments
@@ -944,11 +1123,71 @@ impl<'ast> Visit<'ast> for Walker {
             self.migrator(last.ident.span(), "a `migrate!` call");
         }
         self.migrator_tokens(mac.tokens.clone());
-        if mac.path.is_ident("concat") {
+        // A `macro_rules!` body is a template: its text is SQL where a call
+        // expands it.
+        if mac.path.is_ident("macro_rules") {
+            self.template += 1;
+            self.quiet_tokens(mac.tokens.clone());
+            self.template -= 1;
+            return;
+        }
+        if self.expandable(mac) {
+            let expr = Expr::Macro(syn::ExprMacro {
+                attrs: Vec::new(),
+                mac: mac.clone(),
+            });
+            if let Some(texts) = self.static_texts(&expr) {
+                self.resolved_mentions(mac, &texts);
+                // The statement is joined whole; its parts are not.
+                if self.fragment == 0 {
+                    for (span, text) in texts {
+                        if is_sql(&text) {
+                            self.site(span, SiteKind::Sql(text));
+                        }
+                    }
+                }
+                return;
+            }
+            let sqlish = expand::macro_name(mac).is_some_and(|name| self.globals.is_sqlish(&name));
+            if forced || (sqlish && self.fragment == 0) {
+                let span = syn::spanned::Spanned::span(mac);
+                self.site(span, SiteKind::Dynamic("a macro the lint cannot expand"));
+            }
+            // Arguments that did not join may hold code, such as a block
+            // that runs a statement: visit them as expressions, so a
+            // `sqlx` call there is found like any other.
+            if !self.is_builtin(mac, "concat") {
+                if let Ok(args) =
+                    Punctuated::<Expr, Token![,]>::parse_terminated.parse2(mac.tokens.clone())
+                {
+                    for arg in &args {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+            }
+        }
+        // A call the lint does not expand (`self::run!()`, `a::b::run!()`)
+        // of a macro whose template names SQL: the template is read
+        // quietly, so the call is the only place left to report it. Only the
+        // last segment is compared, so any path to a macro of that name
+        // counts.
+        if !self.expandable(mac)
+            && self.fragment == 0
+            && mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|last| self.globals.is_sqlish(&last.ident.to_string()))
+        {
+            let span = syn::spanned::Spanned::span(mac);
+            self.site(span, SiteKind::Dynamic("a macro the lint cannot expand"));
+        }
+        if self.is_builtin(mac, "concat") {
             let span = syn::spanned::Spanned::span(mac);
             return self.concat(span, mac.tokens.clone(), false);
         }
-        if mac.path.is_ident("include_str") {
+        if self.is_include_str(mac) {
             if let Ok(path) = syn::parse2::<LitStr>(mac.tokens.clone()) {
                 self.include(path.span(), &path.value());
             }
@@ -1024,6 +1263,28 @@ impl<'ast> Visit<'ast> for Walker {
                 span.start().line,
             ));
         }
+        let mut names = Vec::new();
+        // A leading `::` names another crate; the path keeps it as its root.
+        let root = item.leading_colon.map(|_| "::");
+        use_names(&item.tree, None, root, &mut names);
+        for (name, root) in names {
+            self.collected.uses.insert((
+                self.file.clone(),
+                self.module.clone(),
+                name.clone(),
+                root,
+                self.blocks > 0,
+            ));
+            // A glob inside a block shadows the module's items there.
+            let name = if name == "*" && self.blocks > 0 {
+                BLOCK_GLOB.to_owned()
+            } else {
+                name
+            };
+            self.collected
+                .imports
+                .insert((self.file.clone(), self.module.clone(), name));
+        }
         visit::visit_item_use(self, item);
     }
 
@@ -1043,7 +1304,22 @@ impl<'ast> Visit<'ast> for Walker {
         visit::visit_path(self, path);
     }
 
+    fn visit_item_macro(&mut self, item: &'ast syn::ItemMacro) {
+        if let (Some(name), true) = (&item.ident, item.mac.path.is_ident("macro_rules")) {
+            self.collected
+                .macros
+                .entry(name.to_string())
+                .or_default()
+                .push(MacroDef::parse(item.mac.tokens.clone()));
+        }
+        visit::visit_item_macro(self, item);
+    }
+
     fn visit_use_rename(&mut self, rename: &'ast syn::UseRename) {
+        self.collected.opaque.insert(rename.rename.to_string());
+        self.collected
+            .renames
+            .insert((rename.ident.to_string(), rename.rename.to_string()));
         self.opaque.insert(rename.rename.to_string());
         self.mention(rename.ident.span(), rename.ident.to_string());
         visit::visit_use_rename(self, rename);
@@ -1061,7 +1337,7 @@ impl<'ast> Visit<'ast> for Walker {
 
     fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
         let mutable = matches!(item.mutability, syn::StaticMutability::Mut(_));
-        self.constant(&item.ident, &item.expr, mutable);
+        self.constant(&item.ident, &item.expr, mutable, false);
         self.in_migrator_static = self.file.ends_with(MIGRATOR_HOME)
             && item.ident == "MIGRATOR"
             && matches!(item.vis, syn::Visibility::Inherited)
@@ -1073,14 +1349,14 @@ impl<'ast> Visit<'ast> for Walker {
     }
 
     fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
-        self.constant(&item.ident, &item.expr, false);
+        self.constant(&item.ident, &item.expr, false, false);
         self.items.push(item.ident.to_string());
         visit::visit_item_const(self, item);
         self.items.pop();
     }
 
     fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
-        self.constant(&item.ident, &item.expr, false);
+        self.constant(&item.ident, &item.expr, false, true);
         self.items.push(item.ident.to_string());
         visit::visit_impl_item_const(self, item);
         self.items.pop();
@@ -1169,6 +1445,89 @@ fn type_names(ty: &syn::Type, name: &str) -> bool {
 }
 
 /// Every name `pat` binds.
+/// The names bound more than once by the parameters and the patterns of
+/// `block`, closures included.
+fn rebound_names(globals: &Globals, sig: &syn::Signature, block: &syn::Block) -> HashSet<String> {
+    struct Count<'g> {
+        globals: &'g Globals,
+        names: HashMap<String, usize>,
+    }
+    impl<'ast> Visit<'ast> for Count<'_> {
+        fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
+            *self.names.entry(pat.ident.to_string()).or_default() += 1;
+            visit::visit_pat_ident(self, pat);
+        }
+
+        // A `const` or `static` in a block shadows a `let` of the same name
+        // there, so the name is not read as the `let`'s value.
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            *self.names.entry(item.ident.to_string()).or_default() += 2;
+            visit::visit_item_const(self, item);
+        }
+
+        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+            *self.names.entry(item.ident.to_string()).or_default() += 2;
+            visit::visit_item_static(self, item);
+        }
+
+        // The body of a macro of the crate may bind a name its caller
+        // passes in (`let $q = …;`), which the unexpanded tree does not
+        // show: every name in its arguments counts as bound once more.
+        // Macros of other crates are left alone.
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            let mut idents = Vec::new();
+            let local = expand::macro_name(mac).is_some_and(|name| self.globals.is_macro(&name));
+            macro_idents(self.globals, mac.tokens.clone(), local, &mut idents);
+            for name in idents {
+                *self.names.entry(name).or_default() += 2;
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+    let mut count = Count {
+        globals,
+        names: HashMap::new(),
+    };
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(arg) = input {
+            count.visit_pat(&arg.pat);
+        }
+    }
+    count.visit_block(block);
+    count
+        .names
+        .into_iter()
+        .filter(|(_, times)| *times > 1)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// The names written in `tokens` when they are the arguments of a macro of
+/// the crate (`all`), or inside a call of one nested in other tokens.
+fn macro_idents(globals: &Globals, tokens: TokenStream, all: bool, out: &mut Vec<String>) {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => macro_idents(globals, group.stream(), all, out),
+            TokenTree::Ident(ident) => {
+                if all {
+                    out.push(ident.to_string());
+                }
+                let called = matches!(
+                    (tokens.get(index + 1), tokens.get(index + 2)),
+                    (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(_))) if bang.as_char() == '!'
+                );
+                if called && globals.is_macro(&ident.to_string()) {
+                    if let Some(TokenTree::Group(group)) = tokens.get(index + 2) {
+                        macro_idents(globals, group.stream(), true, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn pattern_names(pat: &syn::Pat) -> Vec<String> {
     struct Names(Vec<String>);
     impl<'ast> Visit<'ast> for Names {
@@ -1508,7 +1867,7 @@ mod tests {
                 "-- note\nINSERT INTO c VALUES (1)\n",
                 "DELETE FROM d",
                 "SELECT 1 FROM a",
-                "UPDATE b SET x = {}",
+                "UPDATE b SET x = 1",
             ]
         );
     }
@@ -1733,7 +2092,7 @@ mod tests {
                 (3, "SELECT id FROM t".to_owned()),
                 (5, "SELECT id FROM events".to_owned()),
                 (6, "concat! with a part that is not a literal".to_owned()),
-                (11, "concat! with a part that is not a literal".to_owned()),
+                // The body of a `macro_rules!` macro is a template, not SQL.
             ]
         );
     }
@@ -1989,29 +2348,1615 @@ mod tests {
         assert_eq!(failed, [4, 17, 20, 21, 21], "{:?}", report.errors);
     }
 
+    /// Every site as `(line, text)`, a dynamic site by its kind.
+    fn all_sites(scan: &Scan) -> Vec<(usize, String)> {
+        let mut sites: Vec<(usize, String)> = scan
+            .sites
+            .iter()
+            .map(|site| {
+                let text = match &site.kind {
+                    SiteKind::Sql(text) => text.clone(),
+                    SiteKind::Dynamic(kind) => format!("dynamic: {kind}"),
+                };
+                (site.line, text)
+            })
+            .collect();
+        sites.sort();
+        sites
+    }
+
+    fn scan_source(name: &str, lines: &[&str]) -> Scan {
+        let source = lines.join("\n");
+        let scan = Tree::new(name, &[("src/lib.rs", &source)]).scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        scan
+    }
+
     #[test]
-    fn an_annotation_in_a_macro_arm_covers_that_arm() {
+    fn a_macro_body_is_a_template_and_its_call_is_the_statement() {
+        let scan = scan_source(
+            "template",
+            &[
+                "macro_rules! m {",
+                "    (a) => { \"SELECT 1\" };",
+                "    ($x:literal) => { concat!(\"SELECT id FROM t WHERE \", $x) };",
+                "}",
+                "fn f() {",
+                "    let _ = sqlx::query(m!(a));",
+                "    let _ = sqlx::query(m!(\"x = $1\"));",
+                "    let _ = m!(\"y = $2\");",
+                "}",
+            ],
+        );
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (6, "SELECT 1".to_owned()),
+                (7, "SELECT id FROM t WHERE x = $1".to_owned()),
+                (8, "SELECT id FROM t WHERE y = $2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn consts_expand_in_format_and_concat_through_other_consts_and_macros() {
+        let scan = scan_source(
+            "consts",
+            &[
+                "const COLS: &str = \"id, kind\";",
+                "const ALIAS: &str = COLS;",
+                "const LIMIT: i64 = 25;",
+                "macro_rules! live { () => { \"deleted_at IS NULL\" }; }",
+                "macro_rules! both { () => { concat!(live!(), \" AND kind = 1\") }; }",
+                "const WHERE_LIVE: &str = concat!(\"WHERE \", both!());",
+                "fn f(dynamic: &str) {",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {COLS} FROM a\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {} FROM b\", ALIAS)));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {c} FROM c LIMIT {LIMIT}\", c = ALIAS)));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT 1 FROM d {WHERE_LIVE} {{}}\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {dynamic} FROM e\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {COLS:?} FROM f\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {} FROM g\", cols())));",
+                "}",
+            ],
+        );
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (8, "SELECT id, kind FROM a".to_owned()),
+                (9, "SELECT id, kind FROM b".to_owned()),
+                (10, "SELECT id, kind FROM c LIMIT 25".to_owned()),
+                (
+                    11,
+                    "SELECT 1 FROM d WHERE deleted_at IS NULL AND kind = 1 {}".to_owned()
+                ),
+                // A parameter, a format spec and a call are not static text:
+                // the fragment is checked as before and the call is dynamic.
+                (12, "SELECT {dynamic} FROM e".to_owned()),
+                (12, "dynamic: AssertSqlSafe".to_owned()),
+                (13, "SELECT {COLS:?} FROM f".to_owned()),
+                (13, "dynamic: AssertSqlSafe".to_owned()),
+                (14, "SELECT {} FROM g".to_owned()),
+                (14, "dynamic: AssertSqlSafe".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_let_bound_statement_and_its_branches_are_expanded() {
+        let scan = scan_source(
+            "let",
+            &[
+                "const A: &str = \"id\";",
+                "const B: &str = \"kind\";",
+                "fn f(flag: bool) {",
+                "    let sql = format!(\"SELECT {A} FROM t\");",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(sql));",
+                "    let pick = if flag { A } else { B };",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {pick} FROM u\")));",
+                "    let mut late = format!(\"SELECT {A} FROM v\");",
+                "    late.push(' ');",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(late));",
+                "}",
+            ],
+        );
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (4, "SELECT id FROM t".to_owned()),
+                (7, "SELECT id FROM u".to_owned()),
+                (7, "SELECT kind FROM u".to_owned()),
+                // A `mut` binding can change before it is sent.
+                (8, "SELECT id FROM v".to_owned()),
+                (10, "dynamic: AssertSqlSafe".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_name_joins_only_when_exactly_one_item_has_it() {
+        let scan = scan_source(
+            "ambiguous",
+            &[
+                "mod a { pub const SAME: &str = \"id\"; pub const DIFFERENT: &str = \"id\"; }",
+                "mod b { pub const SAME: &str = \"id\"; pub const DIFFERENT: &str = \"kind\"; }",
+                "mod c { pub static mut MUTABLE: &str = \"id\"; }",
+                "mod d { pub const MUTABLE: &str = \"id\"; }",
+                "const ONLY: &str = \"id\";",
+                "use a::SAME as RENAMED;",
+                "fn f() {",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {ONLY} FROM t\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {SAME} FROM t\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {DIFFERENT} FROM t\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {MUTABLE} FROM t\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {RENAMED} FROM t\")));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT {MISSING} FROM t\")));",
+                "}",
+            ],
+        );
+        let sites = all_sites(&scan);
+        // Two items of one name, even with the same text, are ambiguous.
+        assert_eq!(sites[0], (8, "SELECT id FROM t".to_owned()));
+        let dynamic: Vec<usize> = sites
+            .iter()
+            .filter(|(_, text)| text == "dynamic: AssertSqlSafe")
+            .map(|(line, _)| *line)
+            .collect();
+        assert_eq!(dynamic, [9, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn macros_expand_across_modules_with_arguments_and_crate_paths() {
         let tree = Tree::new(
-            "macro",
-            &[(
-                "src/lib.rs",
-                "macro_rules! m {\n    (a) => {\n        // scope-lint: manual: arm a\n        \"SELECT 1\"\n    };\n    (b) => {\n        \"SELECT 2\"\n    };\n    (c) => (\n        // scope-lint: manual: arm c\n        \"SELECT 3\"\n    );\n    (d) => (\n        \"SELECT 4\"\n    );\n}\n",
-            )],
+            "macros",
+            &[
+                (
+                    "src/lib.rs",
+                    "mod user;\nmod defs;\n",
+                ),
+                (
+                    "src/user.rs",
+                    "fn f() {\n    let _ = sqlx::query(concat!(\"SELECT id FROM t WHERE \", crate::defs::scope!(in_channel), \" AND \", limit!()));\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT 1 FROM u WHERE {}\", pair!(a + b, 2))));\n}\n",
+                ),
+                (
+                    "src/defs.rs",
+                    "macro_rules! scope {\n    (in_channel) => { \"c = $1 AND d = $2\" };\n    (global) => { \"c = $1\" };\n}\nmacro_rules! limit { () => { 10 }; }\nmacro_rules! pair {\n    ($x:expr, $y:literal) => { concat!(\"p = \", $y) };\n}\npub(crate) use scope;\n",
+                ),
+            ],
         );
         let scan = tree.scan();
         assert!(scan.errors.is_empty(), "{:?}", scan.errors);
-        let covered: Vec<Vec<usize>> = scan
-            .annotations
-            .iter()
-            .map(|annotation| {
-                scan.sites
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (
+                    2,
+                    "SELECT id FROM t WHERE c = $1 AND d = $2 AND 10".to_owned()
+                ),
+                (3, "SELECT 1 FROM u WHERE p = 2".to_owned()),
+            ]
+        );
+    }
+
+    /// `user.rs` sends `SELECT id FROM events WHERE {pred!()}`, after `head`.
+    /// `lib.rs` declares the modules `decoy`, `real` and `user`; `decoy.rs`
+    /// defines `pred!` as a scoped predicate, `real.rs` is `real`.
+    fn macro_errors(name: &str, head: &str, real: &str) -> Vec<String> {
+        let user = format!(
+            "{head}\nfn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{}}\", pred!())));\n}}\n"
+        );
+        errors_of(
+            Tree::new(
+                name,
+                &[
+                    ("src/lib.rs", "mod decoy;\nmod real;\nmod user;\n"),
+                    (
+                        "src/decoy.rs",
+                        "macro_rules! pred {\n    () => { \"community_id = $1\" };\n}\n",
+                    ),
+                    ("src/real.rs", real),
+                    ("src/user.rs", user.as_str()),
+                ],
+            )
+            .scan(),
+        )
+    }
+
+    #[test]
+    fn a_mutable_reference_is_not_the_text_it_points_at() {
+        let send = "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));";
+        // The binding is not `mut` and bound once, but `*q = …` writes
+        // through the reference.
+        let written = source_errors(
+            "mut-ref-write",
+            &[
+                "fn f() {",
+                "    let q = &mut \"community_id = $1\";",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&written);
+        // The same with a type annotation, and for a parenthesized `&mut`.
+        let typed = source_errors(
+            "mut-ref-typed",
+            &[
+                "fn f() {",
+                "    let q: &mut &str = &mut \"community_id = $1\";",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&typed);
+        let paren = source_errors(
+            "mut-ref-paren",
+            &[
+                "fn f() {",
+                "    let q = (&mut \"community_id = $1\");",
+                "    *q = \"id = $1\";",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&paren);
+        // A shared reference still reads the text.
+        let good = source_errors(
+            "shared-ref-good",
+            &["fn f() {", "    let q = &\"community_id = $1\";", send, "}"],
+        );
+        assert!(good.is_empty(), "{good:?}");
+        let bad = source_errors(
+            "shared-ref-bad",
+            &["fn f() {", "    let q = &\"id = $1\";", send, "}"],
+        );
+        assert_unfiltered(&bad);
+    }
+
+    #[test]
+    fn a_qualified_include_str_is_read_like_the_bare_one() {
+        fn errors(name: &str, path: &str, text: &str) -> Vec<String> {
+            let source =
+                format!("fn f() {{\n    let _ = sqlx::query({path}!(\"query.sql\"));\n}}\n");
+            let scan = Tree::new(name, &[("src/lib.rs", &source), ("src/query.sql", text)]).scan();
+            assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+            errors_of(scan)
+        }
+        let unscoped = "SELECT id FROM events WHERE id = $1";
+        let scoped = "SELECT id FROM events WHERE community_id = $1";
+        for (name, path) in [
+            ("include-bare", "include_str"),
+            ("include-std", "std::include_str"),
+            ("include-core", "core::include_str"),
+        ] {
+            assert_unfiltered(&errors(&format!("{name}-bad"), path, unscoped));
+            let good = errors(&format!("{name}-good"), path, scoped);
+            assert!(good.is_empty(), "{path}: {good:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_a_macro_of_the_crate_is_given_may_be_rebound_by_it() {
+        let send = "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));";
+        // The macro's body is `let $q = …;`: the call rebinds `q`, which
+        // the tree before expansion does not show.
+        let rebound = source_errors(
+            "macro-rebind",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    replace_pred!(q);",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&rebound);
+        // The same through a call nested in another macro's arguments.
+        let nested = source_errors(
+            "macro-rebind-nested",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    ext::wrap!(replace_pred!(q));",
+                send,
+                "}",
+            ],
+        );
+        assert_dynamic(&nested);
+        // A macro of another crate names `q` without binding it: the name
+        // is still read.
+        let foreign = source_errors(
+            "macro-rebind-foreign",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"community_id = $1\";",
+                "    tracing::info!(q = %q);",
+                send,
+                "}",
+            ],
+        );
+        assert!(foreign.is_empty(), "{foreign:?}");
+        let foreign_bad = source_errors(
+            "macro-rebind-foreign-bad",
+            &[
+                "macro_rules! replace_pred {",
+                "    ($q:ident) => { let $q = \"id = $1\"; };",
+                "}",
+                "fn f() {",
+                "    let q = \"id = $1\";",
+                "    tracing::info!(q = %q);",
+                send,
+                "}",
+            ],
+        );
+        assert_unfiltered(&foreign_bad);
+    }
+
+    #[test]
+    fn a_file_a_macro_template_includes_is_still_checked() {
+        fn errors(name: &str, path: &str, text: &str) -> Vec<String> {
+            let source = format!(
+                "macro_rules! run {{\n    () => {{ sqlx::query({path}!(\"query.sql\")) }};\n}}\nfn f() {{\n    let _ = run!();\n}}\n"
+            );
+            let scan = Tree::new(name, &[("src/lib.rs", &source), ("src/query.sql", text)]).scan();
+            assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+            errors_of(scan)
+        }
+        let unscoped = "SELECT id FROM events WHERE id = $1";
+        let scoped = "SELECT id FROM events WHERE community_id = $1";
+        // The template sends a statement, so a call the lint cannot expand
+        // is a dynamic site; the file is checked where it is included too.
+        for (name, path) in [
+            ("template-bare", "include_str"),
+            ("template-std", "std::include_str"),
+        ] {
+            let bad = errors(&format!("{name}-bad"), path, unscoped);
+            assert!(
+                bad.iter().any(|error| error.contains("not filtered on")),
+                "{path}: {bad:?}"
+            );
+            assert!(
+                bad.iter().any(|error| error.contains("cannot see")),
+                "{path}: {bad:?}"
+            );
+            let good = errors(&format!("{name}-good"), path, scoped);
+            assert_dynamic(&good);
+        }
+    }
+
+    #[test]
+    fn a_macro_template_that_sends_a_statement_is_sql_whatever_its_text_looks_like() {
+        let split = "macro_rules! run {\n    () => { sqlx::query(concat!(\"SEL\", \"ECT id FROM events WHERE id = $1\")) };\n}\npub(crate) use run;\n";
+        let imported = "use sqlx::query;\nmacro_rules! run {\n    () => { query(\"x\") };\n}\npub(crate) use run;\n";
+        let macro_form =
+            "macro_rules! run {\n    () => { sqlx::query!(\"x\") };\n}\npub(crate) use run;\n";
+        let as_form = "macro_rules! run {\n    () => { sqlx::query_as::<_, (i64,)>(\"x\") };\n}\npub(crate) use run;\n";
+        let scalar = "macro_rules! run {\n    () => { sqlx::query_scalar::<_, i64>(\"x\") };\n}\npub(crate) use run;\n";
+        let imported_as = "use sqlx::query_as;\nmacro_rules! run {\n    () => { query_as::<_, (i64,)>(\"x\") };\n}\npub(crate) use run;\n";
+        let imported_scalar = "use sqlx::query_scalar;\nmacro_rules! run {\n    () => { query_scalar(\"x\") };\n}\npub(crate) use run;\n";
+        let cases = [
+            ("tmpl-as-bare", as_form, "    let _ = run!();"),
+            ("tmpl-as-self", as_form, "    let _ = self::run!();"),
+            ("tmpl-scalar-bare", scalar, "    let _ = run!();"),
+            ("tmpl-scalar-self", scalar, "    let _ = self::run!();"),
+            ("tmpl-imported-as-bare", imported_as, "    let _ = run!();"),
+            (
+                "tmpl-imported-as-self",
+                imported_as,
+                "    let _ = self::run!();",
+            ),
+            (
+                "tmpl-imported-scalar-bare",
+                imported_scalar,
+                "    let _ = run!();",
+            ),
+            (
+                "tmpl-imported-scalar-self",
+                imported_scalar,
+                "    let _ = self::run!();",
+            ),
+            ("tmpl-split-bare", split, "    let _ = run!();"),
+            ("tmpl-split-self", split, "    let _ = self::run!();"),
+            ("tmpl-imported-bare", imported, "    let _ = run!();"),
+            ("tmpl-imported-self", imported, "    let _ = self::run!();"),
+            ("tmpl-macro-bare", macro_form, "    let _ = run!();"),
+            ("tmpl-macro-self", macro_form, "    let _ = self::run!();"),
+        ];
+        for (name, template, call) in cases {
+            let source = format!("{template}fn f() {{\n{call}\n}}\n");
+            let scan = Tree::new(name, &[("src/lib.rs", &source)]).scan();
+            // Importing a `sqlx` query function is a scan error of its own,
+            // and the report still holds the macro's dynamic site.
+            let imports = template.starts_with("use sqlx::");
+            assert_eq!(
+                scan.errors
                     .iter()
-                    .filter(|site| annotation.covers(site))
-                    .map(|site| site.line)
-                    .collect()
-            })
+                    .any(|error| error.contains("do not import")),
+                imports,
+                "{name}: {:?}",
+                scan.errors
+            );
+            assert_eq!(
+                scan.errors.is_empty(),
+                !imports,
+                "{name}: {:?}",
+                scan.errors
+            );
+            let errors = errors_of(scan);
+            assert!(
+                errors.iter().any(|error| error.contains("cannot see")),
+                "{name}: {errors:?}"
+            );
+        }
+        // A template with no statement in it, called the same ways, is silent.
+        let plain = "macro_rules! num {\n    () => { concat!(\"a\", \"b\") };\n}\npub(crate) use num;\nfn f() {\n    let _ = num!();\n    let _ = self::num!();\n}\n";
+        let scan = Tree::new("tmpl-plain", &[("src/lib.rs", plain)]).scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let errors = errors_of(scan);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_block_const_of_the_name_makes_a_let_dynamic() {
+        let send = "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {pred}\")));";
+        let shadowed = source_errors(
+            "block-const-shadow",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        const pred: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_dynamic(&shadowed);
+        let shadowed_static = source_errors(
+            "block-static-shadow",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        static pred: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_dynamic(&shadowed_static);
+        // A block const of another name leaves the capture alone.
+        let other = source_errors(
+            "block-const-other",
+            &[
+                "fn f() {",
+                "    let pred = \"community_id = $1\";",
+                "    {",
+                "        const OTHER: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert!(other.is_empty(), "{other:?}");
+        let other_bad = source_errors(
+            "block-const-other-bad",
+            &[
+                "fn f() {",
+                "    let pred = \"id = $1\";",
+                "    {",
+                "        const OTHER: &str = \"id = $1\";",
+                send,
+                "    }",
+                "}",
+            ],
+        );
+        assert_unfiltered(&other_bad);
+    }
+
+    #[test]
+    fn a_sql_macro_called_by_a_path_the_lint_does_not_expand_is_dynamic() {
+        let sql = "macro_rules! run {\n    () => { sqlx::query(\"SELECT id FROM events WHERE id = $1\") };\n}\npub(crate) use run;\n";
+        let cases = [
+            (
+                "path-self",
+                format!("{sql}fn f() {{\n    let _ = self::run!();\n}}\n"),
+            ),
+            (
+                "path-super",
+                format!("{sql}mod a {{\n    fn f() {{\n        let _ = super::run!();\n    }}\n}}\n"),
+            ),
+            (
+                "path-relative",
+                format!(
+                    "mod m {{\n{sql}}}\nfn f() {{\n    let _ = m::run!();\n}}\n"
+                ),
+            ),
+            (
+                "path-deep",
+                format!(
+                    "mod a {{\n    pub(crate) mod b {{\n{sql}    }}\n}}\nfn f() {{\n    let _ = a::b::run!();\n}}\n"
+                ),
+            ),
+        ];
+        for (name, source) in &cases {
+            let scan = Tree::new(name, &[("src/lib.rs", source)]).scan();
+            assert!(scan.errors.is_empty(), "{name}: {:?}", scan.errors);
+            assert_dynamic(&errors_of(scan));
+        }
+        // A macro that names no SQL, called by a path, stays silent.
+        let quiet = "macro_rules! num {\n    () => { 1 };\n}\npub(crate) use num;\nfn f() {\n    let _ = self::num!();\n    let _ = a::b::num!();\n}\n";
+        let scan = Tree::new("path-not-sql", &[("src/lib.rs", quiet)]).scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let errors = errors_of(scan);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn a_macro_call_is_dynamic_when_its_name_may_be_imported() {
+        let unscoped =
+            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n";
+        // A rename, relative or from the crate root: the decoy is the only
+        // macro named `pred`, but not the one the call means.
+        for (name, head) in [
+            ("macro-alias", "use real::unscoped as pred;"),
+            ("macro-alias-crate", "use crate::real::unscoped as pred;"),
+            ("macro-alias-group", "use crate::real::{unscoped as pred};"),
+        ] {
+            let errors = macro_errors(name, head, unscoped);
+            assert_dynamic(&errors);
+        }
+        // A named import that starts outside this crate, beside the decoy.
+        let named = macro_errors("macro-named", "use real::pred;", "pub use ext::pred;\n");
+        assert_dynamic(&named);
+        // A glob that starts outside this crate.
+        let glob = macro_errors("macro-glob", "use real::*;", "pub use ext::*;\n");
+        assert_dynamic(&glob);
+        // A glob inside a function body shadows the module's macros there.
+        let local = macro_errors("macro-block-glob", "fn g() {\n    use ext::*;\n}", "");
+        assert_dynamic(&local);
+    }
+
+    #[test]
+    fn a_macro_a_module_re_exports_from_another_crate_is_dynamic() {
+        // `real` re-exports a macro of another crate under the name of the
+        // decoy; the caller imports it from `real`, by a crate path.
+        let named = macro_errors(
+            "macro-reexport",
+            "use crate::real::pred;",
+            "pub(crate) use ext::pred;\n",
+        );
+        assert_dynamic(&named);
+        // The same through a glob that `real` re-exports, imported by name
+        // or by glob.
+        for (name, head) in [
+            ("macro-reexport-glob-named", "use crate::real::pred;"),
+            ("macro-reexport-glob-glob", "use crate::real::*;"),
+        ] {
+            let errors = macro_errors(name, head, "pub(crate) use ext::*;\n");
+            assert_dynamic(&errors);
+        }
+        // A glob from another crate that is private to a block re-exports
+        // nothing: a crate-path import of the decoy still expands it.
+        let block = macro_errors(
+            "macro-reexport-block",
+            "use crate::decoy::pred;",
+            "fn g() {\n    use ext::*;\n}\n",
+        );
+        assert!(block.is_empty(), "{block:?}");
+        // A glob of a module of this crate is not another crate's.
+        let local = macro_errors(
+            "macro-reexport-local",
+            "use crate::real::*;",
+            "pub(crate) use crate::decoy::*;\n",
+        );
+        assert!(local.is_empty(), "{local:?}");
+    }
+
+    #[test]
+    fn a_use_path_is_local_only_when_it_starts_with_crate_self_or_super() {
+        // `real` has an unrelated module `ext`, and a module `metrics` has
+        // the name of a dependency. A relative or `::` path names another
+        // crate as far as the lint can tell.
+        for (name, head, real) in [
+            ("macro-abs", "use ::ext::pred;", "mod ext {}\n"),
+            ("macro-rel", "use ext::pred;", "mod ext {}\n"),
+            ("macro-dep", "use metrics::pred;", "mod metrics {}\n"),
+            ("macro-rel-glob", "use real::*;", "pub use model::*;\n"),
+        ] {
+            let errors = macro_errors(name, head, real);
+            assert_dynamic(&errors);
+        }
+        // `self::` and `super::` paths start in this crate.
+        for (name, head) in [
+            ("macro-self", "use self::pred;"),
+            ("macro-super", "use super::decoy::pred;"),
+        ] {
+            let errors = macro_errors(name, head, "");
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_builtin_macro_is_not_read_when_the_crate_may_have_replaced_it() {
+        let send = |inner: &str| {
+            format!(
+                "fn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(std::format!(\"SELECT id FROM events WHERE {{}}\", {inner})));\n}}\n"
+            )
+        };
+        let run = |name: &str, head: &str, inner: &str| {
+            let user = format!("{head}\n{}", send(inner));
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        ("src/lib.rs", "mod real;\nmod user;\n"),
+                        (
+                            "src/real.rs",
+                            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n",
+                        ),
+                        ("src/user.rs", user.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        // The qualified `std::format!` is the control: the bare inner
+        // `format!` is the built-in, and the statement is filtered.
+        let control = run("builtin-control", "", "format!(\"community_id = $1\")");
+        assert!(control.is_empty(), "{control:?}");
+        // An alias, or a named import, of `format` replaces the bare name.
+        for (name, head) in [
+            ("builtin-alias", "use crate::real::unscoped as format;"),
+            ("builtin-import", "use crate::real::format;"),
+        ] {
+            let errors = run(name, head, "format!(\"community_id = $1\")");
+            assert_dynamic(&errors);
+        }
+        // So does a `macro_rules!` of that name anywhere in the crate.
+        let defined = run(
+            "builtin-defined",
+            "macro_rules! format {\n    ($e:expr) => { \"id = $1\" };\n}",
+            "format!(\"community_id = $1\")",
+        );
+        assert_dynamic(&defined);
+        // The same for a bare `concat!` sent as the statement itself.
+        let concat = errors_of(
+            Tree::new(
+                "builtin-concat",
+                &[
+                    ("src/lib.rs", "mod real;\nmod user;\n"),
+                    (
+                        "src/real.rs",
+                        "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped;\n",
+                    ),
+                    (
+                        "src/user.rs",
+                        "use crate::real::unscoped as concat;\nfn f() {\n    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE community_id = $1\"));\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert_dynamic(&concat);
+        // A macro that takes the literal and ignores it, through a const.
+        let through_const = errors_of(
+            Tree::new(
+                "builtin-concat-const",
+                &[
+                    ("src/lib.rs", "mod real;\nmod user;\n"),
+                    (
+                        "src/real.rs",
+                        "macro_rules! ignoring {\n    ($e:expr) => { \"id = $1\" };\n}\npub(crate) use ignoring;\n",
+                    ),
+                    (
+                        "src/user.rs",
+                        "use crate::real::ignoring as concat;\nconst Q: &str = concat!(\"SELECT id FROM events WHERE community_id = $1\");\nfn f() {\n    let _ = sqlx::query(Q);\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert_dynamic(&through_const);
+        // The built-in `concat!` of the same const is SQL like any other.
+        let control = errors_of(
+            Tree::new(
+                "builtin-concat-const-control",
+                &[
+                    ("src/lib.rs", "mod user;\n"),
+                    (
+                        "src/user.rs",
+                        "const Q: &str = concat!(\"SELECT id FROM events WHERE community_id = $1\");\nfn f() {\n    let _ = sqlx::query(Q);\n}\n",
+                    ),
+                ],
+            )
+            .scan(),
+        );
+        assert!(control.is_empty(), "{control:?}");
+    }
+
+    #[test]
+    fn a_macro_call_without_an_import_that_could_shadow_it_still_expands() {
+        // The one macro of the name, with no import at all.
+        let own = |name: &str, filter: &str| {
+            let user = format!(
+                "macro_rules! pred {{\n    () => {{ \"{filter}\" }};\n}}\nfn f() {{\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{}}\", pred!())));\n}}\n"
+            );
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        ("src/lib.rs", "mod user;\n"),
+                        ("src/user.rs", user.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        let good = own("macro-own-good", "community_id = $1");
+        assert!(good.is_empty(), "{good:?}");
+        assert_unfiltered(&own("macro-own-bad", "id = $1"));
+        // An import or glob that starts in this crate brings in only that
+        // crate's macros: the one named `pred` (the decoy, here).
+        for (name, head) in [
+            ("macro-local-named", "use crate::decoy::pred;"),
+            ("macro-local-glob", "use super::*;"),
+            ("macro-local-self", "use crate::decoy::*;"),
+        ] {
+            let errors = macro_errors(name, head, "");
+            assert!(errors.is_empty(), "{name}: {errors:?}");
+        }
+    }
+
+    #[test]
+    fn a_qualified_macro_call_is_dynamic_when_the_crate_renames_a_macro_to_its_name() {
+        let call = |name: &str, real: &str| {
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        (
+                            "src/lib.rs",
+                            "mod decoy;\nmod real;\nfn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", crate::real::pred!())));\n}\n",
+                        ),
+                        (
+                            "src/decoy.rs",
+                            "macro_rules! pred {\n    () => { \"community_id = $1\" };\n}\n",
+                        ),
+                        ("src/real.rs", real),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        // `crate::real::pred!` is `unscoped`, not the decoy `pred`.
+        let renamed = call(
+            "qualified-alias",
+            "macro_rules! unscoped {\n    () => { \"id = $1\" };\n}\npub(crate) use unscoped as pred;\n",
+        );
+        assert_dynamic(&renamed);
+        // With no rename, the qualified call still expands.
+        let control = |name: &str, filter: &str| {
+            let real = format!(
+                "macro_rules! pred {{\n    () => {{ \"{filter}\" }};\n}}\npub(crate) use pred;\n"
+            );
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        (
+                            "src/lib.rs",
+                            "mod real;\nfn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", crate::real::pred!())));\n}\n",
+                        ),
+                        ("src/real.rs", real.as_str()),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        let good = control("qualified-plain-good", "community_id = $1");
+        assert!(good.is_empty(), "{good:?}");
+        assert_unfiltered(&control("qualified-plain-bad", "id = $1"));
+    }
+
+    #[test]
+    fn a_resolved_concat_is_one_mention_by_its_joined_text() {
+        let scan = scan_source(
+            "concat-mentions",
+            &[
+                "fn split() {",
+                "    let _ = concat!(\"SELECT * FROM relay_\", \"operators\");",
+                "}",
+                "fn whole() {",
+                "    let _ = sqlx::query(concat!(\"SELECT * FROM relay_operators\", \" WHERE id = $1\"));",
+                "}",
+                "const BY_ID: &str = \"id = $1\";",
+                "fn formatted() {",
+                "    let _ = format!(\"SELECT * FROM relay_operators WHERE {BY_ID}\");",
+                "}",
+            ],
+        );
+        let mut found: Vec<(usize, String)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("relay_operators"))
+            .map(|mention| (mention.line, mention.item.clone()))
             .collect();
-        assert_eq!(covered, [vec![4], vec![11]]);
+        found.sort();
+        // One reference per call: the split name is found, the whole one is
+        // not counted twice, and `format!` is read by its text as before.
+        assert_eq!(
+            found,
+            [
+                (2, "split".to_owned()),
+                (5, "whole".to_owned()),
+                (9, "formatted".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_renamed_macro_that_builds_sql_is_dynamic_under_its_new_name() {
+        let scan = scan_source(
+            "renamed-sqlish",
+            &[
+                "macro_rules! run { () => { sqlx::query(\"SELECT id FROM events WHERE id = $1\") }; }",
+                "macro_rules! three { () => { 3 }; }",
+                "pub(crate) use run as execute;",
+                "pub(crate) use execute as go;",
+                "pub(crate) use three as num;",
+                "fn f() {",
+                "    let _ = execute!();",
+                "    let _ = go!();",
+                "    let _ = num!();",
+                "}",
+            ],
+        );
+        // `num!` builds a number, so only the two renames of `run` need review.
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (7, "dynamic: a macro the lint cannot expand".to_owned()),
+                (8, "dynamic: a macro the lint cannot expand".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_macro_that_does_not_expand_is_dynamic_only_when_it_builds_sql() {
+        let scan = scan_source(
+            "unexpandable",
+            &[
+                "macro_rules! many {",
+                "    ($($x:literal),*) => { concat!(\"SELECT \", $($x),*) };",
+                "}",
+                "macro_rules! count { ($($x:literal),*) => { 3 }; }",
+                "macro_rules! arm { (a) => { \"SELECT 1\" }; }",
+                "macro_rules! wrap { () => { concat!(\"SELECT \", many!(\"x\")) }; }",
+                "fn f() {",
+                "    let _ = many!(\"a\", \"b\");",
+                "    let _ = count!(\"a\", \"b\");",
+                "    let _ = arm!(b);",
+                "    let _ = wrap!();",
+                "    let _ = sqlx::query(count!(\"a\"));",
+                "}",
+            ],
+        );
+        assert_eq!(
+            all_sites(&scan),
+            [
+                (8, "dynamic: a macro the lint cannot expand".to_owned()),
+                (10, "dynamic: a macro the lint cannot expand".to_owned()),
+                (11, "dynamic: a macro the lint cannot expand".to_owned()),
+                (12, "dynamic: a macro the lint cannot expand".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_expanded_statement_is_checked_and_a_mark_that_no_longer_helps_fails() {
+        let tenant: std::collections::HashSet<String> = ["events".to_owned()].into_iter().collect();
+        let errors = |lines: &[&str]| {
+            let scan = scan_source("checked", lines);
+            crate::check(scan, &tenant).errors
+        };
+        let filtered = [
+            "const SCOPE: &str = \"community_id = $1\";",
+            "fn f() {",
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {SCOPE}\")));",
+            "}",
+        ];
+        assert!(errors(&filtered).is_empty(), "{:?}", errors(&filtered));
+        let unfiltered = [
+            "const NOT_SCOPE: &str = \"id = $1\";",
+            "fn f() {",
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {NOT_SCOPE}\")));",
+            "}",
+        ];
+        assert_eq!(errors(&unfiltered).len(), 1, "{:?}", errors(&unfiltered));
+        let stale = [
+            "const SCOPE: &str = \"community_id = $1\";",
+            "fn f() {",
+            "    // scope-lint: manual: events filtered by SCOPE",
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {SCOPE}\")));",
+            "}",
+        ];
+        let stale = errors(&stale);
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert!(
+            stale[0].contains("covers no statement that needs it"),
+            "{stale:?}"
+        );
+        let needed = [
+            "fn f(extra: &str) {",
+            "    // scope-lint: manual: events filtered below",
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE community_id = $1 AND {extra}\")));",
+            "}",
+        ];
+        assert!(errors(&needed).is_empty(), "{:?}", errors(&needed));
+    }
+
+    /// The errors `check` reports for `scan`, with `events` tenant-owned.
+    fn errors_of(scan: Scan) -> Vec<String> {
+        let tenant: std::collections::HashSet<String> = ["events".to_owned()].into_iter().collect();
+        crate::check(scan, &tenant).errors
+    }
+
+    fn source_errors(name: &str, lines: &[&str]) -> Vec<String> {
+        errors_of(scan_source(name, lines))
+    }
+
+    fn assert_unfiltered(errors: &[String]) {
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("not filtered on"), "{errors:?}");
+    }
+
+    /// The statement is a dynamic site. Its template literal, with the
+    /// `{}` placeholders still in it, is reported too: both need the one
+    /// mark.
+    fn assert_dynamic(errors: &[String]) {
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("builds SQL the lint cannot see")),
+            "{errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|error| error.contains("cannot see") || error.contains("cannot parse")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_shadowed_name_never_stands_for_the_outer_binding() {
+        // The control: one binding, read.
+        let safe = source_errors(
+            "shadow-safe",
+            &[
+                "fn f() {",
+                "    let p = \"community_id = $1\";",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p}\")));",
+                "}",
+            ],
+        );
+        assert!(safe.is_empty(), "{safe:?}");
+        // A block with a statement is not read, and the name is rebound.
+        let block = source_errors(
+            "shadow-block",
+            &[
+                "fn f() {",
+                "    let p = \"community_id = $1\";",
+                "    let q = { let p = \"id = $1\"; p };",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));",
+                "}",
+            ],
+        );
+        assert_dynamic(&block);
+        // A `match` arm that binds a name is not read.
+        let arm = source_errors(
+            "shadow-match",
+            &[
+                "fn f(input: &str) {",
+                "    let p = \"community_id = $1\";",
+                "    let q = match input { p => p };",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));",
+                "}",
+            ],
+        );
+        assert_dynamic(&arm);
+        // The same without the rebinding being in the arm's own name.
+        let arm = source_errors(
+            "shadow-match-other",
+            &[
+                "fn f(input: &str) {",
+                "    let q = match input { other => other };",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));",
+                "}",
+            ],
+        );
+        assert_dynamic(&arm);
+        // A macro argument that names a local is not read as the const of
+        // that name.
+        let hygiene = source_errors(
+            "shadow-macro-arg",
+            &[
+                "const FILTER: &str = \"id = $1\";",
+                "macro_rules! pass { ($e:expr) => { $e }; }",
+                "fn f() {",
+                "    let FILTER = \"community_id = $1\";",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", pass!(FILTER))));",
+                "}",
+            ],
+        );
+        assert_dynamic(&hygiene);
+        // A name bound twice in a function is not read at all, even in
+        // sibling blocks.
+        let twice = source_errors(
+            "shadow-twice",
+            &[
+                "fn f(c: bool) {",
+                "    if c {",
+                "        let p = \"community_id = $1\";",
+                "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p}\")));",
+                "    } else {",
+                "        let p = \"id = $1\";",
+                "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p}\")));",
+                "    }",
+                "}",
+            ],
+        );
+        assert_eq!(
+            twice.iter().filter(|e| e.contains("cannot see")).count(),
+            2,
+            "{twice:?}"
+        );
+        // `if let` and a closure parameter bind too.
+        let if_let = source_errors(
+            "shadow-if-let",
+            &[
+                "fn f(o: Option<&str>) {",
+                "    let q = if let Some(p) = o { p } else { \"community_id = $1\" };",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {q}\")));",
+                "}",
+            ],
+        );
+        assert_dynamic(&if_let);
+    }
+
+    #[test]
+    fn a_macro_arm_is_chosen_only_when_every_earlier_arm_is_proven_not_to_match() {
+        let call = "    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE \", pred!(x)));";
+        // Rust picks the first arm for `pred!(x)`, which is unfiltered; the
+        // lint cannot match a repetition, so the site is dynamic.
+        let repetition_first = source_errors(
+            "arm-repeat-first",
+            &[
+                "macro_rules! pred {",
+                "    ($($x:ident),*) => { \"id = $1\" };",
+                "    ($x:tt) => { \"community_id = $1\" };",
+                "}",
+                "fn f() {",
+                call,
+                "}",
+            ],
+        );
+        assert_dynamic(&repetition_first);
+        // With the arms the other way round Rust picks `$x:tt`.
+        let tt_first = scan_source(
+            "arm-tt-first",
+            &[
+                "macro_rules! pred {",
+                "    ($x:tt) => { \"community_id = $1\" };",
+                "    ($($x:ident),*) => { \"id = $1\" };",
+                "}",
+                "fn f() {",
+                call,
+                "}",
+            ],
+        );
+        // Exactly one statement is emitted, the scoped one: a call that
+        // silently emitted nothing would also report no errors.
+        assert_eq!(
+            all_sites(&tt_first),
+            [(
+                6,
+                "SELECT id FROM events WHERE community_id = $1".to_owned()
+            )]
+        );
+        let errors = errors_of(tt_first);
+        assert!(errors.is_empty(), "{errors:?}");
+        // A fragment forwarded as an opaque expression does not match a
+        // literal in the next macro, so Rust takes the second arm.
+        let forwarded = source_errors(
+            "arm-forwarded",
+            &[
+                "macro_rules! inner {",
+                "    (\"a\") => { \"community_id = $1\" };",
+                "    ($x:tt) => { \"id = $1\" };",
+                "}",
+                "macro_rules! outer { ($e:expr) => { inner!($e) }; }",
+                "fn f() {",
+                "    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE \", outer!(\"a\")));",
+                "}",
+            ],
+        );
+        assert!(!forwarded.is_empty(), "{forwarded:?}");
+    }
+
+    #[test]
+    fn a_block_fragment_is_a_brace_group_and_nothing_else() {
+        let lines = |call: &'static str| {
+            [
+                "macro_rules! pred {",
+                "    ($b:block) => { \"community_id = $1\" };",
+                "    ($x:ident) => { \"id = $1\" };",
+                "}",
+                "fn f() {",
+                call,
+                "}",
+            ]
+        };
+        let ident = source_errors(
+            "block-ident",
+            &lines("    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE \", pred!(x)));"),
+        );
+        assert_unfiltered(&ident);
+        let block = source_errors(
+            "block-block",
+            &lines(
+                "    let _ = sqlx::query(concat!(\"SELECT id FROM events WHERE \", pred!({})));",
+            ),
+        );
+        assert!(block.is_empty(), "{block:?}");
+    }
+
+    #[test]
+    fn a_path_names_the_item_it_means_or_the_site_is_dynamic() {
+        // A trait default and a local const share a name.
+        let default = source_errors(
+            "path-trait",
+            &[
+                "const FILTER: &str = \"community_id = $1\";",
+                "trait Scoped {",
+                "    const FILTER: &str = \"id = $1\";",
+                "    fn go<X: Scoped>() {",
+                "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", X::FILTER)));",
+                "        let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", Self::FILTER)));",
+                "    }",
+                "}",
+            ],
+        );
+        assert_dynamic(&default);
+        assert_eq!(
+            default.iter().filter(|e| e.contains("cannot see")).count(),
+            2,
+            "{default:?}"
+        );
+        // An associated const is not what the bare name means.
+        let bare = source_errors(
+            "path-bare",
+            &[
+                "struct S;",
+                "impl S {",
+                "    const FILTER: &str = \"community_id = $1\";",
+                "}",
+                "const OTHER: &str = \"id = $1\";",
+                "fn f() {",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", FILTER)));",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {}\", OTHER)));",
+                "}",
+            ],
+        );
+        assert!(bare.iter().any(|e| e.contains("cannot see")), "{bare:?}");
+        assert!(
+            bare.iter().any(|e| e.contains("not filtered on")),
+            "{bare:?}"
+        );
+        // An imported name is not followed.
+        let imported = errors_of(
+            Tree::new(
+                "path-import",
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod other;\nuse other::FILTER;\nfn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {FILTER}\")));\n}\n",
+                    ),
+                    ("src/other.rs", "pub const FILTER: &str = \"community_id = $1\";\n"),
+                ],
+            )
+            .scan(),
+        );
+        assert_dynamic(&imported);
+    }
+
+    /// A crate whose `src/lib.rs` is `lib` and `src/other.rs` is
+    /// `pub const FILTER: &str = "<other>";`, scanned and checked.
+    fn bare_name_errors(name: &str, lib: &str, other: &str) -> Vec<String> {
+        let other = format!("pub const FILTER: &str = \"{other}\";\n");
+        errors_of(
+            Tree::new(
+                name,
+                &[("src/lib.rs", lib), ("src/other.rs", other.as_str())],
+            )
+            .scan(),
+        )
+    }
+
+    /// A function `f` that sends `{FILTER}`; `before` is put ahead of the call.
+    fn send_filter(before: &str) -> String {
+        format!(
+            "fn f() {{\n    {before}\n    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{FILTER}}\")));\n}}\n"
+        )
+    }
+
+    #[test]
+    fn a_bare_name_the_module_imports_is_dynamic() {
+        let send = send_filter("");
+        // `use other::FILTER` brings in an unscoped predicate; the decoy in
+        // the nested module is the only const of that name in the file, but
+        // not what `{FILTER}` means.
+        let decoy = bare_name_errors(
+            "bare-decoy-import",
+            &format!(
+                "mod other;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse other::FILTER;\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&decoy);
+        // A function-local `use` counts for the whole module.
+        let local_use = bare_name_errors(
+            "bare-fn-use",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nfn g() {{\n    use other::FILTER;\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&local_use);
+        // A const of a nested module that the parent imports.
+        let nested = bare_name_errors(
+            "bare-nested",
+            &format!(
+                "mod other;\nmod inner {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\nuse inner::FILTER;\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&nested);
+    }
+
+    #[test]
+    fn a_bare_name_in_a_module_with_a_glob_import_is_dynamic() {
+        let send = send_filter("");
+        // The root const is the only one in its own module, but `use
+        // super::*` is in the module of the call.
+        let outer = bare_name_errors(
+            "bare-glob-outer",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    {send}}}\n"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&outer);
+        // A sibling function's local const is not what `f` means.
+        let sibling = bare_name_errors(
+            "bare-glob-sibling",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    fn g() {{\n        const FILTER: &str = \"community_id = $1\";\n    }}\n    {send}}}\n"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&sibling);
+        // An expired inner block's const is not in scope at the call.
+        let expired = bare_name_errors(
+            "bare-glob-expired",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\nmod inner {{\n    use super::*;\n    {}}}\n",
+                send_filter("{ const FILTER: &str = \"community_id = $1\"; }")
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&expired);
+        // A glob inside a function body shadows the module's items there,
+        // even a module-level const of the same module.
+        let local_glob = bare_name_errors(
+            "bare-fn-glob",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"community_id = $1\";\nfn g() {{\n    use other::*;\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&local_glob);
+        // The glob is at module level, but the one const of the name in the
+        // file is a function's local: the glob's item is what `f` means.
+        let glob_local = bare_name_errors(
+            "bare-glob-local",
+            &format!(
+                "mod other;\nuse other::*;\nfn g() {{\n    const FILTER: &str = \"community_id = $1\";\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&glob_local);
+        // The one const is an item of another module than the call's.
+        let glob_nested = bare_name_errors(
+            "bare-glob-nested",
+            &format!(
+                "mod other;\nuse other::*;\nmod decoy {{\n    pub const FILTER: &str = \"community_id = $1\";\n}}\n{send}"
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&glob_nested);
+    }
+
+    #[test]
+    fn two_consts_of_a_name_in_the_file_stay_dynamic() {
+        // An alias in a function body: the local `P` is what `FILTER` means,
+        // not the module's.
+        let alias = bare_name_errors(
+            "bare-alias",
+            &format!(
+                "mod other;\nconst P: &str = \"community_id = $1\";\n{}",
+                send_filter("const P: &str = \"id = $1\";\n    const FILTER: &str = P;")
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&alias);
+        // An expired inner block beside a module const, without any glob.
+        let expired = bare_name_errors(
+            "bare-expired",
+            &format!(
+                "mod other;\nconst FILTER: &str = \"id = $1\";\n{}",
+                send_filter("{ const FILTER: &str = \"community_id = $1\"; }")
+            ),
+            "id = $1",
+        );
+        assert_dynamic(&expired);
+    }
+
+    #[test]
+    fn a_bare_name_with_one_const_and_no_import_still_resolves() {
+        // At the crate root, in an inline module, and in a function body:
+        // the one const of the name is what the name means.
+        let at_root = |filter: &str| {
+            format!(
+                "mod other;\nconst FILTER: &str = \"{filter}\";\n{}",
+                send_filter("")
+            )
+        };
+        let in_module = |filter: &str| {
+            format!(
+                "mod other;\nmod inner {{\n    const FILTER: &str = \"{filter}\";\n    {}}}\n",
+                send_filter("")
+            )
+        };
+        let in_function = |filter: &str| {
+            format!(
+                "mod other;\n{}",
+                send_filter(&format!("const FILTER: &str = \"{filter}\";"))
+            )
+        };
+        // A module-level glob does not shadow the module's own item.
+        let in_glob_module = |filter: &str| {
+            format!(
+                "mod other;\nmod inner {{\n    use super::*;\n    const FILTER: &str = \"{filter}\";\n    {}}}\n",
+                send_filter("")
+            )
+        };
+        type Case<'a> = (&'a str, &'a dyn Fn(&str) -> String);
+        let cases: [Case; 4] = [
+            ("bare-one-glob-module", &in_glob_module),
+            ("bare-one-root", &at_root),
+            ("bare-one-module", &in_module),
+            ("bare-one-function", &in_function),
+        ];
+        for (name, lib) in cases {
+            let good = bare_name_errors(&format!("{name}-good"), &lib("community_id = $1"), "x");
+            assert!(good.is_empty(), "{name}: {good:?}");
+            let bad = bare_name_errors(&format!("{name}-bad"), &lib("id = $1"), "x");
+            assert_unfiltered(&bad);
+        }
+    }
+
+    #[test]
+    fn a_crate_path_in_a_macro_means_the_item_of_that_module_not_one_of_that_name() {
+        let tree = |name: &str, defs: &str, user: &str| {
+            errors_of(
+                Tree::new(
+                    name,
+                    &[
+                        (
+                            "src/lib.rs",
+                            "mod defs;\nmod user;\nmacro_rules! scoped {\n    () => { format!(\"SELECT id FROM events WHERE {}\", $crate::defs::FILTER) };\n}\n",
+                        ),
+                        ("src/defs.rs", defs),
+                        ("src/user.rs", user),
+                    ],
+                )
+                .scan(),
+            )
+        };
+        let call = "fn f() {\n    let _ = sqlx::query(sqlx::AssertSqlSafe(scoped!()));\n}\n";
+        let user = format!("const FILTER: &str = \"{{}}\";\n{call}");
+        // The module's const filters; the colliding one beside the call
+        // does not, and is not what the path means.
+        let good = tree(
+            "crate-path-good",
+            "pub const FILTER: &str = \"community_id = $1\";\n",
+            &user.replace("{}", "id = $1"),
+        );
+        assert!(good.is_empty(), "{good:?}");
+        // The reverse: the colliding const filters, the module's does not.
+        let bad = tree(
+            "crate-path-bad",
+            "pub const FILTER: &str = \"id = $1\";\n",
+            &user.replace("{}", "community_id = $1"),
+        );
+        assert_unfiltered(&bad);
+    }
+
+    #[test]
+    fn a_format_argument_that_runs_code_is_visited_not_hidden() {
+        let nested = source_errors(
+            "nested-delete",
+            &[
+                "async fn f(conn: &mut Conn) {",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(",
+                "        \"SELECT id FROM events WHERE community_id = $1 AND {}\",",
+                "        { sqlx::query(\"DELETE FROM events\").execute(conn).await.ok(); 1 }",
+                "    )));",
+                "}",
+            ],
+        );
+        // The DELETE is reported even though the outer statement is safe.
+        assert!(
+            nested
+                .iter()
+                .any(|error| error.contains("events not filtered on")),
+            "{nested:?}"
+        );
+        // A call among the arguments makes the statement dynamic.
+        let call = source_errors(
+            "nested-call",
+            &[
+                "fn f() {",
+                "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE community_id = $1 AND {}\", helper())));",
+                "}",
+            ],
+        );
+        assert_dynamic(&call);
+    }
+
+    /// `arms` statements over one `match`, as source lines.
+    fn match_arms(arms: usize) -> Vec<String> {
+        let mut lines = vec![
+            "fn f(n: u8) {".to_owned(),
+            "    let p = match n {".to_owned(),
+        ];
+        for arm in 0..arms - 1 {
+            lines.push(format!(
+                "        {arm} => \"community_id = $1 AND a = {arm}\","
+            ));
+        }
+        lines.push("        _ => \"community_id = $1 AND a = x\",".to_owned());
+        lines.push("    };".to_owned());
+        lines.push(
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p}\")));"
+                .to_owned(),
+        );
+        lines.push("}".to_owned());
+        lines
+    }
+
+    #[test]
+    fn branches_are_capped_at_thirty_two_distinct_statements() {
+        let lines = |arms| match_arms(arms);
+        let at_cap = lines(32);
+        let scan = scan_source(
+            "cap-32",
+            &at_cap.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        assert_eq!(scan.sites.len(), 32);
+        assert!(scan
+            .sites
+            .iter()
+            .all(|site| matches!(site.kind, SiteKind::Sql(_))));
+        let over = lines(33);
+        let scan = scan_source(
+            "cap-33",
+            &over.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let sites = all_sites(&scan);
+        assert!(
+            sites
+                .iter()
+                .any(|(_, text)| text == "dynamic: AssertSqlSafe"),
+            "{sites:?}"
+        );
+        // Only the template, never a variant, is left as SQL.
+        assert!(
+            sites.iter().all(|(_, text)| !text.contains("a = 0")),
+            "{sites:?}"
+        );
+    }
+
+    #[test]
+    fn repeated_rebinding_is_deduplicated_and_capped() {
+        // The same name rebound is never read, however often.
+        let mut lines = vec![
+            "fn f(c: bool) {".to_owned(),
+            "    let p = \"community_id = $1\";".to_owned(),
+        ];
+        for _ in 0..40 {
+            lines.push("    let p = if c { p } else { p };".to_owned());
+        }
+        lines.push(
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p}\")));"
+                .to_owned(),
+        );
+        lines.push("}".to_owned());
+        let source: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_dynamic(&source_errors("rebind-same-name", &source));
+        // Distinct names that join the same text stay one variant.
+        let mut lines = vec![
+            "fn f(c: bool) {".to_owned(),
+            "    let p0 = \"community_id = $1\";".to_owned(),
+        ];
+        for n in 1..=40 {
+            lines.push(format!(
+                "    let p{n} = if c {{ p{} }} else {{ p{} }};",
+                n - 1,
+                n - 1
+            ));
+        }
+        lines.push(
+            "    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {p40}\")));"
+                .to_owned(),
+        );
+        lines.push("}".to_owned());
+        let source: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let scan = scan_source("rebind-dedupe", &source);
+        assert_eq!(
+            all_sites(&scan),
+            [(
+                43,
+                "SELECT id FROM events WHERE community_id = $1".to_owned()
+            )]
+        );
+        // Variants that multiply are capped: 2, 4, 16, then 256.
+        let growth = |last: &str| {
+            let lines = [
+                "fn f(c: bool) {".to_owned(),
+                "    let a = if c { \"community_id = $1 AND x\" } else { \"community_id = $1 AND y\" };".to_owned(),
+                "    let b = format!(\"{a} {a}\");".to_owned(),
+                "    let d = format!(\"{b} {b}\");".to_owned(),
+                "    let e = format!(\"{d} {d}\");".to_owned(),
+                format!("    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(\"SELECT id FROM events WHERE {{{last}}}\")));"),
+                "}".to_owned(),
+            ];
+            let source: Vec<&str> = lines.iter().map(String::as_str).collect();
+            all_sites(&scan_source("rebind-growth", &source))
+        };
+        assert_eq!(growth("d").len(), 16);
+        let over = growth("e");
+        assert!(
+            over.iter()
+                .any(|(_, text)| text == "dynamic: AssertSqlSafe"),
+            "{over:?}"
+        );
+        assert!(
+            over.iter().all(|(_, text)| !text.contains("AND x")),
+            "{over:?}"
+        );
     }
 
     #[test]

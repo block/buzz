@@ -158,7 +158,6 @@ pub(crate) async fn live_on(
     owner: &[u8],
     cap: Option<i64>,
 ) -> Result<Vec<Grant>> {
-    // scope-lint: manual: binds community_id = $1; live!() adds only row tests
     let rows = sqlx::query(concat!(
         "SELECT level, expires_at FROM git_grants \
          WHERE community_id = $1 AND agent_pubkey = $3 AND owner_pubkey = $4 \
@@ -458,7 +457,6 @@ pub async fn list(
     let channel = crate::governance::repo_channel(tx, repo).await?;
     let cap = cap_param(lifetime_cap(tx).await?)?;
     let community = tx.community();
-    // scope-lint: manual: binds community_id = $1; live!() adds only row tests
     let rows = sqlx::query(concat!(
         "SELECT grant_event_id, owner_pubkey, encode(agent_pubkey, 'hex') AS agent,
                 repo_owner IS NULL AS everywhere, level, expires_at, created_at

@@ -268,7 +268,6 @@ pub(super) async fn read_row(
     conn: &mut PgConnection,
     id: &BackfillId,
 ) -> Result<Option<BackfillRecord>> {
-    // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
     let row = sqlx::query(concat!(
         "SELECT ",
         columns!(),

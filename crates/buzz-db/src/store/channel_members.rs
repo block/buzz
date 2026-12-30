@@ -2320,7 +2320,6 @@ pub async fn listed_channels_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    // scope-lint: manual: channels WHERE community_id = $1; the {} predicate has no tables
     let sql = format!(
         "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) AND {}",
         crate::store::channel::LISTED_CHANNEL_SQL
@@ -2343,7 +2342,6 @@ macro_rules! mentionable_group {
     };
 }
 
-// scope-lint: manual: channels c WHERE c.community_id = $1; mentionable_group!() reads only c
 const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
     "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
     mentionable_group!()
@@ -2361,7 +2359,6 @@ pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
 /// A member counts for a pair only if their current membership began at or
 /// before its received-at, and that applies before the cap: members who
 /// joined after the message never take one of the cap's slots.
-// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
 pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
     "SELECT c.id AS channel_id, p.received_at, m.pubkey FROM channels c \
      JOIN UNNEST($4::uuid[], $5::timestamptz[]) AS p(channel_id, received_at) \
@@ -2485,7 +2482,6 @@ pub async fn mentionable_groups_among(
 /// any channel id in a `g` tag, and membership in a stream must not stand in
 /// for the one a reader lost. A deleted group no longer counts. Membership
 /// alone decides otherwise, whether or not the group is mentionable now.
-// scope-lint: manual: channel_members cm WHERE cm.community_id = $1, channels c ON c.community_id = cm.community_id
 const MEMBER_OF_ANY_AT_SQL: &str = concat!(
     "SELECT EXISTS (SELECT 1 FROM channel_members cm \
      JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \

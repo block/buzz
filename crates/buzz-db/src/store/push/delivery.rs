@@ -100,7 +100,6 @@ impl Db {
         // event deadline in match_job and prunes older monthly partitions.
         // A worker claims a batch before sending its first wake. Only a
         // completed outbox entry excludes messages still waiting to send.
-        // scope-lint: manual: all joins use the lease's community bound by $1
         let sql = format!(
             r#"
             SELECT e.id, e.kind, facts.reader_tag, facts.agents_only,
