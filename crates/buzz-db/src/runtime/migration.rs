@@ -2961,42 +2961,86 @@ mod postgres_tests {
             .expect("20261209170200 applies over a verified prebuild");
     }
 
-    /// The migration names the one prebuilt index that is wrong and how to
-    /// recover, and accepts correct ones while another session holds an
-    /// unrelated table whose partial index it must not render.
+    /// A wrong or invalid prebuilt index stops the migration with an error that
+    /// names it and says how to recover: before the missing index is built, and
+    /// even if a table shadows `pg_index`. Correct ones pass while another
+    /// session holds an unrelated table whose partial index it must not render.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn member_channel_lookup_migration_verifies_only_its_prebuilt_indexes() {
+        async fn run(pool: &PgPool, statements: &[&'static str]) {
+            for statement in statements {
+                sqlx::query(*statement).execute(pool).await.unwrap();
+            }
+        }
+        async fn refusal(pool: &PgPool) -> String {
+            run_migrations_through(pool, 20261230173558)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
         run_migrations_through(&pool, 20261222170021).await.unwrap();
-        for prebuild in [
-            "CREATE INDEX CONCURRENTLY idx_channel_members_pubkey_channel \
-             ON public.channel_members (community_id, pubkey, channel_id, role) \
-             WHERE removed_at IS NULL",
-            "CREATE INDEX CONCURRENTLY idx_channels_live_type \
-             ON public.channels (community_id, id, channel_type)",
-        ] {
-            sqlx::query(prebuild).execute(&pool).await.unwrap();
-        }
-        let error = run_migrations_through(&pool, 20261230173558)
+
+        // Wrong member index, no channels index, and a writer that would block
+        // the missing build.
+        run(
+            &pool,
+            &[
+                "CREATE INDEX CONCURRENTLY idx_channel_members_pubkey_channel \
+                 ON public.channel_members (community_id, pubkey, channel_id, role)",
+            ],
+        )
+        .await;
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE channels IN ROW EXCLUSIVE MODE")
+            .execute(&mut *holder)
             .await
-            .unwrap_err()
-            .to_string();
+            .unwrap();
+        let error = refusal(&pool).await;
         assert!(
-            error.contains("stopped: idx_channels_live_type is invalid")
+            error.contains("stopped: idx_channel_members_pubkey_channel is invalid")
                 && error.contains("DROP INDEX CONCURRENTLY"),
             "{error}"
         );
+        holder.rollback().await.unwrap();
 
-        for rebuild in [
-            "DROP INDEX CONCURRENTLY public.idx_channels_live_type",
-            "CREATE INDEX CONCURRENTLY idx_channels_live_type \
-             ON public.channels (community_id, id, channel_type) \
-             WHERE deleted_at IS NULL",
-        ] {
-            sqlx::query(rebuild).execute(&pool).await.unwrap();
-        }
+        // An invalid channels index, hidden by a table that calls it valid.
+        run(
+            &pool,
+            &[
+                "DROP INDEX CONCURRENTLY public.idx_channel_members_pubkey_channel",
+                "CREATE INDEX CONCURRENTLY idx_channel_members_pubkey_channel \
+                 ON public.channel_members (community_id, pubkey, channel_id, role) \
+                 WHERE removed_at IS NULL",
+                "CREATE INDEX CONCURRENTLY idx_channels_live_type \
+                 ON public.channels (community_id, id, channel_type) \
+                 WHERE deleted_at IS NULL",
+                "CREATE TABLE public.pg_index AS \
+                 SELECT indexrelid, indisvalid, indisready, indislive FROM pg_catalog.pg_index",
+                "UPDATE pg_catalog.pg_index SET indisvalid = false \
+                 WHERE indexrelid = 'public.idx_channels_live_type'::regclass",
+            ],
+        )
+        .await;
+        let error = refusal(&pool).await;
+        assert!(
+            error.contains("stopped: idx_channels_live_type is invalid"),
+            "{error}"
+        );
+
+        run(
+            &pool,
+            &[
+                "DROP TABLE public.pg_index",
+                "DROP INDEX CONCURRENTLY public.idx_channels_live_type",
+                "CREATE INDEX CONCURRENTLY idx_channels_live_type \
+                 ON public.channels (community_id, id, channel_type) \
+                 WHERE deleted_at IS NULL",
+            ],
+        )
+        .await;
         let mut holder = pool.begin().await.unwrap();
         sqlx::query("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *holder)

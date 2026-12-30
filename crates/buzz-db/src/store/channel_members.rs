@@ -2166,7 +2166,7 @@ pub struct ReadableNamedOnlyChannel {
 /// them:
 /// - the non-legacy channels where the pubkey is an active member: the
 ///   member ids come from an index on the pubkey, and `channels` is read
-///   by primary key for just those. The ids go in as an array on purpose. Joined
+///   by id for just those. The ids go in as an array on purpose. Joined
 ///   plainly, the planner reads every channel of the community first, since
 ///   few are non-legacy and `NOT IN` cannot use an index;
 /// - the non-legacy open listed channels, for
