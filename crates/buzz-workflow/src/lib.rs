@@ -58,6 +58,7 @@ use buzz_db::{Db, Scope};
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Runtime configuration for the workflow engine.
@@ -578,18 +579,27 @@ impl WorkflowEngine {
     /// `latest_scheduled_workflow_fire` so a process bounce cannot double-fire
     /// within an interval.
     pub async fn run(self: &Arc<Self>) {
+        self.run_until_cancelled(&CancellationToken::new()).await;
+    }
+
+    /// Run the scheduler until shutdown. Stop taking new claims, but finish
+    /// dispatching a fire if its durable claim is already in progress.
+    pub async fn run_until_cancelled(self: &Arc<Self>, cancel: &CancellationToken) {
         tracing::info!("WorkflowEngine cron loop started (60s tick)");
 
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-
-            self.cron_tick(Utc::now()).await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(60)) => {}
+            }
+            self.cron_tick(Utc::now(), cancel).await;
         }
     }
 
     /// One pass of the cron loop at `now`: fire every enabled schedule
     /// workflow that is due, then prune the interval clock.
-    pub(crate) async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>) {
+    async fn cron_tick(self: &Arc<Self>, now: DateTime<Utc>, cancel: &CancellationToken) {
         let workflows = match self.db.list_all_enabled_workflows(Scope::Fleet).await {
             Ok(wf) => wf,
             Err(e) => {
@@ -599,6 +609,9 @@ impl WorkflowEngine {
         };
 
         for workflow in &workflows {
+            if cancel.is_cancelled() {
+                return;
+            }
             // The same workflow UUID may exist in another community; carry
             // the row's owning community through fire-tracking, run creation,
             // and execution so a fire/run never crosses tenants.
@@ -705,6 +718,12 @@ impl WorkflowEngine {
             {
                 self.log_owner_denial(community_id, workflow.id, trigger_type, &e);
                 continue;
+            }
+
+            // Shutdown may have begun during the authority check. Once a claim
+            // starts, do not interrupt it before dispatch: no pod can reclaim it.
+            if cancel.is_cancelled() {
+                return;
             }
 
             // Durable at-most-once claim — the cross-pod fire boundary.
@@ -2396,6 +2415,77 @@ steps:
         .to_string()
     }
 
+    /// Pause a tick after its first durable claim. Shutdown must allow that
+    /// run to execute without taking a second claim from the same scan.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn cron_shutdown_dispatches_the_claim_in_progress_and_stops() {
+        use tokio::time::{sleep, timeout, Duration};
+
+        let db = setup_db().await;
+        let owner = nostr::Keys::generate().public_key().to_bytes();
+        let member = nostr::Keys::generate().public_key().to_bytes();
+        let (community, channel) = setup_channel(&db, &owner, &member).await;
+        for name in ["first", "second"] {
+            let def = serde_json::json!({
+                "name": name,
+                "trigger": {"on": "schedule", "cron": "* * * * *"},
+                "steps": [{"id": "wait", "action": "delay", "duration": "0s"}],
+            });
+            db.create_workflow(
+                Scope::Channel(community, channel),
+                &owner,
+                name,
+                &def.to_string(),
+                &[0; 32],
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut lock = db.pool().begin().await.unwrap();
+        sqlx::query("LOCK TABLE workflow_runs IN SHARE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let engine = Arc::new(WorkflowEngine::new(db.clone(), WorkflowConfig::default()));
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let tick = tokio::spawn(async move { engine.cron_tick(Utc::now(), &stop).await });
+        let claims = async || {
+            sqlx::query_scalar::<_, Uuid>(
+                "SELECT workflow_id FROM scheduled_workflow_fires WHERE community_id = $1",
+            )
+            .bind(community.as_uuid())
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+        };
+        timeout(Duration::from_secs(5), async {
+            while claims().await.is_empty() {
+                sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+            lock.commit().await.unwrap();
+            tick.await.unwrap();
+            let claimed = claims().await;
+            assert_eq!(claimed.len(), 1);
+            loop {
+                let runs = db
+                    .list_workflow_runs(Scope::Community(community), claimed[0], 10)
+                    .await
+                    .unwrap();
+                assert_eq!(runs.len(), 1);
+                if runs[0].status == RunStatus::Completed {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("claimed run should finish during shutdown");
+    }
+
     /// A cron tick must skip a banned owner's workflow and an agent-owned
     /// workflow whose human owner is banned, without consuming either
     /// workflow's scheduled-fire claim: once unbanned, a tick for the same
@@ -2472,7 +2562,8 @@ steps:
             .await
             .expect("ban agent's human owner");
         let now = Utc::now();
-        engine.cron_tick(now).await;
+        let cancel = CancellationToken::new();
+        engine.cron_tick(now, &cancel).await;
         assert_eq!(run_count(banned_wf).await, 0, "banned owner must not fire");
         assert_eq!(
             run_count(agent_wf).await,
@@ -2491,7 +2582,7 @@ steps:
                 .await
                 .expect("unban"));
         }
-        engine.cron_tick(now).await;
+        engine.cron_tick(now, &cancel).await;
         assert_eq!(
             run_count(banned_wf).await,
             1,
@@ -2838,9 +2929,12 @@ steps:
         // The first tick fires the cron and seeds the interval anchor; the
         // interval fires once a full interval has elapsed.
         let now = Utc::now();
-        engine.cron_tick(now).await;
+        let cancel = CancellationToken::new();
+        engine.cron_tick(now, &cancel).await;
         assert_eq!(latest_cause(cron_wf).await, Some(RunCause::Schedule));
-        engine.cron_tick(now + chrono::Duration::seconds(61)).await;
+        engine
+            .cron_tick(now + chrono::Duration::seconds(61), &cancel)
+            .await;
         assert_eq!(latest_cause(interval_wf).await, Some(RunCause::Schedule));
     }
 }
