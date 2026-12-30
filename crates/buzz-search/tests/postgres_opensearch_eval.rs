@@ -711,6 +711,34 @@ fn opensearch_at(url: &str) -> SearchIndex {
     })
 }
 
+/// Postgres splits some words, and a search in prefix mode finds nothing
+/// when the last part is short. No probe may end in one, however rare it is.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn postgres_finds_every_word_a_probe_ends_with_in_prefix_mode() {
+    let world = World::new().await;
+    let words = ["7e3fa", "3e2b", "9e81cafe12", "km²", "x²yz", "ⓐⓑⓒ"];
+    for (n, word) in words.iter().enumerate() {
+        let text = format!("restart osprey during migration {word}");
+        let age = DAY + n as i64 * 20 * DAY;
+        world.post(&world.person, world.channel, &text, age).await;
+    }
+    let report = world
+        .evaluator()
+        .probe(&[Engine::Postgres], ProbeSource::Sample, &world.options())
+        .await
+        .expect("postgres run");
+    for shape in [Shape::Prefix2, Shape::Prefix3, Shape::Partial] {
+        let of_shape = report.results.iter().filter(|r| r.probe.shape == shape);
+        assert_eq!(of_shape.count(), words.len(), "{shape:?}");
+    }
+    for result in &report.results {
+        let rank = result.ranks[&Engine::Postgres].rank;
+        assert!(rank.is_some(), "{:?}", result.probe);
+    }
+    world.close().await;
+}
+
 /// While OpenSearch answers the first search, that search's message is
 /// edited and another channel is unlisted.
 #[tokio::test]

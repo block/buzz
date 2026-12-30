@@ -80,8 +80,10 @@ are words that Postgres can't find because of the characters around them, such
 as `/deploy`, `~deploy`, `<rollback>`, `&deploy;`, `-3rd` or `_deploy._`. Any
 word between a `<` and a later `>`, after `<script` or `<style`, or with an emoji
 or another symbol outside ASCII attached is left out too, though Postgres finds
-some of those. No probe shows how well either engine finds file paths and
-identifiers.
+some of those. Words that Postgres splits or shortens are left out as well, such
+as `7e3fa`, which it reads as `7e3` and `fa`, and `km²`: in `prefix` mode it finds
+nothing when the last part has fewer than three characters. No probe shows how
+well either engine finds file paths and identifiers.
 
 For each shape and engine, the report gives:
 

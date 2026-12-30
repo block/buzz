@@ -261,7 +261,7 @@ fn word_query(shape: Shape, positions: &[u32], words: &[Word]) -> Option<String>
 }
 
 /// The first half of `word`, if it is long enough to cut.
-fn first_half(word: &str) -> Option<String> {
+pub(super) fn first_half(word: &str) -> Option<String> {
     let length = word.chars().count();
     (length >= MIN_CUT_WORD_CHARS).then(|| word.chars().take(length / 2).collect())
 }

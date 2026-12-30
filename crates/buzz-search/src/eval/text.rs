@@ -75,7 +75,8 @@ pub(super) struct Word {
     /// Nor is a word that Postgres can't find because of the characters
     /// around it, as in `/deploy`, `<rollback>`, `-3rd` or `_deploy._`. A test
     /// on Postgres tries pairs of ASCII punctuation characters, and every
-    /// other character up to U+FFFF that isn't a letter or digit.
+    /// other character up to U+FFFF that isn't a letter or digit. Nor is a
+    /// word that Postgres splits, as in `7e3fa`: see [`split_by_postgres`].
     pub candidate: bool,
 }
 
@@ -83,6 +84,24 @@ pub(super) struct Word {
 /// keeps many other characters as part of the word before them, such as a
 /// combining accent, a zero-width space or an emoji's variation selector.
 const TYPOGRAPHIC: &str = "“”‘’«»…–—•";
+
+/// Letters outside ASCII that Postgres reads as letters too: Latin with the
+/// additions Vietnamese uses, Greek,
+/// Cyrillic, Armenian, Hebrew, Arabic, the scripts of India up to Tamil, Thai,
+/// Japanese, Chinese and Korean. It drops many others, such as `Ⓐ`, `ๆ` and
+/// letters newer than its C library, or makes them lowercase differently.
+const READ_ALIKE: &[std::ops::RangeInclusive<char>] = &[
+    'À'..='ƚ',
+    'Ɯ'..='ɏ',
+    'Ḁ'..='ỿ',
+    'Ͱ'..='ۿ',
+    'ऀ'..='\u{bff}',
+    'ก'..='ฮ',
+    'ะ'..='ๅ',
+    '぀'..='ヿ',
+    '一'..='\u{9fef}',
+    '가'..='힣',
+];
 
 /// Every run of letters and digits in `text`, in order.
 pub(super) fn words(text: &str) -> Vec<Word> {
@@ -135,6 +154,25 @@ fn hidden_from_postgres(token: &str, word: &str) -> bool {
         || token
             .contains(|c: char| !c.is_ascii() && !c.is_alphanumeric() && !TYPOGRAPHIC.contains(c))
         || word.starts_with(|c: char| c.is_ascii_digit()) && token.contains(['+', '-'])
+        || split_by_postgres(word)
+}
+
+/// Whether Postgres stores `word` as several words, or without some of its
+/// characters: it reads `7e3fa` as the number `7e3` and `fa`, and `km²` as
+/// `km`. A search in `prefix` mode finds nothing when one of the parts is
+/// shorter than three characters. Rejects words with long parts too.
+fn split_by_postgres(word: &str) -> bool {
+    let after_digits = |text: &str| text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let exponent = &word[word.len() - after_digits(word)..];
+    let number_first = exponent.len() < word.len()
+        && exponent.strip_prefix(['e', 'E']).is_some_and(|power| {
+            let rest = after_digits(power);
+            0 < rest && rest < power.len()
+        });
+    number_first
+        || word.contains(|c: char| {
+            !(c.is_ascii() || c.is_alphabetic() && READ_ALIKE.iter().any(|r| r.contains(&c)))
+        })
 }
 
 fn searchable(word: &str) -> bool {
@@ -273,6 +311,10 @@ mod tests {
             "resume\u{301}",
             "İstanbul",
             "ΟΔΟΣ",
+            "7e3fa",
+            "3E2b",
+            "km²",
+            "Ⓐbc",
         ] {
             assert_eq!(candidate_words(text), [""; 0], "{text}");
         }
@@ -283,6 +325,15 @@ mod tests {
         assert_eq!(
             candidate_words("(deploy) **build** `cargo` #osprey -tamsin .env $path wait: 3rd"),
             ["deploy", "build", "cargo", "osprey", "tamsin", "env", "path", "wait", "3rd"]
+        );
+        // Numbers and words that only look like `7e3fa`.
+        assert_eq!(
+            candidate_words("1e5 7e3 5ea 12ex a7e3f"),
+            ["1e5", "7e3", "5ea", "12ex", "a7e3f"]
+        );
+        assert_eq!(
+            candidate_words("Tiếng Việt café"),
+            ["tiếng", "việt", "café"]
         );
         // Without a `>` after it, a `<` starts no tag.
         assert_eq!(candidate_words("ship it <3 osprey"), ["ship", "osprey"]);
@@ -363,10 +414,25 @@ mod postgres_tests {
                 }
             }
         }
-        for c in ('\u{80}'..='\u{ffff}').filter(|c| !c.is_alphanumeric()) {
+        for c in '\u{80}'..='\u{ffff}' {
             messages.push(format!("osprey deploy{c} tonight"));
             messages.push(format!("osprey {c}deploy tonight"));
+            // Short enough that a part would be too short in prefix mode.
+            if c.is_alphanumeric() {
+                messages.push(format!("osprey ab{c} {c}ab a{c}b tonight"));
+            }
         }
+        // Postgres reads the start of some as a number, as in `7e3fa`.
+        let mut mixed = vec![String::new()];
+        for _ in 0..6 {
+            let longer = mixed
+                .iter()
+                .flat_map(|word| ["7", "e", "f", "é"].map(|c| format!("{word}{c}")));
+            mixed = longer.chain([String::new()]).collect();
+            mixed.sort();
+            mixed.dedup();
+        }
+        messages.extend(mixed.iter().map(|word| format!("osprey {word} tonight")));
         // Tags can hold several words.
         for message in [
             "ship <img hidden wide> today",
@@ -403,6 +469,31 @@ mod postgres_tests {
         .fetch_all(&pool)
         .await
         .expect("search every message");
+        assert!(missed.is_empty(), "{}: {missed:?}", missed.len());
+
+        // As a search in prefix mode reads the last word of its text, whole
+        // or half typed: every part is the start of a word, and one shorter
+        // than three characters makes the search find nothing.
+        let mut typed = candidates.clone();
+        let halves = |word: &String| super::super::probes::first_half(word);
+        for (text, half) in texts.clone().into_iter().zip(candidates.iter().map(halves)) {
+            if let Some(half) = half {
+                texts.push(text);
+                typed.push(half);
+            }
+        }
+        let missed: Vec<(String, String)> = sqlx::query_as(
+            "SELECT text, word FROM unnest($1::text[], $2::text[]) AS t(text, word), \
+             LATERAL (SELECT min(char_length(part)) AS shortest, \
+                 string_agg(quote_literal(part) || ':*', ' & ')::tsquery AS query \
+                 FROM unnest(tsvector_to_array(to_tsvector('simple', word))) AS part) AS parts \
+             WHERE shortest IS NULL OR shortest < 3 OR NOT to_tsvector('simple', text) @@ query",
+        )
+        .bind(&texts)
+        .bind(&typed)
+        .fetch_all(&pool)
+        .await
+        .expect("search every message in prefix mode");
         assert!(missed.is_empty(), "{}: {missed:?}", missed.len());
     }
 }
