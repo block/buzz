@@ -5,7 +5,7 @@ use super::recent_pass::Range;
 use crate::{Db, Scope};
 use buzz_core::{artifact, CommunityId};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
-use sqlx::{Execute as _, PgPool};
+use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 struct Fixture {
@@ -1043,7 +1043,7 @@ async fn generic_d_read_finds_heads_by_key() {
     q.limit = Some(1);
     let mut conn = f.db.pool.acquire().await.unwrap();
     // The tables are too small for an index to win on cost.
-    sqlx::raw_sql("SET enable_seqscan = off; SET plan_cache_mode = force_generic_plan")
+    sqlx::raw_sql("SET enable_seqscan = off")
         .execute(&mut *conn)
         .await
         .unwrap();
@@ -1052,23 +1052,23 @@ async fn generic_d_read_finds_heads_by_key() {
         q.channel_ids_include_global = include_global;
         let page = super::event::build_query_events_sql(&q, Range::All, 1);
         let count = super::event::count_events_sql(&q, false);
-        for mut qb in [page, count] {
-            let mut statement = qb.build();
-            let args = statement.take_arguments().unwrap().unwrap();
-            // Only the production SQL is prefixed; all values stay bound.
-            let sql_text = statement.sql().as_str().to_owned();
-            let sql = format!("EXPLAIN (FORMAT JSON) {sql_text}");
-            let plan: serde_json::Value = sqlx::query_scalar_with(sqlx::AssertSqlSafe(sql), args)
+        for qb in [page, count] {
+            let sql = qb.sql();
+            let sql = sql.as_str();
+            // Binding the values would plan with them, whatever the cache mode.
+            let explain = format!("EXPLAIN (FORMAT JSON, GENERIC_PLAN) {sql}");
+            let plan: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
                 .fetch_one(&mut *conn)
                 .await
-                .unwrap();
+                .unwrap()
+                .get(0);
             let mut scans = vec![];
             plan_scans(&plan[0]["Plan"], &mut scans);
             let head_lookup = |(name, conditions): &(String, String)| {
-                name == "artifact_heads" && conditions.contains("artifact_id = ANY")
+                name == "artifact_heads" && conditions.contains("artifact_id = ANY ($")
             };
             assert!(scans.iter().any(head_lookup), "{plan}");
-            assert!(!sql_text.contains("unnest"), "once per channel: {sql_text}");
+            assert!(!sql.contains("unnest"), "once per channel: {sql}");
             let events: Vec<_> = scans
                 .iter()
                 .filter(|(name, _)| name.starts_with("events"))
