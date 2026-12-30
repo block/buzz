@@ -17,6 +17,8 @@ set:
   s3.endpoint: https://s3.example.com
   s3.accessKey: test
   s3.secretKey: test
+  # A build with backups; the chart's default image has none.
+  image.tag: test
 tests:
   - it: renders nothing for backups by default
     asserts:
@@ -218,6 +220,25 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "set backup.create.run or backup.restore.id, not both: a backup and a restore cannot run together."
+        template: templates/secret-chart.yaml
+
+  - it: refuses backups on the chart's default image
+    set:
+      image.tag: ""
+      backup.enabled: true
+      backup.create.run: once
+    asserts:
+      - failedTemplate:
+          errorMessage: "backup.create.run, backup.restore.id and backup.relayAccess require image.tag or image.digest naming a relay build with backups: the chart's default appVersion image (relay 0.4.0) has none."
+        template: templates/secret-chart.yaml
+
+  - it: refuses backup routes on the chart's default image
+    set:
+      image.tag: ""
+      backup.enabled: true
+      backup.relayAccess: true
+    asserts:
+      - failedTemplate: {}
         template: templates/secret-chart.yaml
 
   - it: refuses a backup name that is not a Job name suffix

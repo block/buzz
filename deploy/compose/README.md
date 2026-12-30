@@ -75,6 +75,8 @@ Run `./run.sh backup-hint` for the backup checklist.
 
 ### Backups
 
+Backups need a relay image newer than 0.4.0, whose `buzz-admin` has no `backup` command: set `BUZZ_IMAGE` in `.env` to a build with backups.
+
 `./run.sh backup` stops the relay, writes the database and bucket to
 `deploy/compose/backups/<id>` from a one-off container, then starts the relay
 again, even when the backup fails. The backup does not include the secrets in
