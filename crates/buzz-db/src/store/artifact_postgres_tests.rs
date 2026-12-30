@@ -1240,13 +1240,19 @@ async fn assert_reads_named_heads(conn: &mut sqlx::PgConnection, sql: &str, rece
 
 /// The head lookup keeps the result of a generic `#d` read: the current
 /// revision of each named artifact, deletions included, and nothing for a
-/// value that names none. Explicit ids still read an earlier revision.
+/// value that names none. A `#p` read, which has no head lookup, returns the
+/// same, except deletions, which have no `p` tag. Explicit ids still read an
+/// earlier revision.
+/// Mutation: drop the `#p` test from `artifact_head_keys` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_read_returns_the_named_heads() {
     let f = Fixture::new().await;
+    let peer = f.peer.public_key().to_hex();
     let revise = async |d: Uuid, op: &str, prev: Option<&Event>| {
-        let event = f.revision(d, op, f.a, prev, &f.owner, vec![]);
+        let mut mention = vec![vec!["p".into(), peer.clone()]];
+        mention.retain(|_| op != "delete");
+        let event = f.revision(d, op, f.a, prev, &f.owner, mention);
         let outcome = f.accept(&event, None).await;
         assert!(matches!(outcome, ArtifactOutcome::Accepted(_)), "{op}");
         event
@@ -1272,11 +1278,11 @@ async fn generic_d_read_returns_the_named_heads() {
     ];
     for (values, mut expected) in cases {
         expected.sort();
-        assert_eq!(
-            f.generic_ids(&f.d_read(values)).await,
-            expected,
-            "{values:?}"
-        );
+        let mut q = f.d_read(values);
+        assert_eq!(f.generic_ids(&q).await, expected, "{values:?}");
+        q.p_tag_hex = Some(peer.clone());
+        expected.retain(|id| *id != tombstone);
+        assert_eq!(f.generic_ids(&q).await, expected, "#p, {values:?}");
     }
 
     // The reader's channels and the time bounds still apply to a named head.
