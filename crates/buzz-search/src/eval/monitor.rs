@@ -43,7 +43,10 @@ const RESULTS_COUNTER: &str = "buzz_search_probe_results_total";
 pub const RECIPROCAL_RANK_HISTOGRAM: &str = "buzz_search_probe_reciprocal_rank";
 const TOP10_COUNTER: &str = "buzz_search_probe_top10_hits_total";
 const INVARIANTS_COUNTER: &str = "buzz_search_invariant_checks_total";
+const FAILED_COUNTER: &str = "buzz_search_probe_failed_searches_total";
 const RUNS_COUNTER: &str = "buzz_search_probe_runs_total";
+/// How long each run took, skipped ones apart. The relay sets its buckets.
+pub const RUN_SECONDS_HISTOGRAM: &str = "buzz_search_probe_run_seconds";
 
 /// What an operator controls while the relay runs. Both are read again before
 /// each use.
@@ -109,16 +112,20 @@ enum RunOutcome {
     Ok,
     Failed,
     TimedOut,
+    /// The community has no listed public channel, so no message to search
+    /// for.
+    Skipped,
 }
 
 impl RunOutcome {
-    const ALL: [Self; 3] = [Self::Ok, Self::Failed, Self::TimedOut];
+    const ALL: [Self; 4] = [Self::Ok, Self::Failed, Self::TimedOut, Self::Skipped];
 
     fn label(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Failed => "failed",
             Self::TimedOut => "timed_out",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -210,8 +217,14 @@ impl Monitor {
     /// Run on `community` and count how it ended.
     async fn check(&self, community: &StorageUsageCommunity) {
         let host = community.host.as_str();
-        let outcome = match tokio::time::timeout(self.deadline, self.measure(community)).await {
+        let started = Instant::now();
+        // Out here, so a run that doesn't finish still counts the probes it
+        // made. Its failures alone would look like every search failing.
+        let mut measured = Measured::default();
+        let run = self.measure(community, &mut measured);
+        let outcome = match tokio::time::timeout(self.deadline, run).await {
             Ok(Ok(())) => RunOutcome::Ok,
+            Ok(Err(EvalError::NoListedChannel)) => RunOutcome::Skipped,
             Ok(Err(error)) => {
                 warn!(target: "buzz_search::eval", community = host, %error, "search monitor run failed");
                 RunOutcome::Failed
@@ -221,34 +234,40 @@ impl Monitor {
                 RunOutcome::TimedOut
             }
         };
+        if outcome != RunOutcome::Skipped {
+            record_probes(host, &measured);
+            run_seconds(host).record(started.elapsed().as_secs_f64());
+        }
         count_run(host, outcome, 1);
     }
 
     /// Search on one engine at a time, so the monitor never has more than one
     /// search in flight. Each search has the serving timeout, takes no shadow
     /// slot and records no serving metric.
-    async fn measure(&self, community: &StorageUsageCommunity) -> Result<(), EvalError> {
+    async fn measure(
+        &self,
+        community: &StorageUsageCommunity,
+        measured: &mut Measured,
+    ) -> Result<(), EvalError> {
         let evaluator = Evaluator {
             service: &self.service,
             db: &self.db,
             community: CommunityId::from_uuid(community.id),
             relay: self.relay,
         };
-        let host = community.host.as_str();
         let (seed, now) = (rand::random(), chrono::Utc::now().timestamp());
-        let probes = evaluator
-            .measure(
-                &BOTH_ENGINES,
-                ProbeSource::Sample,
-                &ProbeOptions::new(seed, now),
-            )
+        let options = ProbeOptions::new(seed, now);
+        evaluator
+            .measure(&BOTH_ENGINES, ProbeSource::Sample, &options, measured)
             .await?;
-        record_probes(host, &probes);
         let invariants = evaluator
             .invariants(&BOTH_ENGINES, &InvariantOptions::new(seed, now))
             .await?;
-        record_invariants(host, &invariants);
-        Ok(())
+        record_invariants(&community.host, &invariants);
+        match invariants.stopped {
+            Some(stopped) => Err(EvalError::Invalid(stopped)),
+            None => Ok(()),
+        }
     }
 }
 
@@ -273,6 +292,7 @@ fn publish_zeros(host: &str) {
             }
             // Registering it is enough for it to be exported.
             let _ = reciprocal_rank(host, engine, shape);
+            count_failed(host, engine, shape, 0);
         }
         for author in [Author::Person, Author::Agent] {
             count_top10(host, engine, author, 0);
@@ -286,6 +306,7 @@ fn publish_zeros(host: &str) {
     for outcome in RunOutcome::ALL {
         count_run(host, outcome, 0);
     }
+    let _ = run_seconds(host);
 }
 
 fn record_probes(host: &str, measured: &Measured) {
@@ -298,6 +319,9 @@ fn record_probes(host: &str, measured: &Measured) {
             count_top10(host, engine, Author::Agent, agents);
             count_top10(host, engine, Author::Person, rank.top10.hits - agents);
         }
+    }
+    for failed in &measured.failed {
+        count_failed(host, failed.engine, failed.probe.shape, 1);
     }
     let results: Vec<&ProbeResult> = measured.results.iter().collect();
     for shape in Shape::ALL {
@@ -406,6 +430,22 @@ fn count_checks(host: &str, engine: Engine, invariant: Invariant, outcome: Outco
         "outcome" => outcome.label(),
     )
     .increment(checks.into());
+}
+
+/// Count failed searches: a probe's search that failed, and again when it was
+/// retried.
+fn count_failed(host: &str, engine: Engine, shape: Shape, searches: u64) {
+    metrics::counter!(
+        FAILED_COUNTER,
+        "community" => host.to_owned(),
+        "backend" => engine.label(),
+        "shape" => shape.label(),
+    )
+    .increment(searches);
+}
+
+fn run_seconds(host: &str) -> metrics::Histogram {
+    metrics::histogram!(RUN_SECONDS_HISTOGRAM, "community" => host.to_owned())
 }
 
 fn count_run(host: &str, outcome: RunOutcome, count: u64) {

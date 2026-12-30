@@ -194,6 +194,10 @@ const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.
 /// and the count, so these only show the spread.
 const SEARCH_RECIPROCAL_RANK_BUCKETS: [f64; 7] = [0.0, 0.099, 0.1, 0.2, 0.34, 0.5, 1.0];
 
+/// Buckets for how long the search monitor takes over a community, up to its
+/// ten-minute limit.
+const SEARCH_PROBE_RUN_BUCKETS_S: [f64; 8] = [10.0, 30.0, 60.0, 120.0, 240.0, 360.0, 480.0, 600.0];
+
 /// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
 /// one, rendered integration text, and the relay's default frame limit.
 /// The histogram counts accepted submissions, the same set as
@@ -244,6 +248,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full(buzz_search::eval::RECIPROCAL_RANK_HISTOGRAM.to_owned()),
             &SEARCH_RECIPROCAL_RANK_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(buzz_search::eval::RUN_SECONDS_HISTOGRAM.to_owned()),
+            &SEARCH_PROBE_RUN_BUCKETS_S,
         )?
         .set_buckets_for_metric(
             Matcher::Full("buzz_git_hydrate_seconds".to_owned()),
