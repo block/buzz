@@ -11,7 +11,7 @@ use buzz_core::{
 use buzz_db::Scope;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -416,7 +416,12 @@ async fn auxiliary_windows_apply_current_repository_audience() {
     for filter in &filters {
         let response = f.query(filter).await;
         assert_eq!(ids(&response, Some(7)).len(), 2, "{filter}");
-        assert_eq!(ids(&response, Some(5)), [deletion.id.to_hex()], "{filter}");
+        // Only NIP-CW follows the second hop from the reaction to its deletion.
+        if filter["thread_window"] == true {
+            assert_eq!(ids(&response, Some(5)), [deletion.id.to_hex()], "{filter}");
+        } else {
+            assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+        }
         let (status, response) = f.post(&outsider, "/query", json!([filter])).await;
         assert_eq!(status, StatusCode::OK, "{filter}: {response}");
         assert_eq!(ids(&response, Some(7)), [ordinary.id.to_hex()], "{filter}");
@@ -713,7 +718,6 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     let f = Fixture::new().await;
     let reply = f.reply(0).await;
     let reply_reaction = f.aux(7, &reply, Some(f.channel)).await;
-    let root_reaction = f.aux(7, &f.root, Some(f.channel)).await;
     let signer = Keys::generate();
     let deletion = |target: &str, k: &str| {
         EventBuilder::new(Kind::EventDeletion, "")
@@ -728,8 +732,8 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     let reminder = buzz_core::kind::KIND_EVENT_REMINDER.to_string();
     let thread_private = deletion(&reply_reaction.id.to_hex(), &reminder);
     let thread_public = deletion(&reply_reaction.id.to_hex(), "7");
-    let channel_private = deletion(&root_reaction.id.to_hex(), &reminder);
-    let channel_public = deletion(&root_reaction.id.to_hex(), "7");
+    let channel_private = deletion(&f.root.id.to_hex(), &reminder);
+    let channel_public = deletion(&f.root.id.to_hex(), "9");
     let reminder_target = EventBuilder::new(
         Kind::Custom(buzz_core::kind::KIND_EVENT_REMINDER as u16),
         "",
@@ -798,43 +802,62 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
 }
 
 /// A deletion stored before deletions applied atomically can sit beside a
-/// target that is still live. Neither window may serve that reaction or edit
-/// without the deletion that cancels it, and no resend can repair the row once
-/// it is older than the ingest timestamp window. The fixtures store each
-/// deletion without soft-deleting its target, the state such a write left.
+/// target that is still live. No resend can repair the row once it is older
+/// than the ingest timestamp window. Every page still serves a live row with the
+/// deletion that cancels it, and the thread window does the same for a live
+/// reaction or edit. The channel window and legacy thread page do not look up
+/// deletions of reactions and edits. The fixtures store each deletion without
+/// soft-deleting its target, the state such a write left.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn torn_deletions_still_cancel_live_targets_in_both_windows() {
+async fn torn_deletions_still_cancel_live_rows_and_thread_window_aux() {
     let f = Fixture::new().await;
     let reply = f.reply(0).await;
     let reaction = f.aux(7, &f.root, Some(f.channel)).await;
-    let edit = f.aux(40003, &f.root, Some(f.channel)).await;
-    let reply_reaction = f.aux(7, &reply, Some(f.channel)).await;
+    let edit = f.aux(40003, &reply, Some(f.channel)).await;
+    let root_deletion = f.aux(5, &f.root, None).await;
+    let reply_deletion = f.aux(9005, &reply, Some(f.channel)).await;
     let reaction_deletion = f.aux(5, &reaction, None).await;
     let edit_deletion = f.aux(9005, &edit, Some(f.channel)).await;
-    let reply_reaction_deletion = f.aux(5, &reply_reaction, None).await;
 
     let window = json!({"top_level":true,"#h":[f.channel],"kinds":[9],"include_aux":true});
     let legacy = json!({"#h":[f.channel],"#e":[f.root.id.to_hex()],"kinds":[9],
         "depth_limit":2147483647,"include_aux":true});
-    let mut pairs = vec![(&reaction, &reaction_deletion), (&edit, &edit_deletion)];
-    for (filter, path) in [(&window, "channel window"), (&legacy, "legacy thread")] {
-        if path == "legacy thread" {
-            pairs.push((&reply_reaction, &reply_reaction_deletion));
-        }
-        let page = f.query(filter).await;
-        let all = ids(&page, None);
-        for (target, deletion) in &pairs {
-            assert!(
-                all.contains(&target.id.to_hex().as_str()),
-                "{path}: fixture target must still be live: {page}"
-            );
-            assert!(
-                all.contains(&deletion.id.to_hex().as_str()),
-                "{path}: live kind {} served without its deletion: {page}",
-                target.kind.as_u16()
-            );
-        }
+    // The exact events of each page. A legacy thread page returns its replies,
+    // plus the reactions, edits and deletions of the root and the replies.
+    for (filter, path, expected) in [
+        (
+            window,
+            "channel window",
+            vec![&f.root, &reaction, &root_deletion],
+        ),
+        (
+            legacy,
+            "legacy thread",
+            vec![&reply, &reaction, &edit, &root_deletion, &reply_deletion],
+        ),
+        (
+            f.filter(),
+            "thread window",
+            vec![
+                &reply,
+                &reaction,
+                &edit,
+                &root_deletion,
+                &reply_deletion,
+                &reaction_deletion,
+                &edit_deletion,
+            ],
+        ),
+    ] {
+        let page = f.query(&filter).await;
+        let served: BTreeSet<_> = [5, 7, 9, 9005, 40003]
+            .into_iter()
+            .flat_map(|kind| ids(&page, Some(kind)))
+            .map(str::to_owned)
+            .collect();
+        let expected: BTreeSet<_> = expected.iter().map(|event| event.id.to_hex()).collect();
+        assert_eq!(served, expected, "{path}: {page}");
     }
 }
 

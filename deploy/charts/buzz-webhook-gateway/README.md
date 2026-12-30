@@ -11,7 +11,7 @@ Create the runtime login first and set `migration.runtimeDatabaseRole` to its na
 
 ## Install
 
-On relevant pushes to `main`, the image workflow publishes a tested Linux amd64/arm64 image tagged `sha-<full-commit>` and a matching chart versioned `<chart-version>-sha.g<full-commit>`. Copy the chart version from the workflow summary. Both the gateway and migration Job use that image by default.
+On relevant pushes to `main`, the image workflow publishes a tested Linux amd64/arm64 image tagged `sha-<full-commit>` and a matching chart versioned `<chart-version>-sha.g<full-commit>`. The image also gets a `main-<UTC commit time>-<short-commit>` tag. Those tags sort by commit time, then by commit SHA if two commits share a second, so deployment tools can use them to find the newest build. Copy the chart version from the workflow summary. Both the gateway and migration Job use that image by default.
 
 ```sh
 helm upgrade --install webhook oci://ghcr.io/block/buzz/charts/buzz-webhook-gateway \

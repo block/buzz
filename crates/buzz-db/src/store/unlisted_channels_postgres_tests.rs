@@ -379,7 +379,10 @@ async fn channel_created_unlisted_is_never_listed() {
         )
         .await
         .expect("create with event");
-    assert!(matches!(created, crate::channel::ChannelCreate::Created(_)));
+    assert!(matches!(
+        created,
+        crate::channel::ChannelCreate::Created(..)
+    ));
 
     let relay_chosen =
         f.db.create_labeled_channel(

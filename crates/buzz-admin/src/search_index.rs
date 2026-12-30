@@ -7,8 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use buzz_db::search_index::{IndexGeneration, IndexState};
 use buzz_search::generations::{
-    self, GenerationError, PromoteOptions, RetireOptions, Retired, DEFAULT_PROMOTE_MAX_LAG,
-    RETIRE_DRAIN_WINDOW,
+    self, GenerationError, PromoteOptions, Retired, DEFAULT_PROMOTE_MAX_LAG, RETIRE_DRAIN_WINDOW,
 };
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
 use clap::Subcommand;
@@ -114,7 +113,7 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
                 json!({
                     "building": describe(&building),
                     "next": format!(
-                        "the indexer lease holder creates, settles, and backfills generation {}; \
+                        "the indexer lease holder creates and backfills generation {}; \
                          run `buzz-admin search-index list` until it shows created true and \
                          backfill_remaining 0, then run `buzz-admin search-index promote --generation {}`",
                         building.generation, building.generation
@@ -193,12 +192,8 @@ pub async fn run(command: SearchIndexCommand) -> Result<i32> {
             skip_drain_window,
         } => {
             let index = search_index()?;
-            let options = RetireOptions {
-                skip_drain_window,
-                ..RetireOptions::default()
-            };
             outcome(
-                generations::retire_with(&db, &index, generation, options)
+                generations::retire(&db, &index, generation, skip_drain_window)
                     .await
                     .map(|retired| {
                         json!({
