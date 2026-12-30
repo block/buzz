@@ -639,7 +639,8 @@ async fn upload_blob_result(
                 .ok_or_else(|| media_denial(MediaError::Internal, strictness))?;
             let existing = state
                 .db
-                .media_access(
+                .media_access_with_source(
+                    state.config.media_reference_source,
                     Scope::Community(auth.tenant.community()),
                     &descriptor.sha256,
                     ext,

@@ -11,7 +11,7 @@ use sqlx::{PgConnection, Postgres, Transaction};
 
 use super::types::{
     BackfillId, Batch, BatchOutcome, BatchProgress, Claim, Control, ExecutionLimits, StepError,
-    Validation, ValidationOutcome,
+    Validation, ValidationOutcome, ValidationPage,
 };
 use super::{Audited, BackfillStore, Checked, OperatorRequest};
 use crate::{DbError, Result};
@@ -75,6 +75,25 @@ pub trait Backfill: Send + Sync + 'static {
         tx: &'a mut BackfillTx,
         bound: Option<&'a Self::Position>,
     ) -> BoxFuture<'a, StepResult<Validation>>;
+
+    /// Opt in to worker validation using the durable `validation_checkpoint`
+    /// column. Single-shot definitions do not need that schema expansion.
+    fn uses_validation_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Validate one bounded worker page. Called only when the definition opts
+    /// in via [`Backfill::uses_validation_checkpoint`]. Paged definitions keep a separate
+    /// cursor from the mutation checkpoint and must prove coverage before
+    /// returning `Finish(Holds)`. Diagnostic validation still starts fresh.
+    fn validate_page<'a>(
+        &'a self,
+        tx: &'a mut BackfillTx,
+        bound: Option<&'a Self::Position>,
+        _cursor: Option<&'a serde_json::Value>,
+    ) -> BoxFuture<'a, StepResult<ValidationPage>> {
+        Box::pin(async move { self.validate(tx, bound).await.map(ValidationPage::Finish) })
+    }
 }
 
 /// The transaction a definition step runs on.

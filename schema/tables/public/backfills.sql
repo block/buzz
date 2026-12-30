@@ -14,6 +14,7 @@ CREATE TABLE backfills (
     batches BIGINT NOT NULL DEFAULT 0,
     items BIGINT NOT NULL DEFAULT 0,
     last_error TEXT CHECK (length(last_error) <= 512),
+    validation_checkpoint JSONB,
     validation_outcome TEXT CHECK (validation_outcome IN ('success', 'failure')),
     validation_detail TEXT CHECK (length(validation_detail) <= 512),
     validated_at TIMESTAMPTZ,

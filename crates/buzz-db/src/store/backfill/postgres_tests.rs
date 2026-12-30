@@ -68,6 +68,10 @@ struct Faults {
     validate_gate: Option<Gate>,
     /// Try to write the source table inside validation.
     validate_write: bool,
+    /// If set, opt in to paged validation and return this successful slice.
+    validation_page: Option<serde_json::Value>,
+    /// Whether this test definition opts in to the checkpoint schema.
+    paged_validation: bool,
     /// Validation callbacks entered so far.
     validations: u32,
     /// Signalled when the next validation callback returns.
@@ -239,6 +243,25 @@ impl Backfill for Items {
             Ok(BatchProgress {
                 last: ids.into_iter().max(),
                 items,
+            })
+        })
+    }
+
+    fn uses_validation_checkpoint(&self) -> bool {
+        self.faults().paged_validation
+    }
+
+    fn validate_page<'a>(
+        &'a self,
+        tx: &'a mut BackfillTx,
+        bound: Option<&'a i64>,
+        _cursor: Option<&'a serde_json::Value>,
+    ) -> BoxFuture<'a, StepResult<ValidationPage>> {
+        Box::pin(async move {
+            let verdict = self.validate(tx, bound).await?;
+            Ok(match self.faults().validation_page.clone() {
+                Some(next) if matches!(verdict, Validation::Holds) => ValidationPage::Advance(next),
+                _ => ValidationPage::Finish(verdict),
             })
         })
     }
@@ -2861,4 +2884,82 @@ async fn revalidating_a_completed_backfill_reports_failure_and_keeps_completion(
             &done.upper_bound
         )
     );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn changing_the_validation_cursor_rejects_both_page_and_completion() {
+    let (store, pool) = setup(5).await;
+    for (name, next) in [
+        ("test.cursor-advance", Some(serde_json::json!(2))),
+        ("test.cursor-finish", None),
+    ] {
+        let definition = Items::new(name, 10);
+        definition.faults().paged_validation = true;
+        definition.faults().validation_page = next;
+        let claim = started(&store, &definition, name).await;
+        store
+            .run_batch(&definition, &claim, &limits())
+            .await
+            .unwrap();
+        let (entered, release) = definition.hold_next_validation();
+        let limits = limits();
+        let validation = store.validate_and_complete(&definition, &claim, &limits);
+        let interrupt = async {
+            entered.await.unwrap();
+            // Bypass the validation lock in this fixture to exercise the CAS
+            // independently of the unchanged claim, generation and state.
+            sqlx::query("UPDATE backfills SET validation_checkpoint='1'::jsonb WHERE id=$1")
+                .bind(name)
+                .execute(&pool)
+                .await
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(validation, interrupt);
+        assert_eq!(result.unwrap(), ValidationOutcome::Stale, "{name}");
+        let stored: (serde_json::Value, String) =
+            sqlx::query_as("SELECT validation_checkpoint,state FROM backfills WHERE id=$1")
+                .bind(name)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, (serde_json::json!(1), "validating".into()));
+        store.release(&claim).await.unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn paged_validation_rejects_a_non_advancing_cursor() {
+    let (store, pool) = setup(5).await;
+    let definition = Items::new("test.same-cursor", 10);
+    definition.faults().paged_validation = true;
+    definition.faults().validation_page = Some(serde_json::json!(1));
+    let claim = started(&store, &definition, "cursor").await;
+    store
+        .run_batch(&definition, &claim, &limits())
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits())
+            .await
+            .unwrap(),
+        ValidationOutcome::Advanced
+    );
+    assert_eq!(
+        store
+            .validate_and_complete(&definition, &claim, &limits())
+            .await
+            .unwrap(),
+        ValidationOutcome::Failed(Disposition::Blocked)
+    );
+    let stored: serde_json::Value =
+        sqlx::query_scalar("SELECT validation_checkpoint FROM backfills WHERE id=$1")
+            .bind(claim.id.as_str())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, serde_json::json!(1));
 }

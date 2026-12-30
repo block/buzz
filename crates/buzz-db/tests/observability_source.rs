@@ -1096,6 +1096,10 @@ fn function_has_syntactic_guarded_write_route(
             && function_source.contains("options: &Options")
             && mask_comments_and_literals(function_source).split_whitespace().collect::<String>()
                 .contains("crate::deletion::guard_community_write(tx,crate::CommunityId::from_uuid(community))"))
+        // Definitions receive the framework transaction but must explicitly
+        // admit each community before mutating it.
+        || (function_source.split('{').next().is_some_and(|signature| signature.contains("mut BackfillTx"))
+            && mask_comments_and_literals(function_source).split_whitespace().collect::<String>().contains("tx.admit_community("))
         || (function_uses_guarded_tx_adapter_state(function_source)
             && adapter_constructor_is_chokepoint_pinned(production_source, header))
 }
@@ -1109,6 +1113,24 @@ fn syntactic_guarded_write_route_violations(production_source: &str) -> Vec<Stri
         })
         .map(|function_source| function_header(function_source).to_owned())
         .collect()
+}
+
+#[test]
+fn media_backfill_must_admit_before_its_write() {
+    let source = r#"
+fn media_batch(tx: &mut BackfillTx) {
+    tx
+        .admit_community(community)
+        .await?;
+    sqlx::query("INSERT INTO media_references (community_id) VALUES ($1)");
+}
+"#;
+    assert!(syntactic_guarded_write_route_violations(source).is_empty());
+    let without_admission = source.replace(".admit_community(community)", ".conn()");
+    assert_eq!(
+        syntactic_guarded_write_route_violations(&without_admission).len(),
+        1
+    );
 }
 
 #[test]

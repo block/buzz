@@ -45,7 +45,7 @@ pub struct EventPosition {
 }
 
 impl EventPosition {
-    fn from_row((community_id, created_at, id): (Uuid, DateTime<Utc>, Vec<u8>)) -> Self {
+    pub(super) fn from_row((community_id, created_at, id): (Uuid, DateTime<Utc>, Vec<u8>)) -> Self {
         Self {
             community_id,
             created_at,
@@ -55,7 +55,7 @@ impl EventPosition {
 
     /// The SQL key. Positions come only from this definition, so a bad ID is
     /// a defect: block the backfill instead of retrying it.
-    fn key(&self) -> StepResult<(Uuid, DateTime<Utc>, Vec<u8>)> {
+    pub(super) fn key(&self) -> StepResult<(Uuid, DateTime<Utc>, Vec<u8>)> {
         let id = hex::decode(&self.id)
             .map_err(|_| StepError::blocked("event position id is not hex"))?;
         Ok((self.community_id, self.created_at, id))
