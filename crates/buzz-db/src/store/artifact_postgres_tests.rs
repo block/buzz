@@ -1,7 +1,7 @@
 //! PostgreSQL regression tests for the production artifact transaction/query seams.
 use super::artifact::ArtifactOutcome;
 use super::event::EventQuery;
-use super::recent_pass::Range;
+use super::recent_pass::{split_for, Range};
 use crate::{Db, Scope};
 use buzz_core::{artifact, CommunityId};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -1028,12 +1028,14 @@ async fn artifact_query_settings_bound_the_statement_and_turn_off_jit() {
     assert_eq!(settings, ["off", "2s"]);
 }
 
-/// A generic `#d` read or count of revisions finds the named heads by key,
-/// then reads those events by id alone, even in a cached generic plan for a
-/// reader with many channels. The tag match alone reads every revision the
-/// other predicates select.
-/// Mutations: return `None` from `artifact_head_keys`, drop `LIMIT 1` from
-/// `push_events_source`, or drop the lookup from `per_channel_scope` → RED.
+/// A generic `#d` read or count of revisions finds the named heads by key in
+/// the read's channels, then reads those events by id alone, even in a cached
+/// generic plan for a reader with many channels. A recent read reaches only
+/// recent partitions. The tag match alone reads every revision the other
+/// predicates select.
+/// Mutations: return `None` from `artifact_head_keys`, drop `LIMIT 1`, the
+/// range or either `ah.` channel test from `push_events_source`, or drop the
+/// lookup from `per_channel_scope` or `push_artifact_d_tag_predicate` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_read_finds_heads_by_key() {
@@ -1041,46 +1043,76 @@ async fn generic_d_read_finds_heads_by_key() {
     let mut q = f.d_read(&[&Uuid::new_v4().to_string()]);
     // Small enough for a read without global events to go channel by channel.
     q.limit = Some(1);
+    let many: Vec<_> = (0..400).map(|_| Uuid::new_v4()).collect();
+    let scoped = |set: &dyn Fn(&mut EventQuery)| {
+        let mut q = q.clone();
+        set(&mut q);
+        q
+    };
+    let reads = [
+        scoped(&|q| q.channel_ids = Some(many.clone())),
+        scoped(&|q| {
+            q.channel_ids = Some(many.clone());
+            q.channel_ids_include_global = false;
+        }),
+        scoped(&|q| q.channel_id = Some(f.a)),
+        scoped(&|q| q.global_only = true),
+    ];
     let mut conn = f.db.pool.acquire().await.unwrap();
     // The tables are too small for an index to win on cost.
     sqlx::raw_sql("SET enable_seqscan = off")
         .execute(&mut *conn)
         .await
         .unwrap();
-    for include_global in [true, false] {
-        q.channel_ids = Some((0..400).map(|_| Uuid::new_v4()).collect());
-        q.channel_ids_include_global = include_global;
-        let page = super::event::build_query_events_sql(&q, Range::All, 1);
+    let now = chrono::Utc::now();
+    for (mut q, recent) in reads
+        .into_iter()
+        .flat_map(|q| [(q.clone(), false), (q, true)])
+    {
+        q.since = recent.then(|| now - chrono::Duration::hours(1));
+        let range = split_for(now, q.kinds.as_deref(), q.since, None)
+            .filter(|_| recent)
+            .map_or(Range::All, Range::Recent);
+        let page = super::event::build_query_events_sql(&q, range, 1);
         let count = super::event::count_events_sql(&q, false);
         for qb in [page, count] {
-            let sql = qb.sql();
-            let sql = sql.as_str();
-            // Binding the values would plan with them, whatever the cache mode.
-            let explain = format!("EXPLAIN (FORMAT JSON, GENERIC_PLAN) {sql}");
-            let plan: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap()
-                .get(0);
-            let mut scans = vec![];
-            plan_scans(&plan[0]["Plan"], &mut scans);
-            let head_lookup = |(name, conditions): &(String, String)| {
-                name == "artifact_heads" && conditions.contains("artifact_id = ANY ($")
-            };
-            assert!(scans.iter().any(head_lookup), "{plan}");
-            assert!(!sql.contains("unnest"), "once per channel: {sql}");
-            let events: Vec<_> = scans
-                .iter()
-                .filter(|(name, _)| name.starts_with("events"))
-                .collect();
-            assert!(!events.is_empty(), "{plan}");
-            for (name, conditions) in events {
-                assert!(
-                    conditions.contains("id = ah.event_id") && !conditions.contains("channel_id"),
-                    "{name}: {conditions}"
-                );
-            }
+            assert_reads_named_heads(&mut conn, qb.sql().as_str(), recent).await;
         }
+    }
+}
+
+/// The generic plan of `sql` finds heads by key and channel, then events by id
+/// alone, in recent partitions only when `recent`.
+async fn assert_reads_named_heads(conn: &mut sqlx::PgConnection, sql: &str, recent: bool) {
+    assert!(!sql.contains("unnest"), "once per channel: {sql}");
+    assert!(!sql.contains("tags @>"), "matches keys twice: {sql}");
+    // Binding the values would plan with them, whatever the cache mode.
+    let explain = format!("EXPLAIN (FORMAT JSON, GENERIC_PLAN) {sql}");
+    let plan: serde_json::Value = sqlx::raw_sql(sqlx::AssertSqlSafe(explain))
+        .fetch_one(conn)
+        .await
+        .unwrap()
+        .get(0);
+    let mut scans = vec![];
+    plan_scans(&plan[0]["Plan"], &mut scans);
+    let head_lookup = |(name, conditions): &(String, String)| {
+        name == "artifact_heads"
+            && conditions.contains("artifact_id = ANY ($")
+            && conditions.contains("channel_id")
+    };
+    assert!(scans.iter().any(head_lookup), "{plan}");
+    let events: Vec<_> = scans
+        .iter()
+        .filter(|(name, _)| name.starts_with("events"))
+        .collect();
+    assert!(!events.is_empty(), "{plan}");
+    for (name, conditions) in events {
+        assert!(
+            conditions.contains("id = ah.event_id")
+                && !conditions.contains("channel_id")
+                && conditions.contains("created_at >= '") == recent,
+            "{name}: {conditions}"
+        );
     }
 }
 
@@ -1134,7 +1166,20 @@ async fn generic_d_read_returns_the_named_heads() {
         hidden.channel_ids = Some(vec![f.a, f.b]);
         assert_eq!(f.generic_ids(&hidden).await, [update]);
     }
-    hidden.until = Some(chrono::Utc::now() - chrono::Duration::days(1));
+    hidden.channel_ids = None;
+    for (channel, expected) in [(f.a, vec![update]), (f.b, vec![])] {
+        hidden.channel_id = Some(channel);
+        assert_eq!(f.generic_ids(&hidden).await, expected);
+    }
+    hidden.channel_id = None;
+    hidden.global_only = true;
+    assert!(f.generic_ids(&hidden).await.is_empty());
+    hidden.global_only = false;
+    let day_ago = chrono::Utc::now() - chrono::Duration::days(1);
+    hidden.since = Some(day_ago);
+    assert_eq!(f.generic_ids(&hidden).await, [update]);
+    hidden.since = None;
+    hidden.until = Some(day_ago);
     assert!(f.generic_ids(&hidden).await.is_empty());
 
     let mut by_id = f.d_read(&[&edited]);
