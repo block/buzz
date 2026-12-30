@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::probes::{EventId, Selector, Shape};
-use super::report::{difference, Difference, ProbeReport, REPORT_VERSION};
+use super::report::{difference, Difference, ProbeReport, SearchedIndex, REPORT_VERSION};
 use super::score::{ByMessage, Measure};
 use super::{Engine, EvalError};
 
@@ -22,6 +22,11 @@ pub struct Comparison {
     pub before: i64,
     /// When the later run started.
     pub after: i64,
+    /// The index the earlier run searched. It may be another than the later
+    /// run's: to compare two is what this is for.
+    pub index_before: Option<SearchedIndex>,
+    /// The index the later run searched.
+    pub index_after: Option<SearchedIndex>,
     /// Probes only the earlier report scored.
     pub only_before: usize,
     /// Probes only the later report scored.
@@ -137,6 +142,8 @@ impl Comparison {
             community: before.community,
             before: before.started_at,
             after: after.started_at,
+            index_before: before.index.clone(),
+            index_after: after.index.clone(),
             only_before: old.len() - shared.len(),
             only_after: new.len() - shared.len(),
             changes,
@@ -162,10 +169,13 @@ mod tests {
             result(3, Shape::Rare2, Some(1), Some(1)),
             result(4, Shape::Rare2, Some(1), Some(1)),
         ]);
+        after.index.as_mut().unwrap().mapping_version = Some(100);
         // The same message and shape, from other words.
         after.results[1].probe.selector = Selector::Words(vec![4, 7]);
         let comparison = Comparison::new(&before, &after).unwrap();
         assert_eq!((comparison.only_before, comparison.only_after), (1, 2));
+        assert_eq!(comparison.index_before, before.index);
+        assert_eq!(comparison.index_after, after.index);
         let change = |engine| {
             let mut changes = comparison.changes.iter();
             changes

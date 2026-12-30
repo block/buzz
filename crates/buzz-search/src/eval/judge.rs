@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::probes::{self, EventId, Probe, Shape};
 use super::report::{
-    difference, read_report, Author, Difference, ProbeReport, FULL_SHAPES, REPORT_VERSION,
-    SIDE_BY_SIDE_SHAPES,
+    difference, read_report, Author, Difference, ProbeReport, SearchedIndex, FULL_SHAPES,
+    REPORT_VERSION, SIDE_BY_SIDE_SHAPES,
 };
 use super::score::{wilson, ByMessage};
 use super::{Engine, EvalError, EvalSearch, Evaluator, Page, BOTH_ENGINES, MAX_FAILURES_IN_A_ROW};
@@ -73,6 +73,8 @@ pub struct Skipped {
     pub probe: Probe,
     /// Why.
     pub reason: SkipReason,
+    /// The engine whose search failed, if one did.
+    pub engine: Option<Engine>,
 }
 
 /// A judging session's file: ids, grades and picks, and no text. How many
@@ -86,6 +88,8 @@ pub struct Judgments {
     pub community: Uuid,
     /// When the probe run behind it started, in Unix seconds.
     pub report_started_at: i64,
+    /// The index that run searched. The comparisons are of the same one.
+    pub index: Option<SearchedIndex>,
     /// Decides the order of the probes and which list is shown first.
     pub seed: u64,
     /// Comparisons to judge.
@@ -118,6 +122,7 @@ impl Judgments {
             version: REPORT_VERSION,
             community: report.community,
             report_started_at: report.started_at,
+            index: report.index.clone(),
             seed,
             comparisons,
             shapes: shapes.into_iter().collect(),
@@ -301,7 +306,7 @@ impl Evaluator<'_> {
         }
         let mut failures = 0;
         while let Some(probe) = session.next(report)? {
-            let reason = match self.side_by_side(&probe).await {
+            let (reason, engine) = match self.side_by_side(&probe, &session.index).await {
                 Ok(Ok(shown)) if shown.identical() => {
                     let judgment = shown.judged(probe, Pick::Tie, BTreeMap::new());
                     session.judged.push(judgment);
@@ -311,7 +316,7 @@ impl Evaluator<'_> {
                 Ok(Ok(shown)) => return Ok(Some((probe, shown))),
                 Ok(Err(reason)) => {
                     failures = 0;
-                    reason
+                    (reason, None)
                 }
                 Err(EvalError::Search { engine, kind }) => {
                     failures += 1;
@@ -322,20 +327,26 @@ impl Evaluator<'_> {
                         session.skipped.truncate(kept);
                         return Err(EvalError::Search { engine, kind });
                     }
-                    SkipReason::SearchFailed
+                    (SkipReason::SearchFailed, Some(engine))
                 }
                 Err(error) => return Err(error),
             };
-            session.skipped.push(Skipped { probe, reason });
+            session.skipped.push(Skipped {
+                probe,
+                reason,
+                engine,
+            });
         }
         Ok(None)
     }
 
-    /// Search for `probe` on both engines. Every message returned may be read
-    /// by everyone now, and has the text it has now.
+    /// Search for `probe` on both engines, OpenSearch's being `index`. Every
+    /// message returned may be read by everyone now, and has the text it has
+    /// now.
     async fn side_by_side(
         &self,
         probe: &Probe,
+        index: &Option<SearchedIndex>,
     ) -> Result<Result<SideBySide, SkipReason>, EvalError> {
         let channels = self.channels().await?;
         let key = (probe.event_id.0, probe.created_at);
@@ -351,6 +362,13 @@ impl Evaluator<'_> {
         let mut pages = BTreeMap::new();
         for engine in BOTH_ENGINES {
             pages.insert(engine, self.page_with_retry(engine, &search).await?);
+        }
+        if self.searched_index(&BOTH_ENGINES).await? != *index {
+            return Err(EvalError::Invalid(
+                "the probe report is of another search index than the one searched now: make a \
+                 new report, and judge that one"
+                    .into(),
+            ));
         }
         if self.recheck(key, pages.values_mut()).await?.is_err() {
             return Ok(Err(SkipReason::TargetChanged));
@@ -599,6 +617,7 @@ mod tests {
                 session.skipped.push(Skipped {
                     probe,
                     reason: SkipReason::HiddenHit,
+                    engine: None,
                 });
             } else {
                 session

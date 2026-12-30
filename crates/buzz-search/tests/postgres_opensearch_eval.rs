@@ -735,8 +735,7 @@ where
 /// A client of the cluster at `url`, aimed at an index as at a recorded
 /// generation, so a search of it reaches `url`.
 fn opensearch_at(url: &str) -> SearchIndex {
-    let names = search_suite::opensearch_client_at(url, "eval-").generation_names(1);
-    opensearch_index_at(url, &names.index_name)
+    opensearch_index_at(url, "eval-messages-v1")
 }
 
 /// The same, aimed at the index `name`.
@@ -1332,6 +1331,27 @@ async fn equal_lists_are_ties_and_an_outage_uses_up_no_probe() {
         .judged
         .iter()
         .all(|judgment| judgment.identical && judgment.pick == Pick::Tie));
+
+    // One search fails twice. The verdict has to know, and whose it was.
+    let (failing, _) = failing_opensearch(&world.index, |n| n < 2).await;
+    let mut judged = session();
+    let next = world.compare_with(failing, &report, &mut judged).await;
+    assert!(next.expect("side by side").is_none());
+    assert_eq!((judged.judged.len(), judged.skipped.len()), (5, 1));
+    let skipped = &judged.skipped[0];
+    assert_eq!(skipped.reason, SkipReason::SearchFailed);
+    assert_eq!(skipped.engine, Some(Engine::OpenSearch));
+
+    // The index changed after the report was made.
+    let mut older = report.clone();
+    older.index.as_mut().expect("index").name.push_str("-older");
+    let mut judged = Judgments::new(&older, &shapes, 6, 1).expect("session");
+    let next = world
+        .compare_with(world.index.clone(), &older, &mut judged)
+        .await;
+    let error = next.err().expect("another index").to_string();
+    assert!(error.contains("another search index"), "{error}");
+    assert!(judged.judged.is_empty() && judged.skipped.is_empty());
 
     let closed = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

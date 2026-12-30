@@ -83,12 +83,16 @@ pub enum SearchEvalCommand {
         /// The later report.
         after: PathBuf,
     },
-    /// Print, as JSON, whether saved reports and judgments support moving
-    /// searches to OpenSearch. The verdict doesn't change the exit code.
+    /// Print, as JSON, whether saved reports and judgments show that
+    /// OpenSearch's results are good enough to move searches to it.
+    ///
+    /// `pass` covers relevance only. `not_checked` in the output lists what
+    /// else a switch needs, such as speed and messages missing from the
+    /// index. The verdict doesn't change the exit code.
     Gate(Box<GateArgs>),
 }
 
-/// What the switch is judged on. Whatever is left out makes the gates that
+/// What relevance is judged on. Whatever is left out makes the gates that
 /// need it inconclusive.
 #[derive(Debug, Args)]
 pub struct GateArgs {
@@ -119,7 +123,7 @@ pub struct GateArgs {
     #[arg(long)]
     tolerance: Option<f64>,
     /// Shapes OpenSearch must win on: any of `rare2`, `rare3`, `prefix2`,
-    /// `prefix3` and `url`. Fix them with the margins.
+    /// `prefix3` and `url`, but not `url` alone. Fix them with the margins.
     #[arg(
         long,
         value_delimiter = ',',

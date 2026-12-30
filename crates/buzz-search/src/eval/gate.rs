@@ -1,6 +1,6 @@
-//! The verdict on moving searches from Postgres to OpenSearch, from saved
-//! reports and judgments. A gate without enough to go on is inconclusive,
-//! which doesn't pass.
+//! The verdict on whether OpenSearch's results are good enough to move
+//! searches from Postgres to it, from saved reports and judgments. A gate
+//! without enough to go on is inconclusive, which doesn't pass.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,22 +8,36 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::invariants::{InvariantReport, Outcome, Source};
-use super::judge::{Judgments, Picks};
-use super::probes::Shape;
+use super::judge::{Judgments, Picks, SkipReason};
+use super::probes::{Probe, Shape};
 use super::report::{
-    paired, scores, Difference, Paired, ProbeReport, ProbeResult, Scores, CLEAR_WIN_SHAPES,
-    FULL_SHAPES, REPORT_VERSION, SIDE_BY_SIDE_SHAPES,
+    paired, scores, Difference, Paired, ProbeReport, ProbeResult, Scores, SearchedIndex,
+    CLEAR_WIN_SHAPES, FULL_SHAPES, REPORT_VERSION, SIDE_BY_SIDE_SHAPES,
 };
 use super::{Engine, EvalError, BOTH_ENGINES};
 
 /// Days with a probe report the gate needs.
 pub const MIN_REPORT_DAYS: usize = 7;
 
-/// Messages a shape needs, over every report.
+/// Messages a shape needs, over every report of the trial, and in the
+/// baseline if it is a clear-win shape.
 pub const MIN_SHAPE_MESSAGES: usize = 100;
 
 /// Picks that weren't ties the side-by-side needs.
 pub const MIN_DECISIVE_PICKS: u32 = 30;
+
+/// Largest share of searches that may go unjudged. In the side-by-side, those
+/// that failed or returned a message that is gone, and in the invariants, each
+/// rule's live checks whose search failed. They could be an engine's worst.
+pub const MAX_SKIPPED_SHARE: f64 = 0.05;
+
+/// What a switch needs and no gate looks at.
+pub const NOT_CHECKED: [&str; 4] = [
+    "how fast each engine answers",
+    "how often searches fail or time out in use",
+    "whether messages are missing from the index",
+    "how often only Postgres finds something",
+];
 
 /// A Postgres baseline this good leaves too little room to show a clear win.
 pub const CEILING: f64 = 0.95;
@@ -128,10 +142,15 @@ pub struct GateReport {
     pub version: u32,
     /// The community evaluated.
     pub community: Uuid,
-    /// Fails if a gate fails. Otherwise inconclusive if one is.
+    /// The index every report searched.
+    pub index: Option<SearchedIndex>,
+    /// Fails if a gate fails. Otherwise inconclusive if one is. A pass is
+    /// about relevance only.
     pub verdict: Outcome,
     /// Every gate.
     pub gates: Vec<GateVerdict>,
+    /// [`NOT_CHECKED`], whatever the verdict.
+    pub not_checked: Vec<String>,
     /// The thresholds used.
     pub thresholds: Thresholds,
     /// Postgres's baseline scores over the clear-win shapes.
@@ -228,6 +247,7 @@ impl GateReport {
     /// as reports of two communities.
     pub fn new(input: &GateInput<'_>) -> Result<Self, EvalError> {
         let community = check(input)?;
+        let index = one_index(input)?;
         let results: Vec<&ProbeResult> = input.probes.iter().flat_map(|r| &r.results).collect();
         let merged = |shapes: &[Shape]| merge(&results, shapes);
         let clear_win = merged(input.clear_win_shapes);
@@ -242,8 +262,7 @@ impl GateReport {
         let gates = vec![
             source(input).of(Gate::Source),
             invariants(input).of(Gate::Invariants),
-            clear_win_verdict(&clear_win, &shapes, baseline.as_ref(), &input.thresholds)
-                .of(Gate::ClearWin),
+            clear_win_verdict(input, &clear_win, &shapes, baseline.as_ref()).of(Gate::ClearWin),
             no_shape_worse(&shapes, input.thresholds.tolerance).of(Gate::NoShapeWorse),
             side_by_side(input, picks.as_ref()).of(Gate::SideBySide),
         ];
@@ -255,8 +274,10 @@ impl GateReport {
         Ok(Self {
             version: REPORT_VERSION,
             community,
+            index,
             verdict,
             gates,
+            not_checked: NOT_CHECKED.map(String::from).to_vec(),
             thresholds: input.thresholds,
             baseline,
             clear_win,
@@ -320,18 +341,55 @@ fn check(input: &GateInput<'_>) -> Result<Uuid, EvalError> {
         let names = SIDE_BY_SIDE_SHAPES.map(Shape::label).join(", ");
         return invalid(&format!("a clear win counts only {names}, each once"));
     }
+    if input.clear_win_shapes == [Shape::Url] {
+        // Postgres misses nearly every link by the way it stores them.
+        return invalid("a win on url alone says little about ranking: add another shape");
+    }
     Ok(community)
 }
 
-fn merge(results: &[&ProbeResult], shapes: &[Shape]) -> MergedScores {
+/// The index that every report and judgment on OpenSearch is of. Results of
+/// two indexes, or of two mapping versions, are not of one engine.
+fn one_index(input: &GateInput<'_>) -> Result<Option<SearchedIndex>, EvalError> {
+    let invariants = input.invariants.iter();
+    let invariants = invariants.filter(|report| report.engines.contains(&Engine::OpenSearch));
+    let mut indexes = (input.probes.iter().map(|report| &report.index))
+        .chain(invariants.map(|report| &report.index))
+        .chain(input.judgments.map(|judgments| &judgments.index));
+    let Some(first) = indexes.next() else {
+        return Ok(None);
+    };
+    let name = |index: &Option<SearchedIndex>| match index {
+        Some(index) => match index.mapping_version {
+            Some(version) => format!("{} (mapping {version})", index.name),
+            None => index.name.clone(),
+        },
+        None => "an unnamed index".into(),
+    };
+    match indexes.find(|index| *index != first || index.is_none()) {
+        Some(other) => Err(EvalError::Invalid(format!(
+            "the reports are of different search indexes: {} and {}",
+            name(first),
+            name(other)
+        ))),
+        None => Ok(first.clone()),
+    }
+}
+
+/// Different messages that `results` searched for with `shapes`.
+fn messages<'a>(results: impl IntoIterator<Item = &'a ProbeResult>, shapes: &[Shape]) -> usize {
     let messages: BTreeSet<_> = results
-        .iter()
+        .into_iter()
         .filter(|result| shapes.contains(&result.probe.shape))
         .map(|result| result.probe.event_id)
         .collect();
+    messages.len()
+}
+
+fn merge(results: &[&ProbeResult], shapes: &[Shape]) -> MergedScores {
     MergedScores {
         shapes: shapes.to_vec(),
-        messages: messages.len(),
+        messages: messages(results.iter().copied(), shapes),
         engines: scores(results, shapes, &BOTH_ENGINES),
         paired: paired(results, shapes, SEED),
     }
@@ -398,6 +456,9 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
         {
             verdict.unknown(format!("the run at {at} is older than the trial"));
         }
+        if let Some(stopped) = &report.stopped {
+            verdict.unknown(format!("the run at {at} stopped early: {stopped}"));
+        }
         match report.canary.get(&Engine::OpenSearch) {
             Some(Outcome::Pass) => {}
             Some(Outcome::Fail) => verdict.fail(format!("a canary rule fails in the run at {at}")),
@@ -406,12 +467,25 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
             }
             None => verdict.unknown(format!("the run at {at} left OpenSearch out")),
         }
-        live += report
-            .counts
-            .iter()
-            .filter(|counts| counts.engine == Engine::OpenSearch && counts.source == Source::Live)
-            .map(|counts| counts.fail)
-            .sum::<u32>();
+        for counts in &report.counts {
+            if (counts.engine, counts.source) != (Engine::OpenSearch, Source::Live) {
+                continue;
+            }
+            live += counts.fail;
+            let failed = report.problems.iter().filter(|check| {
+                (check.invariant, check.source, check.engine)
+                    == (counts.invariant, counts.source, counts.engine)
+                    && check.search_failed()
+            });
+            let failed = failed.count();
+            let checks = (counts.pass + counts.fail + counts.inconclusive) as usize;
+            if too_large_a_share(failed, checks) {
+                verdict.unknown(format!(
+                    "searches failed in {failed} of {checks} live checks of {} in the run at {at}",
+                    counts.invariant.label()
+                ));
+            }
+        }
     }
     if live > 0 && !input.live_failures_explained {
         verdict.unknown(format!("{live} live checks fail and are not explained"));
@@ -420,13 +494,14 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
 }
 
 fn clear_win_verdict(
+    input: &GateInput<'_>,
     merged: &MergedScores,
     shapes: &[MergedScores],
     baseline: Option<&Scores>,
-    thresholds: &Thresholds,
 ) -> Verdict {
+    let thresholds = &input.thresholds;
     let mut verdict = Verdict::new();
-    let Some(baseline) = baseline else {
+    let (Some(report), Some(baseline)) = (input.baseline, baseline) else {
         verdict.unknown("no baseline scores for these shapes");
         return verdict;
     };
@@ -434,12 +509,18 @@ fn clear_win_verdict(
         verdict.unknown("a shape has no probes");
         return verdict;
     };
-    // Few messages give a wide interval, which would read as a loss.
-    let thin: Vec<_> = shapes
+    // Few messages give a wide interval, which would read as a loss. In the
+    // baseline they can put a measure at the ceiling, where OpenSearch only
+    // has to be no worse.
+    let in_trial = shapes
         .iter()
         .filter(|shape| merged.shapes.contains(&shape.shapes[0]))
-        .filter_map(thin)
-        .collect();
+        .filter_map(|merged| thin(merged.shapes[0], merged.messages));
+    let in_baseline = merged.shapes.iter().filter_map(|shape| {
+        let reason = thin(*shape, messages(&report.results, &[*shape]))?;
+        Some(format!("in the baseline, {reason}"))
+    });
+    let thin: Vec<_> = in_trial.chain(in_baseline).collect();
     if !thin.is_empty() {
         for reason in thin {
             verdict.unknown(reason);
@@ -473,14 +554,12 @@ fn clear_win_verdict(
     verdict
 }
 
-/// Why `merged`, the scores of one shape, are too few to judge. `None` when
-/// they are enough.
-fn thin(merged: &MergedScores) -> Option<String> {
-    (merged.messages < MIN_SHAPE_MESSAGES).then(|| {
+/// Why `messages` are too few to judge `shape`. `None` when they are enough.
+fn thin(shape: Shape, messages: usize) -> Option<String> {
+    (messages < MIN_SHAPE_MESSAGES).then(|| {
         format!(
-            "messages with {}: {} of the {MIN_SHAPE_MESSAGES} needed",
-            merged.shapes[0].label(),
-            merged.messages
+            "messages with {}: {messages} of the {MIN_SHAPE_MESSAGES} needed",
+            shape.label()
         )
     })
 }
@@ -493,7 +572,7 @@ fn no_shape_worse(shapes: &[MergedScores], tolerance: Option<f64>) -> Verdict {
             continue;
         }
         let label = shape.label();
-        if let Some(reason) = thin(merged) {
+        if let Some(reason) = thin(shape, merged.messages) {
             verdict.unknown(reason);
             continue;
         }
@@ -545,6 +624,10 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
         ));
         return verdict;
     };
+    if let Some(reason) = too_many_skipped(judgments) {
+        verdict.unknown(reason);
+        return verdict;
+    }
     // Those judged, not those asked for: a shape's searches can all be missing
     // from the report or skipped.
     let judged: BTreeSet<_> = judgments.judged.iter().map(|j| j.probe.shape).collect();
@@ -576,9 +659,38 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
     verdict
 }
 
+/// Why too many searches of the counted shapes were skipped for a reason that
+/// may be an engine's doing. `None` when few were.
+fn too_many_skipped(judgments: &Judgments) -> Option<String> {
+    let counts = |probe: &Probe| SIDE_BY_SIDE_SHAPES.contains(&probe.shape);
+    let skipped = |reason| {
+        let skipped = judgments.skipped.iter();
+        skipped
+            .filter(|skipped| skipped.reason == reason && counts(&skipped.probe))
+            .count()
+    };
+    let judged = judgments.judged.iter();
+    let judged = judged.filter(|judgment| counts(&judgment.probe)).count();
+    let failed = skipped(SkipReason::SearchFailed);
+    let hidden = skipped(SkipReason::HiddenHit);
+    let searches = judged + failed + hidden;
+    too_large_a_share(failed + hidden, searches).then(|| {
+        format!(
+            "of {searches} searches, {failed} failed and {hidden} returned a message that is \
+             gone: more than {:.0}% were not judged",
+            MAX_SKIPPED_SHARE * 100.0
+        )
+    })
+}
+
+fn too_large_a_share(skipped: usize, searches: usize) -> bool {
+    skipped as f64 > MAX_SKIPPED_SHARE * searches as f64 + ROUNDING
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::judge::{Judgment, Pick};
+    use super::super::invariants::{Check, CheckCounts, Invariant};
+    use super::super::judge::{Judgment, Pick, Skipped};
     use super::super::report::tests::{report, result};
     use super::super::report::FailedSearch;
     use super::*;
@@ -589,6 +701,7 @@ mod tests {
     type Ranks = (Option<u32>, Option<u32>);
 
     /// Evidence that passes, for each test to spoil.
+    #[derive(Clone)]
     struct Trial {
         baseline: ProbeReport,
         probes: Vec<ProbeReport>,
@@ -616,6 +729,7 @@ mod tests {
     fn baseline(ranks: impl Fn(Shape, u8) -> Ranks) -> ProbeReport {
         let mut report = probe_report(0, ranks);
         report.engines = vec![Engine::Postgres];
+        report.index = None;
         for result in &mut report.results {
             result.ranks.remove(&Engine::OpenSearch);
         }
@@ -671,7 +785,7 @@ mod tests {
                     started_at: probe_report(1, &ranks).started_at,
                     seed: 1,
                     engines: BOTH_ENGINES.to_vec(),
-                    index: None,
+                    index: probe_report(1, &ranks).index,
                     stopped: None,
                     canary: BTreeMap::from(canary),
                     counts: Vec::new(),
@@ -719,6 +833,8 @@ mod tests {
         let report = Trial::new(clear_win).report();
         assert_eq!(report.verdict, Outcome::Pass, "{:?}", report.gates);
         assert_eq!(report.gates.len(), 5);
+        assert_eq!(report.not_checked, NOT_CHECKED, "a pass is not everything");
+        assert_eq!(report.index, probe_report(1, clear_win).index);
         assert_eq!(report.baseline.unwrap().recall60, 1.0);
     }
 
@@ -867,6 +983,73 @@ mod tests {
     }
 
     #[test]
+    fn a_side_by_side_that_skipped_many_searches_is_inconclusive() {
+        let mut trial = Trial::new(clear_win);
+        trial.judgments = picks(29, 9, 0);
+        let mut skipping = |reason, shape, count: u8| {
+            trial.judgments.skipped.clear();
+            for n in 0..count {
+                trial.judgments.skipped.push(Skipped {
+                    probe: result(n, shape, None, None).probe,
+                    reason,
+                    engine: None,
+                });
+            }
+            let gates = trial.report().gates;
+            let gate = gates.into_iter().find(|g| g.gate == Gate::SideBySide);
+            gate.unwrap()
+        };
+        use SkipReason::{HiddenHit, SearchFailed, TargetChanged};
+        for reason in [SearchFailed, HiddenHit] {
+            // 2 of 40 are 5%.
+            let few = skipping(reason, Shape::Rare2, 2);
+            assert_eq!(few.verdict, Outcome::Pass, "{few:?}");
+            let many = skipping(reason, Shape::Rare2, 3);
+            assert_eq!(many.verdict, Outcome::Inconclusive);
+            // In no gate, or neither engine's doing.
+            let partial = skipping(reason, Shape::Partial, 200);
+            assert_eq!(partial.verdict, Outcome::Pass, "{partial:?}");
+        }
+        let changed = skipping(TargetChanged, Shape::Rare2, 200);
+        assert_eq!(changed.verdict, Outcome::Pass, "{changed:?}");
+        let many = skipping(SearchFailed, Shape::Url, 200);
+        assert_eq!(many.verdict, Outcome::Inconclusive);
+        assert!(many.reasons[0].contains("of 238 searches, 200 failed and 0"));
+    }
+
+    #[test]
+    fn a_small_baseline_is_inconclusive() {
+        // Top-3 doesn't improve.
+        let ranks = |_, n: u8| {
+            if n < 90 {
+                (Some(2), Some(1))
+            } else {
+                (None, None)
+            }
+        };
+        let mut trial = Trial::new(ranks);
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        // One message puts it at the ceiling, where no better is enough.
+        trial
+            .baseline
+            .results
+            .retain(|r| r.probe.event_id.0[0] == 0 || r.probe.shape == Shape::Url);
+        assert_eq!(trial.report().baseline.unwrap().top3, 1.0);
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Inconclusive);
+
+        // One shape short of one message. The shapes that need no win may be
+        // missing.
+        let mut trial = Trial::new(clear_win);
+        let mut short = |shape, messages| {
+            let results = &mut trial.baseline.results;
+            results.retain(|r| r.probe.shape != shape || r.probe.event_id.0[0] < messages);
+            trial.verdict(Gate::ClearWin)
+        };
+        assert_eq!(short(Shape::Url, 0), Outcome::Pass);
+        assert_eq!(short(Shape::Prefix3, 99), Outcome::Inconclusive);
+    }
+
+    #[test]
     fn a_failed_or_missing_canary_does_not_pass() {
         let mut trial = Trial::new(clear_win);
         let engine = Engine::OpenSearch;
@@ -880,6 +1063,56 @@ mod tests {
         assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
         trial.invariants.clear();
         assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
+
+        let mut trial = Trial::new(clear_win);
+        trial.invariants[0].stopped = Some("the engine is down".into());
+        assert_eq!(trial.verdict(Gate::Invariants), Outcome::Inconclusive);
+    }
+
+    #[test]
+    fn a_rule_whose_live_searches_failed_is_inconclusive() {
+        let trial = Trial::new(clear_win);
+        let verdict = |engine, failed: u32, reason: &str| {
+            let mut trial = trial.clone();
+            let (invariant, source) = (Invariant::FilterSubset, Source::Live);
+            let check = Check {
+                invariant,
+                source,
+                engine,
+                outcome: Outcome::Inconclusive,
+                reason: Some(reason.into()),
+                events: Vec::new(),
+            };
+            // Another rule's many checks don't make up for these.
+            let others = CheckCounts {
+                invariant: Invariant::ExactTextFirst,
+                source,
+                engine,
+                pass: 1_000,
+                fail: 0,
+                inconclusive: 0,
+            };
+            trial.invariants[0].problems = vec![check; failed as usize];
+            trial.invariants[0].counts = vec![
+                CheckCounts {
+                    invariant,
+                    pass: 40 - failed,
+                    inconclusive: failed,
+                    ..others.clone()
+                },
+                others,
+            ];
+            trial.verdict(Gate::Invariants)
+        };
+        let failed = "the opensearch search failed: opensearch: timed out";
+        assert_eq!(verdict(Engine::OpenSearch, 2, failed), Outcome::Pass);
+        assert_eq!(
+            verdict(Engine::OpenSearch, 3, failed),
+            Outcome::Inconclusive
+        );
+        assert_eq!(verdict(Engine::Postgres, 3, failed), Outcome::Pass);
+        let cut = "too many matches to see them all";
+        assert_eq!(verdict(Engine::OpenSearch, 40, cut), Outcome::Pass);
     }
 
     #[test]
@@ -1032,8 +1265,9 @@ mod tests {
 
     #[test]
     fn evidence_that_does_not_belong_together_is_refused() {
+        let sound = Trial::new(clear_win);
         let refused_with = |shapes: &[Shape], spoil: fn(&mut Trial)| {
-            let mut trial = Trial::new(clear_win);
+            let mut trial = sound.clone();
             spoil(&mut trial);
             GateReport::new(&GateInput {
                 baseline: Some(&trial.baseline),
@@ -1059,6 +1293,24 @@ mod tests {
         ));
         // Two runs of one day would weigh that day twice.
         assert!(refused(|trial| trial.probes.push(trial.probes[0].clone())));
+        // Reports of two indexes, or of one before and after a new mapping.
+        fn other(index: &mut Option<SearchedIndex>) {
+            index.as_mut().unwrap().name.push('2');
+        }
+        fn remapped(index: &mut Option<SearchedIndex>) {
+            index.as_mut().unwrap().mapping_version = Some(100);
+        }
+        assert!(refused(|trial| other(&mut trial.probes[6].index)));
+        assert!(refused(|trial| remapped(&mut trial.probes[6].index)));
+        assert!(refused(|trial| trial.probes[6].index = None));
+        assert!(refused(|trial| other(&mut trial.invariants[0].index)));
+        assert!(refused(|trial| remapped(&mut trial.judgments.index)));
+        assert!(!refused(|trial| {
+            trial.invariants[0].engines = vec![Engine::Postgres];
+            trial.invariants[0].index = None;
+        }));
+        assert!(refused_with(&[Shape::Url], |_| ()));
+        assert!(!refused_with(&[Shape::Url, Shape::Rare2], |_| ()));
         assert!(refused_with(&[Shape::Stem], |_| ()));
         assert!(refused_with(
             &[Shape::Url, Shape::Url, Shape::Rare2],

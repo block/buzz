@@ -136,6 +136,11 @@ For each engine and shape it gives the change in `mrr` with a 95% interval, and
 lists the messages that rank higher (`better`) and lower (`worse`). Searches in
 one report only are counted and left out. It needs no database.
 
+The two reports may be of different indexes or mapping versions, since that is
+often the change to judge. `index_before` and `index_after` name them, and are
+`null` for a report of Postgres alone. If they are the same, the index itself
+didn't change.
+
 ## Judge side by side
 
 `side-by-side` shows a person the first five hits of each engine for the
@@ -162,6 +167,12 @@ buzz-admin search-eval side-by-side probe.json \
   unlisted, the comparison is skipped and another takes its place. The result
   counts these as `hidden_hit`. If there are many, find out whether OpenSearch
   keeps returning messages that are gone.
+- A comparison whose search fails twice is skipped as `search_failed`, and the
+  judgments file says which engine failed. If more than 5% of the searches are
+  skipped for these two reasons, the [verdict](#reach-a-verdict) is
+  `inconclusive`: they could be an engine's worst.
+- The searches must be of the index the report is of. After a new index becomes
+  active, make a new report and judge that one.
 - Two equal lists are recorded as a tie without asking.
 
 In the result, `gated.win_rate` is the share of picks OpenSearch won, ties left
@@ -178,8 +189,10 @@ many more than 30. To judge only what counts, add
 
 ## Reach a verdict
 
-`gate` reads saved reports and says whether they support moving searches to
-OpenSearch. It needs no database:
+`gate` reads saved reports and says whether OpenSearch's results are good enough
+to move searches to it. `pass` covers relevance only, and isn't the go-ahead for a
+switch: `not_checked` in the output lists what else that needs. It needs no
+database:
 
 ```bash
 buzz-admin search-eval gate --baseline baseline.json \
@@ -195,25 +208,42 @@ are `inconclusive`. All are between 0 and 1, so `0.05` is five points of `mrr`
 or five in a hundred messages. The baseline is a `--postgres-only` report. Give
 one probe report a day: if you ran one again, leave the first run out.
 
+The daily probe reports, the invariants reports and the judgments must all be of
+one index and mapping version, which `index` names. `gate` refuses a mix: after a
+new index becomes active, start the trial again. The baseline is of Postgres
+alone, so it stays valid.
+
 OpenSearch has to win on the mean of `rare2`, `rare3`, `prefix2` and `prefix3`.
 Each counts the same, so a loss in prefix mode, which the app uses, weighs
 against a win in full-text mode. `url` is left out because Postgres misses nearly
 every one by the way it stores links, so a win there says little about ranking.
 It still counts in `no_shape_worse` and `side_by_side`. `--clear-win-shapes`
-changes the shapes in that mean. If you need it, fix it with the margins.
+changes the shapes in that mean, but can't be `url` alone. If you need it, fix it
+with the margins.
 
 | Gate | Passes when |
 | --- | --- |
 | `source` | There are reports from 7 different days, all later than the baseline. Neither they nor the baseline have failed searches |
-| `invariants` | Every invariants report is later than the baseline, and from the first probe report's day or later. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained |
-| `clear_win` | Over `rare2`, `rare3`, `prefix2` and `prefix3`, or the `--clear-win-shapes` given, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages |
+| `invariants` | Every invariants report is later than the baseline, and from the first probe report's day or later. None stopped early. OpenSearch passes the canary in every one, and has no failure on live messages, or `--live-failures-explained` says each is explained. At most 5% of its live checks of each rule had a search that failed |
+| `clear_win` | Over `rare2`, `rare3`, `prefix2` and `prefix3`, or the `--clear-win-shapes` given, `mrr`, `top3` and `recall60` each improve by their margin, and each interval is above zero. A measure where the baseline is 0.95 or more only has to be no worse. If all three are, the gate is `inconclusive`. Each shape needs 100 different messages in the trial, and 100 in the baseline |
 | `no_shape_worse` | For each shape but `partial` and `partial1`, no interval goes further below zero than the tolerance. Each shape needs 100 different messages |
-| `side_by_side` | The judgments are of one of the probe reports, and `rare2`, `rare3`, `prefix2`, `prefix3` and `url` were each judged. Every comparison is judged. Of the picks of those five shapes, at least 30 weren't ties, and the win rate's interval is above one half |
+| `side_by_side` | The judgments are of one of the probe reports, and `rare2`, `rare3`, `prefix2`, `prefix3` and `url` were each judged. Every comparison is judged. Of the searches of those five shapes, at most 5% were skipped as `search_failed` or `hidden_hit`. Of the picks, at least 30 weren't ties, and the win rate's interval is above one half |
 
 `partial` and `partial1` count in no gate. The verdict is `fail` if a gate
 fails, and `inconclusive` if one is inconclusive and none fails. `reasons` says
 what kept each gate from passing. A message drawn on several days counts once
 in the intervals.
+
+Whatever the verdict, `not_checked` lists what no gate looks at:
+
+- how fast each engine answers
+- how often searches fail or time out in use
+- whether messages are missing from the index
+- how often only Postgres finds something
+
+Check these before a switch, for example with
+[shadow searches](opensearch-search-deployment.md#choosing-the-search-backend) and
+the metrics listed there.
 
 ## Read an invariants report
 

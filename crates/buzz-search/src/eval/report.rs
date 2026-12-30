@@ -541,6 +541,10 @@ pub(super) mod tests {
             1,
             &[Engine::Postgres, Engine::OpenSearch],
             Measured {
+                index: Some(SearchedIndex {
+                    name: "messages-v1".into(),
+                    mapping_version: Some(1),
+                }),
                 results,
                 ..Measured::default()
             },

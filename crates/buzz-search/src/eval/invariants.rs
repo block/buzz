@@ -123,6 +123,17 @@ pub struct Check {
     pub events: Vec<EventId>,
 }
 
+/// What the reason of a check says when its search failed.
+const SEARCH_FAILED: &str = " search failed: ";
+
+impl Check {
+    /// Whether a search failed, so the rule was not checked.
+    pub(super) fn search_failed(&self) -> bool {
+        let reason = self.reason.as_deref();
+        reason.is_some_and(|reason| reason.contains(SEARCH_FAILED))
+    }
+}
+
 /// How many checks of a rule had each outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckCounts {
@@ -318,7 +329,7 @@ impl Evaluator<'_> {
     ) -> Result<Result<Page, Finding>, EvalError> {
         let searched = self.page_with_retry(engine, search).await;
         let failed =
-            |kind| Finding::unknown(format!("the {} search failed: {kind}", engine.label()));
+            |kind| Finding::unknown(format!("the {}{SEARCH_FAILED}{kind}", engine.label()));
         Ok(checks.failures.count(engine, searched)?.map_err(failed))
     }
 
