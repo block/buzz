@@ -1,5 +1,37 @@
 # Changelog
 
+## relay-v0.5.0
+
+### Before you upgrade
+
+**If this database ever ran a relay older than 0.3.0, run one script first.** Those relays could store a deletion without removing the reaction or message edit it named. Relays up to 0.4.0 hide such rows with a second lookup on every channel page. This release removes that lookup, so any row that is left shows up again.
+
+1. Make sure that every relay and job runs 0.3.0 or later, and that you will not roll back to an older one.
+2. Get the script from [the 0.5.0 source](https://github.com/block/buzz/blob/relay-v0.5.0/scripts/maintenance/remove-deleted-reactions-and-edits.sql) and run it against the primary database at a quiet time. The relay can keep running.
+
+   ```sh
+   psql -X "$DATABASE_URL" -f scripts/maintenance/remove-deleted-reactions-and-edits.sql
+   ```
+
+3. Check that the last line it prints is `0`. If it stops on a lock timeout, run it again. It is safe to run more than once.
+
+If you already ran it after you upgraded to 0.4.0, you are done. If you skip it, you lose no data. Some reactions and edits that were deleted before 0.3.0 can show again until you run it.
+
+**From 0.3.0 or older:** upgrade to 0.4.0 first, with [its steps](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030). Then run the script and upgrade to 0.5.0.
+
+**From 0.4.0:** this release adds no migrations, so a rolling update works. You can go back to 0.4.0 the same way.
+
+### What changes
+
+- **Channels with many reactions open faster.** A channel page now does one lookup for reactions, deletions and edits. The second one could take longer than the client waits. ([#10685](https://github.com/block/buzz/pull/10685))
+- **A person can remove their own agent from a channel that the agent owns.** They must be an admin or member of that channel. If the agent is the last owner, the person becomes the owner. When an agent creates a stream or forum, its owner now becomes a co-owner. ([#10561](https://github.com/block/buzz/pull/10561))
+
+### Changes
+
+- perf(relay): drop the deletions-of-aux lookup from channel pages ([#10685](https://github.com/block/buzz/pull/10685)) ([`bf08d61614`](https://github.com/block/buzz/commit/bf08d616144345d4ec7f49f8b9b5568a16b67c41))
+- test(relay): reserve distinct ports for relay boot tests ([#10691](https://github.com/block/buzz/pull/10691)) ([`c3e8095bed`](https://github.com/block/buzz/commit/c3e8095bedfbc4866c91e4be19a63754a0a1b573))
+- feat(relay): let an agent's owner remove it when it owns a channel ([#10561](https://github.com/block/buzz/pull/10561)) ([`44a9a723ca`](https://github.com/block/buzz/commit/44a9a723ca17253a39fc50eb078e3c88db4a8d86))
+
 ## relay-v0.4.0
 
 ### Before you upgrade from 0.3.0
