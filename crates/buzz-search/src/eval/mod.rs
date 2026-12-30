@@ -38,8 +38,9 @@ pub use crate::backend::Engine;
 pub use canary::{canary_messages, CanaryAuthor, CanaryMessage};
 pub use compare::{Comparison, RankChange, ShapeChange};
 pub use gate::{
-    Gate, GateInput, GateReport, GateVerdict, MergedScores, Thresholds, CEILING, MAX_SKIPPED_SHARE,
-    MIN_DECISIVE_PICKS, MIN_REPORT_DAYS, MIN_SHAPE_MESSAGES, NOT_CHECKED,
+    too_few_for_a_baseline, Gate, GateInput, GateReport, GateVerdict, MergedScores, Thresholds,
+    CEILING, MAX_SKIPPED_SHARE, MIN_DECISIVE_PICKS, MIN_LIVE_CHECKS, MIN_REPORT_DAYS,
+    MIN_SHAPE_MESSAGES, NOT_CHECKED,
 };
 pub use invariants::{
     Check, CheckCounts, Invariant, InvariantOptions, InvariantReport, Outcome, Source,

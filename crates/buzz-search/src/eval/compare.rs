@@ -27,6 +27,11 @@ pub struct Comparison {
     pub index_before: Option<SearchedIndex>,
     /// The index the later run searched.
     pub index_after: Option<SearchedIndex>,
+    /// Searches that failed in the earlier run, on each of its engines. Their
+    /// probes are not compared.
+    pub failed_before: BTreeMap<Engine, usize>,
+    /// Searches that failed in the later run.
+    pub failed_after: BTreeMap<Engine, usize>,
     /// Probes only the earlier report scored.
     pub only_before: usize,
     /// Probes only the later report scored.
@@ -96,6 +101,13 @@ impl Comparison {
             .filter(|engine| after.engines.contains(engine))
             .copied()
             .collect();
+        let failed = |report: &ProbeReport| -> BTreeMap<Engine, usize> {
+            let of = |engine| report.failed.iter().filter(move |f| f.engine == engine);
+            let engines = report.engines.iter();
+            engines
+                .map(|engine| (*engine, of(*engine).count()))
+                .collect()
+        };
         let mut changes = Vec::new();
         for engine in engines {
             for shape in Shape::ALL {
@@ -144,6 +156,8 @@ impl Comparison {
             after: after.started_at,
             index_before: before.index.clone(),
             index_after: after.index.clone(),
+            failed_before: failed(before),
+            failed_after: failed(after),
             only_before: old.len() - shared.len(),
             only_after: new.len() - shared.len(),
             changes,
@@ -154,6 +168,7 @@ impl Comparison {
 #[cfg(test)]
 mod tests {
     use super::super::report::tests::{report, result};
+    use super::super::report::FailedSearch;
     use super::*;
 
     #[test]
@@ -194,6 +209,28 @@ mod tests {
 
         after.community = Uuid::max();
         assert!(Comparison::new(&before, &after).is_err());
+    }
+
+    #[test]
+    fn failed_searches_are_counted_by_engine() {
+        let before = report(vec![result(1, Shape::Url, Some(1), Some(1))]);
+        let mut after = before.clone();
+        for (n, engine) in [
+            (2, Engine::OpenSearch),
+            (3, Engine::OpenSearch),
+            (4, Engine::Postgres),
+        ] {
+            after.failed.push(FailedSearch {
+                probe: result(n, Shape::Url, None, None).probe,
+                engine,
+                kind: "timeout".into(),
+            });
+        }
+        let comparison = Comparison::new(&before, &after).unwrap();
+        let none = [(Engine::Postgres, 0), (Engine::OpenSearch, 0)];
+        assert_eq!(comparison.failed_before, BTreeMap::from(none));
+        let some = [(Engine::Postgres, 1), (Engine::OpenSearch, 2)];
+        assert_eq!(comparison.failed_after, BTreeMap::from(some));
     }
 
     #[test]

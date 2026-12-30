@@ -56,6 +56,13 @@ impl Invariant {
         Self::ShortBeatsScattered,
     ];
 
+    /// The rules checked on live messages too.
+    pub const LIVE: [Self; 3] = [
+        Self::ExactTextFirst,
+        Self::FilterSubset,
+        Self::NewestSameSet,
+    ];
+
     /// The name metrics use.
     pub fn label(self) -> &'static str {
         match self {

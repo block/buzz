@@ -22,7 +22,8 @@ use buzz_db::{Db, Scope, SearchStore};
 use buzz_search::eval::{
     canary_messages, CanaryAuthor, Engine, EvalError, Evaluator, Invariant, InvariantOptions,
     InvariantReport, Judgments, Outcome, Pick, Probe, ProbeOptions, ProbeReport, ProbeSource,
-    Selector, Shape, SideBySide, SkipReason, Source, FOLDED_LETTERS, STEM_PAIRS,
+    Selector, Shape, SideBySide, SkipReason, Skipped, Source, FOLDED_LETTERS, MIN_LIVE_CHECKS,
+    STEM_PAIRS,
 };
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{SearchIndex, MAPPING_VERSION};
@@ -942,6 +943,33 @@ async fn a_canary_that_cannot_be_looked_up_is_inconclusive() {
     world.close().await;
 }
 
+/// The verdict needs so many live checks of every rule, which the usual run
+/// has to be able to give.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_usual_run_decides_enough_live_checks_of_every_rule() {
+    let world = World::new().await;
+    for n in 0..60 {
+        let text = format!("the deploy of bramble{n}qa waits for tolber{n}qa and wexford{n}qa");
+        world
+            .post(&world.person, world.channel, &text, DAY + n * 60)
+            .await;
+    }
+    world.index_all().await;
+    let options = InvariantOptions::new(7, world.now);
+    let report = world.evaluator().invariants(&BOTH, &options).await;
+    let report = report.expect("invariants run");
+    for rule in Invariant::LIVE {
+        let mut counts = report.counts.iter();
+        let counts = counts.find(|c| {
+            (c.invariant, c.source, c.engine) == (rule, Source::Live, Engine::OpenSearch)
+        });
+        let counts = counts.expect("live checks");
+        assert!(counts.pass >= MIN_LIVE_CHECKS, "{counts:?}");
+    }
+    world.close().await;
+}
+
 /// An engine that finds nothing breaks no filter and no order, and finds no
 /// message of ours either.
 #[tokio::test]
@@ -1220,6 +1248,28 @@ async fn a_copy_changed_between_the_two_searches_counts_for_neither_engine() {
     world.index.delete().await.expect("delete test index");
 }
 
+/// The shapes a judging session needs.
+const COUNTED: [Shape; 5] = [
+    Shape::Rare2,
+    Shape::Rare3,
+    Shape::Prefix2,
+    Shape::Prefix3,
+    Shape::Url,
+];
+
+/// Give `report` a probe of each counted shape it lacks. No query can be made
+/// from it, so it is skipped without a search.
+fn fill_up(report: &mut ProbeReport) {
+    for shape in COUNTED {
+        if !report.results.iter().any(|r| r.probe.shape == shape) {
+            let mut filler = report.results[0].clone();
+            filler.probe.shape = shape;
+            filler.probe.selector = Selector::Words(Vec::new());
+            report.results.push(filler);
+        }
+    }
+}
+
 /// The judge sees text as it is after both searches, and never a message
 /// hidden by then.
 #[tokio::test]
@@ -1248,7 +1298,8 @@ async fn a_side_by_side_shows_edits_and_hides_what_was_hidden_meanwhile() {
     report
         .results
         .retain(|r| r.probe.shape == Shape::Rare2 && r.probe.event_id.0 == target);
-    let session = || Judgments::new(&report, &[Shape::Rare2], 1, 1).expect("session");
+    fill_up(&mut report);
+    let session = || Judgments::new(&report, &COUNTED, 5, 1).expect("session");
 
     let changed = world.clone();
     let index = fake_opensearch(&hits, move |_| {
@@ -1317,9 +1368,21 @@ async fn equal_lists_are_ties_and_an_outage_uses_up_no_probe() {
             .await;
     }
     world.index_all().await;
-    let report = world.probe(ProbeSource::Sample).await;
-    let shapes = [Shape::Rare2, Shape::Rare3];
-    let session = || Judgments::new(&report, &shapes, 6, 1).expect("session");
+    let mut report = world.probe(ProbeSource::Sample).await;
+    fill_up(&mut report);
+    let session = || {
+        let mut session = Judgments::new(&report, &COUNTED, 6, 1).expect("session");
+        // Nothing to search for, so nothing to fail.
+        let links = report.results.iter().map(|result| &result.probe);
+        for probe in links.filter(|probe| probe.shape == Shape::Url) {
+            session.skipped.push(Skipped {
+                probe: probe.clone(),
+                reason: SkipReason::TargetChanged,
+                engine: None,
+            });
+        }
+        session
+    };
 
     let mut judged = session();
     let next = world
@@ -1337,15 +1400,15 @@ async fn equal_lists_are_ties_and_an_outage_uses_up_no_probe() {
     let mut judged = session();
     let next = world.compare_with(failing, &report, &mut judged).await;
     assert!(next.expect("side by side").is_none());
-    assert_eq!((judged.judged.len(), judged.skipped.len()), (5, 1));
-    let skipped = &judged.skipped[0];
+    assert_eq!((judged.judged.len(), judged.skipped.len()), (6, 2));
+    let skipped = &judged.skipped[1];
     assert_eq!(skipped.reason, SkipReason::SearchFailed);
     assert_eq!(skipped.engine, Some(Engine::OpenSearch));
 
     // The index changed after the report was made.
     let mut older = report.clone();
     older.index.as_mut().expect("index").name.push_str("-older");
-    let mut judged = Judgments::new(&older, &shapes, 6, 1).expect("session");
+    let mut judged = Judgments::new(&older, &COUNTED, 6, 1).expect("session");
     let next = world
         .compare_with(world.index.clone(), &older, &mut judged)
         .await;

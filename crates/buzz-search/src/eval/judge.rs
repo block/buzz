@@ -104,7 +104,9 @@ pub struct Judgments {
 
 impl Judgments {
     /// Start a session of `comparisons` over the probes of `report`. Fails if
-    /// `report` has to be run again, which would waste the judging.
+    /// the verdict could not use it, which would waste the judging: `report`
+    /// has to be run again, or a shape the verdict counts would have no
+    /// comparison.
     pub fn new(
         report: &ProbeReport,
         shapes: &[Shape],
@@ -129,11 +131,25 @@ impl Judgments {
             judged: Vec::new(),
             skipped: Vec::new(),
         };
-        let available = session.order(report).len();
+        let planned = session.order(report);
+        let available = planned.len();
         if comparisons == 0 || available < comparisons {
             return Err(EvalError::Invalid(format!(
                 "the report has {available} probes of these shapes, so it can't give \
                  {comparisons} comparisons"
+            )));
+        }
+        let planned: BTreeSet<_> = planned[..comparisons].iter().map(|p| p.shape).collect();
+        let missing: Vec<_> = SIDE_BY_SIDE_SHAPES
+            .iter()
+            .filter(|shape| !planned.contains(shape))
+            .map(|shape| shape.label())
+            .collect();
+        if !missing.is_empty() {
+            return Err(EvalError::Invalid(format!(
+                "no comparison would be of {}, which the verdict needs: judge that shape too, \
+                 ask for more comparisons, or use a report that has probes of it",
+                missing.join(", ")
             )));
         }
         Ok(session)
@@ -576,7 +592,7 @@ fn graded_list(judgment: &Judgment, engine: Engine) -> Graded {
 mod tests {
     use super::super::probes::Selector;
     use super::super::report::tests::{report, result};
-    use super::super::report::FailedSearch;
+    use super::super::report::{FailedSearch, CLEAR_WIN_SHAPES};
     use super::*;
 
     fn probe(n: u8, shape: Shape) -> Probe {
@@ -640,23 +656,44 @@ mod tests {
 
     #[test]
     fn a_session_larger_than_its_report_is_refused() {
-        let (report, _) = session(&[Shape::Url], 10);
-        assert!(Judgments::new(&report, &[Shape::Url], 11, 1).is_err());
-        assert!(Judgments::new(&report, &[Shape::Url], 0, 1).is_err());
+        let counted = &SIDE_BY_SIDE_SHAPES;
+        let (report, _) = session(counted, 50);
+        assert!(Judgments::new(&report, counted, 51, 1).is_err());
+        assert!(Judgments::new(&report, counted, 0, 1).is_err());
+    }
+
+    #[test]
+    fn a_session_without_a_shape_the_verdict_needs_is_refused() {
+        let (mut report, _) = session(&FULL_SHAPES, 14);
+        let error = |report: &ProbeReport, shapes: &[Shape], comparisons| {
+            let session = Judgments::new(report, shapes, comparisons, 1);
+            session.err().map(|error| error.to_string())
+        };
+        assert_eq!(error(&report, &SIDE_BY_SIDE_SHAPES, 5), None);
+        // Too few to reach every shape, and a shape left out.
+        for (shapes, comparisons) in [(&SIDE_BY_SIDE_SHAPES[..], 4), (&CLEAR_WIN_SHAPES[..], 20)] {
+            let error = error(&report, shapes, comparisons).unwrap();
+            assert!(error.contains("which the verdict needs"), "{error}");
+        }
+        // A shape that the report has no probe of.
+        report.results.retain(|r| r.probe.shape != Shape::Prefix3);
+        let missing = error(&report, &FULL_SHAPES, 40).unwrap();
+        assert!(missing.contains("no comparison would be of prefix3"));
     }
 
     #[test]
     fn a_report_that_has_to_run_again_is_not_judged() {
-        let (mut report, _) = session(&[Shape::Url], 10);
+        let counted = &SIDE_BY_SIDE_SHAPES;
+        let (mut report, _) = session(counted, 10);
         let failed = |shape| FailedSearch {
             probe: probe(200, shape),
             engine: Engine::Postgres,
             kind: "timeout".into(),
         };
         report.failed.push(failed(Shape::Partial1));
-        assert!(Judgments::new(&report, &[Shape::Url], 10, 1).is_ok());
+        assert!(Judgments::new(&report, counted, 10, 1).is_ok());
         report.failed.push(failed(Shape::Rare2));
-        assert!(Judgments::new(&report, &[Shape::Url], 10, 1).is_err());
+        assert!(Judgments::new(&report, counted, 10, 1).is_err());
     }
 
     #[test]

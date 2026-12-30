@@ -13,9 +13,9 @@ use anyhow::{Context, Result};
 use buzz_core::CommunityId;
 use buzz_db::{Db, DbConfig, Scope, SearchStore};
 use buzz_search::eval::{
-    Comparison, Engine, EvalError, Evaluator, GateInput, GateReport, InvariantOptions,
-    InvariantReport, Judgments, ProbeOptions, ProbeReport, ProbeSource, Shape, Thresholds,
-    DEFAULT_MIN_AGE,
+    too_few_for_a_baseline, Comparison, Engine, EvalError, Evaluator, GateInput, GateReport,
+    InvariantOptions, InvariantReport, Judgments, ProbeOptions, ProbeReport, ProbeSource, Shape,
+    Thresholds, DEFAULT_MIN_AGE,
 };
 use buzz_search::SearchService;
 use clap::{Args, Subcommand};
@@ -27,7 +27,8 @@ pub enum SearchEvalCommand {
     Probe {
         #[command(flatten)]
         draw: Draw,
-        /// Most probes to run, shared evenly between the query shapes.
+        /// Most probes to run, shared evenly between the query shapes. The
+        /// baseline of the verdict needs more: see `docs/search-eval.md`.
         #[arg(long, default_value_t = 450)]
         probes: usize,
         /// Messages to count how rare each word is over.
@@ -67,9 +68,9 @@ pub enum SearchEvalCommand {
         #[arg(long)]
         comparisons: Option<usize>,
         /// Query shapes to judge, in equal parts. Without it, all but
-        /// `partial` and `partial1`. The verdict counts the picks of `rare2`,
-        /// `rare3`, `prefix2`, `prefix3` and `url` only. Fixed when the file
-        /// is made.
+        /// `partial` and `partial1`. `rare2`, `rare3`, `prefix2`, `prefix3`
+        /// and `url` must be among them: the verdict counts their picks, and
+        /// no others. Fixed when the file is made.
         #[arg(long, value_delimiter = ',', value_parser = shape)]
         shapes: Vec<Shape>,
         #[command(flatten)]
@@ -122,8 +123,8 @@ pub struct GateArgs {
     /// worse, to allow for noise.
     #[arg(long)]
     tolerance: Option<f64>,
-    /// Shapes OpenSearch must win on: any of `rare2`, `rare3`, `prefix2`,
-    /// `prefix3` and `url`, but not `url` alone. Fix them with the margins.
+    /// Shapes OpenSearch must win on: any of `rare2`, `rare3`, `prefix2` and
+    /// `prefix3`. Fix them with the margins.
     #[arg(
         long,
         value_delimiter = ',',
@@ -276,7 +277,7 @@ pub async fn run(command: SearchEvalCommand) -> Result<i32> {
                 .evaluator()
                 .probe(draw.engines(), source, &options)
                 .await?;
-            if let Some(warning) = no_scores(&report) {
+            if let Some(warning) = warning(&report) {
                 eprintln!("{warning}");
             }
             print(&report)
@@ -461,13 +462,22 @@ fn shape(name: &str) -> Result<Shape, String> {
     })
 }
 
-/// What to say of a report without scores, whose means are all empty.
-fn no_scores(report: &ProbeReport) -> Option<String> {
-    report.results.is_empty().then(|| {
-        format!(
+/// What to say of a report without scores, whose means are all empty, or of
+/// a Postgres report too small to be a verdict's baseline.
+fn warning(report: &ProbeReport) -> Option<String> {
+    if report.results.is_empty() {
+        return Some(format!(
             "warning: no probe was scored, so this report says nothing about search quality \
              (messages sampled: {})",
             report.corpus
+        ));
+    }
+    let too_few = too_few_for_a_baseline(report);
+    (!too_few.is_empty()).then(|| {
+        format!(
+            "warning: this report is too small to be the baseline of a verdict. Ask for more \
+             with --probes, which all shapes share:\n- {}",
+            too_few.join("\n- ")
         )
     })
 }
@@ -531,7 +541,8 @@ mod tests {
         let read = |report: &serde_json::Value| {
             ProbeReport::from_json(&report.to_string()).expect("report")
         };
-        assert!(no_scores(&read(&report)).is_some());
+        let none = warning(&read(&report)).unwrap();
+        assert!(none.contains("no probe was scored"), "{none}");
         report["results"] = serde_json::json!([{
             "event_id": "00".repeat(32),
             "created_at": 0,
@@ -542,7 +553,12 @@ mod tests {
             "age": "week",
             "ranks": {},
         }]);
-        assert!(no_scores(&read(&report)).is_none());
+        // One message of one shape, on Postgres alone.
+        let small = warning(&read(&report)).unwrap();
+        assert!(small.contains("rare2: 1 of the 100 needed"), "{small}");
+        assert!(small.contains("prefix3: 0 of the 100"), "{small}");
+        report["engines"] = serde_json::json!(["postgres", "opensearch"]);
+        assert_eq!(warning(&read(&report)), None);
     }
 
     #[test]
@@ -578,8 +594,8 @@ mod tests {
             args.clear_win_shapes,
             GateInput::default_clear_win_shapes().to_vec()
         );
-        let given = gate_args(&["--clear-win-shapes", "rare2,url"]).unwrap();
-        assert_eq!(given.clear_win_shapes, [Shape::Rare2, Shape::Url]);
+        let given = gate_args(&["--clear-win-shapes", "rare2,prefix2"]).unwrap();
+        assert_eq!(given.clear_win_shapes, [Shape::Rare2, Shape::Prefix2]);
         assert!(gate_args(&["--clear-win-shapes", "rare9"]).is_err());
     }
 

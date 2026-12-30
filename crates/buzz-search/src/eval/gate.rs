@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::invariants::{InvariantReport, Outcome, Source};
-use super::judge::{Judgments, Picks, SkipReason};
+use super::invariants::{CheckCounts, Invariant, InvariantReport, Outcome, Source};
+use super::judge::{Judgments, Picks, SkipReason, WinRate};
 use super::probes::{Probe, Shape};
 use super::report::{
     paired, scores, Difference, Paired, ProbeReport, ProbeResult, Scores, SearchedIndex,
@@ -26,6 +26,11 @@ pub const MIN_SHAPE_MESSAGES: usize = 100;
 /// Picks that weren't ties the side-by-side needs.
 pub const MIN_DECISIVE_PICKS: u32 = 30;
 
+/// Live checks of each rule that have to pass or fail in an invariants run. A
+/// rule broken in one check of seven shows in 20 checks 19 times in 20, and a
+/// run draws 50 messages for each rule.
+pub const MIN_LIVE_CHECKS: u32 = 20;
+
 /// Largest share of searches that may go unjudged. In the side-by-side, those
 /// that failed or returned a message that is gone, and in the invariants, each
 /// rule's live checks whose search failed. They could be an engine's worst.
@@ -38,6 +43,11 @@ pub const NOT_CHECKED: [&str; 4] = [
     "whether messages are missing from the index",
     "how often only Postgres finds something",
 ];
+
+/// Shapes that few messages of a community may fit. With fewer than
+/// [`MIN_SHAPE_MESSAGES`], they don't hold up the verdict, which names them as
+/// not measured.
+const RARE_SHAPES: [Shape; 2] = [Shape::Accent, Shape::Stem];
 
 /// A Postgres baseline this good leaves too little room to show a clear win.
 pub const CEILING: f64 = 0.95;
@@ -149,8 +159,13 @@ pub struct GateReport {
     pub verdict: Outcome,
     /// Every gate.
     pub gates: Vec<GateVerdict>,
-    /// [`NOT_CHECKED`], whatever the verdict.
+    /// [`NOT_CHECKED`], whatever the verdict, and `accent` and `stem` when too
+    /// few messages fit them.
     pub not_checked: Vec<String>,
+    /// Live checks of a rule that failed on OpenSearch.
+    pub live_failures: u32,
+    /// Whether someone said that each of them is explained.
+    pub live_failures_explained: bool,
     /// The thresholds used.
     pub thresholds: Thresholds,
     /// Postgres's baseline scores over the clear-win shapes.
@@ -165,8 +180,12 @@ pub struct GateReport {
     /// gate.
     pub gated_mean_with_url: MergedScores,
     /// The picks the side-by-side gate counts: those of `rare2`, `rare3`,
-    /// `prefix2`, `prefix3` and `url`.
+    /// `prefix2`, `prefix3` and `url`. `None` until every comparison is judged.
     pub picks: Option<Picks>,
+    /// Those of them on `rare2`, `rare3`, `prefix2` and `prefix3`.
+    pub picks_without_url: Option<Picks>,
+    /// Those of them on `url`.
+    pub picks_on_url: Option<Picks>,
 }
 
 /// A verdict being reached: it starts as a pass, and reasons lower it.
@@ -258,13 +277,14 @@ impl GateReport {
         });
         // A judge who knows who leads may lean one way in the rest.
         let judged = input.judgments.filter(|judged| judged.complete());
-        let picks = judged.map(|judged| judged.picks(&SIDE_BY_SIDE_SHAPES));
+        let picks = |shapes: &[Shape]| judged.map(|judged| judged.picks(shapes));
+        let (no_shape_worse, not_measured) = no_shape_worse(&shapes, input.thresholds.tolerance);
         let gates = vec![
             source(input).of(Gate::Source),
             invariants(input).of(Gate::Invariants),
             clear_win_verdict(input, &clear_win, &shapes, baseline.as_ref()).of(Gate::ClearWin),
-            no_shape_worse(&shapes, input.thresholds.tolerance).of(Gate::NoShapeWorse),
-            side_by_side(input, picks.as_ref()).of(Gate::SideBySide),
+            no_shape_worse.of(Gate::NoShapeWorse),
+            side_by_side(input, judged).of(Gate::SideBySide),
         ];
         let any = |outcome| gates.iter().any(|gate| gate.verdict == outcome);
         let verdict = [Outcome::Fail, Outcome::Inconclusive]
@@ -277,16 +297,35 @@ impl GateReport {
             index,
             verdict,
             gates,
-            not_checked: NOT_CHECKED.map(String::from).to_vec(),
+            not_checked: (NOT_CHECKED.into_iter().map(String::from))
+                .chain(not_measured)
+                .collect(),
+            live_failures: input.invariants.iter().map(live_failures).sum(),
+            live_failures_explained: input.live_failures_explained,
             thresholds: input.thresholds,
             baseline,
             clear_win,
             shapes,
             full_mean: merged(&FULL_SHAPES),
             gated_mean_with_url: merged(&SIDE_BY_SIDE_SHAPES),
-            picks,
+            picks: picks(&SIDE_BY_SIDE_SHAPES),
+            picks_without_url: picks(&CLEAR_WIN_SHAPES),
+            picks_on_url: picks(&[Shape::Url]),
         })
     }
+}
+
+/// Why the Postgres report `report` can't be the baseline: the clear-win shapes
+/// with too few messages. The person who ran it should know at once, not after
+/// the trial. Empty for a report on OpenSearch, since the trial adds those up.
+pub fn too_few_for_a_baseline(report: &ProbeReport) -> Vec<String> {
+    if report.engines != [Engine::Postgres] {
+        return Vec::new();
+    }
+    let shapes = CLEAR_WIN_SHAPES.iter();
+    shapes
+        .filter_map(|shape| thin(*shape, messages(&report.results, &[*shape])))
+        .collect()
 }
 
 /// The community of every input.
@@ -336,14 +375,12 @@ fn check(input: &GateInput<'_>) -> Result<Uuid, EvalError> {
         || !input
             .clear_win_shapes
             .iter()
-            .all(|shape| SIDE_BY_SIDE_SHAPES.contains(shape))
+            .all(|shape| CLEAR_WIN_SHAPES.contains(shape))
     {
-        let names = SIDE_BY_SIDE_SHAPES.map(Shape::label).join(", ");
+        // Postgres misses nearly every link by the way it stores them, so a
+        // gain on `url` would hide a loss in ranking.
+        let names = CLEAR_WIN_SHAPES.map(Shape::label).join(", ");
         return invalid(&format!("a clear win counts only {names}, each once"));
-    }
-    if input.clear_win_shapes == [Shape::Url] {
-        // Postgres misses nearly every link by the way it stores them.
-        return invalid("a win on url alone says little about ranking: add another shape");
     }
     Ok(community)
 }
@@ -448,7 +485,6 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
     }
     let first_day = scored_days(input).first().copied();
     let baseline = input.baseline.map(|report| report.started_at);
-    let mut live = 0;
     for report in input.invariants {
         let at = report.started_at;
         if first_day.is_some_and(|first| at.div_euclid(86_400) < first)
@@ -467,11 +503,18 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
             }
             None => verdict.unknown(format!("the run at {at} left OpenSearch out")),
         }
-        for counts in &report.counts {
-            if (counts.engine, counts.source) != (Engine::OpenSearch, Source::Live) {
-                continue;
+        for rule in Invariant::LIVE {
+            let of_rule = live_counts(report).filter(|counts| counts.invariant == rule);
+            let decided: u32 = of_rule.map(|counts| counts.pass + counts.fail).sum();
+            if decided < MIN_LIVE_CHECKS {
+                verdict.unknown(format!(
+                    "live checks of {} that passed or failed in the run at {at}: {decided} of the \
+                     {MIN_LIVE_CHECKS} needed",
+                    rule.label()
+                ));
             }
-            live += counts.fail;
+        }
+        for counts in live_counts(report) {
             let failed = report.problems.iter().filter(|check| {
                 (check.invariant, check.source, check.engine)
                     == (counts.invariant, counts.source, counts.engine)
@@ -487,10 +530,23 @@ fn invariants(input: &GateInput<'_>) -> Verdict {
             }
         }
     }
+    let live: u32 = input.invariants.iter().map(live_failures).sum();
     if live > 0 && !input.live_failures_explained {
         verdict.unknown(format!("{live} live checks fail and are not explained"));
     }
     verdict
+}
+
+/// The counts of OpenSearch's checks on live messages.
+fn live_counts(report: &InvariantReport) -> impl Iterator<Item = &CheckCounts> {
+    let live = |counts: &&CheckCounts| {
+        (counts.engine, counts.source) == (Engine::OpenSearch, Source::Live)
+    };
+    report.counts.iter().filter(live)
+}
+
+fn live_failures(report: &InvariantReport) -> u32 {
+    live_counts(report).map(|counts| counts.fail).sum()
 }
 
 fn clear_win_verdict(
@@ -543,15 +599,26 @@ fn clear_win_verdict(
             verdict.unknown(format!("no margin for {name}"));
             continue;
         };
-        if difference.mean < margin - ROUNDING || difference.low <= ROUNDING {
-            verdict.fail(format!(
-                "{name} changes by {:+.3} (at least {:+.3}), short of {margin:.3} or not clear \
-                 of zero",
-                difference.mean, difference.low
+        if difference.mean >= margin - ROUNDING && difference.low > ROUNDING {
+            continue;
+        }
+        let change = change(name, difference);
+        if difference.high < margin - ROUNDING {
+            verdict.fail(format!("{change}, all short of the margin of {margin:.3}"));
+        } else {
+            verdict.unknown(format!(
+                "{change}, which doesn't show a gain of {margin:.3} or rule it out: more messages \
+                 would settle it"
             ));
         }
     }
     verdict
+}
+
+/// How much a measure changes, with its interval.
+fn change(name: &str, difference: Difference) -> String {
+    let Difference { mean, low, high } = difference;
+    format!("{name} changes by {mean:+.3} ({low:+.3} to {high:+.3})")
 }
 
 /// Why `messages` are too few to judge `shape`. `None` when they are enough.
@@ -564,8 +631,10 @@ fn thin(shape: Shape, messages: usize) -> Option<String> {
     })
 }
 
-fn no_shape_worse(shapes: &[MergedScores], tolerance: Option<f64>) -> Verdict {
+/// The verdict, and the shapes it says nothing of.
+fn no_shape_worse(shapes: &[MergedScores], tolerance: Option<f64>) -> (Verdict, Vec<String>) {
     let mut verdict = Verdict::new();
+    let mut not_measured = Vec::new();
     for merged in shapes {
         let shape = merged.shapes[0];
         if !FULL_SHAPES.contains(&shape) {
@@ -573,7 +642,20 @@ fn no_shape_worse(shapes: &[MergedScores], tolerance: Option<f64>) -> Verdict {
         }
         let label = shape.label();
         if let Some(reason) = thin(shape, merged.messages) {
-            verdict.unknown(reason);
+            // A loss that few messages already show is not hidden.
+            let worse = Gated::ALL.into_iter().find_map(|measure| {
+                let difference = measure.difference(merged.paired.as_ref()?);
+                past(difference, tolerance?).then(|| change(measure.name(), difference))
+            });
+            match worse {
+                Some(change) => verdict.unknown(format!(
+                    "{reason}, but they already show a loss past the tolerance: {change}"
+                )),
+                None if RARE_SHAPES.contains(&shape) => {
+                    not_measured.push(format!("{label}, not measured: {reason}"));
+                }
+                None => verdict.unknown(reason),
+            }
             continue;
         }
         let Some(paired) = &merged.paired else {
@@ -585,21 +667,31 @@ fn no_shape_worse(shapes: &[MergedScores], tolerance: Option<f64>) -> Verdict {
             not_worse(&mut verdict, &name, measure.difference(paired), tolerance);
         }
     }
-    verdict
+    (verdict, not_measured)
+}
+
+/// Whether the whole interval is a loss of more than `tolerance`.
+fn past(difference: Difference, tolerance: f64) -> bool {
+    difference.high < -tolerance - ROUNDING
 }
 
 fn not_worse(verdict: &mut Verdict, name: &str, difference: Difference, tolerance: Option<f64>) {
     match tolerance {
         None => verdict.unknown(format!("no tolerance for {name}")),
-        Some(tolerance) if difference.low < -tolerance - ROUNDING => verdict.fail(format!(
-            "{name} may be worse by {:.3}, past the tolerance of {tolerance:.3}",
-            -difference.low
+        Some(tolerance) if difference.low >= -tolerance - ROUNDING => {}
+        Some(tolerance) if past(difference, tolerance) => verdict.fail(format!(
+            "{}, all past the tolerance of {tolerance:.3}",
+            change(name, difference)
         )),
-        Some(_) => {}
+        Some(tolerance) => verdict.unknown(format!(
+            "{}, which may be past the tolerance of {tolerance:.3}: more messages would settle it",
+            change(name, difference)
+        )),
     }
 }
 
-fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
+/// `judged` holds the judgments once every comparison is judged.
+fn side_by_side(input: &GateInput<'_>, judged: Option<&Judgments>) -> Verdict {
     let mut verdict = Verdict::new();
     let Some(judgments) = input.judgments else {
         verdict.unknown("no judgments");
@@ -615,7 +707,7 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
         verdict.unknown("a judged search is not in its probe report");
         return verdict;
     }
-    let Some(picks) = picks else {
+    let Some(judged) = judged else {
         // Stopping at a good moment would make a win likelier than it is.
         verdict.unknown(format!(
             "{} of {} comparisons are judged",
@@ -630,33 +722,49 @@ fn side_by_side(input: &GateInput<'_>, picks: Option<&Picks>) -> Verdict {
     }
     // Those judged, not those asked for: a shape's searches can all be missing
     // from the report or skipped.
-    let judged: BTreeSet<_> = judgments.judged.iter().map(|j| j.probe.shape).collect();
+    let shapes: BTreeSet<_> = judged.judged.iter().map(|j| j.probe.shape).collect();
     let missing: Vec<_> = SIDE_BY_SIDE_SHAPES
         .iter()
-        .filter(|shape| !judged.contains(shape))
+        .filter(|shape| !shapes.contains(shape))
         .map(|shape| shape.label())
         .collect();
     if !missing.is_empty() {
         verdict.unknown(format!("nobody judged {}", missing.join(", ")));
         return verdict;
     }
-    if picks.decisive() < MIN_DECISIVE_PICKS {
-        verdict.unknown(format!(
-            "picks that weren't ties: {} of the {MIN_DECISIVE_PICKS} needed",
-            picks.decisive()
-        ));
-        return verdict;
-    }
-    match picks.win_rate {
-        Some(rate) if rate.low > 0.5 => {}
-        rate => verdict.fail(format!(
-            "OpenSearch wins {} of {}, and its win rate may be as low as {:.2}",
-            picks.opensearch,
-            picks.decisive(),
-            rate.map_or(0.0, |rate| rate.low)
-        )),
-    }
+    // Postgres misses most links, so wins on `url` could hide a loss on the
+    // shapes that compare ranking.
+    let all = judged.picks(&SIDE_BY_SIDE_SHAPES);
+    win_rate(&mut verdict, "all five shapes", &all, |rate| rate.low > 0.5);
+    let ranking = judged.picks(&CLEAR_WIN_SHAPES);
+    win_rate(&mut verdict, "the shapes but url", &ranking, |_| {
+        ranking.opensearch >= ranking.postgres
+    });
     verdict
+}
+
+fn win_rate(verdict: &mut Verdict, shapes: &str, picks: &Picks, wins: impl Fn(WinRate) -> bool) {
+    let decisive = picks.decisive();
+    let Some(rate) = picks.win_rate.filter(|_| decisive >= MIN_DECISIVE_PICKS) else {
+        verdict.unknown(format!(
+            "picks on {shapes} that weren't ties: {decisive} of the {MIN_DECISIVE_PICKS} needed"
+        ));
+        return;
+    };
+    if wins(rate) {
+        return;
+    }
+    let won = format!(
+        "on {shapes}, OpenSearch wins {} of {decisive} picks, a rate between {:.2} and {:.2}",
+        picks.opensearch, rate.low, rate.high
+    );
+    if rate.high < 0.5 {
+        verdict.fail(format!("{won}: people prefer Postgres's results"));
+    } else {
+        verdict.unknown(format!(
+            "{won}, which shows neither a win nor a loss: more picks would settle it"
+        ));
+    }
 }
 
 /// Why too many searches of the counted shapes were skipped for a reason that
@@ -689,7 +797,7 @@ fn too_large_a_share(skipped: usize, searches: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::invariants::{Check, CheckCounts, Invariant};
+    use super::super::invariants::Check;
     use super::super::judge::{Judgment, Pick, Skipped};
     use super::super::report::tests::{report, result};
     use super::super::report::FailedSearch;
@@ -759,6 +867,29 @@ mod tests {
         session
     }
 
+    /// A session with these picks for OpenSearch and for Postgres on a shape
+    /// that isn't `url`, and on `url`. Every counted shape has a tie too.
+    fn won(ranking: (u8, u8), url: (u8, u8)) -> Judgments {
+        let mut session = picks(0, 0, 5);
+        for (shape, (opensearch, postgres)) in [(Shape::Prefix2, ranking), (Shape::Url, url)] {
+            judge_more(&mut session, shape, Pick::OpenSearch, opensearch);
+            judge_more(&mut session, shape, Pick::Postgres, postgres);
+        }
+        session
+    }
+
+    /// The counts of `rule` on live messages, with this many passes.
+    fn live(rule: Invariant, engine: Engine, pass: u32) -> CheckCounts {
+        CheckCounts {
+            invariant: rule,
+            source: Source::Live,
+            engine,
+            pass,
+            fail: 0,
+            inconclusive: 0,
+        }
+    }
+
     /// Judge `count` more searches of `shape`, all with the same pick.
     fn judge_more(session: &mut Judgments, shape: Shape, pick: Pick, count: u8) {
         for n in 0..count {
@@ -788,10 +919,12 @@ mod tests {
                     index: probe_report(1, &ranks).index,
                     stopped: None,
                     canary: BTreeMap::from(canary),
-                    counts: Vec::new(),
+                    counts: Invariant::LIVE
+                        .map(|rule| live(rule, Engine::OpenSearch, MIN_LIVE_CHECKS))
+                        .to_vec(),
                     problems: Vec::new(),
                 }],
-                judgments: picks(21, 9, 5),
+                judgments: picks(42, 18, 5),
                 thresholds: Thresholds {
                     margin_mrr: Some(0.05),
                     margin_top3: Some(0.05),
@@ -816,9 +949,22 @@ mod tests {
         }
 
         fn verdict(&self, gate: Gate) -> Outcome {
-            let report = self.report();
-            let gates: BTreeMap<_, _> = report.gates.iter().map(|g| (g.gate, g.verdict)).collect();
-            gates[&gate]
+            self.report().gate(gate).verdict
+        }
+
+        /// Keep the first `messages` of `shape` in each daily report.
+        fn keep(&mut self, shape: Shape, messages: u8) {
+            for report in &mut self.probes {
+                let results = &mut report.results;
+                results.retain(|r| r.probe.shape != shape || r.probe.event_id.0[0] < messages);
+            }
+        }
+    }
+
+    impl GateReport {
+        fn gate(&self, gate: Gate) -> GateVerdict {
+            let mut gates = self.gates.iter();
+            gates.find(|verdict| verdict.gate == gate).unwrap().clone()
         }
     }
 
@@ -839,11 +985,140 @@ mod tests {
     }
 
     #[test]
-    fn worse_recall_at_the_ceiling_fails() {
-        // Four in a hundred are lost, which keeps the other two wins clear.
-        let trial = Trial::new(|_, n| (Some(10), (n >= 4).then_some(1)));
-        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
-        assert_eq!(trial.report().verdict, Outcome::Fail);
+    fn worse_recall_at_the_ceiling_does_not_pass() {
+        // The other two wins stay clear. The tolerance is two in a hundred.
+        let losing = |lost| Trial::new(move |_, n| (Some(10), (n >= lost).then_some(1)));
+        assert_eq!(losing(0).verdict(Gate::ClearWin), Outcome::Pass);
+        for (lost, verdict) in [(4, Outcome::Inconclusive), (20, Outcome::Fail)] {
+            let report = losing(lost).report();
+            assert_eq!(report.gate(Gate::ClearWin).verdict, verdict);
+            assert_eq!(report.gate(Gate::NoShapeWorse).verdict, verdict);
+        }
+    }
+
+    #[test]
+    fn a_clear_win_fails_only_when_the_whole_interval_is_below_the_margin() {
+        // MRR gains 0.9 in some messages and nothing in the others.
+        let gaining = |of, margin| {
+            let mut trial = Trial::new(move |_, n| (Some(10), Some(if n < of { 1 } else { 10 })));
+            trial.thresholds = Thresholds {
+                margin_mrr: Some(margin),
+                margin_top3: Some(0.0),
+                ..trial.thresholds
+            };
+            let report = trial.report();
+            let gate = report.gate(Gate::ClearWin);
+            (gate, report.clear_win.paired.unwrap().mrr)
+        };
+        let (_, mrr) = gaining(50, 0.1);
+        assert!(mrr.low < mrr.mean && mrr.mean < mrr.high, "{mrr:?}");
+        // The mean decides a pass, and the interval's upper end a failure.
+        for (margin, verdict) in [
+            (mrr.mean, Outcome::Pass),
+            (mrr.mean + 1e-6, Outcome::Inconclusive),
+            (mrr.high, Outcome::Inconclusive),
+            (mrr.high + 1e-6, Outcome::Fail),
+        ] {
+            let (gate, _) = gaining(50, margin);
+            assert_eq!(gate.verdict, verdict, "{margin}: {gate:?}");
+        }
+        // A mean above the margin whose interval reaches zero.
+        let (unclear, mrr) = gaining(2, 0.01);
+        assert!(mrr.mean > 0.01 && mrr.low <= 0.0, "{mrr:?}");
+        assert_eq!(unclear.verdict, Outcome::Inconclusive);
+        assert!(unclear.reasons[0].contains("more messages"), "{unclear:?}");
+    }
+
+    #[test]
+    fn a_shape_is_worse_only_when_the_whole_interval_is_past_the_tolerance() {
+        let trial = Trial::new(|shape, n| match shape {
+            Shape::Rare3 => (Some(1), (n >= 10).then_some(1)),
+            _ => clear_win(shape, n),
+        });
+        let shapes = trial.report().shapes.into_iter();
+        let mut rare3 = shapes.filter(|scores| scores.shapes == [Shape::Rare3]);
+        let mrr = rare3.next().unwrap().paired.unwrap().mrr;
+        assert!(mrr.low < mrr.mean && mrr.high < 0.0, "{mrr:?}");
+        for (tolerance, verdict) in [
+            (-mrr.low, Outcome::Pass),
+            (-mrr.low - 1e-6, Outcome::Inconclusive),
+            (-mrr.high, Outcome::Inconclusive),
+            (-mrr.high - 1e-6, Outcome::Fail),
+        ] {
+            let mut trial = trial.clone();
+            trial.thresholds.tolerance = Some(tolerance);
+            let gate = trial.report().gate(Gate::NoShapeWorse);
+            assert_eq!(gate.verdict, verdict, "{tolerance}: {gate:?}");
+        }
+    }
+
+    #[test]
+    fn a_failure_outranks_what_is_inconclusive() {
+        let mut trial = Trial::new(|shape, n| match shape {
+            Shape::Rare3 => (Some(1), None),
+            _ => clear_win(shape, n),
+        });
+        trial.keep(Shape::Url, 99);
+        trial.invariants.clear();
+        // Within one gate, in either order, and between gates.
+        let report = trial.report();
+        let gate = report.gate(Gate::NoShapeWorse);
+        assert_eq!(gate.verdict, Outcome::Fail);
+        assert!(gate.reasons.iter().any(|r| r.contains("99 of the 100")));
+        let invariants = report.gate(Gate::Invariants).verdict;
+        assert_eq!(invariants, Outcome::Inconclusive);
+        assert_eq!(report.verdict, Outcome::Fail);
+        let mut verdict = Verdict::new();
+        verdict.fail("worse");
+        verdict.unknown("too few");
+        assert_eq!(verdict.0, Outcome::Fail);
+    }
+
+    #[test]
+    fn accents_and_stems_that_few_messages_have_are_not_measured() {
+        let few = |label, messages| {
+            format!("{label}, not measured: messages with {label}: {messages} of the 100 needed")
+        };
+        for (stems, not_measured) in [
+            (99, vec![few("accent", 0), few("stem", 99)]),
+            (100, vec![few("accent", 0)]),
+        ] {
+            let mut trial = Trial::new(clear_win);
+            trial.keep(Shape::Accent, 0);
+            trial.keep(Shape::Stem, stems);
+            let report = trial.report();
+            assert_eq!(report.verdict, Outcome::Pass, "{:?}", report.gates);
+            assert_eq!(report.not_checked[NOT_CHECKED.len()..], not_measured);
+        }
+        // Every other shape still needs its messages.
+        let mut trial = Trial::new(clear_win);
+        trial.keep(Shape::Url, 99);
+        assert_eq!(trial.verdict(Gate::NoShapeWorse), Outcome::Inconclusive);
+    }
+
+    #[test]
+    fn a_loss_that_few_messages_already_show_is_told() {
+        // Postgres finds every accent, and OpenSearch loses some.
+        let losing = |lost, messages| {
+            let mut trial = Trial::new(move |shape, n| match shape {
+                Shape::Accent => (Some(1), (n >= lost).then_some(1)),
+                _ => clear_win(shape, n),
+            });
+            trial.keep(Shape::Accent, messages);
+            trial.report()
+        };
+        let shown = losing(99, 99);
+        let gate = shown.gate(Gate::NoShapeWorse);
+        assert_eq!(gate.verdict, Outcome::Inconclusive);
+        assert!(gate.reasons[0].contains("already show a loss"), "{gate:?}");
+        assert_eq!(shown.not_checked, NOT_CHECKED);
+        // Enough messages show it for good.
+        let enough = losing(99, 100);
+        assert_eq!(enough.gate(Gate::NoShapeWorse).verdict, Outcome::Fail);
+        // Two in 99 may be chance.
+        let unclear = losing(2, 99);
+        assert_eq!(unclear.verdict, Outcome::Pass, "{:?}", unclear.gates);
+        assert_eq!(unclear.not_checked.len(), NOT_CHECKED.len() + 1);
     }
 
     #[test]
@@ -914,24 +1189,28 @@ mod tests {
     #[test]
     fn links_and_prefix_mode_change_the_side_by_side_and_accents_and_stems_do_not() {
         // The verdict on some picks for OpenSearch and for Postgres, after one
-        // of them takes 60 more of one shape.
+        // of them takes 99 more of one shape.
         let after = |shape, counted: (usize, usize), pick| {
             let mut trial = Trial::new(clear_win);
             trial.judgments = picks(counted.0, counted.1, 0);
-            judge_more(&mut trial.judgments, shape, pick, 60);
+            judge_more(&mut trial.judgments, shape, pick, 99);
             trial.verdict(Gate::SideBySide)
         };
         for shape in [Shape::Accent, Shape::Stem] {
-            assert_eq!(after(shape, (21, 9), Pick::Postgres), Outcome::Pass);
-            assert_eq!(after(shape, (9, 21), Pick::OpenSearch), Outcome::Fail);
+            assert_eq!(after(shape, (42, 18), Pick::Postgres), Outcome::Pass);
+            assert_eq!(after(shape, (18, 42), Pick::OpenSearch), Outcome::Fail);
             // Nor do they make up for too few picks.
             let few = after(shape, (20, 0), Pick::OpenSearch);
             assert_eq!(few, Outcome::Inconclusive);
         }
         for shape in [Shape::Url, Shape::Prefix2, Shape::Prefix3] {
-            assert_eq!(after(shape, (21, 9), Pick::Postgres), Outcome::Fail);
-            assert_eq!(after(shape, (9, 21), Pick::OpenSearch), Outcome::Pass);
+            assert_eq!(after(shape, (42, 18), Pick::Postgres), Outcome::Fail);
         }
+        for shape in [Shape::Prefix2, Shape::Prefix3] {
+            assert_eq!(after(shape, (18, 42), Pick::OpenSearch), Outcome::Pass);
+        }
+        // Links can lose it, and not win it.
+        assert_eq!(after(Shape::Url, (18, 42), Pick::OpenSearch), Outcome::Fail);
     }
 
     #[test]
@@ -962,7 +1241,7 @@ mod tests {
         }
         // The picks are gone, not lost.
         let picks = trial.report().picks.unwrap();
-        assert_eq!((picks.opensearch, picks.postgres), (0, 9));
+        assert_eq!((picks.opensearch, picks.postgres), (0, 18));
     }
 
     #[test]
@@ -972,20 +1251,60 @@ mod tests {
             trial.judgments = judgments;
             trial.verdict(Gate::SideBySide)
         };
-        assert_eq!(verdict(picks(21, 9, 0)), Outcome::Pass);
-        assert_eq!(verdict(picks(20, 10, 0)), Outcome::Fail);
-        assert_eq!(verdict(picks(10, 20, 0)), Outcome::Fail);
-        assert_eq!(verdict(picks(20, 0, 40)), Outcome::Inconclusive);
-        let mut stopped_early = picks(31, 0, 9);
+        // The intervals of 21 and of 9 in 30 leave out one half, and those of
+        // 20 and of 10 don't.
+        assert_eq!(verdict(won((21, 9), (0, 0))), Outcome::Pass);
+        assert_eq!(verdict(won((20, 10), (0, 0))), Outcome::Inconclusive);
+        assert_eq!(verdict(won((10, 20), (0, 0))), Outcome::Inconclusive);
+        assert_eq!(verdict(won((9, 21), (0, 0))), Outcome::Fail);
+        // Too few either way.
+        assert_eq!(verdict(won((29, 0), (0, 0))), Outcome::Inconclusive);
+        assert_eq!(verdict(won((0, 29), (0, 0))), Outcome::Inconclusive);
+        let mut stopped_early = won((31, 0), (9, 0));
         stopped_early.judged.pop();
         assert_eq!(verdict(stopped_early), Outcome::Inconclusive);
-        assert_eq!(trial.report().picks, None, "the judge isn't done");
+        let report = trial.report();
+        let picks = [report.picks, report.picks_without_url, report.picks_on_url];
+        assert_eq!(picks, [None, None, None], "the judge isn't done");
+    }
+
+    #[test]
+    fn links_cannot_win_the_side_by_side_for_the_other_shapes() {
+        let mut trial = Trial::new(clear_win);
+        let mut gate = |ranking, url| {
+            trial.judgments = won(ranking, url);
+            let report = trial.report();
+            let count = |picks: &Option<Picks>| {
+                let picks = picks.as_ref().unwrap();
+                (picks.opensearch, picks.postgres)
+            };
+            // Shown apart, whatever the verdict.
+            let wide = |(a, b): (u8, u8)| (u32::from(a), u32::from(b));
+            assert_eq!(count(&report.picks_without_url), wide(ranking));
+            assert_eq!(count(&report.picks_on_url), wide(url));
+            report.gate(Gate::SideBySide)
+        };
+        // Over the five shapes, each of these is a clear win.
+        for (ranking, url) in [((18, 22), (20, 0)), ((1, 0), (29, 0)), ((29, 0), (20, 0))] {
+            let gate = gate(ranking, url);
+            assert_eq!(gate.verdict, Outcome::Inconclusive, "{ranking:?} {url:?}");
+            assert_eq!(gate.reasons.len(), 1, "{gate:?}");
+            assert!(gate.reasons[0].contains("the shapes but url"), "{gate:?}");
+        }
+        // One half is enough, and just below it is not.
+        assert_eq!(gate((20, 20), (20, 0)).verdict, Outcome::Pass);
+        assert_eq!(gate((15, 15), (20, 0)).verdict, Outcome::Pass);
+        assert_eq!(gate((19, 21), (30, 0)).verdict, Outcome::Inconclusive);
+        // A clear loss on the four fails, however many links are won.
+        assert_eq!(gate((9, 21), (99, 0)).verdict, Outcome::Fail);
+        // So does one over all five.
+        assert_eq!(gate((15, 15), (0, 40)).verdict, Outcome::Fail);
     }
 
     #[test]
     fn a_side_by_side_that_skipped_many_searches_is_inconclusive() {
         let mut trial = Trial::new(clear_win);
-        trial.judgments = picks(29, 9, 0);
+        trial.judgments = picks(40, 17, 0);
         let mut skipping = |reason, shape, count: u8| {
             trial.judgments.skipped.clear();
             for n in 0..count {
@@ -1001,10 +1320,10 @@ mod tests {
         };
         use SkipReason::{HiddenHit, SearchFailed, TargetChanged};
         for reason in [SearchFailed, HiddenHit] {
-            // 2 of 40 are 5%.
-            let few = skipping(reason, Shape::Rare2, 2);
+            // 3 of 60 are 5%.
+            let few = skipping(reason, Shape::Rare2, 3);
             assert_eq!(few.verdict, Outcome::Pass, "{few:?}");
-            let many = skipping(reason, Shape::Rare2, 3);
+            let many = skipping(reason, Shape::Rare2, 4);
             assert_eq!(many.verdict, Outcome::Inconclusive);
             // In no gate, or neither engine's doing.
             let partial = skipping(reason, Shape::Partial, 200);
@@ -1014,7 +1333,7 @@ mod tests {
         assert_eq!(changed.verdict, Outcome::Pass, "{changed:?}");
         let many = skipping(SearchFailed, Shape::Url, 200);
         assert_eq!(many.verdict, Outcome::Inconclusive);
-        assert!(many.reasons[0].contains("of 238 searches, 200 failed and 0"));
+        assert!(many.reasons[0].contains("of 257 searches, 200 failed and 0"));
     }
 
     #[test]
@@ -1083,25 +1402,16 @@ mod tests {
                 reason: Some(reason.into()),
                 events: Vec::new(),
             };
-            // Another rule's many checks don't make up for these.
-            let others = CheckCounts {
-                invariant: Invariant::ExactTextFirst,
-                source,
-                engine,
-                pass: 1_000,
-                fail: 0,
-                inconclusive: 0,
-            };
             trial.invariants[0].problems = vec![check; failed as usize];
-            trial.invariants[0].counts = vec![
-                CheckCounts {
-                    invariant,
-                    pass: 40 - failed,
-                    inconclusive: failed,
-                    ..others.clone()
-                },
-                others,
-            ];
+            let counts = &mut trial.invariants[0].counts;
+            counts.retain(|counts| (counts.invariant, counts.engine) != (invariant, engine));
+            counts.push(CheckCounts {
+                inconclusive: failed,
+                ..live(invariant, engine, 40 - failed)
+            });
+            // Another rule's many checks don't make up for these.
+            assert_ne!(counts[0].invariant, invariant);
+            counts[0].pass = 1_000;
             trial.verdict(Gate::Invariants)
         };
         let failed = "the opensearch search failed: opensearch: timed out";
@@ -1112,7 +1422,91 @@ mod tests {
         );
         assert_eq!(verdict(Engine::Postgres, 3, failed), Outcome::Pass);
         let cut = "too many matches to see them all";
-        assert_eq!(verdict(Engine::OpenSearch, 40, cut), Outcome::Pass);
+        assert_eq!(verdict(Engine::OpenSearch, 20, cut), Outcome::Pass);
+    }
+
+    #[test]
+    fn a_rule_that_too_few_live_checks_decided_is_inconclusive() {
+        let sound = Trial::new(clear_win);
+        assert_eq!(sound.verdict(Gate::Invariants), Outcome::Pass);
+        let after = |spoil: &dyn Fn(&mut Vec<CheckCounts>)| {
+            let mut trial = sound.clone();
+            spoil(&mut trial.invariants[0].counts);
+            trial.report().gate(Gate::Invariants)
+        };
+        // No live check at all.
+        let none = after(&|counts| counts.clear());
+        assert_eq!(none.verdict, Outcome::Inconclusive);
+        for (index, rule) in Invariant::LIVE.into_iter().enumerate() {
+            // Checks that decided nothing, on the canary or on Postgres don't
+            // make up for the one that is missing.
+            let one_short = after(&|counts| {
+                counts[index].pass -= 1;
+                counts[index].inconclusive = 100;
+                counts.push(live(rule, Engine::Postgres, 100));
+                counts.push(CheckCounts {
+                    source: Source::Canary,
+                    ..live(rule, Engine::OpenSearch, 100)
+                });
+            });
+            assert_eq!(one_short.verdict, Outcome::Inconclusive, "{rule:?}");
+            let reason = &one_short.reasons[0];
+            assert!(reason.contains(rule.label()), "{reason}");
+            assert!(reason.contains("19 of the 20 needed"), "{reason}");
+        }
+        // Each run needs its own.
+        let mut two = sound.clone();
+        two.invariants.push(two.invariants[0].clone());
+        two.invariants[1].counts.clear();
+        assert_eq!(two.verdict(Gate::Invariants), Outcome::Inconclusive);
+    }
+
+    #[test]
+    fn the_output_says_how_many_live_failures_were_explained() {
+        let mut trial = Trial::new(clear_win);
+        trial.invariants[0].counts[0].fail = 3;
+        trial.invariants[0].counts[1].fail = 1;
+        // Not OpenSearch's.
+        let mut postgres = live(Invariant::ExactTextFirst, Engine::Postgres, 0);
+        postgres.fail = 9;
+        trial.invariants[0].counts.push(postgres);
+        for (explained, verdict) in [(false, Outcome::Inconclusive), (true, Outcome::Pass)] {
+            let report = GateReport::new(&GateInput {
+                baseline: Some(&trial.baseline),
+                probes: &trial.probes,
+                invariants: &trial.invariants,
+                judgments: Some(&trial.judgments),
+                thresholds: trial.thresholds,
+                clear_win_shapes: trial.clear_win_shapes,
+                live_failures_explained: explained,
+            });
+            let report = report.unwrap();
+            assert_eq!(report.verdict, verdict, "{:?}", report.gates);
+            assert_eq!(report.live_failures, 4);
+            assert_eq!(report.live_failures_explained, explained);
+        }
+    }
+
+    #[test]
+    fn a_baseline_that_is_too_small_is_known_at_once() {
+        let mut trial = Trial::new(clear_win);
+        assert_eq!(too_few_for_a_baseline(&trial.baseline), [""; 0]);
+        // A shape that needs no win may be short.
+        let results = &mut trial.baseline.results;
+        results.retain(|r| r.probe.shape != Shape::Url);
+        assert_eq!(too_few_for_a_baseline(&trial.baseline), [""; 0]);
+        assert_eq!(trial.report().verdict, Outcome::Pass);
+        let results = &mut trial.baseline.results;
+        results.retain(|r| r.probe.shape != Shape::Prefix3 || r.probe.event_id.0[0] != 0);
+        assert_eq!(
+            too_few_for_a_baseline(&trial.baseline),
+            ["messages with prefix3: 99 of the 100 needed"]
+        );
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Inconclusive);
+        // A daily report may be small: the trial adds them up.
+        let mut day = probe_report(1, clear_win);
+        day.results.truncate(5);
+        assert_eq!(too_few_for_a_baseline(&day), [""; 0]);
     }
 
     #[test]
@@ -1231,21 +1625,21 @@ mod tests {
     fn scores_on_a_limit_are_on_its_right_side() {
         // 95 of 100 on each of three shapes, whose mean is just below 0.95 in
         // floating point.
-        const THREE: &[Shape] = &[Shape::Rare2, Shape::Rare3, Shape::Url];
+        const THREE: &[Shape] = &[Shape::Rare2, Shape::Rare3, Shape::Prefix2];
         let found = |n: u8, of: u8, rank| (n < of).then_some(rank);
         let mut trial = Trial::new(|_, n| (found(n, 95, 10), found(n, 95, 1)));
         trial.clear_win_shapes = THREE;
         assert_eq!(trial.report().verdict, Outcome::Pass);
         // One shape gains 15 points, so the three gain 5 on average.
         let mut trial = Trial::new(|shape, n| match shape {
-            Shape::Url => (found(n, 40, 1), found(n, 55, 1)),
+            Shape::Prefix2 => (found(n, 40, 1), found(n, 55, 1)),
             _ => (found(n, 40, 1), found(n, 40, 1)),
         });
-        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Inconclusive);
         trial.clear_win_shapes = THREE;
         assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Pass);
         trial.thresholds.margin_top3 = Some(0.051);
-        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Fail);
+        assert_eq!(trial.verdict(Gate::ClearWin), Outcome::Inconclusive);
     }
 
     #[test]
@@ -1309,12 +1703,14 @@ mod tests {
             trial.invariants[0].engines = vec![Engine::Postgres];
             trial.invariants[0].index = None;
         }));
-        assert!(refused_with(&[Shape::Url], |_| ()));
-        assert!(!refused_with(&[Shape::Url, Shape::Rare2], |_| ()));
-        assert!(refused_with(&[Shape::Stem], |_| ()));
-        assert!(refused_with(
-            &[Shape::Url, Shape::Url, Shape::Rare2],
-            |_| ()
-        ));
+        assert!(!refused_with(&[Shape::Rare2, Shape::Prefix2], |_| ()));
+        assert!(refused_with(&[], |_| ()));
+        assert!(refused_with(&[Shape::Rare2, Shape::Rare2], |_| ()));
+        for uncounted in [Shape::Url, Shape::Accent, Shape::Stem, Shape::Partial] {
+            assert!(refused_with(&[uncounted], |_| ()));
+            let mut with_the_rest = CLEAR_WIN_SHAPES.to_vec();
+            with_the_rest.push(uncounted);
+            assert!(refused_with(&with_the_rest, |_| ()), "{uncounted:?}");
+        }
     }
 }
