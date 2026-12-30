@@ -56,12 +56,17 @@ pub struct AccountBatchOptions {
 pub struct GlobalAccountBatchOptions {
     /// Exactly one human or agent key, hex or npub.
     pub pubkey: String,
-    /// Operator performing the offline action, recorded for role revocations.
-    pub actor: String,
+    /// Key recorded as the actor for role revocations: the operator for the
+    /// offline command, the relay for the workflow stage. Required to delete.
+    pub actor: Option<String>,
     /// Maximum rows per transaction, 1..=100.
     pub batch_size: u16,
     /// Maximum row operations per invocation, 1..=1,000,000.
     pub max_items: u32,
+    /// Communities whose own cleanup already counts the target's feedback. A
+    /// read-only preview skips those rows so a plan counts each row once.
+    /// Deletion ignores this and removes every row.
+    pub preview_skip_communities: Vec<Uuid>,
 }
 
 struct Options {
@@ -72,6 +77,8 @@ struct Options {
     actor: Option<String>,
     batch_size: u16,
     max_items: u32,
+    // Global read-only previews only; see `GlobalAccountBatchOptions`.
+    preview_skip_communities: Vec<Uuid>,
 }
 
 impl Options {
@@ -100,25 +107,41 @@ pub struct AccountBatchSummary {
 
 impl UserDeletionStore {
     /// Clean global listeners, feedback and DB roles for one explicitly selected
-    /// key. The caller supplies the audit actor. No workflow stage can imply this
-    /// deployment-wide authority. Config-backed roles must be removed separately.
+    /// key. The caller supplies the audit actor. Only the offline command and
+    /// an approved request's `purge_global` stage, passed as `stage` and
+    /// rechecked before every batch, select a key. Config-backed roles must be
+    /// removed separately.
     pub async fn run_global_account_batches(
         &self,
         options: &GlobalAccountBatchOptions,
         mode: ExecutionMode,
         writer: &mut impl Write,
+        stage: Option<(&crate::entity_deletion::EntityLease, Uuid)>,
     ) -> Result<AccountBatchSummary> {
+        let actor = options
+            .actor
+            .as_deref()
+            .map(normalize_user_deletion_pubkey)
+            .transpose()?;
+        if mode == ExecutionMode::Delete && actor.is_none() {
+            return Err(invalid("global cleanup requires an audit actor"));
+        }
         let options = Options {
             target: normalize_user_deletion_pubkey(&options.pubkey)?,
             agents: Vec::new(),
             community: None,
             pubkey: normalize_user_deletion_pubkey(&options.pubkey)?,
-            actor: Some(normalize_user_deletion_pubkey(&options.actor)?),
+            actor,
             batch_size: options.batch_size,
             max_items: options.max_items,
+            preview_skip_communities: if mode == ExecutionMode::Delete {
+                Vec::new()
+            } else {
+                options.preview_skip_communities.clone()
+            },
         };
         bounds(options.batch_size, options.max_items)?;
-        self.run_batches(&options, GLOBAL_OPERATIONS, mode, writer, None)
+        self.run_batches(&options, GLOBAL_OPERATIONS, mode, writer, stage)
             .await
     }
 
@@ -193,7 +216,14 @@ impl UserDeletionStore {
                         // cleaned up by queued items, not here.
                         self.mutate_mentions(tx, options, op, &keys, stage).await?;
                     } else {
-                        mutate(&mut tx, options, op, &keys).await?;
+                        mutate(
+                            &mut tx,
+                            options,
+                            op,
+                            &keys,
+                            stage.map(|(lease, _)| lease.request_id),
+                        )
+                        .await?;
                         if let Some((lease, id)) = stage {
                             validate_stage(&mut tx, lease, id, options).await?;
                         }
@@ -290,6 +320,7 @@ fn validated(options: &AccountBatchOptions) -> Result<Options> {
         pubkey: normalize_user_deletion_pubkey(&options.pubkey)?,
         batch_size: options.batch_size,
         max_items: options.max_items,
+        preview_skip_communities: Vec::new(),
     })
 }
 
@@ -347,15 +378,27 @@ async fn select(
     let lock = if lock { " FOR UPDATE" } else { "" };
     let (order, after) = op.pagination();
     // scope-lint: manual: OPERATIONS run with community_id=$1; GLOBAL_OPERATIONS are not tenant tables
-    let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}) ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
+    let skip = if options.community.is_none()
+        && op.table == "product_feedback"
+        && !options.preview_skip_communities.is_empty()
+    {
+        " AND (community_id IS NULL OR community_id <> ALL($5))"
+    } else {
+        ""
+    };
+    let sql = format!("SELECT {} FROM {} WHERE {} AND ({}) AND ($3::jsonb IS NULL OR {after}){skip} ORDER BY {order} LIMIT $4{lock}", op.key, op.table, options.scope_sql(), op.selector);
     // All interpolated fragments come exclusively from OPERATIONS.
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+    let query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(options.community)
         .bind(&options.pubkey)
         .bind(cursor)
-        .bind(i64::from(limit))
-        .fetch_all(conn)
-        .await?)
+        .bind(i64::from(limit));
+    let query = if skip.is_empty() {
+        query
+    } else {
+        query.bind(&options.preview_skip_communities)
+    };
+    Ok(query.fetch_all(conn).await?)
 }
 
 async fn mutate(
@@ -363,6 +406,8 @@ async fn mutate(
     options: &Options,
     op: &Operation,
     keys: &[Value],
+    // The approved request a workflow stage runs for; `None` offline.
+    request: Option<Uuid>,
 ) -> Result<()> {
     if op.table == "relay_operators" {
         let target = hex::decode(&options.pubkey).map_err(|_| invalid("invalid target"))?;
@@ -375,7 +420,10 @@ async fn mutate(
         .map_err(|_| invalid("invalid actor"))?;
         // Conservatively require a surviving DB operator: local CLI environment
         // is not evidence of the configuration on every serving relay.
-        if !crate::store::relay_operators::remove_in_transaction(tx, &target, &actor, false).await?
+        if !crate::store::relay_operators::remove_in_transaction(
+            tx, &target, &actor, false, request,
+        )
+        .await?
         {
             return Err(invalid("selected role changed; current batch rolled back"));
         }
@@ -452,15 +500,20 @@ async fn validate_stage(
     stage_id: Uuid,
     options: &Options,
 ) -> Result<()> {
-    super::validate_cleanup_stage(
-        tx,
-        lease,
-        stage_id,
-        "purge_account",
-        options.community,
-        &options.target,
-    )
-    .await
+    match options.community {
+        Some(_) => {
+            super::validate_cleanup_stage(
+                tx,
+                lease,
+                stage_id,
+                "purge_account",
+                options.community,
+                &options.target,
+            )
+            .await
+        }
+        None => super::validate_global_stage(tx, lease, stage_id, &options.target).await,
+    }
 }
 
 async fn timeouts(conn: &mut PgConnection) -> Result<()> {

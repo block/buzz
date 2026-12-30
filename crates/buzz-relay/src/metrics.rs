@@ -386,11 +386,16 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
         "buzz_read_state_signals_total",
         "Read-state signals by outcome: sent to a person's connections, failed to reach the other nodes, or coalesced into one already about to be sent"
     );
+    metrics::describe_counter!(
+        DEPRECATED_REQUESTS_METRIC,
+        "Requests to HTTP endpoints listed in docs/deprecations.md, by endpoint, whether answered or refused"
+    );
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
     initialize_ws_read_metric_series();
     initialize_partition_audit_metric_series();
+    initialize_deprecated_request_series();
     tokio::spawn(exporter);
     Ok(())
 }
@@ -872,6 +877,41 @@ pub(crate) fn record_ws_read_finished(
 pub(crate) fn initialize_partition_audit_metric_series() {
     buzz_db::partition::initialize_audit_metric_series();
     metrics::counter!("buzz_partition_audit_failures_total").increment(0);
+}
+
+const DEPRECATED_REQUESTS_METRIC: &str = "buzz_deprecated_requests_total";
+
+/// An HTTP endpoint that `docs/deprecations.md` lists for removal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeprecatedEndpoint {
+    /// `GET /api/admin/v1/probe`, replaced by NIP-SR.
+    AdminProbe,
+}
+
+impl DeprecatedEndpoint {
+    const ALL: [Self; 1] = [Self::AdminProbe];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminProbe => "admin_probe",
+        }
+    }
+}
+
+/// Count one request to an endpoint that is due for removal.
+pub(crate) fn record_deprecated_request(endpoint: DeprecatedEndpoint) {
+    add_deprecated_requests(endpoint, 1);
+}
+
+/// Export zeros at boot, so "no requests" differs from "not measured".
+fn initialize_deprecated_request_series() {
+    for endpoint in DeprecatedEndpoint::ALL {
+        add_deprecated_requests(endpoint, 0);
+    }
+}
+
+fn add_deprecated_requests(endpoint: DeprecatedEndpoint, count: u64) {
+    metrics::counter!(DEPRECATED_REQUESTS_METRIC, "endpoint" => endpoint.as_str()).increment(count);
 }
 
 /// Record one issued NIP-42 challenge after it enters the connection writer.

@@ -18,15 +18,17 @@ fn channel(keys: &Keys, id: Uuid, name: &str, time: u64) -> Event {
         .unwrap()
 }
 
-// Exercise the actual authenticated subscription, including page boundaries
-// and confirmation. A redundant directory request exhausts the script.
-async fn scripted_lookup(
-    author: PublicKey,
-    replies: Vec<Vec<Event>>,
-) -> Result<Option<Uuid>, SignerError> {
+enum Reply {
+    Events(Vec<Event>),
+    Closed(&'static str),
+    Notice,
+}
+
+// Drive a real authenticated session and assert the exact wire filter.
+async fn scripted_lookup(author: PublicKey, reply: Reply) -> Result<Uuid, SignerError> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
-    let server = serve(listener, author, replies);
+    let server = serve(listener, author, vec![reply]);
     let signer: Arc<dyn NostrSigner> = Arc::new(Keys::generate());
     let mut relay = RelaySession::connect(&url, &signer, None, &url)
         .await
@@ -38,96 +40,86 @@ async fn scripted_lookup(
 }
 
 #[tokio::test]
-async fn paginated_lookup_confirms_the_exact_match() {
-    let keys = Keys::generate();
-    let id = Uuid::new_v4();
-    let first = (0..PAGE_SIZE)
-        .map(|n| channel(&keys, Uuid::new_v4(), "other", 1000 - n as u64))
-        .collect::<Vec<_>>();
-    let found = channel(&keys, id, "Ops", 1);
-    let result = scripted_lookup(
-        keys.public_key(),
-        vec![first.clone(), vec![found.clone()], vec![found.clone()]],
-    )
-    .await;
-    assert_eq!(result.unwrap(), Some(id));
-    // A channel moving across pages can be missed on the first pass.
-    let result = scripted_lookup(
-        keys.public_key(),
-        vec![first, vec![], vec![found.clone()], vec![found]],
-    )
-    .await;
-    assert_eq!(result.unwrap(), Some(id));
-}
-
-#[tokio::test]
-async fn ambiguity_is_terminal_but_a_concurrent_rename_is_retryable() {
+async fn point_lookup_handles_hits_explicit_misses_and_retryable_errors() {
     let keys = Keys::generate();
     let id = Uuid::new_v4();
     let found = channel(&keys, id, "Ops", 1);
-    let other = channel(&keys, Uuid::new_v4(), "ops", 2);
-    assert!(matches!(
-        scripted_lookup(keys.public_key(), vec![vec![found.clone(), other]]).await,
-        Err(SignerError::Unconfigured(_))
-    ));
-    let renamed = channel(&keys, id, "new", 2);
-    assert!(matches!(
-        scripted_lookup(keys.public_key(), vec![vec![found], vec![renamed]]).await,
-        Err(SignerError::Unavailable(_))
-    ));
+    assert_eq!(
+        scripted_lookup(keys.public_key(), Reply::Events(vec![found.clone()]))
+            .await
+            .unwrap(),
+        id
+    );
+    let duplicates = vec![found.clone(), channel(&keys, Uuid::new_v4(), "ops", 2)];
+    for reply in [
+        Reply::Closed(NOT_FOUND),
+        Reply::Closed(AMBIGUOUS),
+        Reply::Events(duplicates),
+    ] {
+        assert!(matches!(
+            scripted_lookup(keys.public_key(), reply).await,
+            Err(SignerError::Unconfigured(_))
+        ));
+    }
+    for reply in [
+        Reply::Events(vec![]), // an older relay ignores the extension
+        Reply::Events(vec![channel(&keys, Uuid::new_v4(), "unrelated", 1)]),
+        Reply::Events(vec![channel(&Keys::generate(), Uuid::new_v4(), "ops", 1)]),
+        Reply::Events(vec![found.clone(), found]),
+        Reply::Closed("error: database error"),
+        Reply::Notice,
+    ] {
+        assert!(matches!(
+            scripted_lookup(keys.public_key(), reply).await,
+            Err(SignerError::Unavailable(_))
+        ));
+    }
 }
 
 fn serve(
     listener: tokio::net::TcpListener,
     author: PublicKey,
-    replies: Vec<Vec<Event>>,
+    replies: Vec<Reply>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
-        ws.send(Message::text(json!(["AUTH", "challenge"]).to_string()))
-            .await
-            .unwrap();
-        let auth: Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        ws.send(Message::text(
-            json!(["OK", auth[1]["id"], true, ""]).to_string(),
-        ))
-        .await
-        .unwrap();
-        let mut cursor = None;
-        for events in replies {
-            let req = loop {
-                let frame: Value =
-                    serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                if frame[0] != "CLOSE" {
-                    break frame;
-                }
-            };
-            assert_eq!(req[0], "REQ");
-            let filter = &req[2];
-            assert_eq!(filter["authors"], json!([author.to_hex()]));
-            assert_eq!(filter["kinds"], json!([39000]));
-            if let Some((time, id)) = cursor.take() {
-                assert_eq!(filter["until"], json!(time));
-                assert_eq!(filter["before_id"], json!(id));
-            }
-            if events.len() == PAGE_SIZE {
-                let last = events.last().unwrap();
-                cursor = Some((last.created_at.as_secs(), last.id));
-            }
-            for event in events {
-                ws.send(Message::text(json!(["EVENT", req[1], event]).to_string()))
-                    .await
-                    .unwrap();
-            }
-            ws.send(Message::text(json!(["EOSE", req[1]]).to_string()))
+        let expected = json!({
+            "kinds": [39000], "authors": [author.to_hex()],
+            "#t": ["buzz:channel-name"], "#n": ["ops"], "limit": 2
+        });
+        for reply in replies {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws.send(Message::text(json!(["AUTH", "challenge"]).to_string()))
                 .await
                 .unwrap();
+            let auth: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            ws.send(Message::text(
+                json!(["OK", auth[1]["id"], true, ""]).to_string(),
+            ))
+            .await
+            .unwrap();
+            let req: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(req[0], "REQ");
+            assert_eq!(req.as_array().unwrap().len(), 3);
+            assert_eq!(req[2], expected);
+            let terminal = match reply {
+                Reply::Events(events) => {
+                    for event in events {
+                        ws.send(Message::text(json!(["EVENT", req[1], event]).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    json!(["EOSE", req[1]])
+                }
+                Reply::Closed(reason) => json!(["CLOSED", req[1], reason]),
+                Reply::Notice => json!(["NOTICE", "unsupported"]),
+            };
+            ws.send(Message::text(terminal.to_string())).await.unwrap();
+            // Keep the connection alive while the client closes its subscription.
+            while let Some(Ok(_)) = ws.next().await {}
         }
-        // Keep the connection alive while the client closes its last subscription.
-        while let Some(Ok(_)) = ws.next().await {}
     })
 }
 
@@ -362,7 +354,7 @@ mod postgres_tests {
         let server = serve(
             listener,
             author.public_key(),
-            vec![vec![event.clone()], vec![event.clone()]],
+            vec![Reply::Events(vec![event.clone()])],
         );
         let fanout = Fanout {
             store: store.clone(),
@@ -407,7 +399,7 @@ mod postgres_tests {
         let server = serve(
             listener,
             author.public_key(),
-            vec![vec![event.clone()], vec![event]],
+            vec![Reply::Events(vec![event])],
         );
         let result = late.resolve(&delivery, "ops").await;
         assert_eq!(bindings().fetch_one(&pool).await.unwrap(), 0);
@@ -417,7 +409,7 @@ mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres: set BUZZ_TEST_DATABASE_URL to a scratch database"]
-    async fn concurrent_misses_share_one_scan_then_expire() {
+    async fn concurrent_misses_share_one_query_then_expire() {
         let pool = PgPool::connect(&std::env::var("BUZZ_TEST_DATABASE_URL").unwrap())
             .await
             .unwrap();
@@ -428,9 +420,9 @@ mod postgres_tests {
             channel(&author, Uuid::new_v4(), "ops", 1),
             channel(&author, Uuid::new_v4(), "ops", 2),
         ];
-        for (events, reason) in [
-            (vec![], "channel name not found"),
-            (duplicates, "channel name is ambiguous"),
+        for (reply, reason) in [
+            (Reply::Closed(NOT_FOUND), "channel name not found"),
+            (Reply::Events(duplicates), "channel name is ambiguous"),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -454,7 +446,17 @@ mod postgres_tests {
                 delivery.integration_id,
                 author.public_key(),
             );
-            let server = serve(listener, author.public_key(), vec![events]);
+            // An unsupported relay's empty EOSE must leave the next caller
+            // free to query again immediately, before the negative TTL.
+            let server = serve(
+                listener,
+                author.public_key(),
+                vec![Reply::Events(vec![]), reply],
+            );
+            assert!(matches!(
+                resolver.resolve(&delivery, "ops").await,
+                Err(SignerError::Unavailable(_))
+            ));
             let results =
                 futures_util::future::join_all((0..16).map(|_| resolver.resolve(&delivery, "ops")))
                     .await;

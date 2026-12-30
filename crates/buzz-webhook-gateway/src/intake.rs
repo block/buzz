@@ -473,6 +473,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn launchdarkly_signed_audit_id_deduplicates_at_intake() {
+        let fx = fixture(Provider::Launchdarkly, 100).await;
+        set_secret(&fx, 2, b"secret", 0).await;
+        let post = |body: &[u8], secret: &[u8]| {
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header("x-ld-signature", hmac_hex(secret, body))
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let body = br#"{"_id":"audit-42","kind":"flag","name":"Example"}"#;
+        assert_eq!(
+            post(body, b"wrong").await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post(br#"{}"#, b"secret").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post(body, b"secret").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        let retry = br#"{"_id":"audit-42","kind":"flag","name":"Example updated"}"#;
+        assert_eq!(
+            post(retry, b"secret").await.unwrap().status(),
+            StatusCode::OK
+        );
+        let stored = fx.store.delivery(fx.id, "audit-42").unwrap();
+        assert_eq!(stored.delivery.event_type, "flag");
+        assert_eq!(stored.delivery.body, body);
+        let nonflag = br#"{"_id":"audit-43","kind":"member"}"#;
+        assert_eq!(
+            post(nonflag, b"secret").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(fx.store.delivery(fx.id, "audit-43").is_none());
+    }
+
+    #[tokio::test]
     async fn buildkite_signature_freshness_and_replay_are_enforced_by_router() {
         let fx = fixture(Provider::Buildkite, 100).await;
         set_secret(&fx, 2, b"secret", 0).await;
@@ -539,6 +580,58 @@ mod tests {
         let stored = fx.store.delivery(fx.id, &delivery_id).unwrap();
         assert_eq!(stored.delivery.event_type, "build.finished");
         assert_eq!(stored.delivery.body, body);
+    }
+
+    #[tokio::test]
+    async fn rootly_signature_freshness_and_event_id_replay_are_enforced_by_router() {
+        let fx = fixture(Provider::Rootly, 100).await;
+        set_secret(&fx, 2, b"old", 0).await;
+        set_secret(&fx, 3, b"new", 600).await;
+        let body = br#"{"event":{"id":"evt-1","type":"incident.created","issued_at":"2026-12-18T00:00:00Z"},"data":{"id":"inc-1"}}"#;
+        let post = |body: &[u8], timestamp: i64, secret: &[u8]| {
+            let signed = [timestamp.to_string().as_bytes(), body].concat();
+            let signature = hmac_hex(secret, &signed);
+            let req = Request::post(format!("/v1/webhooks/{}", fx.id))
+                .header("host", HOST_NAME)
+                .header(
+                    "x-rootly-signature",
+                    format!("t={timestamp},v1={signature}"),
+                )
+                .body(Body::from(body.to_vec()))
+                .unwrap();
+            fx.public.clone().oneshot(req)
+        };
+        let now = Utc::now().timestamp();
+        for (timestamp, secret) in [
+            (now, &b"wrong"[..]),
+            (now - 3_600, b"new"),
+            (now + 3_600, b"new"),
+        ] {
+            assert_eq!(
+                post(body, timestamp, secret).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+                "{timestamp} {secret:?}"
+            );
+        }
+        let untyped = br#"{"event":{"id":"evt-2"}}"#;
+        assert_eq!(
+            post(untyped, now, b"new").await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        // A retry whose timestamp is older than the 5 minute gateway default still lands.
+        assert_eq!(
+            post(body, now - 400, b"new").await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        // The same event id is a duplicate whatever the timestamp or signing secret.
+        for (timestamp, secret) in [(now, &b"new"[..]), (now + 1, b"old")] {
+            let response = post(body, timestamp, secret).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let stored = fx.store.delivery(fx.id, "evt-1").unwrap();
+        assert_eq!(stored.delivery.event_type, "incident.created");
+        assert_eq!(stored.delivery.body, body);
+        assert!(fx.store.delivery(fx.id, "evt-2").is_none());
     }
 
     #[tokio::test]
