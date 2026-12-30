@@ -4,7 +4,24 @@
 
 use nostr::Filter;
 
+use crate::channel::LEGACY_CHANNEL_TYPES;
 use crate::event::StoredEvent;
+
+/// Whether `tag` attributes a workflow message to its owner instead of
+/// mentioning them: `["p", <owner>, "", "owner"]` on an event marked
+/// `["buzz:workflow", "true"]`. The relay names the owner that way so clients
+/// can show who owns the message, and adds a plain `p` tag when the workflow
+/// does mention its owner. `#p` matching, the mention index and other mention
+/// consumers skip the attribution. The workflow marker keeps the rule off
+/// other `p` tags with a fourth field, such as NIP-29 roster roles. An author
+/// who marks a tag only withholds a mention they could have left out.
+pub fn is_workflow_owner_attribution(event: &nostr::Event, tag: &nostr::Tag) -> bool {
+    matches!(tag.as_slice(), [name, _, _, marker, ..] if name == "p" && marker == "owner")
+        && event
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["buzz:workflow", "true"])
+}
 
 /// Returns `true` if the event matches any of the provided NIP-01 filters.
 pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
@@ -12,27 +29,93 @@ pub fn filters_match(filters: &[Filter], event: &StoredEvent) -> bool {
 }
 
 /// Result-level read authorization for relay-signed events whose content is
-/// private to a single viewer. Currently gates `KIND_DM_VISIBILITY` and
-/// `KIND_AGENT_TURN_METRIC`: the reader MUST equal the event's `#p` tag
-/// (owner). Returns `true` for every other kind.
+/// private to a single viewer: the kinds in
+/// [`crate::kind::RESULT_GATED_KINDS`]. The reader MUST equal the event's
+/// `#p` tag (owner). Returns `true` for every other kind.
 ///
 /// This guards every delivery surface — WS historical pull (`req.rs`), HTTP
 /// bridge (`bridge.rs`), and live fan-out (`event.rs`) — so a query that
 /// bypasses the filter-level `#p` gate (e.g. a kindless `ids:[…]` lookup of
 /// a known event id) still cannot read another user's private event.
 pub fn reader_authorized_for_event(event: &nostr::Event, reader_pubkey_hex: &str) -> bool {
-    let kind = crate::kind::event_kind_u32(event);
-    if kind != crate::kind::KIND_DM_VISIBILITY && kind != crate::kind::KIND_AGENT_TURN_METRIC {
-        return true;
-    }
     let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
-    event
-        .tags
-        .filter(nostr::TagKind::SingleLetter(p))
-        .any(|t| t.content() == Some(reader_pubkey_hex))
+    reader_authorized_for_kind(event.kind.as_u16(), || {
+        event
+            .tags
+            .filter(nostr::TagKind::SingleLetter(p))
+            .any(|t| t.content() == Some(reader_pubkey_hex))
+    })
+}
+
+/// Apply the same visibility gate to a signed event or its stored metadata.
+pub fn reader_authorized_for_kind(kind: u16, has_reader_tag: impl FnOnce() -> bool) -> bool {
+    !crate::kind::RESULT_GATED_KINDS.contains(&u32::from(kind)) || has_reader_tag()
+}
+
+/// The membership notice kinds (44100 added, 44101 removed). Only the relay
+/// signs them, and it tags each one with its channel's type:
+/// `["t", <channel_type>]` (NIP-CL).
+pub const MEMBERSHIP_NOTICE_KINDS: [u32; 2] = [
+    crate::kind::KIND_MEMBER_ADDED_NOTIFICATION,
+    crate::kind::KIND_MEMBER_REMOVED_NOTIFICATION,
+];
+
+/// The tag name that carries a membership notice's channel type.
+pub const NOTICE_CHANNEL_TYPE_TAG: &str = "t";
+
+/// Whether `event` is a membership notice (kind 44100/44101).
+pub fn is_membership_notice(event: &nostr::Event) -> bool {
+    MEMBERSHIP_NOTICE_KINDS.contains(&crate::kind::event_kind_u32(event))
+}
+
+/// The channel types whose membership notices `filter` may see: its `#t`
+/// values, or [`LEGACY_CHANNEL_TYPES`] when it has no `#t`. A notice without
+/// a type tag (stored before NIP-CL) counts as every legacy type.
+///
+/// This is the one rule for notice visibility (NIP-CL). [`filters_match`]
+/// applies it, and `EventQuery::notice_channel_types` applies it in SQL.
+pub fn notice_channel_types(filter: &Filter) -> Option<Vec<String>> {
+    filter
+        .generic_tags
+        .get(&nostr::SingleLetterTag::lowercase(nostr::Alphabet::T))
+        .map(|values| values.iter().map(ToString::to_string).collect())
+}
+
+/// Whether a filter whose visible types are `visible` (see
+/// [`notice_channel_types`]) may see membership notice `event`.
+///
+/// A tagged notice matches when one of its types is visible. An untagged
+/// notice is a legacy type, so it matches when a legacy type is visible.
+pub fn notice_visible(visible: Option<&[String]>, event: &nostr::Event) -> bool {
+    let is_visible = |channel_type: &str| match visible {
+        Some(types) => types.iter().any(|t| t == channel_type),
+        None => LEGACY_CHANNEL_TYPES.contains(&channel_type),
+    };
+    let mut tagged = false;
+    for tag in event.tags.iter() {
+        let tag = tag.as_slice();
+        if tag.first().map(String::as_str) != Some(NOTICE_CHANNEL_TYPE_TAG) {
+            continue;
+        }
+        tagged = true;
+        if tag
+            .get(1)
+            .is_some_and(|channel_type| is_visible(channel_type))
+        {
+            return true;
+        }
+    }
+    !tagged && LEGACY_CHANNEL_TYPES.iter().any(|t| is_visible(t))
 }
 
 fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
+    // A membership notice's `#t` is its channel type, matched by the notice
+    // rule above instead of the plain tag match below.
+    let notice = is_membership_notice(&ev.event);
+    if notice && !notice_visible(notice_channel_types(f).as_deref(), &ev.event) {
+        return false;
+    }
+
     if let Some(kinds) = &f.kinds {
         if !kinds.contains(&ev.event.kind) {
             return false;
@@ -66,26 +149,44 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     }
 
     for (tag_key, tag_values) in f.generic_tags.iter() {
-        let tag_key_str = tag_key.to_string();
-        let has_match = tag_values.iter().any(|filter_val| {
-            ev.event
-                .tags
-                .iter()
-                .filter(|t| t.kind().to_string() == tag_key_str)
-                .filter_map(|t| t.content())
-                .any(|event_val| event_val == filter_val.as_str())
-        });
+        let tag_key_str = tag_key.as_str();
+        if notice && tag_key_str == NOTICE_CHANNEL_TYPE_TAG {
+            continue;
+        }
+        // An empty value set matches nothing, so skip the tag walk.
+        if tag_values.is_empty() {
+            return false;
+        }
+        // Walk the event's few tags once and look each value up in the
+        // filter's set: a live subscription can name thousands of channels.
+        // Compare the raw tag name: `tag_key` is a single letter, which
+        // `Tag::kind()` round-trips unchanged, and formatting it per tag
+        // costs more than the lookup.
+        let has_match = ev
+            .event
+            .tags
+            .iter()
+            .filter(|t| {
+                t.as_slice().first().map(String::as_str) == Some(tag_key_str)
+                    && !is_workflow_owner_attribution(&ev.event, t)
+            })
+            .filter_map(|t| t.content())
+            .any(|event_val| tag_values.contains(event_val));
         // Fallback for #h (channel) filters: some events (reactions kind:7,
         // deletions kind:5) derive their channel from the target event and
         // don't carry an h-tag themselves. Use StoredEvent.channel_id as a
         // fallback ONLY when the event has no h-tags at all — if the event
         // has explicit h-tags, those are authoritative and must match.
         if !has_match && tag_key_str == "h" {
-            let event_has_h_tags = ev.event.tags.iter().any(|t| t.kind().to_string() == "h");
+            let event_has_h_tags = ev
+                .event
+                .tags
+                .iter()
+                .any(|t| t.as_slice().first().map(String::as_str) == Some("h"));
             if !event_has_h_tags {
                 if let Some(ch_id) = ev.channel_id {
                     let ch_str = ch_id.to_string();
-                    if !tag_values.iter().any(|v| v.as_str() == ch_str) {
+                    if !tag_values.contains(&ch_str) {
                         return false;
                     }
                 } else {
@@ -103,12 +204,39 @@ fn filter_match_one(f: &Filter, ev: &StoredEvent) -> bool {
     true
 }
 
+/// Resolves a requested result limit: `default` when absent, otherwise the
+/// request saturated to `max`. `Some(0)` stays `0` (NIP-01 "no results").
+///
+/// Saturates before narrowing, so a huge `usize` limit cannot wrap to `0`
+/// through `as u32` or turn negative through `as i64`.
+pub fn clamp_limit(limit: Option<usize>, default: u32, max: u32) -> u32 {
+    limit.map_or(default, |l| u32::try_from(l).unwrap_or(u32::MAX).min(max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_helpers::{make_event_with_keys, make_stored_event};
     use chrono::Utc;
     use nostr::{EventBuilder, Keys, Kind, Tag, Timestamp};
+
+    #[test]
+    fn clamp_limit_table() {
+        let cases: &[(Option<usize>, u32, u32, u32)] = &[
+            (None, 20, 100, 20),
+            (Some(0), 20, 100, 0),
+            (Some(7), 20, 100, 7),
+            (Some(100), 20, 100, 100),
+            (Some(101), 20, 100, 100),
+            (Some(u32::MAX as usize), 20, 100, 100),
+            (Some(u32::MAX as usize + 1), 20, 100, 100),
+            (Some(usize::MAX), 20, 100, 100),
+            (Some(usize::MAX), 1000, u32::MAX, u32::MAX),
+        ];
+        for &(limit, default, max, want) in cases {
+            assert_eq!(clamp_limit(limit, default, max), want, "{limit:?}");
+        }
+    }
 
     fn stored_with_tag(tag: Tag) -> StoredEvent {
         let keys = Keys::generate();
@@ -117,6 +245,121 @@ mod tests {
             .sign_with_keys(&keys)
             .expect("sign");
         StoredEvent::with_received_at(event, Utc::now(), None, true)
+    }
+
+    #[test]
+    fn a_workflow_owner_attribution_does_not_match_p_filters() {
+        let owner = Keys::generate().public_key().to_hex();
+        let by_p: Filter = serde_json::from_value(serde_json::json!({"#p": [owner]})).unwrap();
+        let attribution: &[&str] = &["p", &owner, "", "owner"];
+        let workflow: &[&str] = &["buzz:workflow", "true"];
+        let mention: &[&str] = &["p", &owner];
+        // (tags, matches `#p: [owner]`)
+        let cases: [(&[&[&str]], bool); 4] = [
+            (&[attribution, workflow], false),
+            (&[attribution, workflow, mention], true),
+            // Without the workflow marker the fourth field is something
+            // else, such as a NIP-29 roster role, and the tag still matches.
+            (&[attribution], true),
+            (&[mention], true),
+        ];
+        for (tags, matches) in cases {
+            let event = EventBuilder::new(Kind::Custom(9), "run")
+                .tags(
+                    tags.iter()
+                        .map(|tag| Tag::parse(tag.iter().copied()).unwrap()),
+                )
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            let stored = StoredEvent::with_received_at(event, Utc::now(), None, true);
+            assert_eq!(
+                filters_match(std::slice::from_ref(&by_p), &stored),
+                matches,
+                "{tags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_matches_only_filters_that_know_its_channel_type() {
+        let relay = Keys::generate();
+        let member = Keys::generate().public_key();
+        let notice = |kind: u32, channel_type: Option<&str>| {
+            let mut tags = vec![
+                Tag::parse(["p", &member.to_hex()]).unwrap(),
+                Tag::parse(["h", "c"]).unwrap(),
+            ];
+            if let Some(channel_type) = channel_type {
+                tags.push(Tag::parse([NOTICE_CHANNEL_TYPE_TAG, channel_type]).unwrap());
+            }
+            let event = EventBuilder::new(Kind::Custom(kind as u16), "")
+                .tags(tags)
+                .sign_with_keys(&relay)
+                .expect("sign");
+            StoredEvent::with_received_at(event, Utc::now(), None, true)
+        };
+        let filter = |json: serde_json::Value| -> Filter { serde_json::from_value(json).unwrap() };
+        let p = member.to_hex();
+        let all = ["stream", "forum", "dm", "workflow", "system"];
+        // (filter, sees untagged, stream, system, a type added later)
+        let cases = [
+            (
+                serde_json::json!({"kinds": [44100, 44101], "#p": [p]}),
+                [true, true, false, false],
+            ),
+            (serde_json::json!({"#p": [p]}), [true, true, false, false]),
+            (serde_json::json!({}), [true, true, false, false]),
+            (
+                serde_json::json!({"#t": ["other"]}),
+                [false, false, false, false],
+            ),
+            (
+                serde_json::json!({"kinds": [44100, 44101], "#p": [p], "#t": all}),
+                [true, true, true, false],
+            ),
+            (
+                serde_json::json!({"#t": ["system"]}),
+                [false, false, true, false],
+            ),
+            (
+                serde_json::json!({"#t": ["dm"]}),
+                [true, false, false, false],
+            ),
+            (
+                serde_json::json!({"#t": ["future"]}),
+                [false, false, false, true],
+            ),
+        ];
+        for kind in MEMBERSHIP_NOTICE_KINDS {
+            let notices = [
+                notice(kind, None),
+                notice(kind, Some("stream")),
+                notice(kind, Some("system")),
+                notice(kind, Some("future")),
+            ];
+            for (json, expected) in &cases {
+                let f = filter(json.clone());
+                for (ev, expected) in notices.iter().zip(expected) {
+                    assert_eq!(
+                        filters_match(std::slice::from_ref(&f), ev),
+                        *expected,
+                        "kind {kind}, filter {json}, notice {:?}",
+                        ev.event.tags
+                    );
+                }
+            }
+        }
+        // Other kinds keep the plain `#t` match.
+        let other = notice(44200, Some("system"));
+        assert!(filters_match(&[filter(serde_json::json!({}))], &other));
+        assert!(filters_match(
+            &[filter(serde_json::json!({"#t": ["system"]}))],
+            &other
+        ));
+        assert!(!filters_match(
+            &[filter(serde_json::json!({"#t": ["stream"]}))],
+            &other
+        ));
     }
 
     #[test]
@@ -182,6 +425,48 @@ mod tests {
             &[Filter::new().event(nostr::EventId::from_byte_array([1u8; 32]))],
             &ev
         ));
+    }
+
+    #[test]
+    fn h_tag_multi_value_filter_matches_any_channel() {
+        let channel_a = uuid::Uuid::new_v4();
+        let channel_b = uuid::Uuid::new_v4();
+        let stored = stored_with_tag(Tag::parse(["h", &channel_b.to_string()]).unwrap());
+        let filter = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            [channel_a.to_string(), channel_b.to_string()],
+        );
+
+        assert!(filters_match(&[filter], &stored));
+    }
+
+    #[test]
+    fn h_tag_filter_at_the_channel_cap_matches_only_its_channels() {
+        let channel = |n: u128| uuid::Uuid::from_u128(n).to_string();
+        let filter = Filter::new().custom_tags(
+            nostr::SingleLetterTag::lowercase(nostr::Alphabet::H),
+            (1..=2048).map(channel),
+        );
+        let matches = |n| {
+            filters_match(
+                std::slice::from_ref(&filter),
+                &stored_with_tag(Tag::parse(["h", &channel(n)]).unwrap()),
+            )
+        };
+
+        assert!(matches(1));
+        assert!(matches(1024));
+        assert!(matches(2048));
+        assert!(!matches(4096));
+    }
+
+    #[test]
+    fn empty_h_tag_filter_matches_nothing() {
+        let channel_id = uuid::Uuid::new_v4();
+        let stored = stored_with_tag(Tag::parse(["h", &channel_id.to_string()]).unwrap());
+        let filter: Filter = serde_json::from_value(serde_json::json!({ "#h": [] })).unwrap();
+
+        assert!(!filters_match(&[filter], &stored));
     }
 
     #[test]

@@ -1,0 +1,77 @@
+name: CI / Flake Check
+on:
+  workflow_call:
+
+env:
+  CARGO_TERM_COLOR: always
+  BUZZ_TEST_POSTGRES_PASSWORD: buzz_dev
+
+# Advisory flake check: repeat the tests a pull request changes, ten times
+# each with retries off, so a race inside a test surfaces before it lands on
+# main. The lanes skip when no test changed, so they stay out of the required
+# checks in ci.yml (whose gates reject skipped lanes); their own statuses and
+# step summaries carry the result. Selections reach the lanes through env
+# vars, never interpolated into run scripts; flake-check.mjs admits only plain
+# path and identifier characters.
+jobs:
+  flake-select:
+    name: Flake check selection
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.select.outputs.rust }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          # The merge commit's first parent is the base branch tip, so this
+          # diff is exactly the pull request's change without a full clone.
+          fetch-depth: 2
+      - uses: $/.github/actions/setup
+      - name: Map changed hunks to tests
+        id: select
+        run: node scripts/flake-check.mjs select HEAD^1 HEAD
+
+  flake-rust:
+    name: Flake check (Rust)
+    needs: [flake-select]
+    if: needs.flake-select.outputs.rust != ''
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: $/.github/actions/setup
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+      # Restores the Unit Tests lane's cache (_ci-rust.yml) read-only; this
+      # lane never saves one of its own. The restore only hits while the cache
+      # key matches: the same shared-key, and rust-cache's environment hash —
+      # the CARGO*/RUST*/CC* environment variables, the lockfiles and the rustc
+      # version — must stay identical to the Unit Tests job's, so any env this
+      # job sets must be set there too (scripts/test-rust-cache-contract.sh
+      # checks the key).
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+        with:
+          shared-key: unit-tests-sherpa-cache-v1
+          save-if: false
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@0fd46367812ee04360509b4169d9f659d6892bb2 # v2.79.15
+        with:
+          tool: cargo-nextest@0.9.136
+      # nextest has no repeat flag; the script runs the selection once per
+      # iteration under the `flake` profile (.config/nextest.toml).
+      - name: Repeat changed Rust tests
+        env:
+          SELECTED: ${{ needs.flake-select.outputs.rust }}
+        run: node scripts/flake-check.mjs rust --iterations=10 $SELECTED
+      - name: Rust iteration reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: flake-rust
+          path: test-results/flake
+          if-no-files-found: ignore
+          retention-days: 7
+

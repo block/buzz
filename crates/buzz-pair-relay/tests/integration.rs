@@ -140,6 +140,17 @@ fn make_nip44_content() -> String {
 /// `nonce` is mixed into the content so callers can produce unique IDs from
 /// the same keypair without sleeping.
 fn make_signed_event(sk: &SecretKey, pubkey_hex: &str, p_hex: &str, nonce: u64) -> Value {
+    make_signed_event_sized(sk, pubkey_hex, p_hex, nonce, 48)
+}
+
+/// Like [`make_signed_event`], with `ciphertext_len` bytes of fake ciphertext.
+fn make_signed_event_sized(
+    sk: &SecretKey,
+    pubkey_hex: &str,
+    p_hex: &str,
+    nonce: u64,
+    ciphertext_len: usize,
+) -> Value {
     let secp = Secp256k1::new();
     let created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -150,7 +161,7 @@ fn make_signed_event(sk: &SecretKey, pubkey_hex: &str, p_hex: &str, nonce: u64) 
     let mut blob = vec![0x02u8];
     blob.extend_from_slice(&nonce.to_le_bytes()); // 8 bytes of nonce
     blob.extend_from_slice(&[0xAA; 24]); // pad to 32-byte "nonce" field
-    blob.extend_from_slice(&[0xBB; 48]);
+    blob.extend(std::iter::repeat_n(0xBB, ciphertext_len));
     blob.extend_from_slice(&[0xCC; 32]);
     let content = base64_encode(&blob);
 
@@ -439,16 +450,20 @@ async fn test_second_sub_same_id() {
 }
 
 /// 9. Connection closes after 120 s (virtual time).
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_120s_timeout() {
     let url = start_relay().await;
     let mut ws = connect(&url).await;
 
+    subscribe(&mut ws, "ready", P_A).await;
+    tokio::time::pause();
     // Advance virtual time past the connection timeout.
     tokio::time::advance(Duration::from_secs(121)).await;
     // Yield to let the relay task run its deadline branch.
     tokio::task::yield_now().await;
 
+    // Real network I/O must not race an auto-advancing assertion timeout.
+    tokio::time::resume();
     assert_closed(&mut ws).await;
 }
 
@@ -467,17 +482,40 @@ async fn test_backpressure_unit() {
     );
 }
 
-/// 11. Frame larger than 4096 bytes closes the connection.
+/// 11. Frame larger than 16 KiB closes the connection.
 #[tokio::test]
 async fn test_max_frame_size() {
     let url = start_relay().await;
     let mut ws = connect(&url).await;
 
-    let big = "x".repeat(4097);
+    let big = "x".repeat(16 * 1024 + 1);
     // Ignore send errors — the server may close mid-send.
     let _ = ws.send(Message::Text(big.into())).await;
 
     assert_closed(&mut ws).await;
+}
+
+/// 11b. A remote-agent batch payload (about 11.5 KiB on the wire) is delivered.
+#[tokio::test]
+async fn test_batch_sized_event_delivered() {
+    let url = start_relay().await;
+    let (sk, pk) = gen_keypair();
+
+    let mut sub_ws = connect(&url).await;
+    subscribe(&mut sub_ws, "s1", P_A).await;
+
+    let mut pub_ws = connect(&url).await;
+    let event = make_signed_event_sized(&sk, &pk, P_A, 0, 8_256);
+    let frame = json!(["EVENT", event]);
+    assert!(frame.to_string().len() > 11 * 1024);
+    send(&mut pub_ws, &frame).await;
+    let ok = recv(&mut pub_ws).await;
+    assert!(ok[2].as_bool().unwrap(), "event rejected: {}", ok[3]);
+
+    let ev_msg = recv(&mut sub_ws).await;
+    assert_eq!(ev_msg[0], "EVENT");
+    assert_eq!(ev_msg[1], "s1");
+    assert_eq!(ev_msg[2], event);
 }
 
 /// 12. EVENT with missing `id` field is rejected.
@@ -605,8 +643,8 @@ async fn test_global_conn_cap() {
     let _new = connect(&url).await;
 }
 
-/// 18. Session event cap: 6 EVENTs are accepted; 7th is rejected with
-///     "session event limit reached".  (The relay's hard cap is 6 per
+/// 18. Session event cap: 8 EVENTs are accepted; 9th is rejected with
+///     "session event limit reached".  (The relay's hard cap is 8 per
 ///     connection, which is tighter than the per-window rate limit of 10.)
 #[tokio::test]
 async fn test_event_rate_limit() {
@@ -619,8 +657,8 @@ async fn test_event_rate_limit() {
 
     let mut pub_ws = connect(&url).await;
 
-    // First 6 events must be accepted (session cap = 6).
-    for i in 0..6u64 {
+    // First 8 events must be accepted (session cap = 8).
+    for i in 0..8u64 {
         send(
             &mut pub_ws,
             &json!(["EVENT", make_signed_event(&sk, &pk, P_A, i)]),
@@ -637,15 +675,48 @@ async fn test_event_rate_limit() {
         let _ = recv(&mut sub_ws).await;
     }
 
-    // 7th must be rejected by the session cap.
+    // 9th must be rejected by the session cap.
     send(
         &mut pub_ws,
-        &json!(["EVENT", make_signed_event(&sk, &pk, P_A, 6)]),
+        &json!(["EVENT", make_signed_event(&sk, &pk, P_A, 8)]),
     )
     .await;
     let resp = recv(&mut pub_ws).await;
     assert_eq!(resp[0], "OK");
     assert_eq!(resp[2], false);
+    assert!(
+        resp[3]
+            .as_str()
+            .unwrap_or("")
+            .contains("session event limit reached"),
+        "unexpected message: {}",
+        resp[3]
+    );
+}
+
+/// Failed signature checks count toward the session event cap.
+#[tokio::test]
+async fn test_bad_signatures_count_toward_event_cap() {
+    let url = start_relay().await;
+    let (sk, pk) = gen_keypair();
+    let mut ws = connect(&url).await;
+
+    for i in 0..8u64 {
+        let mut event = make_signed_event(&sk, &pk, P_A, i);
+        let sig = event["sig"].as_str().unwrap();
+        let flipped = if sig.ends_with('0') { '1' } else { '0' };
+        event["sig"] = json!(format!("{}{flipped}", &sig[..sig.len() - 1]));
+        send(&mut ws, &json!(["EVENT", event])).await;
+        let resp = recv(&mut ws).await;
+        assert_eq!(resp[2], false, "event {i}: {resp}");
+    }
+
+    send(
+        &mut ws,
+        &json!(["EVENT", make_signed_event(&sk, &pk, P_A, 8)]),
+    )
+    .await;
+    let resp = recv(&mut ws).await;
     assert!(
         resp[3]
             .as_str()
@@ -931,9 +1002,9 @@ async fn test_write_timeout() {
     send(&mut sub_ws, &json!(["REQ", "s1", {"#p": [P_A]}])).await;
     // Don't call recv — leave the EOSE unread.
 
-    // Flood from a publisher — stay within the 6-event session cap.
+    // Flood from a publisher — stay within the 8-event session cap.
     let mut pub_ws = connect(&url).await;
-    for i in 0..6u64 {
+    for i in 0..8u64 {
         send(
             &mut pub_ws,
             &json!(["EVENT", make_signed_event(&sk, &pk, P_A, i)]),
@@ -1016,9 +1087,9 @@ async fn test_control_msg_backpressure() {
     send(&mut sub_ws, &json!(["REQ", "s1", {"#p": [P_A]}])).await;
     // Leave EOSE unread to fill the channel quickly.
 
-    // Flood within the 6-event session cap.
+    // Flood within the 8-event session cap.
     let mut pub_ws = connect(&url).await;
-    for i in 0..6u64 {
+    for i in 0..8u64 {
         send(
             &mut pub_ws,
             &json!(["EVENT", make_signed_event(&sk, &pk, P_A, i)]),
@@ -1132,9 +1203,9 @@ async fn test_fan_out_drop_doesnt_close() {
     let mut sub_ws = connect(&url).await;
     send(&mut sub_ws, &json!(["REQ", "s1", {"#p": [P_A]}])).await;
 
-    // Flood from a publisher — stay within the 6-event session cap.
+    // Flood from a publisher — stay within the 8-event session cap.
     let mut pub_ws = connect(&url).await;
-    for i in 0..6u64 {
+    for i in 0..8u64 {
         send(
             &mut pub_ws,
             &json!(["EVENT", make_signed_event(&sk, &pk, P_A, i)]),
@@ -1164,7 +1235,7 @@ async fn test_reader_backpressure_closes() {
 
     // Publisher floods events up to the session cap.
     let mut pub_ws = connect(&url).await;
-    for i in 0..6u64 {
+    for i in 0..8u64 {
         send(
             &mut pub_ws,
             &json!(["EVENT", make_signed_event(&sk, &pk, P_A, i)]),
@@ -1178,13 +1249,20 @@ async fn test_reader_backpressure_closes() {
 
 /// 42. Connection closes promptly after 120 s (virtual time).
 ///     Explicit duplicate of test 9 with a slightly different assertion style.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn test_cancellation_immediate() {
     let url = start_relay().await;
     let mut ws = connect(&url).await;
 
+    // Observe a relay response so the connection deadline is installed.
+    subscribe(&mut ws, "ready", P_A).await;
+    tokio::time::pause();
     tokio::time::advance(Duration::from_secs(121)).await;
     tokio::task::yield_now().await;
+
+    // TCP closure is real I/O; do not auto-advance the assertion timeout
+    // while the OS is still delivering the close frame.
+    tokio::time::resume();
 
     // The connection must be closed — not just slow.
     assert_closed(&mut ws).await;

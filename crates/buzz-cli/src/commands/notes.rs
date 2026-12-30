@@ -166,7 +166,7 @@ fn parse_events(json: &str) -> Result<Vec<Event>, CliError> {
 /// needs its presence to decide first-publish vs. update / deletable-or-not.
 /// (Quinn's option (b) — single tag-parser, isolated.)
 pub async fn fetch_own_note(client: &BuzzClient, slug: &str) -> Result<Option<Event>, CliError> {
-    let me = client.keys().public_key();
+    let me = client.public_key();
     let filter = serde_json::json!({
         "kinds": [KIND_LONG_FORM],
         "authors": [me.to_hex()],
@@ -199,48 +199,18 @@ pub async fn fetch_by_slug(client: &BuzzClient, slug: &str) -> Result<Vec<Event>
 /// Accepts:
 /// - `"me"` → the CLI's own keypair.
 /// - 64-hex pubkey → parsed directly.
-/// - anything else → treated as a petname / display name, searched against
-///   kind:0 profiles. Exact-one match required; ambiguity is a hard error.
+/// - anything else → an npub or a name, resolved as `messages --author` does
+///   (verified names first). Exact-one match required; ambiguity is an error.
 pub async fn resolve_author(client: &BuzzClient, author_flag: &str) -> Result<PublicKey, CliError> {
     if author_flag == "me" {
-        return Ok(client.keys().public_key());
+        return Ok(client.public_key());
     }
     if validate_hex64(author_flag).is_ok() {
         return PublicKey::from_hex(author_flag)
             .map_err(|e| CliError::Usage(format!("invalid pubkey: {e}")));
     }
-    // Petname lookup: NIP-50 search on kind:0, then exact-name filter.
-    let filter = serde_json::json!({
-        "kinds": [0],
-        "search": author_flag,
-        "limit": 100,
-    });
-    let raw = client.query(&filter).await?;
-    let events = parse_events(&raw)?;
-    let lower = author_flag.to_ascii_lowercase();
-    let matches: Vec<&Event> = events
-        .iter()
-        .filter(|e| {
-            let Ok(meta) = serde_json::from_str::<serde_json::Value>(&e.content) else {
-                return false;
-            };
-            let name = meta
-                .get("display_name")
-                .or_else(|| meta.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            name.to_ascii_lowercase() == lower
-        })
-        .collect();
-    match matches.len() {
-        0 => Err(CliError::Usage(format!(
-            "no user found with display_name {author_flag:?}; pass a 64-hex pubkey or \"me\""
-        ))),
-        1 => Ok(matches[0].pubkey),
-        n => Err(CliError::Usage(format!(
-            "{n} users match display_name {author_flag:?}; disambiguate with --author <hex-pubkey>"
-        ))),
-    }
+    let hex = crate::commands::messages::resolve_author(client, author_flag).await?;
+    PublicKey::from_hex(&hex).map_err(|e| CliError::Usage(format!("invalid pubkey: {e}")))
 }
 
 /// Parse a `--naddr` flag. Accepts:
@@ -539,7 +509,7 @@ pub async fn cmd_set(
         now_secs(),
     )?;
 
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
     let event_id = event.id;
     let me = event.pubkey;
     let raw = client.submit_event(event).await?;
@@ -718,7 +688,7 @@ pub async fn cmd_rm(client: &BuzzClient, slug: &str) -> Result<(), CliError> {
     // Read-before-write: only the author can delete their own note, and we
     // want a clear "nothing to delete" signal rather than emitting a kind:5
     // for a coordinate that was never published.
-    let me = client.keys().public_key();
+    let me = client.public_key();
     if fetch_own_note(client, slug).await?.is_none() {
         return Err(CliError::NotFound(format!(
             "no note {slug:?} found for you ({}); nothing to delete",
@@ -728,7 +698,7 @@ pub async fn cmd_rm(client: &BuzzClient, slug: &str) -> Result<(), CliError> {
 
     let coord = coord_for(&me, slug);
     let builder = build_rm_event(&coord)?;
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
     let event_id = event.id;
     let raw = client.submit_event(event).await?;
     let parsed: serde_json::Value = serde_json::from_str(&raw)

@@ -1,0 +1,24 @@
+[package]
+name = "buzz-outbox"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Workers that drain the Buzz transactional outbox"
+
+[dependencies]
+buzz-core    = { workspace = true }
+buzz-db      = { workspace = true }
+chrono       = { workspace = true }
+futures-util = { workspace = true }
+metrics      = { workspace = true }
+tokio        = { workspace = true }
+tokio-util   = { workspace = true }
+tracing      = { workspace = true }
+uuid         = { workspace = true }
+
+[dev-dependencies]
+metrics-util = { workspace = true }
+serde_json   = { workspace = true }
+tokio        = { workspace = true, features = ["test-util"] }

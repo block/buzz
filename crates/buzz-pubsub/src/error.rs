@@ -7,10 +7,6 @@ pub enum PubSubError {
     #[error("Redis error: {0}")]
     Redis(#[from] redis::RedisError),
 
-    /// Failed to acquire a connection from the Redis pool.
-    #[error("Redis pool error: {0}")]
-    Pool(#[from] deadpool_redis::PoolError),
-
     /// JSON serialization or deserialization failed.
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
@@ -22,6 +18,11 @@ pub enum PubSubError {
     /// The pub/sub subscriber task has stopped unexpectedly.
     #[error("Pub/sub subscriber task stopped")]
     SubscriberStopped,
+
+    /// A confirmation was asked for a topic nobody retains any more, so it is
+    /// not subscribed and cannot be promised live.
+    #[error("Topic is no longer retained")]
+    NotRetained,
 
     /// A Redis channel key could not be parsed as a valid channel ID.
     #[error("Invalid channel key: {0}")]

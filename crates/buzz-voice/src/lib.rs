@@ -1,5 +1,8 @@
 //! Reusable local voice primitives for Buzz.
 
+// Test code may use the production bans in clippy.toml.
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod imported;
 pub mod pocket;
 

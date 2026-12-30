@@ -1,6 +1,6 @@
 # buzz-pair
 
-CLI tool for testing the [NIP-AB device pairing protocol](../buzz-core/src/pairing/NIP-AB.md) end-to-end. Exercises the full protocol over a live Nostr relay — designed for interop testing and NIP submission, not production use.
+CLI tool for testing the [NIP-AB device pairing protocol](../../docs/nips/NIP-AB.md) end-to-end. Exercises the full protocol over a live Nostr relay — designed for interop testing and NIP submission, not production use.
 
 ## Quick Start
 

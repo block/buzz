@@ -15,6 +15,9 @@
 //!   cargo test -p buzz-test-client --test regression_relay_admin_ban_gate \
 //!     -- --ignored --nocapture
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use nostr::{EventBuilder, Keys, Kind, Tag};

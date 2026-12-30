@@ -4,7 +4,8 @@ use buzz_core::{
 };
 use nostr::{Event, EventBuilder, Tag, Timestamp};
 
-use crate::client::{normalize_write_response, BuzzClient};
+use crate::client::BuzzClient;
+use crate::commands::parse_write_response;
 use crate::error::CliError;
 use crate::validate::validate_repo_id;
 
@@ -13,13 +14,13 @@ fn parse_events(json: &str) -> Result<Vec<Event>, CliError> {
         .map_err(|error| CliError::Other(format!("failed to parse relay response: {error}")))
 }
 
-async fn fetch_own_repo_announcement(
+pub(crate) async fn fetch_own_repo_announcement(
     client: &BuzzClient,
     repo_id: &str,
 ) -> Result<Option<Event>, CliError> {
     let filter = serde_json::json!({
         "kinds": [KIND_GIT_REPO_ANNOUNCEMENT],
-        "authors": [client.keys().public_key().to_hex()],
+        "authors": [client.public_key().to_hex()],
         "#d": [repo_id],
         "limit": 1,
     });
@@ -186,29 +187,14 @@ fn protection_rules_json(event: &Event) -> Result<serde_json::Value, CliError> {
 }
 
 fn validate_write_response(raw: &str) -> Result<String, CliError> {
-    let response: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|error| CliError::Other(format!("relay response is not JSON: {error} ({raw})")))?;
-    let accepted = response
-        .get("accepted")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let message = response
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    if !accepted {
-        return Err(CliError::Other(format!("relay rejected event: {message}")));
-    }
-    if message == "duplicate" || message.starts_with("duplicate:") {
-        return Err(CliError::Conflict(
-            "repository changed concurrently; fetch the latest rules and retry".into(),
-        ));
-    }
-    Ok(normalize_write_response(raw))
+    parse_write_response(
+        raw,
+        "repository changed concurrently; fetch the latest rules and retry",
+    )
 }
 
 async fn submit_repo_update(client: &BuzzClient, builder: EventBuilder) -> Result<(), CliError> {
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
     let raw = client.submit_event(event).await?;
     println!("{}", validate_write_response(&raw)?);
     Ok(())
@@ -223,7 +209,7 @@ async fn submit_repo_update(client: &BuzzClient, builder: EventBuilder) -> Resul
 /// UUID is shape-validated here and its existence/membership is the relay's
 /// authority at git-access time, same posture as `repos bind`.
 #[allow(clippy::too_many_arguments)]
-fn build_create_announcement(
+pub(crate) fn build_create_announcement(
     repo_id: &str,
     name: Option<&str>,
     description: Option<&str>,
@@ -233,6 +219,11 @@ fn build_create_announcement(
     channel: Option<&str>,
 ) -> Result<EventBuilder, CliError> {
     validate_repo_id(repo_id)?;
+    // The relay strips one `.git` from a Git URL, so it refuses a new id
+    // ending in one; refuse it here first.
+    if repo_id.ends_with(".git") {
+        return Err(CliError::Usage("repo ID must not end in '.git'".into()));
+    }
 
     let clone_refs: Vec<&str> = clone_urls.iter().map(|s| s.as_str()).collect();
     let relay_refs: Vec<&str> = relays.iter().map(|s| s.as_str()).collect();
@@ -274,9 +265,21 @@ pub async fn cmd_create_repo(
         relays,
         channel,
     )?;
-    let event = client.sign_event(builder)?;
+    let event = client.sign_event(builder).await?;
+    let owner = event.pubkey.to_hex();
     let resp = client.submit_event(event).await?;
-    println!("{resp}");
+    // `link` renders as a rich preview card in Buzz Desktop when included in
+    // a chat message — agents announce repos with it (see base_prompt.md).
+    let link = crate::links::repo_link(&owner, repo_id);
+    crate::client::print_create_response(&resp, "link", &link);
+    if let Some(channel) = channel {
+        // Best-effort: a repo announced into a project home channel should
+        // join that project instead of rendering as a second project card.
+        let _ = crate::commands::projects::try_add_own_repo_to_channel_project(
+            client, channel, repo_id,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -315,7 +318,7 @@ pub async fn cmd_list_repos(
             crate::validate::validate_hex64(pk)?;
             pk.to_string()
         }
-        None => client.keys().public_key().to_hex(),
+        None => client.public_key().to_hex(),
     };
 
     let mut filter = serde_json::json!({
@@ -400,26 +403,59 @@ async fn cmd_protect_remove(
     submit_repo_update(client, builder).await
 }
 
-/// Bind (or rebind) a repository to a channel — the fix path for issue
-/// #3527's permanently-404 repos. Publishes a read-modify-write update of
-/// the caller's own kind:30617 with exactly one `buzz-channel` tag; all
-/// other metadata (protections, name, description, future tags) is
-/// preserved by the same machinery `repos protect` uses.
+/// Bind (or rebind) a repository to a channel.
 ///
-/// The UUID is validated for *shape* only — deliberately. Channel existence
-/// and the caller's membership are the relay's authority at git-access
-/// time; a CLI-side network pre-check would just be TOCTOU with extra
-/// latency.
+/// The relay's pin is the binding; the announcement's `buzz-channel` tag
+/// only seeds it. A bound repository moves by a governed bind (an admin of
+/// both channels), which is the result; its announcement is then
+/// republished to name the new channel, and a failure there is only a
+/// warning, since the move has committed. An unbound repository
+/// (issue #3527) just gains the tag, which pins it. The UUID is checked for
+/// shape here; channel existence and roles are the relay's.
 async fn cmd_bind_repo(client: &BuzzClient, repo_id: &str, channel: &str) -> Result<(), CliError> {
     let event = current_repo(client, repo_id).await?;
     let builder =
         build_updated_repo_announcement(&event, RepoChange::BindChannel(channel.to_string()))?;
+    let bound = event
+        .tags
+        .iter()
+        .find(|tag| has_tag_name(tag, "buzz-channel"))
+        .and_then(|tag| tag.as_slice().get(1))
+        .is_some_and(|value| uuid::Uuid::parse_str(value).is_ok());
+    if bound {
+        let repo = format!(
+            "{KIND_GIT_REPO_ANNOUNCEMENT}:{}:{repo_id}",
+            event.pubkey.to_hex()
+        );
+        let moved = super::governance::bind(&repo, channel, client).await?;
+        let event = client.sign_event(builder).await?;
+        let republished = match client.submit_event(event).await {
+            Ok(raw) => validate_write_response(&raw).map(drop),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = republished {
+            eprintln!("warning: the repository moved, but its announcement still names the old channel: {error}");
+        }
+        println!("{moved}");
+        return Ok(());
+    }
     submit_repo_update(client, builder).await
 }
 
 pub async fn dispatch(cmd: crate::ReposCmd, client: &BuzzClient) -> Result<(), CliError> {
     use crate::{ReposCmd, ReposProtectCmd};
     match cmd {
+        ReposCmd::Effective { repo } => super::governance::effective(repo, client).await,
+        ReposCmd::Receipts {
+            repo,
+            before,
+            limit,
+        } => super::governance::receipts(repo, before, limit, client).await,
+        ReposCmd::Rules(args) => super::governance::repo("rules", args, client).await,
+        ReposCmd::Labels(args) => super::governance::repo("labels", args, client).await,
+        ReposCmd::Grant(args) => super::repo_grant::grant(args, client).await,
+        ReposCmd::Revoke(args) => super::repo_grant::revoke(args, client).await,
+        ReposCmd::Grants { repo } => super::repo_grant::list(repo, client).await,
         ReposCmd::Create {
             id,
             name,
@@ -444,6 +480,9 @@ pub async fn dispatch(cmd: crate::ReposCmd, client: &BuzzClient) -> Result<(), C
         ReposCmd::Get { id, owner } => cmd_get_repo(client, &id, owner.as_deref()).await,
         ReposCmd::List { owner, limit } => cmd_list_repos(client, owner.as_deref(), limit).await,
         ReposCmd::Bind { id, channel } => cmd_bind_repo(client, &id, &channel).await,
+        ReposCmd::DefaultBranch(command) => {
+            super::repo_default_branch::dispatch(command, client).await
+        }
         ReposCmd::Protect(command) => match command {
             ReposProtectCmd::List { id } => cmd_protect_list(client, &id).await,
             ReposProtectCmd::Set {
@@ -819,6 +858,13 @@ mod tests {
                 .any(|tag| tag.as_slice().first().map(String::as_str) == Some("buzz-channel")),
             "no --channel means no binding tag (vanilla NIP-34 stays possible)"
         );
+    }
+
+    #[test]
+    fn create_rejects_a_git_suffixed_id() {
+        let error = build_create_announcement("demo.git", None, None, &[], None, &[], None)
+            .expect_err("the relay refuses a .git-suffixed announcement");
+        assert!(matches!(error, crate::error::CliError::Usage(_)));
     }
 
     #[test]

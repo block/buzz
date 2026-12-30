@@ -12,7 +12,7 @@ This chart has two operating profiles selected by values:
 ## Quickstart (eval only)
 
 ```sh
-helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.7 \
+helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.15 \
   --create-namespace --namespace buzz \
   --set quickstart=true \
   --set postgresql.enabled=true \
@@ -29,11 +29,40 @@ intent marker surfaced in NOTES.txt; the bundled services are opted in via the
 four `*.enabled` flags above (see `ci/quickstart-values.yaml` for the exact set
 CI installs). Eval-only: every bundled service is a single replica with no HA.
 
+For immutable delivery, pin the OCI digest instead of a tag. `image.digest`
+overrides `image.tag` when both are present:
+
+```yaml
+image:
+  repository: ghcr.io/block/buzz
+  digest: sha256:<64-lowercase-hex-characters>
+```
+
+Bundled object storage uses [Silo](https://silo.pgsty.com/download/), a maintained
+MinIO fork, with matching `pgsty/silo` and `pgsty/mc` release images pinned by
+multi-platform digest. Both images allow anonymous pulls and support Linux
+amd64 and arm64; the upstream Quay MinIO images no longer allow anonymous pulls.
+The existing `minio` names and `MINIO_*` settings remain compatible. Keep the
+Helm and Compose pins aligned when upgrading, and run Buzz's
+[object-store conformance probe](../../../docs/git-on-object-storage.md#conformance-admitting-a-backend-for-a3)
+against the new release before deploying it.
+
+For an existing MinIO data volume, follow Silo's
+[migration guide](https://silo.pgsty.com/compatibility/migration/) and take a
+backup before upgrading. Replacing the container image upgrades the storage
+server as well as changing its registry.
+
 ## Production (GitOps)
 
 The chart is designed for ArgoCD and Flux. Both render charts with `helm template`, in which mode Helm's `lookup` function returns empty — any chart-side `randAlphaNum` call would regenerate secrets on every sync. The chart-managed Secret path is **only** safe for `helm install` / `helm upgrade`.
 
 Production deploys MUST use `secrets.existingSecret:`. The Secret is consumed for any keys present and ignored for keys missing — extras are harmless.
+
+To enable relay-proxied KLIPY search, add `BUZZ_KLIPY_API_KEY` to that Secret.
+The key stays in the relay pod; clients discover the public `buzz-gif`
+extension and `gif` descriptor in NIP-11, then receive KLIPY-hosted media URLs.
+See [`docs/gif-search.md`](../../../docs/gif-search.md) for the protocol and
+security boundaries.
 
 See:
 
@@ -62,9 +91,15 @@ Buzz uses one URL style for both media and Git/CAS object-store requests:
 | `virtual` | `https://bucket.endpoint/key` | AWS-style providers and new Railway Storage Buckets |
 
 The chart always renders `s3.addressingStyle` as
-`BUZZ_S3_ADDRESSING_STYLE`. It renders `s3.region` as `BUZZ_S3_REGION` only
-when explicitly set, preserving the relay's existing `AWS_REGION` fallback for
-upgrades. Only `path` and `virtual` addressing styles are accepted; invalid
+`BUZZ_S3_ADDRESSING_STYLE` and `s3.region` as `BUZZ_S3_REGION`. The region
+defaults to `us-east-1`, keeping bundled MinIO and the in-pod
+`buzz-admin deletions` workflow operable without an ambient `AWS_REGION`.
+Production providers must set their credential region explicitly when it
+differs. Existing releases that previously omitted `s3.region` will begin
+rendering `BUZZ_S3_REGION=us-east-1` after upgrade, even if an image or
+`relay.extraEnv` entry supplied `AWS_REGION`; set `s3.region` to the provider's
+actual credential region before upgrading. Only `path` and `virtual` addressing
+styles are accepted; invalid
 values fail chart rendering and relay startup. The bundled MinIO quickstart
 deliberately keeps `path` because its Service DNS resolves one endpoint
 hostname, not arbitrary `<bucket>.<service>` names.
@@ -89,10 +124,370 @@ SigV4 signing, so do not put the bucket into `s3.endpoint`; pass Railway's base
 
 Object storage is contacted during relay startup only when
 `BUZZ_GIT_CONFORMANCE_PROBE` is enabled (the relay default). A probe failure is
-startup-fatal, so Kubernetes readiness never opens. If an operator explicitly
-disables that probe through `relay.extraEnv`, `/_readiness` does not test object
-storage; configuration is still parsed strictly, but reachability and addressing
-errors surface on the first storage operation.
+startup-fatal, so the process exits and Kubernetes readiness never opens. If an
+operator explicitly disables that probe through `relay.extraEnv`, configuration
+is still parsed strictly, but reachability and addressing errors surface on the
+first storage operation. `/_readiness` tests no external dependency in either
+case — see the readiness contract below.
+
+## Community deletion operator job
+
+`operatorJobs.deletionDrain` is a disabled-by-default, typed CronJob for
+`/usr/local/bin/buzz-admin deletions drain`. It runs inside the relay image with
+bounded Job lifetime/history, `concurrencyPolicy: Forbid`, `backoffLimit: 0`,
+and no relay HTTP call. Postgres deletion requests, leases, retries, and
+checkpoints remain the execution authority.
+
+The pod receives only `DATABASE_URL`, `REDIS_URL`, required S3
+configuration/credential variables, and optional OpenSearch settings from the
+Secret (`BUZZ_OPENSEARCH_URL`, `BUZZ_OPENSEARCH_USERNAME`,
+`BUZZ_OPENSEARCH_PASSWORD`, `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE`,
+`BUZZ_OPENSEARCH_AWS_REGION`). It does not receive the relay private key,
+git-hook secret, relay URL, service links, or a generic environment registry.
+The chart disables the ordinary Kubernetes API service-account token mount;
+platform workload-identity admission may still inject its own projected token
+and provider environment variables. Schedule,
+deadline, history, termination grace, resources, service account, pod labels,
+and pod annotations are independently configurable under
+`operatorJobs.deletionDrain`.
+
+See [`docs/operator-community-deletion.md`](../../../docs/operator-community-deletion.md)
+for enablement, permissions, the staffed first-run procedure, failure recovery,
+and the current explicit approval/alerting boundaries.
+
+### Early-startup telemetry contract
+
+`buzz_process_lifecycle` JSON records are the authoritative history for the
+fixed phases `crypto_init`, `tracing_init`, `config_load`, `key_load`, and
+`metrics_bind`, plus the aggregate `process_telemetry` result. They use bounded
+status/reason values and never contain raw configuration, keys, URLs, or errors.
+These phases intentionally do not emit metrics. Most run before the Prometheus
+exporter exists, and one uniform log-only contract preserves every phase's real
+event time and failure without assigning an eventual scrape time to earlier work.
+
+Startup work **after** `metrics_bind` (database connect through public listener
+bind) runs with a live recorder, so each step logs `Startup phase started` and
+`Startup phase finished` (`phase`, `elapsed_ms`, and `status` =
+`succeeded`/`degraded`/`failed`, the same values lifecycle records use) and sets
+two gauges labelled `phase`:
+
+- `buzz_startup_phase_current` is `1` while the step runs and `0` once it ends.
+  A pod that has not opened its health port shows the step it is stuck on.
+- `buzz_startup_phase_seconds` is the finished step's duration.
+
+`degraded` means the step hit a non-fatal error and startup continued — for
+example, some large channel rosters failed reconciliation or a NIP-FI issuer
+did not warm. `failed` means startup aborted inside the step.
+
+These are gauges, not counters, because each value is written once per boot
+and a monotonic-counter scrape drops a series' first sample. Each is written
+once, so it ages out after the gauge idle timeout: the `idle_timeout_secs`
+field of the `Prometheus metrics exporter started` log (2700 s with default
+intervals). A step that runs longer than that timeout loses its `_current`
+series, so a pod stuck that long shows no current step. The `phase` values are
+the closed `StartupStep` vocabulary in `crates/buzz-relay/src/startup_steps.rs`;
+they never reuse an early lifecycle phase name.
+
+### Readiness contract
+
+**`/_readiness` reports local process lifecycle only.** It performs no
+Postgres, Redis, or deletion-catalog I/O: `shutting_down` returns 503, and any
+other state returns 200. Shared dependencies are shared by every replica, so
+gating the probe on them removed the whole deployment from the load balancer at
+once and left a reconnect burst with nowhere to land. There is no separate
+"starting" state — the health listener does not bind until the database,
+migrations, Redis, and pub/sub are up, so a process that can answer has booted.
+With `BUZZ_NIP_FI_COMMUNITY_SOURCE=database` and a mode other than `off`, the
+first NIP-FI binding snapshot also loads before any listener binds (startup
+phase `nip_fi_snapshot_load`); a failed load exits the process, so a pod never
+reports ready without one. Later refresh failures do not affect readiness —
+watch `buzz_nip_fi_binding_snapshot_loaded_timestamp_seconds` instead. The
+source's env vars (`BUZZ_NIP_FI_COMMUNITY_SOURCE`,
+`BUZZ_NIP_FI_SNAPSHOT_MAX_ROWS`, `BUZZ_NIP_FI_SNAPSHOT_REFRESH_TIMEOUT_MS`,
+`BUZZ_NIP_FI_RESOLVER_NEGATIVE_CACHE_MAX`, `BUZZ_NIP_FI_RESOLVER_MAX_INFLIGHT`)
+and alerts are in `docs/operator-nip-fi-bindings.md`.
+
+Shared-dependency health moved to **`/_status`** on the same private health
+listener, under a `dependencies` object carrying the `postgres`, `redis`,
+`deletion_catalog`, and aggregate `reason` fields the readiness body used to
+return. Do not wire `/_status` to a Kubernetes probe.
+
+**`/_status` is a cached read.** It performs no Postgres, Redis, or
+deletion-catalog I/O of its own. One background loop per pod evaluates the
+three dependencies **every 30 seconds**, awaiting each evaluation before taking
+the next tick, so a pod never has more than one evaluation in flight no matter
+how often — or how rarely — the endpoint is read. The loop publishes the
+dependency metrics below and caches the report `/_status` serves. Its first
+cycle runs at startup, and each evaluation is bounded by a two-second budget.
+
+Every `dependencies` object therefore states how old its report is:
+
+| Field | Meaning |
+|-------|---------|
+| `sample: "not_yet_sampled"` | the first cycle has not completed; no `postgres`/`redis`/`deletion_catalog`/`reason` fields are present, because there is no observation to report |
+| `sample: "fresh"` | the report is at most two cadences (60s) old |
+| `sample: "stale"` | the report outlived two cadences, so the sampler missed at least one cycle — read the verdict as history, not as current state |
+| `sample_age_seconds` | age of the report at request time (absent when `not_yet_sampled`) |
+| `sample_interval_seconds` | the sampling cadence, `30` |
+
+Polling `/_status` more often than the cadence returns the same cached report;
+it does not make the data fresher and adds no dependency load.
+
+### Readiness telemetry contract
+
+Only requests served by the private health listener (`BUZZ_HEALTH_PORT`) emit
+rollout telemetry. The compatibility `/_readiness` route on the public app
+listener returns the same lifecycle answer but does not change these metrics.
+
+| Metric | Type | Labels | Source |
+|--------|------|--------|--------|
+| `buzz_readiness_checks_total` | counter | `reason` ∈ {`ready`, `shutting_down`, `backfills_incomplete`} | `/_readiness` |
+| `buzz_readiness_state` | gauge | `check="overall"`; latest private probe observation, 1 ready or 0 not ready | `/_readiness` |
+| `buzz_readiness_dependency_checks_total` | counter | `dependency`, typed bounded `outcome` | dependency sampler |
+| `buzz_readiness_check_duration_seconds` | histogram | `check` only | dependency sampler |
+| `buzz_readiness_dependency_sample_completed_timestamp_seconds` | gauge | none; Unix time the cached report completed | completion publisher |
+
+The three dependency families keep their `buzz_readiness_*` names for dashboard
+continuity, but nothing about them is request-driven any more: the 30-second
+sampler publishes them whether or not anyone reads `/_status`, so a quiet
+endpoint no longer produces a flat dashboard during the outage it exists to
+explain.
+
+`buzz_readiness_dependency_sample_completed_timestamp_seconds` carries **when
+the cached report completed**, in Unix seconds. The relay sampler is the only
+owner allowed to advance that epoch, and it writes it immediately after the
+cache is replaced. A separate bounded publisher re-emits the stored epoch often
+enough to survive local gauge idle-timeout; republishing never advances the
+timestamp. If a republish races a newer completion, one scrape can briefly see
+the older epoch, but the republish path verifies after writing and repairs to the
+newer stored epoch before that republish call returns. So the value stands still
+when sampling stops, and the time elapsed since it was written is whatever the
+reader computes at read time.
+
+Following the `buzz_storage_sweep_age_seconds` convention, the series is not
+emitted until the first sample completes: its absence means "not yet sampled",
+not "fresh".
+
+That is the whole server-side contract. Freshness alerting is built from this
+gauge in the monitoring provider, and the monitor query, thresholds, and
+per-pod tag grouping belong with the deployment's monitor configuration rather
+than in this chart — they depend on the provider's query grammar and on the
+tags its agent attaches, neither of which this repo owns.
+
+Two properties of the neighboring families are worth knowing when building
+that alerting. `buzz_readiness_dependency_checks_total` and
+`buzz_readiness_check_duration_seconds` are cumulative, so a sampler that stops
+leaves their last values exported and scraped indefinitely: those series stay
+present and flat rather than disappearing. And per-report freshness for a human
+reading a single pod is already on the `sample`, `sample_age_seconds`, and
+`sample_interval_seconds` fields of `/_status` above.
+
+The schema has a ceiling of 88 raw Prometheus series per pod: 3 probe reasons,
+11 valid dependency/outcome pairs, 72 histogram series, and 2 gauges (overall lifecycle + completion timestamp). Do not
+add pod, ReplicaSet, version, rollout, error text, SQL, URL, tenant, user,
+community, pubkey, header, query, or other request-controlled labels. A
+readiness probe records no dependency attempt or latency sample at all.
+The readiness gauge is not a monotonic lifecycle mirror: shutdown changes the
+authoritative lifecycle flag, and the next private readiness probe observes and
+publishes that state.
+
+### Community admission telemetry
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_community_admission_checks_total` | counter | `outcome` ∈ {`active`, `inactive`, `check_error`} |
+
+Counts the durable community-active check run before a socket is admitted.
+Admission is fail-closed: only `active` serves. `inactive` (a confirmed
+archival answer) and `check_error` (the lookup itself failed, so the tenant
+lifecycle is unknown) both refuse the socket before any AUTH or REQ frame is
+read; the client sees an ordinary dial failure and retries. The two outcomes
+stay distinct so a rise in `check_error` reads as database pressure rather than
+archival. `outcome` is the only dimension — community and error text are
+request-controlled and must never become labels.
+
+### Operation-aware database pool acquisition contract
+
+The operation-aware families separate four questions: when an operation asked
+for a connection, who is waiting now, how completed/abandoned attempts ended,
+and how long checkout waits took.
+Outcome remains on the terminal counter for historical deployment comparison;
+it is intentionally absent from the expensive duration histogram.
+
+These families cover the explicitly routed deployment-critical operations
+listed below; they are not a count of every SQLx checkout in Buzz. In
+particular, a zero operation waiter does not prove that the shared SQLx pool
+has no uninstrumented waiter. Interpret it beside the pool active, idle, and
+maximum gauges when diagnosing total capacity pressure.
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_acquire_started_total` | counter | `pool_role`, `operation` |
+| `buzz_db_pool_acquire_duration_seconds` | histogram | `pool_role`, `operation` |
+| `buzz_db_pool_acquire_attempts_total` | counter | `pool_role`, `operation`, `outcome` |
+| `buzz_db_pool_waiters` | gauge | `pool_role`, `operation`; tracked operations only, periodically refreshed including zero |
+
+Outcomes are `success`, `timeout`, `error`, and `cancelled`. Operations are
+`bootstrap`, `readiness`, `tenant_resolution`, `authentication`,
+`authorization`, `subscription_history`, `event_write`, and `maintenance`.
+Only the following twelve pairs are valid:
+
+```text
+writer/bootstrap                 reader/bootstrap
+writer/readiness
+writer/tenant_resolution
+writer/authentication
+writer/authorization             reader/authorization
+writer/subscription_history      reader/subscription_history
+writer/event_write
+writer/maintenance               search_indexer/maintenance
+```
+
+Nine finite checkout buckets plus `+Inf`, sum, and count yield 12 histogram
+series per valid pair. The new contract therefore has a hard ceiling of 216
+raw Prometheus series per pod: `12 × (1 + 12 + 4 + 1)`. The two legacy acquisition
+families remain temporarily for dashboard compatibility and are not part of
+that new-family budget. No `other` operation or request-controlled/sensitive
+label is valid.
+
+### Writer connection setup contract
+
+Writer connection setup is separate from checkout. At boot, SQLx constructs
+the writer pool and creates its minimum physical connections. Later it may
+create more when the pool grows or replaces a broken or expired connection.
+Every connected writer session must install the created-at floor, install the
+session timeouts, verify READ COMMITTED isolation, and reach `ready` before SQLx
+can give it to a caller.
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_connection_step_started_total` | counter | `pool_role`, `step` |
+| `buzz_db_connection_step_duration_seconds` | histogram | `pool_role`, `step` |
+| `buzz_db_connection_step_attempts_total` | counter | `pool_role`, `step`, `outcome` |
+
+The fixed steps are `writer_pool`, `physical_connect`,
+`session_timeouts`, `isolation`, and `ready`. Measurable phases emit start,
+duration, and terminal evidence. `physical_connect` and `ready` are success
+milestones: SQLx 0.9 exposes `after_connect` only after DNS, network, TLS, and
+authentication finish, so Buzz does not invent separate timings for those
+internal phases. Raw connect failures before `after_connect` are classified on
+the aggregate `writer_pool` phase during initial construction. Outcomes are
+`succeeded`, `failed`, `timed_out`, and `cancelled` where valid.
+
+For a measurable phase on one pod, subtract all terminal outcomes from its
+start counter to derive the number of attempts currently in progress. The
+session phases run in order, so a later phase start also proves the earlier
+phases succeeded for that attempt.
+
+Five start counters, five 13-series histograms, and twenty terminal counters
+create a hard ceiling of 90 raw Prometheus series per pod. Connection ordinals,
+database URLs, hosts, usernames, SQL, and raw errors are forbidden as metric
+labels.
+
+When audit logging is enabled, the `buzz_db_connection_*` metric totals combine
+the main writer pool and the separate audit writer pool under
+`pool_role="writer"`. The search indexer's writer pool reports its own
+connection setup under `pool_role="search_indexer"`. It connects on first use,
+so it has no `writer_pool` step.
+
+### Physical database pool utilization and configuration contract
+
+Every physical Postgres pool the relay owns reports current utilization,
+capacity, and configuration under role-labelled families. The role vocabulary
+is closed — `writer`, `reader`, `audit`, `search`, `search_primary`,
+`search_indexer` — and all six roles are always present, so a series never
+appears or disappears when an optional pool is enabled or disabled. An unconfigured optional pool reports
+`buzz_db_pool_configured` `0` with zero utilization and capacity rather than
+going missing.
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_connections` | gauge | `pool_role`, `state` |
+| `buzz_db_pool_max_connections` | gauge | `pool_role` |
+| `buzz_db_pool_configured` | gauge | `pool_role`; `1` configured, `0` not configured |
+
+States are `idle` and `active`; their sum is the pool's current size.
+`buzz_db_pool_max_connections` reports capacity separately, so summing the
+connections family counts each current connection exactly once. The three
+families are fixed at 24 raw Prometheus series per pod (`6 × 2` current
+utilization plus `6` maximum capacity plus `6` configured). The `search_indexer`
+pool is configured whenever OpenSearch indexing is on, but holds connections
+only on the relay that holds the indexer lease; elsewhere it reports `0`. The
+`audit`, `search`, and `search_primary` roles emit no acquisition telemetry.
+The search indexer's outbox claims and backfill steps record theirs under
+`pool_role="search_indexer"`, `operation="maintenance"`.
+
+The pre-existing unlabelled `buzz_db_pool_*` (writer) and `buzz_db_read_pool_*`
+(reader) gauges are still exported unchanged for dashboard compatibility. The
+reader family remains absent when no read replica is configured; use
+`buzz_db_pool_configured{pool_role="reader"}` for the explicit signal.
+
+Writer, reader, audit, and search indexer connections retire before
+`max_lifetime` (`BUZZ_DB_MAX_LIFETIME_SECS`, default 300s) at a random point in the
+preceding jitter window (`BUZZ_DB_MAX_LIFETIME_JITTER_SECS`, default 60s), the
+first time they are released past that point. While traffic keeps releasing
+them, connections opened together in a burst therefore close across the
+window rather than in one cliff at `max_lifetime`. Each such close increments
+one counter:
+
+| Metric | Type | Labels |
+|--------|------|--------|
+| `buzz_db_pool_lifetime_retired_total` | counter | `pool_role`: `writer`, `reader`, `audit`, `search_indexer` |
+
+Under steady load expect roughly pool size ÷ (lifetime − jitter/2) retirements
+per pod per second. A connection above the pool's floor
+(`BUZZ_DB_READ_POOL_MIN` for the reader, `min_connections` for the writer) is
+replaced only when a later checkout finds no idle connection, and that dial
+happens on the request path whenever demand calls for it; jitter changes when
+the old connection closes, not when or whether it is dialed again. Below the
+floor, sqlx dials the replacement in the background. Connections that are never released
+(an idle pool with no traffic) are closed by sqlx's reaper instead, all in one
+pass, which is not counted here. Set the jitter to `0` to restore a fixed
+lifetime; only the relay reads that variable.
+
+Jitter spreads retirement; it does not keep capacity warm. After a lull long
+enough for the surplus above the floor to retire, the next burst dials that
+surplus again on the request path, with or without jitter. To keep a burst's
+connections warm through lulls, raise the floor (`BUZZ_DB_READ_POOL_MIN` for
+the reader), within the replica's `max_connections` budget described below.
+
+Pool sizing and the aggregate connection budget across all roles remain
+deployment configuration concerns. With OpenSearch indexing on, the relay that
+holds the indexer lease opens up to `BUZZ_SEARCH_INDEXER_WORKERS` + 2 writer
+connections beyond `BUZZ_DB_POOL_SIZE`. The relay does not enforce a combined
+connection ceiling.
+
+The reader pool keeps a warm floor of one fifth of its maximum (at least one)
+established connections per relay pod, so standing reader connections are
+that floor times the pod count; size the replica's `max_connections` for it.
+Each routed read proves the replica is caught up before serving from it. A
+proof that does not answer within 1s falls back to the writer, counted as
+`buzz_db_route_decision{decision="writer",reason="reader_proof_timeout"}`.
+A sustained rise in that series means the replica is reachable but not
+answering, for example during a failover. Every connection returned to the
+reader pool passes a release check first. A connection is closed instead of
+returned, and the pool dials a replacement, when the check does not answer
+within 5s (`reason="timeout"`), fails (`error`), or finds a transaction still
+open (`open_transaction`). Each close increments
+`buzz_db_reader_release_closed_total{reason}`, a counter with those three
+series. A rise in `timeout` means reader sockets stopped answering.
+
+Subscription-history reads are the exception to the writer fallback when the
+reader is merely busy. Each pod admits at most its reader pool size less one
+fifth (16 at the default pool size of 20) history reads to the reader at
+once, which normally leaves authorization reads a free reader connection
+(connections still finishing their release can briefly take it). A history read
+that waits more than 1s for admission, or misses the reader's 150ms acquire
+budget while every reader connection is busy, is rejected with the retryable
+`CLOSED` `error: database error` instead of moving to the writer, where it
+would compete with authentication and tenant lookups. Each rejection
+increments `buzz_db_route_decision{decision="rejected"}`, with
+`reason="history_read_cap"` or `"reader_acquire_timeout"`. A history read
+the reader cannot serve for other reasons (unreachable, validation failure,
+proof timeout, stale replica) still falls back to the writer. The
+compatibility families `buzz_db_pool_acquire_wait_seconds` and
+`buzz_db_pool_acquisitions_total` carry `operation` as well as `pool_role`
+and `outcome`.
 
 ## Relay Pod extensions
 
@@ -144,6 +539,196 @@ collide with chart-owned containers or volumes, mounts must reference existing
 volumes, and each init container must define an appropriate security context
 and resources. Empty `relay.command` and `relay.args` arrays preserve the image
 defaults; non-empty values override its entrypoint and arguments respectively.
+
+## Storage accounting worker
+
+`storageAccounting.enabled=true` adds a CronJob that runs
+`buzz-admin storage-snapshot` against the relay's S3 bucket and writes a
+durable snapshot row, keeping the expensive object walk off the relay Pods.
+
+### Snapshot identity contract
+
+Every snapshot row records the code that produced it in `code_sha`, taken from
+the `BUZZ_STORAGE_SNAPSHOT_CODE_SHA` environment variable the chart derives
+from the deployed image identity (`image.digest` when set, otherwise
+`image.tag`, otherwise `Chart.AppVersion`). The value is never hashed or
+sanitized.
+
+## Acceptance probe
+
+`acceptance.enabled=true` adds a CronJob that runs `buzz-acceptance` from the
+relay image. Each run checks the relay's core jobs once (NIP-11, connect and
+NIP-42 auth, channel create, publish, fan-out, history, access control and
+cleanup), prints a JSON report and exits: 0 when every check passed, 1 when
+one failed, 2 when the probe could not run or report. Relay images include the
+probe from release 0.4.0. If `image.tag` or `image.digest` names an image
+without it, the CronJob's container cannot start.
+
+- The probe connects to `acceptance.relayUrl`, or to `relayUrl` when that is
+  empty. Each run creates one private channel with a 1 h TTL and deletes it.
+- `acceptance.connectAddr` is a plaintext `host:port` the probe dials instead
+  of the URL's host, for a probe that runs where the public host is not
+  reachable, such as inside the relay's cluster. The URL still sets the `Host`
+  header, the NIP-42 relay tag and the NIP-11 request's `Host`, so the relay
+  serves the same community. The chart passes it as `--connect-addr`, so the
+  relay image's probe must have that flag. An older probe exits with an error
+  instead of checking the public URL.
+- `acceptance.privateKeySecret.name` names a Secret with the probe's key
+  (hex or nsec), or `acceptance.privateKeyFile` names a file an init
+  container writes. Set exactly one: the chart fails to render with neither.
+  Without a key the probe would sign with a new key each run, which a
+  members-only relay refuses and an open relay joins to every auto-join
+  channel. On a members-only relay, make the key a relay member first. The
+  chart passes `privateKeyFile` as `--private-key-file`, so a probe without
+  that flag exits with an error instead of running with a new key.
+- `acceptance.statsdAddr` sends DogStatsD metrics under
+  `acceptance.metricPrefix` (`<prefix>.runs`, `<prefix>.run.seconds`,
+  `<prefix>.check.runs`, `<prefix>.check.seconds`, `<prefix>.stage.seconds`).
+  `$(HOST_IP)` expands to the node IP, for example `$(HOST_IP):8125` for a
+  node-local agent. Every series carries `probe_revision`, the relay's NIP-11
+  `relay_version`, and each `acceptance.tags` entry. `probe_revision` names the
+  probe's own image (`image.digest`, else `image.tag`, else
+  `Chart.AppVersion`), not the relay build the run reached: during a rollout, or
+  with `acceptance.relayUrl` set, the probe can reach pods of another build. `acceptance.tags` keys must be lowercase
+  (`a-z`, `0-9`, `_`, `.`, `/`, `-`, starting with a letter, with no `__` and
+  no trailing `_`), because Datadog lowercases keys, collapses `__` and trims
+  `_`. They can't reuse the
+  probe-owned keys `probe_revision`, `relay_version`, `check`, `stage` or
+  `result`, and each key may appear once.
+- The Pod runs with `acceptance.serviceAccountName`, or the namespace default
+  service account when that is empty. It never inherits the relay's service
+  account and never mounts its token.
+- `concurrencyPolicy` is `Forbid` and `backoffLimit` is 0: a retry would
+  hide a failed run. `acceptance.activeDeadlineSeconds` bounds the whole run,
+  including image pull and init containers. The probe sends metrics only when
+  the run ends, so a run killed at the deadline sends none. A run has 13
+  serial stage timeouts, each `acceptance.stageTimeoutSeconds`, plus about
+  30 s to close and send metrics. Keep the deadline above 13 ×
+  `stageTimeoutSeconds` + 30 s plus pull and init time.
+
+On a relay that enforces NIP-FI, the probe needs a fresh assertion for its
+key. Minting one is deployment-specific, so the chart takes it as a file: an
+init container writes it to a shared volume and `acceptance.assertionFile`
+points the probe at it. The probe re-reads the file before every connection.
+The assertion must name the probe's key, so the init container needs the same
+key. Keep the Pod's `runAsUser` in the init container, so the probe can read
+files the minter writes with mode 0600. When the issuer binds each key to one
+identity, the init container can also write a new key for each run to
+`acceptance.privateKeyFile`. A new key per run needs an agent assertion
+(`nip-fi-agent+jwt` whose `nostr_owner_pubkey` is a relay member): a
+members-only relay refuses a new person key, and an open relay joins it to
+every auto-join channel.
+
+```yaml
+image:
+  tag: 1.2.3                     # a relay build that includes buzz-acceptance
+acceptance:
+  enabled: true
+  privateKeySecret:
+    name: buzz-acceptance-key
+  statsdAddr: "$(HOST_IP):8125"
+  tags: ["env:staging"]
+  assertionFile: /var/run/assertion/token
+  extraInitContainers:
+    - name: mint-assertion
+      image: example.com/assertion-minter:v1
+      args: [--out, /var/run/assertion/token]
+      env:
+        - name: BUZZ_PRIVATE_KEY   # the assertion must name the probe's key
+          valueFrom:
+            secretKeyRef:
+              name: buzz-acceptance-key
+              key: BUZZ_PRIVATE_KEY
+      securityContext:
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        limits:
+          cpu: 100m
+          memory: 64Mi
+      volumeMounts:
+        - name: assertion
+          mountPath: /var/run/assertion
+  extraVolumes:
+    - name: assertion
+      emptyDir:
+        medium: Memory             # holds a credential
+  extraVolumeMounts:
+    - name: assertion
+      mountPath: /var/run/assertion
+      readOnly: true
+```
+
+The extension values follow the same rules as the relay Pod extensions above.
+Keep the assertion's lifetime longer than `acceptance.activeDeadlineSeconds`.
+
+## Datadog version label
+
+Every Pod the chart renders — relay, pairing relay, storage accounting, and the
+deletion drain operator job — carries a chart-owned
+`tags.datadoghq.com/version` label derived from the deployed image:
+`image.tag` when set, otherwise `image.digest`, otherwise `Chart.AppVersion`.
+The tag is preferred because it is the readable build name (`sha-<sha7>`, or
+`main-<UTC commit time>-<sha7>` for Kargo-promoted main builds) dashboards use; promotion tooling writes it together with the digest
+that actually pins the image.
+
+```yaml
+relay:
+  podLabels:
+    tags.datadoghq.com/env: production
+    tags.datadoghq.com/service: buzz
+    # tags.datadoghq.com/version: NOT set here — the chart owns it.
+```
+
+Precedence is explicit: a `tags.datadoghq.com/version` supplied under any
+workload's `podLabels` is ignored. Every other label — including
+`tags.datadoghq.com/env` and `tags.datadoghq.com/service`, which describe the
+deployment rather than the image — passes through unchanged. Remove any
+wrapper-maintained version pins when upgrading; a pin equal to `image.tag`
+renders identically, so the upgrade does not roll Pods for that label.
+
+A Kubernetes label value is capped at 63 bytes, must begin and end with an
+alphanumeric, and may otherwise contain only `[-._a-zA-Z0-9]` — a far narrower
+grammar than an OCI tag. `image.tag` is deliberately left unconstrained, so the
+label is derived through a total mapping rather than a check that could reject
+a tag the chart used to accept:
+
+| Revision | Label |
+|---|---|
+| `sha256:<64 hex>` digest | the hex without `sha256:`, first 63 characters |
+| already a valid label value, lowercase, no `__`, and not exactly 63 lowercase hex characters | emitted byte for byte (e.g. `1.2.3-rc.4`, `sha-1a2b3c4`) |
+| anything else | the first 63 hex characters of the revision's SHA-256 |
+
+The passthrough row requires Datadog's normal form because Datadog lowercases
+tag values and collapses `__`: passing `ReleaseA` and `releasea` through
+unchanged would report one version for two revisions. Every emitted label is
+therefore already normalized, so distinct labels stay distinct in Datadog.
+
+When both `image.tag` and `image.digest` are set, the label names the tag —
+even if the tag and digest disagree. The digest still pins what actually runs
+(`repository@digest`), so keep the two in step when promoting.
+
+Exactly 63 lowercase hex characters is a **reserved shape** — it is what the
+first and third rows emit, so the passthrough row must not be able to emit it
+too. A tag of that shape is hashed rather than preserved. Shorter hex tags and
+ordinary 40-character git SHAs are unaffected.
+
+Arbitrary OCI revisions outnumber 63-byte label values, so **no mapping onto
+this grammar can be injective** and the chart does not claim one. What it does
+claim is collision *resistance*: every case retains 252 bits of SHA-256, the
+same margin the digest case has always relied on, and the reserved shape keeps
+that margin across cases rather than only within one. Two earlier iterations
+fell short of this — one kept a readable prefix with only 40 bits of hash (a
+colliding tag pair was brute-forced in about a second), and one let a
+passthrough tag reproduce a hashed label with no hash work at all, by copying a
+rendered label into `image.tag`.
+
+The image reference in the Pod spec and `BUZZ_STORAGE_SNAPSHOT_CODE_SHA` always
+keep the exact revision; the label is the joinable telemetry key. See
+`docs/deployment-identity.md`.
 
 ## Device pairing relay
 
@@ -197,7 +782,67 @@ default so long-lived WebSocket connections have time to drain.
 
 ## Upgrades
 
-Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. `helm upgrade` is the entire upgrade procedure.
+Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. Outside the required stops below, `helm upgrade` is the entire upgrade procedure.
+
+**From relay 0.3.0.** Upgrade to relay 0.4.0 first, with chart 0.1.14, which defaults to it. Do not run a plain `helm upgrade` from relay 0.3.0: a rolling update from it is not supported. Scale the relay to 0, back up the database, and follow the steps in [the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030). They say when you must also stop at an earlier image, and which of the required stops below the downtime replaces. Then follow the next paragraph to go to 0.5.0. To upgrade the chart but stay on relay 0.3.0 for now, set `image.tag=0.3.0`.
+
+**From relay 0.4.0 to 0.5.0.** Chart 0.1.15 is the first to default to relay 0.5.0. If this database ever ran a relay older than 0.3.0, first run the script in "Reactions and edits that old deletions left behind" below. This upgrade adds no migrations. See [the 0.5.0 release notes](https://github.com/block/buzz/blob/relay-v0.5.0/crates/buzz-relay/CHANGELOG.md#relay-v050) for what else changes.
+
+**Required stop before migrations 0089–0091, 0095 and 0096.** These migrations drop database triggers whose work the relay now does in application code. Before you upgrade to a build that contains any of them, every relay pod, job and rollback target must run a stop build. An older relay that keeps serving after they run can write data the dropped triggers used to refuse, and some older builds refuse to start without the 0032 roster trigger or the community tombstone trigger. [`docs/trigger-retirement-deployment.md`](../../../docs/trigger-retirement-deployment.md) names the stop build and gives the procedure and rollback.
+
+**Per-user mentions index (`user_mentions`).** The tables, the table's community purge and its user-deletion coverage ship in one release; the index itself stays off (`BUZZ_USER_MENTIONS_INDEX`, default `false`) until every relay pod, job and rollback target runs a build that lists the table in the deletion executor. Set it to `true` only one release after that build is everywhere: an older executor skips a table it does not list, so a row the new worker wrote would survive a community deletion. No stop is needed to take this release. A relay with the variable set starts a worker task that first activates the index: it writes a durable marker in Postgres, waits for the writes in flight that did not see it, and only then runs. The task retries until the marker commits and the relay serves meanwhile; a long removal transaction only delays indexing, and never fails or restarts a pod. Whether a write or removal path queues index work depends only on that marker, never on the variable of the process that runs it, so `buzz-admin` and deletion jobs need no variable and still queue the cleanup of rows another process wrote. Before activation nothing queues index work, so the outbox does not accumulate; the backfill fills in what the index missed in that interval. After activation work queues for good, also if every relay later runs with the variable unset, so stopping the worker lets the outbox grow until it runs again. Account deletion deletes the user's own index rows whatever the marker says. Readers must not rely on the index being complete until the backfill has run.
+
+**Required stop before migration 0100.** Migrations 0098–0100 undo migration 0097, and 0100 drops the columns and indexes that 0097 added. No tagged relay release reads them. Only rolling images built from commit `eebf62b6` (#9650) up to, but not including, `a4061916` (#9689) do. Their channel artifact reads and writes fail once 0100 runs. If any relay pod, job or rollback target runs one of those images, move all of them to `sha-a406191` or later before you upgrade. To roll back after 0100 has run, set `migrate.autoMigrate=false` first, because an older binary with auto-migration on refuses a database that has migrations it does not know. Then roll back to `sha-a406191` or later, never to an image in that range. Migration 0098 refuses a database whose `artifact_heads` primary key is not `(community_id, artifact_id)`. Recover such a database as #9689 describes before upgrading.
+
+**Required stop before the release that stores the home channel id.** Rows that belong to no channel now store the all-zero UUID instead of NULL (kind:13534 roster lists, kind:30350 push leases, moderation reports and actions, and the `events` and `event_mentions` rows written without a channel). Before you deploy this release, every relay pod, job and rollback target must already run a build that contains block/buzz#10235, which reads NULL and the all-zero UUID as the same thing. A relay older than #10235 looks for the live roster list with `channel_id IS NULL`, so next to this release it misses the list this release stored, cannot retire it and leaves two live lists. Such a relay is unsupported next to this release. Roll back no further than a build that contains #10235. Existing NULL rows stay and keep working; the roster, lease and moderation writers store the all-zero UUID from this release on.
+
+**Required stop before migration 20261210222000.** Migrations 20261210222000 to 20261210222200 make `channel_id` NOT NULL on `moderation_reports` and `moderation_actions`. A row with no channel stores the nil UUID (`00000000-0000-0000-0000-000000000000`) instead of NULL. Enforcement starts at the first migration: it adds `CHECK (channel_id IS NOT NULL)` constraints as NOT VALID, and from then on every insert or update that leaves a NULL `channel_id` is refused, including an update to an old NULL row. Before you upgrade:
+
+1. Every relay pod, job and rollback target must run a build that writes the nil UUID and registers the backfill below: block/buzz#10367, which includes #10363. An older relay writes NULL, and its report and moderation writes fail once the checks exist.
+2. Run the data backfill `moderation.home_channel.v1` to `completed`. The relay registers it but does not start it, because it ships with the writer release above and must wait until that release is on every pod. Start it with the backfill admin controls (the deployment admin API under `/api/admin/v1/backfills`, or `buzz-admin backfills --origin <admin origin> --key-file <operator key> start moderation.home_channel.v1`) and follow it there until its state is `completed`. It works in batches of at most 1,000 rows, takes the community deletion lock for each community, and is safe to pause, resume and rerun. It waits, without using a retry, while a community is being deleted and may still be aborted: finish that deletion, so the purge removes the rows, or abort it while it is still reversible (inspect the request with `buzz-admin deletions inspect`; abort is accepted at `submitted`, `inventoried`, `approved` and `fenced`, and only once the community's serving-write leases have cleared, otherwise it is refused and you wait for them to drain or complete the purge instead). Rows of a community whose deletion has finished are left alone, and validation then fails and the backfill is `failed`, with the count of rows that remain in its diagnostic: remove them, then run `retry` and wait for the worker to reach `completed`. `validate` on a `failed` row is a diagnostic only and does not complete it.
+3. Run the readiness check, `psql -X -A -t -q -v ON_ERROR_STOP=1 -f scripts/maintenance/check-moderation-home-channel-ready.sql`. It prints `state|null_reports|null_actions`, where `state` is the backfill's state. Upgrade only when it prints `completed|0|0` and exits successfully. It fails when the backfill is not `completed` (a `completed` backfill passed its own validation), and when any community still has a NULL row, because the VALIDATE migration scans every row. A non-zero count after `completed` means a relay wrote NULL after the backfill captured its bound. Bring every relay to the writer release and repair those rows with a new backfill definition (a completed backfill is terminal) before you upgrade.
+
+If you upgrade with NULL rows left, migration 20261210222100 fails, the relay does not start, and the checks from the first migration already refuse NULL writes. No data is lost. In a rolling update the old pods keep serving, and they can finish the backfill: finish it as above, then restart so the migration resumes at the validation. A deployment with no old pod left is stranded: a single relay, or the `Recreate` strategy. Its new pod retries the failing migration on every restart before the worker or the admin API starts, so the backfill cannot run. With `migrate.autoMigrate=false` and a separately run `buzz-admin migrate`, that job fails instead and the serving pods keep running. Recover it by restarting with `migrate.autoMigrate=false` on a build that includes block/buzz#10367. Complete the backfill from the admin controls and confirm the readiness check prints `completed|0|0`. Then set `migrate.autoMigrate=true` again, so the migrations resume at the validation. To roll back after migration 20261210222200 has run, set `migrate.autoMigrate=false` first, then roll back only to a build that includes block/buzz#10363.
+
+**Reactions and edits that old deletions left behind.** Before relay 0.3.0 a failure partway through a deletion could store the deletion and leave its target in place. Clients hid such a reaction or edit because the relay also sent the deletion. Relay 0.5.0 stops looking that deletion up on channel pages, so remove these rows once before you take it. Move every relay pod, job and rollback target to relay 0.3.0 or later first. Then run [`scripts/maintenance/remove-deleted-reactions-and-edits.sql`](../../../scripts/maintenance/remove-deleted-reactions-and-edits.sql) as a role that can write to the database:
+
+```bash
+psql -X "$DATABASE_URL" -f scripts/maintenance/remove-deleted-reactions-and-edits.sql
+```
+
+It prints how many rows it removed and ends with `still_to_remove`, which must be `0`. The relay can serve while it runs, and it is safe to run again. It reads the whole `events` table twice, so on a large database expect minutes. If you skip it, no data is lost, but a few reactions or edits that were deleted before relay 0.3.0 can show again until you run it.
+
+**Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
+
+**Legacy `BUZZ_FEATURE_FLAG_*` vars.** The old `BUZZ_FEATURE_FLAG_*` names now apply under every flag provider, not only `environment`, as a fallback below the new name listed in [`docs/relay-settings.md`](../../../docs/relay-settings.md). When both are set, the new name wins. A malformed or empty old value is ignored with a warning. Rename them to the new names and remove the old ones.
+
+**Channel discovery signed by another key.** Reads of channel discovery events (kinds 39000–39003) that name no author return only events the active relay key signed. If you changed `BUZZ_RELAY_PRIVATE_KEY`, or ran `buzz-admin reconcile-channels` without a relay key, older channels can be missing from those reads after the upgrade. To repair them, restart the relay once with `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` set to cover your oldest channel. Every replica that starts with the wide value runs its own full sweep, on every restart. The startup sweep then republishes, under the active key, each of kinds 39000–39002 that the active key has not signed. The window has no upper limit, so a large value such as `1000000` covers every channel. The sweep runs in the background, so those channels come back while it runs. A channel it fails to repair is skipped until the next run, so keep the wide lookback until the sweep's completion log reports `failed=0`, then remove it. Do not use `buzz-admin reconcile-channels` for this repair: it visits only the newest 1,000 channels of one community.
+
+To check whether a deployment is affected, before or after the repair, count the live channels that lack a live event the active key signed for any of kinds 39000–39002. Replace `<relay pubkey hex>` with the active relay public key: the `pubkey` field of the relay's NIP-11 document. The query reads every channel, so run it on a replica:
+
+```sql
+SELECT count(*) FROM channels ch
+WHERE ch.deleted_at IS NULL
+  AND EXISTS (
+    SELECT 1 FROM unnest(ARRAY[39000, 39001, 39002]) AS wanted(kind)
+    WHERE NOT EXISTS (
+      SELECT 1 FROM events e
+      WHERE e.community_id = ch.community_id
+        AND e.channel_id = ch.id
+        AND e.kind = wanted.kind
+        AND e.pubkey = decode('<relay pubkey hex>', 'hex')
+        AND e.deleted_at IS NULL));
+```
+
+Zero means nothing needs repair. The sweep skips archived, deleted and mid-deletion communities, so their channels can still count. A wide sweep reads the channel table once per page of 200 repaired channels, so its run time grows with the square of the number of affected channels. With many affected channels, expect it to run for a long time after each restart until you remove the wide lookback.
+
+**Required stop before migration 20261209173346.** Migration 20261209173346 drops the unused `delivery_log` and `subscriptions` tables. Builds before commit `7e94503f` (#9746) still use them. On those builds community deletion fails its catalog check and startup partition maintenance logs errors. Builds after `relay-v0.3.0` also fail user deletion. These failures lose no data. Migration 20261209173346 discards any rows in these unused tables; export them first if you need them. Before you upgrade to a build that contains 20261209173346, move every relay pod, job and rollback target to a build that contains both #9746 and migration 0113. A build between `sha-7e94503` and 0113 is not enough: it serves, but its exact deletion catalog rejects the search tables from migrations 0106 and 0107, so community deletion stops. To roll back after 20261209173346 has run, set `migrate.autoMigrate=false` first, then roll back to that build.
+
+**Writer role (migration `20261209173555_member_role_writer`).** Grant the channel `writer` role only after every relay pod runs a release that has it. An older pod reads a writer row as an ordinary member and lets the writer read the channel. For the same reason, don't roll the relay back past that release while any writer rows exist: remove them first, or make those members something else.
+
+**Incremental artifact sync cutover.** Drain old relay instances from incremental reads before new instances accept channel settings changes or deletions. If both versions served this traffic, advance the access-policy stamp once per affected community after all relay instances have upgraded. This starts one recovery for each affected reader. See the [artifact sync deployment guide](../../../docs/artifact-sync-deployment.md#serving-fleet) for the recovery command and batching guidance.
+
+Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 
 If you prefer decoupling migrations from serving, set `migrate.autoMigrate=false`. **In that mode the chart does not run migrations for you** — you own running `buzz-admin migrate` (separate Pod / one-shot Job) against the database before every `helm install` / `helm upgrade`. Readiness probes only verify DB connectivity, not schema freshness, so a pod will appear healthy against an unmigrated schema and fail under load. A pre-upgrade Helm Job for this is on the chart roadmap; the values knob `migrate.preUpgradeJob.enabled` is reserved.
 
@@ -222,8 +867,9 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 - **Minimal-mode is not yet supported.** The relay's `BUZZ_PUBSUB=local` /
   filesystem media paths are upstream work in progress — even quickstart
   currently stands up real Redis and S3 rather than the relay's single-node
-  fallbacks. (Full-text search already runs in Postgres, so no separate search
-  service is provisioned.)
+  fallbacks. (Full-text search runs in Postgres by default, so the chart provisions no
+  search service; the optional OpenSearch backend is described in
+  [docs/opensearch-search-deployment.md](../../../docs/opensearch-search-deployment.md).)
 - **Cosign signing of the published chart** is a follow-up (the relay image is
   attested via `actions/attest-build-provenance`; the chart is not yet). The
   chart itself is published to GHCR — see [Releasing](#releasing).
@@ -232,16 +878,16 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 
 The chart is published to GHCR as an OCI artifact at
 `oci://ghcr.io/block/buzz/charts/buzz` by the `helm chart` workflow
-(`.github/workflows/helm-chart.yml`), versioned independently of the desktop app
-and the relay image via its own `chart-v*` tags. Every PR/`main` push still
+(`.github/workflows/helm-chart.yml`), versioned independently of the relay
+image via its own `chart-v*` tags. Every PR/`main` push still
 lints, unit-tests, and render-checks the chart; only a `chart-v*` tag publishes,
 so an in-progress `main` can never overwrite a released version.
 
-To cut a release, push a `chart-release/<version>` branch whose `<version>`
-matches `Chart.yaml`'s `version`; merging it auto-tags `chart-v<version>` and
-dispatches the publish job (same lane machinery as the desktop and relay
-releases — see `.github/workflows/auto-tag-on-release-pr-merge.yml`). The publish
-job fails loudly if the tag version and `Chart.yaml` version disagree.
+Merging a PR from a branch in `block/buzz` that bumps `version` in
+`Chart.yaml` creates a `chart-v<version>` tag and triggers the publish job.
+For a dedicated release PR, use a `chart-release/<version>` branch with a
+version matching `Chart.yaml`. The publish job checks that the tag and
+`Chart.yaml` version agree.
 
 ## Development
 

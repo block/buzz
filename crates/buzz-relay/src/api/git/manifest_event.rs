@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, TagKind};
+use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, TagKind, Timestamp};
 
 /// Subset of `Manifest` needed to emit a kind:30618 event.
 ///
@@ -39,6 +39,10 @@ pub struct RefStateInputs<'a> {
     /// the pusher's pubkey from the receive-pack hook. On repo-creation, this
     /// is the kind:30617 author (repo owner). Hex-encoded (64 chars).
     pub actor_pubkey_hex: &'a str,
+    /// The manifest's `published_at`, used as the event's `created_at` so
+    /// readers that pick the newest kind:30618 see the newest manifest. `None`
+    /// (a manifest written before the field existed) falls back to now.
+    pub published_at: Option<u64>,
 }
 
 /// Errors from building a kind:30618 ref-state event.
@@ -105,12 +109,154 @@ pub fn build_ref_state_event(
     // p-tag: buzz extension (pusher or owner pubkey).
     tags.push(Tag::public_key(actor));
 
-    let event = EventBuilder::new(Kind::Custom(30618), "")
-        .tags(tags)
+    let mut builder = EventBuilder::new(Kind::Custom(30618), "").tags(tags);
+    if let Some(published_at) = inputs.published_at {
+        builder = builder.custom_created_at(Timestamp::from(published_at));
+    }
+    let event = builder
         .sign_with_keys(relay_keys)
         .map_err(|e| BuildError::Sign(e.to_string()))?;
 
     Ok(event)
+}
+
+/// Test seams for the kind:30618 a land or reservation commits, keyed by
+/// community so tests on different communities run concurrently.
+#[cfg(test)]
+pub(crate) mod notice_hooks {
+    use buzz_core::CommunityId;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, LazyLock, Mutex};
+    use tokio::sync::{oneshot, Notify};
+
+    static FAILING: LazyLock<Mutex<HashSet<CommunityId>>> = LazyLock::new(Default::default);
+    type Gate = (oneshot::Sender<()>, Arc<Notify>);
+    static AFTER_SEED: LazyLock<Mutex<HashMap<CommunityId, Gate>>> =
+        LazyLock::new(Default::default);
+
+    /// Fail, as a database error would, every notice `community` commits
+    /// while `on`.
+    pub(crate) fn fail(community: CommunityId, on: bool) {
+        let mut failing = FAILING.lock().unwrap();
+        if on {
+            failing.insert(community);
+        } else {
+            failing.remove(&community);
+        }
+    }
+
+    pub(crate) fn failing(community: CommunityId) -> bool {
+        FAILING.lock().unwrap().contains(&community)
+    }
+
+    /// Hold `community`'s next announcement once its pointer is seeded.
+    /// Await the receiver to know it arrived; notify to let it go on.
+    pub(crate) fn hold_after_seed(community: CommunityId) -> (oneshot::Receiver<()>, Arc<Notify>) {
+        let (arrived, rx) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        AFTER_SEED
+            .lock()
+            .unwrap()
+            .insert(community, (arrived, release.clone()));
+        (rx, release)
+    }
+
+    pub(crate) async fn after_seed(community: CommunityId) {
+        let gate = AFTER_SEED.lock().unwrap().remove(&community);
+        if let Some((arrived, release)) = gate {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+    }
+
+    /// The relay's stored kind:30618s for `repo`, the effective one first
+    /// (latest `created_at`, then lowest id).
+    pub(crate) async fn ref_states(
+        state: &crate::state::AppState,
+        community: CommunityId,
+        repo: &str,
+    ) -> Vec<nostr::Event> {
+        let mut query = buzz_db::event::EventQuery::for_community(community);
+        query.kinds = Some(vec![30_618]);
+        query.d_tag = Some(repo.to_string());
+        query.authors = Some(vec![state.relay_keypair.public_key().to_bytes().to_vec()]);
+        let mut events: Vec<_> = state
+            .db
+            .query_events(query.scope(), &query)
+            .await
+            .expect("query kind:30618")
+            .into_iter()
+            .map(|stored| stored.event)
+            .collect();
+        events.sort_by(|a, b| b.created_at.cmp(&a.created_at).then(a.id.cmp(&b.id)));
+        events
+    }
+
+    /// A live session of `reader` on `state`, its credential bound to
+    /// `scope`, subscribed to `repo`'s kind:30618.
+    pub(crate) fn subscribe(
+        state: &crate::state::AppState,
+        community: CommunityId,
+        reader: &nostr::PublicKey,
+        scope: Option<Vec<uuid::Uuid>>,
+        repo: &str,
+    ) -> tokio::sync::mpsc::Receiver<axum::extract::ws::Message> {
+        let id = uuid::Uuid::new_v4();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        state.conn_manager.register(
+            id,
+            tx,
+            tokio::sync::mpsc::channel(4).0,
+            tokio::sync::mpsc::channel(1).0,
+            None,
+            cancel.clone(),
+            community,
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::new(tokio::sync::Mutex::new(Default::default())),
+            3,
+            crate::state::CommunityConnectionControl::new(cancel),
+        );
+        state
+            .conn_manager
+            .set_authenticated_pubkey(id, reader.to_bytes().to_vec());
+        state.conn_manager.set_subscription_channel_scope(id, scope);
+        state.sub_registry.register_scoped(
+            community,
+            id,
+            "ref-state".into(),
+            vec![nostr::Filter::new()
+                .kind(nostr::Kind::Custom(30_618))
+                .identifier(repo)],
+            None,
+        );
+        rx
+    }
+
+    /// The id of the EVENT `rx` receives within a second, if any.
+    pub(crate) async fn delivered(
+        rx: &mut tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+    ) -> Option<nostr::EventId> {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .ok()??;
+        let axum::extract::ws::Message::Text(text) = message else {
+            panic!("expected a text frame");
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame[0], "EVENT", "{frame}");
+        Some(nostr::EventId::from_hex(frame[2]["id"].as_str().unwrap()).unwrap())
+    }
+
+    /// The value of `event`'s first `name` tag.
+    pub(crate) fn tag(event: &nostr::Event, name: &str) -> Option<String> {
+        event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice())
+            .find(|tag| tag.first().map(String::as_str) == Some(name))
+            .and_then(|tag| tag.get(1).cloned())
+    }
 }
 
 /// NIP-34 kind:30618 only emits refs under heads/ and tags/.
@@ -183,6 +329,7 @@ mod tests {
             head: "refs/heads/main",
             refs: &refs,
             actor_pubkey_hex: &owner,
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
 
@@ -214,6 +361,7 @@ mod tests {
             head: "refs/heads/dev",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
         assert_eq!(first_tag(&ev, "HEAD").unwrap()[1], "ref: refs/heads/dev");
@@ -234,6 +382,7 @@ mod tests {
             head: "refs/heads/main",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
 
@@ -277,6 +426,7 @@ mod tests {
             head: "refs/heads/main",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
 
@@ -300,6 +450,7 @@ mod tests {
             head: "refs/heads/sha1-branch",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
         assert!(first_tag(&ev, "refs/heads/sha1-branch").is_some());
@@ -325,6 +476,7 @@ mod tests {
             head: "refs/heads/ok",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
         assert!(first_tag(&ev, "refs/heads/short").is_none());
@@ -358,6 +510,7 @@ mod tests {
             head: "refs/heads/legit",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
         assert!(first_tag(&ev, "refs/heads/legit").is_some());
@@ -373,6 +526,7 @@ mod tests {
             head: "refs/heads/main",
             refs: &refs,
             actor_pubkey_hex: "not-a-pubkey",
+            published_at: None,
         };
         let err = build_ref_state_event(&inputs, &relay_keys()).unwrap_err();
         assert!(matches!(err, BuildError::InvalidActor(_)));
@@ -386,10 +540,26 @@ mod tests {
             head: "refs/heads/main",
             refs: &refs,
             actor_pubkey_hex: &owner_hex(),
+            published_at: None,
         };
         let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
         assert_eq!(first_tag(&ev, "d").unwrap()[1], "myrepo");
         // Pin: caller responsibility — if they pass "myrepo.git", that's what
         // ends up in the d-tag and won't match the kind:30617 announcement.
+    }
+
+    #[test]
+    fn created_at_is_the_manifest_published_at() {
+        let refs = refs_with(&[]);
+        let inputs = RefStateInputs {
+            repo_id: "r",
+            head: "refs/heads/main",
+            refs: &refs,
+            actor_pubkey_hex: &owner_hex(),
+            published_at: Some(1_700_000_000),
+        };
+        let ev = build_ref_state_event(&inputs, &relay_keys()).unwrap();
+        assert_eq!(ev.created_at, Timestamp::from(1_700_000_000));
+        ev.verify().expect("signature covers the custom created_at");
     }
 }

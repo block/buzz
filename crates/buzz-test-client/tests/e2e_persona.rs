@@ -13,6 +13,9 @@
 //! RELAY_URL=ws://localhost:3000 cargo test --test e2e_persona -- --ignored
 //! ```
 
+// Test code may use the production bans in clippy.toml.
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
+
 use std::time::Duration;
 
 use buzz_test_client::{BuzzTestClient, RelayMessage};
@@ -1403,8 +1406,8 @@ async fn test_persona_http_count_cross_author_gate() {
 /// event is returned.
 ///
 /// Verifies at `312014d5e`: this test fails there because `query_events` did
-/// not have the `shared_gated_reader` SQL clause and the private rows starved the
-/// shared one off the page.
+/// not have the shared-gated SQL clause (now driven by `EventQuery::reader`) and
+/// the private rows starved the shared one off the page.
 #[tokio::test]
 #[ignore]
 async fn test_persona_ws_req_shared_visible_with_newer_private_ahead() {

@@ -23,11 +23,36 @@ The bootstrap script should eventually replace manual `.env` editing for normal
 users. It is responsible for generating stable secrets and, optionally, an owner
 keypair.
 
+## Upgrade
+
+Compose defaults to the exact relay release `ghcr.io/block/buzz:0.5.0`.
+A `BUZZ_IMAGE` already set in `.env` takes precedence over that default.
+To upgrade to a newer release, set `BUZZ_IMAGE` in `.env` to its exact relay
+image tag, then run `./run.sh upgrade`. For rolling test builds, set
+`BUZZ_IMAGE=ghcr.io/block/buzz:main`.
+
+**From relay 0.3.0:** upgrade to 0.4.0 first, and do not start with
+`./run.sh upgrade`. Stop the relay and back up the database, then follow the
+steps in
+[the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030).
+Some databases need one stop at an earlier image. If `.env` does not set
+`BUZZ_IMAGE`, set it to `ghcr.io/block/buzz:0.3.0` until you are ready, then to
+`ghcr.io/block/buzz:0.4.0` for that upgrade.
+
+**From relay 0.4.0 to 0.5.0:** if this database ever ran a relay older than
+0.3.0, run [the cleanup script from the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#after-you-upgrade-remove-reactions-and-edits-that-old-deletions-left-live)
+once before you upgrade. It removes reactions and edits that were deleted back
+then but are still live in the database. If you skip it, 0.5.0 can show them
+again. See
+[the 0.5.0 release notes](https://github.com/block/buzz/blob/relay-v0.5.0/crates/buzz-relay/CHANGELOG.md#relay-v050)
+for what else changes.
+
 ## Production notes
 
+- Every relay env var, with its default, is listed in
+  [`docs/relay-settings.md`](../../docs/relay-settings.md).
 - Requires Docker Compose v2.24.4 or newer; the TLS override uses Compose's
   `!reset` tag to remove the direct relay port when Caddy terminates HTTPS.
-- Default `BUZZ_IMAGE` tracks `ghcr.io/block/buzz:main` for early testing. Pin it to `ghcr.io/block/buzz:sha-<7>` or a semver release tag for production once available.
 - Keep `BUZZ_RELAY_PRIVATE_KEY`, `BUZZ_GIT_HOOK_HMAC_SECRET`, database/Redis,
   and S3 secrets stable across restarts.
 - `RELAY_OWNER_PUBKEY` is intentionally not prefixed with `BUZZ_`; it must be a
@@ -38,6 +63,13 @@ keypair.
   migrations.
 - The stack uses Postgres, Redis, MinIO, and a git data volume because
   those are real Buzz dependencies today. Minimal mode can simplify this later.
+- Mobile push remains off by default. To use the public gateway, keep the
+  template's explicit `BUZZ_PUSH_GATEWAY_DELIVERY_URL` and set
+  `BUZZ_PUSH_ENABLED=true`. To use another gateway, replace the exact HTTPS
+  `/v1/deliveries/apns` URL before enabling push. Newer gateways and relays
+  also accept the platform-neutral `/v1/deliveries` route; the template stays on
+  `/v1/deliveries/apns` until the public gateway and a relay release both
+  support it.
 - The bundled Compose stack defaults the relay to `http://minio:9000` and
   `BUZZ_S3_ADDRESSING_STYLE=path`: Docker DNS resolves `minio`, not
   `<bucket>.minio`. To use external S3-compatible storage, set
@@ -47,6 +79,20 @@ keypair.
   override to remove those services when external storage is the only target.
 
 Run `./run.sh backup-hint` for the backup checklist.
+
+Bundled object storage uses [Silo](https://silo.pgsty.com/download/), a maintained
+MinIO fork, with matching `pgsty/silo` and `pgsty/mc` release images pinned by
+multi-platform digest. Both images allow anonymous pulls and support Linux
+amd64 and arm64; the upstream Quay MinIO images no longer allow anonymous pulls.
+The existing `minio` names and `MINIO_*` settings remain compatible. Keep the
+Helm and Compose pins aligned when upgrading, and run Buzz's
+[object-store conformance probe](../../docs/git-on-object-storage.md#conformance-admitting-a-backend-for-a3)
+against the new release before deploying it.
+
+For an existing MinIO data volume, follow Silo's
+[migration guide](https://silo.pgsty.com/compatibility/migration/) and take a
+backup before upgrading. Replacing the container image upgrades the storage
+server as well as changing its registry.
 
 ## Validation
 

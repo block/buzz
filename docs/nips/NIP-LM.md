@@ -1,0 +1,205 @@
+NIP-LM
+======
+
+Live Mention Subscriptions
+--------------------------
+
+`draft` `optional` `relay`
+
+A client that follows mentions of some pubkeys can ask for them live, across
+every channel it may read, with one REQ. Without this, a REQ with `#p` and no
+`#h` receives only community-global events live, so a client has to poll.
+
+## Discovery
+
+A relay that serves this lists `buzz-live-mentions` in `supported_extensions`
+of its NIP-11 document and adds a `live_mentions` object:
+
+```json
+{
+  "version": 1,
+  "marker": { "tag": "t", "value": "buzz:mentions" },
+  "kinds": [9, 40003, 40007, 46010],
+  "max_p_values": 256,
+  "max_subscriptions_per_connection": 4,
+  "max_history_limit": 200
+}
+```
+
+A client MUST NOT send the marker to a relay that does not list the
+extension. A relay without this extension treats `#t: ["buzz:mentions"]` as an
+ordinary tag constraint, which matches nothing; it sends no error. (The
+`unsupported:` CLOSED below comes only from a relay that has this extension
+and has serving turned off.)
+
+## The subscription
+
+The opt-in is a `#t` value, as for the `#t: ["system"]` opt-in of
+[NIP-CL](NIP-CL.md). A REQ opts in with one filter that:
+
+- carries `#t` containing `buzz:mentions`;
+- has `kinds` listing only values from the advertised `kinds`;
+- has `#p` with 1 to `max_p_values` pubkeys; and
+- has no `#h`, `ids` or `search`.
+
+```json
+["REQ", "mentions", {"kinds": [9, 40003, 40007, 46010], "#p": ["<pubkey>"], "#t": ["buzz:mentions"], "since": 1760000000}]
+```
+
+The relay removes the marker before it matches events, because events do not
+carry it. Any other `#t` value stays a constraint on the events. `since` and
+`until` work as in NIP-01. `limit` does too, except that the relay clamps it to
+`max_history_limit` (a missing `limit` is that value too): see "Limits and
+costs".
+
+The REQ is the only filter of its subscription. A REQ that mixes this filter
+with any other, or that breaks a rule above, or that exceeds a limit, ends
+with `["CLOSED", <sub id>, "invalid: ..."]` or `"restricted: ..."` and
+registers nothing. A relay that has this extension but has serving turned off
+(and so does not list it in NIP-11) answers a marked REQ with
+`"unsupported: live mention subscriptions are not enabled"`.
+
+A connection may hold `max_subscriptions_per_connection` such subscriptions at
+once. A REQ with an ID already in use replaces that subscription and does not
+count twice.
+
+Filters without the marker behave as before.
+
+## What is delivered
+
+Live: each event of the listed kinds that has a `p` tag naming one of the
+filter's pubkeys, from every channel the reader may read. An event of those
+kinds with no channel (a community-global event) is delivered too, because
+history returns it for the same filter; it follows the relay's rules for
+community-global events.
+
+History: the same filter, without the marker, in the same REQ. The relay
+registers live delivery before it reads history, so no mention falls between
+the two, then sends EOSE, as NIP-01 does. As in any NIP-01 REQ, this
+overlaps: a live EVENT can arrive before EOSE, and an event committed while
+history is read can arrive in both history and live. A client MUST
+deduplicate by event ID across history and live.
+
+"May read" is the set that history uses for the same filter: the channels the
+reader has access to, narrowed to a scoped token's channels. So an addressed
+subscription receives nothing from a private channel the reader is not in, a
+named-only channel such as a system channel, or an unlisted open channel.
+The relay checks this for every delivery, so a removal ends delivery as soon
+as the relay's caches see it (see below).
+
+Outside that overlap, a live event is delivered once to each subscription ID.
+The same event can reach one connection through several subscription IDs,
+once for each.
+
+## Readiness and link loss
+
+Before the relay replays history it confirms that live delivery is in place on
+every node-to-node link it needs. If it cannot, it sends `["CLOSED", <sub id>,
+"error: live mention delivery unavailable"]` and no history, so that a client
+does not take a replay with a gap behind it as complete. It sends the same
+`CLOSED`, with no `EOSE`, whenever it cannot read that history completely,
+including when the read runs out of time (see the costs below). The client
+may send the REQ again.
+
+Some losses after EOSE the relay can see and ends the subscription or the
+connection for, so the client replays history from a `since` before the loss:
+
+- A lost link to its message bus: `["CLOSED", <sub id>, "error: live delivery
+  interrupted; resubscribe"]` for every subscription whose delivery was
+  confirmed before the loss. A subscription confirmed after the link came
+  back, including one that replaced a closed subscription of the same ID, is
+  not affected. A CLOSED refers to the subscription that existed when the
+  relay ended it, never to a later one with the same ID. If the relay cannot
+  queue the CLOSED it ends the connection instead.
+- A live mention frame that the relay cannot queue to the client because its
+  send buffer is full ends that subscription: the relay sends nothing more
+  for it and, once the buffer has room, `["CLOSED", <sub id>, "error: live
+  delivery interrupted; resubscribe"]`. The connection's other subscriptions
+  are not affected. If no room comes within 2 seconds the relay ends the
+  connection instead, as it does for a history EVENT or the EOSE of the
+  replay that still finds no room after waiting 2 seconds. Either way the
+  client replays history when it resubscribes.
+
+Other losses are not signalled. When the relay's own delivery falls behind (it
+lags the message bus, a delivery queue is full, or a delivery runs past its
+time bound) it drops events from other nodes without telling any
+subscription, and a mention it failed to publish to its other nodes is lost
+the same way (see below). A client MUST therefore keep a periodic read of
+history for the same filter as a safety net, deduplicating by event ID. That
+read is a REQ or a `POST /query`, and it MUST leave the `buzz:mentions` marker
+out of its filter: only a WebSocket REQ understands the marker, and `POST
+/query` treats it as an ordinary `#t` constraint that no event satisfies, so
+the read would return nothing.
+
+After a `["CLOSED", <sub id>, "error: live mention delivery unavailable"]`
+or an `error: live delivery interrupted; resubscribe`, or after its
+connection ends, a client MUST resubscribe with jittered, capped exponential
+backoff, so that a fleet-wide reconnect does not arrive at once, and rely on
+its periodic history read until the new subscription is live. Live mentions
+can stay unavailable for as long as the relay's read replicas lag (see the
+costs below), so a client MUST NOT stretch that read while it has no live
+subscription.
+
+## Limits and costs
+
+- At most 256 `#p` values per filter and 4 such subscriptions per connection.
+  These are independent of the relay's other subscription limits.
+- Mentions are delivered through a dedicated index, so one subscription costs
+  one index entry per (kind, pubkey), at most 1024 per filter.
+- A relay that holds an addressed subscription receives every mention of the
+  listed kinds in the communities of those subscriptions, and drops the ones
+  nobody on it asked for before it queues them.
+- Each such REQ replays at most `max_history_limit` events (200 on a relay
+  with the default 1000-frame send buffer; less if the operator configures a
+  buffer under 1000, never more), newest first. A `limit` above it, or none,
+  is clamped to it, like any NIP-01 relay clamps. The cap is headroom, not an
+  exact fit: it keeps the replays of the subscriptions a connection may hold
+  well inside the send buffer that the connection's other backfills share, and
+  a replay frame that still finds the buffer full waits for room (see above)
+  before the connection ends. A client that gets a full page keeps the live
+  REQ open and reads the history separately, with `POST /query` requests that
+  leave out the `buzz:mentions` marker. A REQ would not do: with no `#h` it
+  also delivers live events, which can arrive among its page before EOSE. The
+  first query uses the same `since` as the marked REQ. Each later one adds
+  `until` set to the `created_at` of the previous history-only page's last row
+  and `before_id` set to its `id`. A cursor never comes from a REQ's frames: a
+  live EVENT taken as the last row would skip the rows between it and the real
+  one. The last row is the last in the order received: the oldest `created_at`
+  and, among rows with that `created_at`, the highest `id`. `before_id` is 64
+  hex characters; both fields go in the filter object, and `before_id` without
+  `until` is rejected. `until` alone includes its own second, so
+  timestamp-only paging could return the same full page again. The client
+  repeats from the last row of each page and stops on a short page,
+  deduplicating by event ID.
+- Each such REQ reads its history only from a database replica that has
+  replayed every write committed before live delivery was in place, so a
+  lagging replica cannot drop a mention from both the history and the live
+  stream. This can add up to about two of the relay's replica heartbeat
+  intervals to the history page during a reconnect. When no such replica is
+  available in time, the relay does not fall back to its primary database: it
+  ends the subscription with the retryable `CLOSED` from "Readiness and link
+  loss", and the client resubscribes with backoff. A relay with no replica
+  reads its primary, as for every other read.
+
+## Limits of this extension
+
+- It is available on WebSocket REQ only. COUNT and `POST /query` treat
+  `buzz:mentions` as an ordinary `#t` value.
+- Revocation is bounded by the relay's caches: a removed member can receive a
+  mention for up to 10 seconds on a node that missed the invalidation, and for
+  up to 1 second after an open channel becomes unlisted.
+- A mention the relay failed to publish to its other nodes is not retried and
+  nothing tells the client: a client on another node finds it on its next read
+  of history.
+
+## Deployment
+
+All relays publish each mention to its community's addressed topic, whether or not they
+serve the extension. Roll out in two steps:
+
+1. Deploy the publishing code to every relay.
+2. Set `BUZZ_LIVE_MENTIONS_ENABLED=true`. This turns on serving and the NIP-11
+   advertisement.
+
+If a relay serves the extension while another still runs older code, mentions
+posted through the older relay reach clients only after a read of history.
