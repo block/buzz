@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -319,6 +320,86 @@ fn agent_record_revision(event: &Event) -> Result<RevisionSpec, IngestError> {
     parse_expected_revision(event)?.ok_or_else(|| {
         IngestError::Rejected("invalid: an agent record needs an expected-revision tag".into())
     })
+}
+
+/// Store a NIP-33 event, keyed by (kind, pubkey, d tag).
+///
+/// Returns the live event and whether this one was newly stored.
+///
+/// Boxed here rather than by the caller, to keep it out of the frame of
+/// `ingest_event_in_mode`. Accepting a scheduled message runs that function
+/// inside itself, and in a debug build two of its frames nearly fill a worker's
+/// 2 MiB stack.
+fn replace_parameterized<'a>(
+    tenant: &'a TenantContext,
+    state: &'a AppState,
+    event: &'a Event,
+    channel_id: Option<Uuid>,
+) -> BoxFuture<'a, Result<(buzz_core::StoredEvent, bool), IngestError>> {
+    Box::pin(async move {
+        if event_kind_u32(event) == KIND_PRIVATE_MANAGED_AGENT {
+            return replace_agent_record(tenant, state, event).await;
+        }
+        let d_tag = buzz_db::event::extract_d_tag(event).unwrap_or_default();
+        if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
+            return Err(IngestError::Rejected(format!(
+                "invalid: d tag too long ({} bytes, max {})",
+                d_tag.len(),
+                buzz_db::event::D_TAG_MAX_LEN,
+            )));
+        }
+        state
+            .db
+            .replace_parameterized_event(
+                buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
+                event,
+                &d_tag,
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))
+    })
+}
+
+/// Store an agent record only if it replaces the version it names.
+///
+/// Returns the live record and whether this event was newly stored.
+async fn replace_agent_record(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Result<(buzz_core::StoredEvent, bool), IngestError> {
+    use buzz_db::replaceable::{
+        ParameterizedReplacePrecondition as Precondition, ParameterizedReplaceStatus as Status,
+    };
+    let revision = agent_record_revision(event)?;
+    let agent = buzz_db::event::extract_d_tag(event).unwrap_or_default();
+    let result = state
+        .db
+        .replace_parameterized_event_checked(
+            buzz_db::Scope::Home(tenant.community()),
+            event,
+            &agent,
+            match &revision {
+                RevisionSpec::NoHead => Precondition::ExpectNoHead,
+                RevisionSpec::Head(id) => Precondition::ExpectedRevision(id),
+            },
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+    let conflict = match result.status {
+        Status::Inserted => return Ok((result.event, true)),
+        Status::Duplicate => return Ok((result.event, false)),
+        Status::RevisionMissing => "conflict: agent record revision does not exist",
+        Status::RevisionMismatch => "conflict: agent record changed since it was loaded",
+        // Never "duplicate:", which would tell the writer it won.
+        Status::Superseded => "conflict: agent record must be dated later than the one it replaces",
+        Status::ReplayOnlyMiss => {
+            return Err(IngestError::Internal(
+                "error: replay-only replacement was not requested".into(),
+            ));
+        }
+    };
+    Err(IngestError::CanvasConflict(conflict.into()))
 }
 
 /// How the HTTP caller authenticated (for [`IngestAuth::Http`]).
@@ -4660,69 +4741,8 @@ async fn ingest_event_in_mode(
             &stored_announcement,
         ));
         (stored_announcement.event, stored_announcement.inserted)
-    } else if kind_u32 == KIND_PRIVATE_MANAGED_AGENT {
-        use buzz_db::replaceable::{
-            ParameterizedReplacePrecondition as Precondition, ParameterizedReplaceStatus as Status,
-        };
-        let revision = agent_record_revision(&event)?;
-        let agent = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
-        let result = state
-            .db
-            .replace_parameterized_event_checked(
-                buzz_db::Scope::Home(tenant.community()),
-                &event,
-                &agent,
-                match &revision {
-                    RevisionSpec::NoHead => Precondition::ExpectNoHead,
-                    RevisionSpec::Head(id) => Precondition::ExpectedRevision(id),
-                },
-            )
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
-        match result.status {
-            Status::Inserted => (result.event, true),
-            Status::Duplicate => (result.event, false),
-            Status::RevisionMissing => {
-                return Err(IngestError::CanvasConflict(
-                    "conflict: agent record revision does not exist".into(),
-                ));
-            }
-            Status::RevisionMismatch => {
-                return Err(IngestError::CanvasConflict(
-                    "conflict: agent record changed since it was loaded".into(),
-                ));
-            }
-            // Never "duplicate:", which would tell the writer it won.
-            Status::Superseded => {
-                return Err(IngestError::CanvasConflict(
-                    "conflict: agent record must be dated later than the one it replaces".into(),
-                ));
-            }
-            Status::ReplayOnlyMiss => {
-                return Err(IngestError::Internal(
-                    "error: replay-only replacement was not requested".into(),
-                ));
-            }
-        }
     } else if is_parameterized_replaceable(kind_u32) {
-        // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
-        let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
-        if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
-            return Err(IngestError::Rejected(format!(
-                "invalid: d tag too long ({} bytes, max {})",
-                d_tag.len(),
-                buzz_db::event::D_TAG_MAX_LEN,
-            )));
-        }
-        state
-            .db
-            .replace_parameterized_event(
-                buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
-                &event,
-                &d_tag,
-            )
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        replace_parameterized(tenant, state, &event, channel_id).await?
     } else if let Some(spec) = canvas_revision_spec.as_ref() {
         // Canvas write carrying an optimistic-concurrency precondition. Plain
         // canvas writes (no `expected-revision` tag) fall through to the generic
