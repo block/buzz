@@ -772,6 +772,11 @@ pub async fn handle_admitted_req(
             if addressed {
                 push_remaining_tag_values(&mut params, filter);
             }
+            // Only the pair read: the marker alone matches `#p` as on a relay
+            // without group mentions.
+            if by_groups {
+                push_literal_p_tag(&mut params, filter);
+            }
             params.git_reader = git_metadata_reader(
                 params.kinds.as_deref(),
                 &pubkey,
@@ -1863,28 +1868,17 @@ fn filter_to_query_params(
 ///
 /// Each tag is the exact NIP-01 match the post-filter makes (tag name, first
 /// value in the set), through the same GIN-prefiltered containment as
-/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e` and `#a`,
-/// which `filter_to_query_params` already matches; a `#d` it already pushed;
-/// and a multi-value `#p`, which the post-filter reads without a workflow's
-/// owner attribution, so a plain tag match would not be the same predicate.
-///
-/// A single `#p` joins the mention index, which stores the signed value
-/// lowercased, while the post-filter compares it as signed. So it is also
-/// matched literally, minus a workflow's owner attribution
-/// ([`EventQuery::p_tag_literal`]); otherwise a newer event whose only `p` is
-/// the reader's key in capitals would join, take a page slot, and be dropped
-/// afterwards.
+/// `tag_values` elsewhere. Left out: `#h`, the channel scope; `#e`, `#a` and a
+/// single `#p`, which `filter_to_query_params` already matches (the pair read
+/// adds [`push_literal_p_tag`]); a `#d` it already pushed; and a multi-value
+/// `#p`, which the post-filter reads without a workflow's owner attribution,
+/// so a plain tag match would not be the same predicate.
 pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter) {
     for (key, values) in &filter.generic_tags {
         let name = key.to_string();
         let pushed = match key.as_char() {
             'h' | 'e' | 'a' => true,
-            'p' if key.is_lowercase() => {
-                if values.len() == 1 {
-                    query.p_tag_literal = values.iter().next().map(ToString::to_string);
-                }
-                true
-            }
+            'p' if key.is_lowercase() => true,
             'd' if key.is_lowercase() => {
                 query.d_tag.is_some() || query.d_tags.is_some() || query.d_tag_values.is_some()
             }
@@ -1902,6 +1896,19 @@ pub(crate) fn push_remaining_tag_values(query: &mut EventQuery, filter: &Filter)
         query
             .tag_values
             .push((name, values.iter().map(|value| value.to_string()).collect()));
+    }
+}
+
+/// Match a single `#p` of the pair read literally too, before `LIMIT`. The
+/// mention index it joins stores the signed value lowercased, while the
+/// post-filter compares it as signed, minus a workflow's owner attribution
+/// ([`EventQuery::p_tag_literal`]). Without this a newer event whose only `p`
+/// is the reader's key in capitals would join, take a page slot, and be
+/// dropped afterwards.
+pub(crate) fn push_literal_p_tag(query: &mut EventQuery, filter: &Filter) {
+    let p = nostr::SingleLetterTag::lowercase(nostr::Alphabet::P);
+    if let Some(values) = filter.generic_tags.get(&p).filter(|v| v.len() == 1) {
+        query.p_tag_literal = values.iter().next().map(ToString::to_string);
     }
 }
 
@@ -6272,5 +6279,24 @@ mod tests {
         let count = query.tag_values.len();
         push_remaining_tag_values(&mut query, &filter);
         assert_eq!(query.tag_values.len(), count);
+    }
+
+    /// Only the pair read matches a single `#p` literally: the marker alone
+    /// pushes its other tags and leaves `#p` as it is without group mentions.
+    /// Mutation: set `p_tag_literal` in `push_remaining_tag_values`, or for a
+    /// multi-value `#p` → RED.
+    #[test]
+    fn only_the_pair_read_matches_a_single_p_tag_literally() {
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::nil());
+        let relay = nostr::Keys::generate().public_key();
+        for (values, literal) in [(vec!["a"], Some("a".to_owned())), (vec!["a", "b"], None)] {
+            let filter: Filter =
+                serde_json::from_value(serde_json::json!({"kinds": [9], "#p": values})).unwrap();
+            let mut query = filter_to_query_params(&filter, None, community, &relay);
+            push_remaining_tag_values(&mut query, &filter);
+            assert_eq!(query.p_tag_literal, None);
+            push_literal_p_tag(&mut query, &filter);
+            assert_eq!(query.p_tag_literal, literal);
+        }
     }
 }

@@ -2690,8 +2690,8 @@ enum Newer {
     /// mention with it.
     Direct,
     /// The marker alone (no groups): a newer direct mention without the extra
-    /// `#t`, over an older direct mention with it. Not the pair read, so its
-    /// page is main's.
+    /// `#t`, over an older direct mention with it. Not the pair read, so it
+    /// is checked on the REQ alone, as on a relay without group mentions.
     DirectOnly,
 }
 
@@ -2734,21 +2734,14 @@ async fn short_page_case(newer: Newer) {
     let mut reader = Reader::connect(&f, &bob, None);
     let frames = reader.req(&f, "s", vec![filter.clone()]).await;
     assert!(matches!(frames.last(), Some(Frame::Eose)), "{frames:?}");
-    if matches!(newer, Newer::DirectOnly) {
-        // The marker alone is not the pair read: its generic tags stay with
-        // the post-filter after the page is cut, exactly as on a relay
-        // without group mentions, so the newer mention that fails the `#t`
-        // takes the only slot and the page is empty. That short page is a
-        // separate fix; this pins that the pair read's pushdown does not
-        // change the marker-alone read.
-        assert!(ids(&frames).is_empty(), "{frames:?} wanted={wanted}");
-        return;
-    }
     assert_eq!(
         id_set(ids(&frames)),
         id_set(vec![wanted.clone()]),
         "{frames:?}"
     );
+    if matches!(newer, Newer::DirectOnly) {
+        return;
+    }
 
     let body = serde_json::to_vec(&[filter]).expect("body");
     let Json(page) =
@@ -2780,13 +2773,12 @@ async fn a_newer_direct_mention_that_fails_a_tag_does_not_hide_an_older_group_on
     short_page_case(Newer::Direct).await;
 }
 
-/// The marker alone is left as on main: its generic tags are not pushed, so
-/// the page is short (a separate fix).
-/// Mutation: push the tags for every addressed read, not only the pair →
-/// the page is no longer main's → RED.
+/// With group mentions on, the marker alone also fills its page, as it does
+/// with them off (`a_newer_mention_that_fails_a_tag_does_not_hide_an_older_one`).
+/// Mutation: push the tags for the pair only → the page is empty → RED.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn the_marker_alone_keeps_its_generic_tags_for_the_post_filter() {
+async fn the_marker_alone_evaluates_its_tags_before_the_limit() {
     short_page_case(Newer::DirectOnly).await;
 }
 

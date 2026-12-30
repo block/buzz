@@ -208,6 +208,7 @@ async fn build_query(
         crate::handlers::req::build_event_query_from_filter(filter, reader, None, state, community)
             .await;
     crate::handlers::req::push_remaining_tag_values(&mut query, filter);
+    crate::handlers::req::push_literal_p_tag(&mut query, filter);
     crate::handlers::req::apply_channel_scope_to_query(&mut query, filter, None, accessible);
     query.reader = Some(reader.to_vec());
     query.before_id = before_id.cloned();
