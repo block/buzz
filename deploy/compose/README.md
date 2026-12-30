@@ -43,7 +43,9 @@ Some databases need one stop at an earlier image. If `.env` does not set
 0.3.0, run [the cleanup script from the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#after-you-upgrade-remove-reactions-and-edits-that-old-deletions-left-live)
 once before you upgrade. It removes reactions and edits that were deleted back
 then but are still live in the database. If you skip it, 0.5.0 can show them
-again.
+again. See
+[the 0.5.0 release notes](https://github.com/block/buzz/blob/relay-v0.5.0/crates/buzz-relay/CHANGELOG.md#relay-v050)
+for what else changes.
 
 ## Production notes
 
