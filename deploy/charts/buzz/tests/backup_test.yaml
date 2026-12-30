@@ -229,7 +229,7 @@ tests:
       backup.create.run: once
     asserts:
       - failedTemplate:
-          errorMessage: "backup.create.run, backup.restore.id and backup.relayAccess require image.tag or image.digest naming a relay build with backups: the chart's default appVersion image (relay 0.4.0) has none."
+          errorMessage: "backup.create.run, backup.restore.id and backup.relayAccess require image.tag or image.digest naming a relay build with backups: the chart's default image has none."
         template: templates/secret-chart.yaml
 
   - it: refuses backup routes on the chart's default image

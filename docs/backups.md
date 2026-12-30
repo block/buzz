@@ -3,7 +3,7 @@
 `buzz-admin backup` copies a whole relay deployment: the PostgreSQL database
 and every stored object in the bucket. Git repositories live in the bucket, so
 they come with it; the `/data/git` cache is rebuilt and is not backed up.
-Backups need a relay image newer than 0.4.0, whose `buzz-admin` has no `backup` command.
+Backups need a relay image newer than 0.5.0, whose `buzz-admin` has no `backup` command.
 
 ## Commands
 
