@@ -22,8 +22,8 @@ use tokio::process::Command;
 use buzz_core::tenant::CommunityId;
 use buzz_git_gate as gate;
 
-/// A larger commit object is not read, and its ref's signatures are unknown.
-const MAX_COMMIT_BYTES: u64 = 1 << 20;
+/// A larger commit object is not verified, and its ref's signatures are unknown.
+pub(super) const MAX_COMMIT_BYTES: u64 = 1 << 20;
 /// Objects verified per blocking task, by bytes.
 const VERIFY_BATCH_BYTES: usize = 4 << 20;
 const CACHE_ENTRIES: u64 = 65_536;

@@ -475,16 +475,22 @@ fn latest_approvals(rows: &[EvidenceRow]) -> Vec<&EvidenceRow> {
 }
 
 /// Explain a refused ref without suggesting a retry for a permanent limit.
-fn incomplete_reason(over_budget: bool, read: &RefSignatures) -> String {
+fn incomplete_reason(kind: UpdateKind, over_budget: bool, read: &RefSignatures) -> String {
     use super::introducers::{MAX_BROUGHT, MAX_WALKED};
     if over_budget {
-        format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). Land in smaller steps")
+        let advice = if kind == UpdateKind::Create {
+            "Create the ref at an older commit, then advance it in smaller steps"
+        } else {
+            "Land in smaller steps"
+        };
+        format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). {advice}")
     } else if read
         .commits
         .iter()
         .any(|(_, o)| matches!(o, signers::Outcome::TooLarge))
     {
-        "cannot verify all commit signers: a commit object exceeds 1 MiB. Reduce the commit object size".into()
+        let limit = signers::MAX_COMMIT_BYTES / (1 << 20);
+        format!("cannot verify all commit signers: a commit object exceeds {limit} MiB. Reduce the commit object size")
     } else {
         "cannot verify all commit signers: failed to read a commit. Try again".into()
     }
@@ -726,7 +732,7 @@ fn assemble(
                         && (gate::has_rule(&input, c, gate::Req::Review)
                             || gate::has_rule(&input, c, gate::Req::SignedCommits)) =>
                     {
-                        incomplete_reason(walked.is_none(), read)
+                        incomplete_reason(u.kind, walked.is_none(), read)
                     }
                     None => "governance requirements are not met".into(),
                 };

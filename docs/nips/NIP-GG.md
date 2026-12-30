@@ -182,9 +182,10 @@ blob or tree brings no commits and satisfies this requirement. Only a NIP-GS com
 signature satisfies it; an OpenPGP, SSH or X.509 signature does not, and a
 NIP-GS owner attestation neither satisfies nor alters it. It proves each
 commit is intact under some key, not that the key belongs to a member. A relay
-that cannot list or read every such commit MUST refuse the update. So adopting
-the rule on a ref pattern whose existing history is unsigned refuses every new
-matching ref, and a relay MAY bound how many commits it reads per update.
+that cannot list or read every such commit MUST refuse the update. A relay
+MAY bound how many commits it reads per update. Under this rule, the relay
+MUST refuse a new matching ref if its tip reaches any unsigned commit.
+Unsigned history unreachable from that tip does not affect the new ref.
 
 A verified signer is the author of what it signed. Wherever approvals must be
 independent, an approval by a signer of a commit the update brings, or by an

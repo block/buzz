@@ -424,8 +424,8 @@ documented as unsupported:
   cannot cover them. Once the push budget is spent, each later ref that
   may gain commits is incomplete without a walk, and a deletion stays
   known to gain nothing. Earlier completed walks retain their coverage.
-  A commit object larger than 1 MiB is not read; it counts as
-  unreadable, so its ref is incomplete too.
+  A commit object larger than 1 MiB is not verified. The relay records it
+  as unreadable and marks its ref incomplete.
   An incomplete walk or unreadable object withholds independent approval
   credit for that ref and denies when signed commits are required. A newly
   created ref brings its whole reachable history into scope. A large

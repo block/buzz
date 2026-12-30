@@ -5901,18 +5901,20 @@ mod external_infra {
         let fresh = add_reviewer().await;
         let history = git(push.path(), &["rev-list", "--reverse", &tip]).await;
         let commits: Vec<_> = history.lines().collect();
-        for (name, base, at, over) in [
+        for (name, base, at, over, advice) in [
             (
                 "refs/heads/main",
                 x.as_str(),
                 commits[commits.len() - 2],
                 tip.as_str(),
+                "Land in smaller steps",
             ),
             (
                 "refs/heads/release",
                 "0000000000000000000000000000000000000000",
                 commits[MAX_BROUGHT - 1],
                 commits[MAX_BROUGHT],
+                "Create the ref at an older commit, then advance it in smaller steps",
             ),
         ] {
             for head in [over, at] {
@@ -5928,7 +5930,7 @@ mod external_infra {
                     panic!("{name} over the limit: {verdict:?}");
                 };
                 assert_eq!(denials[0].ref_name, name);
-                assert_eq!(denials[0].reason, format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). Land in smaller steps"));
+                assert_eq!(denials[0].reason, format!("cannot verify all commit signers: walk limit exceeded ({MAX_BROUGHT} commits per ref, {MAX_WALKED} per push). {advice}"));
                 let refused: serde_json::Value = sqlx::query_scalar(
                     "SELECT detail FROM audit_log WHERE community_id=$1 AND object_id=$2 AND action='git_refused' ORDER BY seq DESC LIMIT 1",
                 ).bind(community.as_uuid()).bind(repo.to_string()).fetch_one(&f.pool).await.unwrap();
