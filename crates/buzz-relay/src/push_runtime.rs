@@ -341,9 +341,10 @@ impl<'a> Recipients<'a> {
     }
 }
 
-/// The most lease authors looked up one by one, about four buffers each. Past
-/// this, one read of every lease in a community of thousands costs less. It
-/// also bounds what a sender's `p` tags can add to the read.
+/// The most channel members and mentioned people whose leases are looked up
+/// one by one, about four buffers each. Past this, one read of every lease in
+/// a community of thousands costs less. It also bounds what a sender's `p`
+/// tags can add to the read.
 const MAX_LEASE_AUTHORS: usize = 1_000;
 
 /// The lease authors `batch` can wake, or `None` to read everyone's leases.
@@ -354,7 +355,7 @@ const MAX_LEASE_AUTHORS: usize = 1_000;
 /// [`MAX_LEASE_AUTHORS`].
 fn wakeable_authors(
     batch: &buzz_db::push::ClaimedMatchBatch,
-    members: &HashSet<(uuid::Uuid, Vec<u8>)>,
+    members: &[(uuid::Uuid, Vec<u8>)],
     listed: &HashSet<uuid::Uuid>,
     groups_enabled: bool,
 ) -> Option<Vec<Vec<u8>>> {
@@ -368,19 +369,24 @@ fn wakeable_authors(
         {
             return None;
         }
-        authors.extend(
-            mentioned_readers(&job.event.event)
-                .into_iter()
-                // Matching compares lowercase hex, so nothing else can match.
-                .filter(|reader| buzz_core::membership_authority::is_lower_hex_key(reader))
-                .filter_map(|reader| hex::decode(reader).ok()),
-        );
+        for reader in mentioned_readers(&job.event.event) {
+            // Matching compares lowercase hex, so nothing else can match.
+            if !buzz_core::membership_authority::is_lower_hex_key(reader) {
+                continue;
+            }
+            authors.extend(hex::decode(reader).ok());
+            if authors.len() > MAX_LEASE_AUTHORS {
+                return None;
+            }
+        }
     }
-    (authors.len() <= MAX_LEASE_AUTHORS).then(|| authors.into_iter().collect())
+    Some(authors.into_iter().collect())
 }
 
 /// Load what one batch's jobs share. The channels' members come first, so the
 /// leases read are only those the batch could wake, not the whole community's.
+/// Channels with more than [`MAX_LEASE_AUTHORS`] members take the opposite
+/// order: every lease, then which of their authors are members.
 async fn load_match_context(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
@@ -392,12 +398,13 @@ async fn load_match_context(
         .collect();
     channels.sort_unstable();
     channels.dedup();
-    let memberships = state
+    let members = state
         .db
-        .members_with_push_leases(Scope::Channels(batch.community, channels.to_vec()))
-        .await?
-        .into_iter()
-        .collect();
+        .active_members_up_to(
+            Scope::Channels(batch.community, channels.to_vec()),
+            MAX_LEASE_AUTHORS,
+        )
+        .await?;
     let listed = state
         .db
         .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
@@ -405,13 +412,29 @@ async fn load_match_context(
         .into_iter()
         .collect();
     let groups_enabled = state.config.mentionable_groups;
+    let authors = members
+        .as_deref()
+        .and_then(|members| wakeable_authors(batch, members, &listed, groups_enabled));
     let leases = state
         .db
-        .active_push_match_leases(
-            Scope::Community(batch.community),
-            wakeable_authors(batch, &memberships, &listed, groups_enabled).as_deref(),
-        )
+        .active_push_match_leases(Scope::Community(batch.community), authors.as_deref())
         .await?;
+    let members = match members {
+        Some(members) => members,
+        None => {
+            let mut authors: Vec<Vec<u8>> =
+                leases.iter().map(|lease| lease.author.clone()).collect();
+            authors.sort_unstable();
+            authors.dedup();
+            state
+                .db
+                .membership_pairs(
+                    Scope::Channels(batch.community, channels.to_vec()),
+                    &authors,
+                )
+                .await?
+        }
+    };
     let named_only = NamedOnlyChannels::from_typed(
         state
             .db
@@ -421,7 +444,7 @@ async fn load_match_context(
     Ok(MatchContext {
         skip_agents_only: state.config.push_skip_agents_only_enabled,
         leases,
-        memberships,
+        memberships: members.into_iter().collect(),
         named_only,
         listed,
         groups_enabled,
@@ -1633,10 +1656,9 @@ mod tests {
                 claim_id: uuid::Uuid::new_v4(),
                 jobs,
             };
-            let members = [(private, member.clone())].into_iter().collect();
             wakeable_authors(
                 &batch,
-                &members,
+                &[(private, member.clone())],
                 &[listed].into_iter().collect(),
                 groups_enabled,
             )
@@ -3095,6 +3117,8 @@ mod postgres_tests {
     /// the mention check at delivery → RED (the plain message delivers); drop
     /// the mentioned readers from `wakeable_authors`, or make it return `None`
     /// always or never → RED.
+    /// A channel with more members than are looked up one by one still wakes
+    /// them. Mutation: load no memberships for it → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn nonmember_mentions_wake_only_in_listed_channels() {
@@ -3295,6 +3319,26 @@ mod postgres_tests {
             !authorizes(0, open).await,
             "a channel that turned private stops the wake"
         );
+
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey) \
+             SELECT $1, $2, sha256(convert_to('large-' || i, 'UTF8')) \
+             FROM generate_series(1, $3) AS i UNION ALL SELECT $1, $2, $4",
+        )
+        .bind(community.as_uuid())
+        .bind(private)
+        .bind(super::MAX_LEASE_AUTHORS as i32)
+        .bind(&outsider_bytes)
+        .execute(state.db.pool())
+        .await
+        .expect("a large channel");
+        let (context, members) = context_and_members(&state, &batch).await;
+        let woken: Vec<usize> = batch
+            .jobs
+            .iter()
+            .map(|job| match_both(job, &context, &members).expect("match").len())
+            .collect();
+        assert_eq!(woken, vec![0, 0, 1, 0, 0], "a large channel's member");
     }
 
     /// Real rows, a group of thousands: matching reads at most

@@ -2246,18 +2246,17 @@ mod postgres_tests {
     /// Thousands of people in a community have push, and a message goes to a
     /// channel with a few of them. The two reads the matcher makes for it cost
     /// what the channel costs, under a custom plan and under the generic one a
-    /// cached statement can switch to: an active reader with a lease comes
-    /// back, and a former member, a writer, a member without a lease and a
-    /// deleted channel's member do not. The lease read then returns only the
-    /// authors it was given, still without the inactive ones.
-    /// Mutations: look up every lease author's membership instead of the
-    /// channel's members, drop the removed, writer, deleted or lease
-    /// condition or its OFFSET 0, or drop `author = ANY($2)` or make it
-    /// optional → RED.
+    /// cached statement can switch to. The members read returns active
+    /// readers, not a former member, a writer or a deleted channel's member,
+    /// and for a channel over the limit it says so and stops early. The lease
+    /// read returns only the authors it was given, still without the inactive
+    /// ones.
+    /// Mutations: drop the removed, writer or deleted condition, the LIMIT or
+    /// its extra row, or drop `author = ANY($2)` or make it optional → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_small_channels_push_reads_do_not_grow_with_the_community() {
-        use crate::channel_members::{members_with_push_leases, MEMBERS_WITH_PUSH_LEASES_SQL};
+        use crate::channel_members::{active_members_up_to, ACTIVE_MEMBERS_UP_TO_SQL};
 
         /// Enough leases that scanning them all costs more than `MAX_BUFFERS`:
         /// a page holds about 35.
@@ -2266,8 +2265,8 @@ mod postgres_tests {
         const MAX_BUFFERS: i64 = 200;
         let pool = setup_pool().await;
         let community = make_community(&pool).await;
-        let (live, deleted) = (Uuid::new_v4(), Uuid::new_v4());
-        for channel in [live, deleted] {
+        let (live, deleted, large) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for channel in [live, deleted, large] {
             sqlx::query(
                 "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by, deleted_at) \
                  VALUES ($1, $2, $2::text, 'stream', 'open', $3, CASE WHEN $4 THEN now() END)",
@@ -2321,8 +2320,8 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .expect("disable an endpoint");
-        // Strangers: a lease each, in other channels of 100. The planner
-        // expects as many members here, enough to prefer reading every lease.
+        // Strangers: a lease each, all in one large channel and in others of
+        // 100, so the planner expects many members in the small one too.
         sqlx::query(
             "WITH strangers AS ( \
                  SELECT i / 100 AS n, sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
@@ -2335,6 +2334,7 @@ mod postgres_tests {
              ), members AS ( \
                  INSERT INTO channel_members (community_id, channel_id, pubkey) \
                  SELECT $1, id, pubkey FROM strangers JOIN elsewhere USING (n) \
+                 UNION ALL SELECT $1, $5, pubkey FROM strangers \
              ) \
              INSERT INTO push_leases (community_id, author, installation_id, source_event_id, \
                  source_created_at, generation, active, endpoint_hash, endpoint_grant, max_class, \
@@ -2346,21 +2346,36 @@ mod postgres_tests {
         .bind(STRANGERS)
         .bind(person(9))
         .bind(i64::MAX / 2)
+        .bind(large)
         .execute(&pool)
         .await
         .expect("insert strangers");
+        // Vacuumed too, as autovacuum does, so the index alone can answer.
         for table in ["channels", "channel_members", "push_leases"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM ANALYZE {table}")))
                 .execute(&pool)
                 .await
-                .expect("analyze");
+                .expect("vacuum");
         }
 
-        let mut pairs = members_with_push_leases(&pool, community, &[live, deleted])
+        let mut pairs = active_members_up_to(&pool, community, &[live, deleted], 3)
             .await
-            .expect("members");
+            .expect("members")
+            .expect("as many as the limit");
         pairs.sort();
-        assert_eq!(pairs, vec![(live, reader.clone()), (live, quiet.clone())]);
+        assert_eq!(
+            pairs,
+            [&reader, &quiet, &no_lease].map(|member| (live, member.clone()))
+        );
+        for (channel, max) in [(live, 2), (large, 1_000)] {
+            assert_eq!(
+                active_members_up_to(&pool, community, &[channel], max)
+                    .await
+                    .expect("members"),
+                None,
+                "over the limit is not a partial list"
+            );
+        }
         let authors: Vec<Vec<u8>> = pairs.into_iter().map(|(_, author)| author).collect();
         let leases = active_match_leases(&pool, community, Some(&authors))
             .await
@@ -2393,8 +2408,13 @@ mod postgres_tests {
         let reads = [
             (
                 "push_members",
-                MEMBERS_WITH_PUSH_LEASES_SQL,
-                format!("{scope}, ARRAY['{live}'::uuid]"),
+                ACTIVE_MEMBERS_UP_TO_SQL,
+                format!("{scope}, ARRAY['{live}'::uuid], 1001"),
+            ),
+            (
+                "push_members_of_a_large_channel",
+                ACTIVE_MEMBERS_UP_TO_SQL,
+                format!("{scope}, ARRAY['{large}'::uuid], 1001"),
             ),
             (
                 "push_leases_of",
@@ -2433,7 +2453,7 @@ mod postgres_tests {
                     .sum::<i64>();
                 assert!(
                     buffers <= MAX_BUFFERS,
-                    "{name}, {mode}: {buffers} buffers for a channel of four: {plan:#}"
+                    "{name}, {mode}: {buffers} buffers: {plan:#}"
                 );
             }
         }
