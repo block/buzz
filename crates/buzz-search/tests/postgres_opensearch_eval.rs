@@ -1678,6 +1678,29 @@ async fn the_monitor_counts_an_enabled_communitys_scores_from_zero() {
     };
     assert!(checks("pass") > 0.0);
     assert_eq!(checks("fail"), 0.0);
+    // A check on live messages is no check on the canary.
+    let report = world.invariants().await;
+    for (source, label) in [(Source::Canary, "canary"), (Source::Live, "live")] {
+        let of = [("backend", "opensearch"), ("source", label)];
+        let counted = total(&done, "buzz_search_invariant_checks_total", &of);
+        assert!(counted > 0.0, "{label}");
+        for rule in Invariant::ALL {
+            let checked = report.counts.iter().any(|counts| {
+                (counts.source, counts.engine) == (source, Engine::OpenSearch)
+                    && counts.invariant == rule
+            });
+            let of = [of[0], of[1], ("invariant", rule.label())];
+            let series = zeros.keys().filter(|key| {
+                key.starts_with("buzz_search_invariant_checks_total")
+                    && of
+                        .iter()
+                        .all(|(k, v)| key.contains(&format!("{k}=\"{v}\"")))
+            });
+            // One for each outcome, if the rule is ever checked there.
+            let expected = if checked { Outcome::ALL.len() } else { 0 };
+            assert_eq!(series.count(), expected, "{label} {rule:?}");
+        }
+    }
     world.close().await;
 }
 
@@ -1710,6 +1733,7 @@ async fn the_monitor_counts_no_probe_of_the_canary() {
     let passed = total(&done, checks, &[("outcome", "pass")]);
     assert_eq!(passed, f64::from(canary) * runs(&done, "ok"));
     assert_eq!(total(&done, checks, &[]), passed);
+    assert_eq!(total(&done, checks, &[("source", "canary")]), passed);
     world.close().await;
 }
 

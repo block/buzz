@@ -18,7 +18,7 @@ use super::report::{self, Measured, ProbeResult};
 use super::score::Measure;
 use super::{
     Author, Engine, EvalError, Evaluator, Invariant, InvariantOptions, InvariantReport, Outcome,
-    ProbeOptions, ProbeSource, Shape, BOTH_ENGINES,
+    ProbeOptions, ProbeSource, Shape, Source, BOTH_ENGINES,
 };
 use crate::indexer::LeaseTask;
 use crate::SearchService;
@@ -297,9 +297,11 @@ fn publish_zeros(host: &str) {
         for author in [Author::Person, Author::Agent] {
             count_top10(host, engine, author, 0);
         }
-        for invariant in Invariant::ALL {
+        let canary = Invariant::ALL.map(|invariant| (Source::Canary, invariant));
+        let live = Invariant::LIVE.map(|invariant| (Source::Live, invariant));
+        for (source, invariant) in canary.into_iter().chain(live) {
             for outcome in Outcome::ALL {
-                count_checks(host, engine, invariant, outcome, 0);
+                count_checks(host, engine, source, invariant, outcome, 0);
             }
         }
     }
@@ -373,7 +375,14 @@ fn record_invariants(host: &str, report: &InvariantReport) {
             (Outcome::Fail, counts.fail),
             (Outcome::Inconclusive, counts.inconclusive),
         ] {
-            count_checks(host, counts.engine, counts.invariant, outcome, checks);
+            count_checks(
+                host,
+                counts.engine,
+                counts.source,
+                counts.invariant,
+                outcome,
+                checks,
+            );
         }
     }
     let canary = |engine| report.canary.get(&engine).map(|outcome| outcome.label());
@@ -421,11 +430,19 @@ fn count_top10(host: &str, engine: Engine, author: Author, hits: u32) {
     .increment(hits.into());
 }
 
-fn count_checks(host: &str, engine: Engine, invariant: Invariant, outcome: Outcome, checks: u32) {
+fn count_checks(
+    host: &str,
+    engine: Engine,
+    source: Source,
+    invariant: Invariant,
+    outcome: Outcome,
+    checks: u32,
+) {
     metrics::counter!(
         INVARIANTS_COUNTER,
         "community" => host.to_owned(),
         "backend" => engine.label(),
+        "source" => source.label(),
         "invariant" => invariant.label(),
         "outcome" => outcome.label(),
     )

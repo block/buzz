@@ -84,6 +84,16 @@ pub enum Source {
     Live,
 }
 
+impl Source {
+    /// The name metrics use.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Canary => "canary",
+            Self::Live => "live",
+        }
+    }
+}
+
 /// What a check found. Only [`Outcome::Pass`] passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

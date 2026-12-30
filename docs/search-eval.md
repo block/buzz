@@ -333,12 +333,12 @@ The relay needs OpenSearch configured.
 | `buzz_search_probe_results_total` | Probes, by `backend`, `shape` and the `rank` of the message: `1`, `2_3`, `4_60` or `missed` |
 | `buzz_search_probe_reciprocal_rank` | A histogram of the reciprocal rank, by `backend` and `shape` |
 | `buzz_search_probe_top10_hits_total` | Messages in the first ten hits, by `backend` and `author_kind`: `person` or `agent` |
-| `buzz_search_invariant_checks_total` | Checks, by `backend`, `invariant` and `outcome`: `pass`, `fail` or `inconclusive` |
+| `buzz_search_invariant_checks_total` | Checks, by `backend`, `source` (`canary` or `live`), `invariant` and `outcome`: `pass`, `fail` or `inconclusive` |
 | `buzz_search_probe_failed_searches_total` | Searches of probes that failed twice in a row, by `backend` and `shape`. Their probes are in none of the metrics above |
 | `buzz_search_probe_runs_total` | Runs, by `outcome`: `ok`, `failed`, `timed_out`, or `skipped` for a community with no listed public channel |
 | `buzz_search_probe_run_seconds` | A histogram of how long the runs took, without skipped ones. A run is stopped at 600 |
 
-Each has a `community` label, the community's host: about 310 series for each
+Each has a `community` label, the community's host: about 330 series for each
 community, so turn it on for a few. They are counters and histograms, so sum
 them over all relays and read ratios over a day or more. A shorter window can
 hold one run or none:
@@ -358,11 +358,15 @@ checks of a run that timed out are lost. An invariants check whose search failed
 counts as `inconclusive`. Searches of the monitor count in none of the
 serving or shadow metrics.
 
-Set two alerts for each community:
+Set two alerts for each community, here `example.org`:
 
 ```promql
-# No run has finished for a day, so results are missing or there are no new ones
-sum by (community) (increase(buzz_search_probe_runs_total{outcome=~"ok|skipped"}[24h])) == 0
+# No run has finished for a day, so results are missing or there are no new ones.
+# The second part covers a monitor that never started
+sum by (community) (
+  increase(buzz_search_probe_runs_total{community="example.org", outcome=~"ok|skipped"}[24h])
+) == 0
+  or absent_over_time(buzz_search_probe_runs_total{community="example.org"}[24h])
 
 # More than 5% of an engine's searches failed, so its scores leave out many probes
 sum by (community, backend) (increase(buzz_search_probe_failed_searches_total[24h]))
@@ -373,15 +377,14 @@ sum by (community, backend) (increase(buzz_search_probe_failed_searches_total[24
 ```
 
 A run ends as `ok` even if some searches failed, as long as no engine fails five
-in a row. The first alert also fires for a community you turn off, until the
-relay restarts. A run that finds no message to make a probe from, as in a
-community that holds only the canary, also ends as `ok` and counts no probe.
+in a row. The first alert also fires until the first round after you turn a
+community on, and after you turn it off. A run that finds no message to make a
+probe from, as in a community that holds only the canary, also ends as `ok` and
+counts no probe.
 
 Each run also logs the scores of each shape, the number of probes left out, and
-the canary's verdict on target `buzz_search::eval`. The invariants metric counts
-canary and live checks together, so read the canary's verdict there. The logs hold
-no message text. For each probe's ids and ranks, run
-`buzz-admin search-eval probe`.
+the canary's verdict on target `buzz_search::eval`. The logs hold no message
+text. For each probe's ids and ranks, run `buzz-admin search-eval probe`.
 
 ## Read an invariants report
 
