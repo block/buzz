@@ -117,6 +117,7 @@ macro_rules! member_of_any_at_sql {
 
 extern crate self as buzz_db;
 
+mod query_shape;
 mod runtime;
 mod store;
 pub use runtime::request_deadline::{

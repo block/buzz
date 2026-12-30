@@ -16,6 +16,7 @@ use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
+use crate::query_shape::{Count, SearchQueryShape, Words};
 use crate::{DbConfig, DbPoolStats, Result};
 
 pub mod cancel;
@@ -591,7 +592,12 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 }
 
 /// Implements [`SearchStore::search`].
-#[datastore_span(name = "search", system = "postgresql", pool = "search")]
+#[datastore_span(
+    name = "search",
+    system = "postgresql",
+    pool = "search",
+    shape = SearchQueryShape(query)
+)]
 pub(crate) async fn search(
     pool: &PgPool,
     query: &SearchQuery,
@@ -804,7 +810,18 @@ fn tier_name(column: &str) -> String {
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
 /// Implements [`SearchStore::search_profile_names`].
-#[datastore_span(name = "search_profile_names", system = "postgresql", pool = "search")]
+#[datastore_span(
+    name = "search_profile_names",
+    system = "postgresql",
+    pool = "search",
+    shape = format_args!(
+        "words={} verified={} page={} limit={}",
+        Words(q),
+        verified_by.is_some(),
+        Count(page as usize),
+        Count(per_page as usize)
+    )
+)]
 pub(crate) async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,

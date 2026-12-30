@@ -7,7 +7,9 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{fmt, prelude::*};
 
 fn log_filter<S>(rust_log: Option<&str>) -> telemetry::DirectiveFilter<S> {
-    telemetry::directive_filter(rust_log.unwrap_or("buzz_relay=info,buzz_search=info"))
+    telemetry::directive_filter(
+        rust_log.unwrap_or("buzz_relay=info,buzz_search=info,buzz_datastore=warn"),
+    )
 }
 
 use buzz_audit::AuditService;
@@ -1976,7 +1978,15 @@ mod env_filter_tests {
     }
 
     #[test]
-    fn unset_enables_datastore_only_for_otel_filter() {
+    fn unset_logs_slow_datastore_warnings() {
+        let logs = logged(log_filter(None), || {
+            tracing::warn!(target: "buzz_datastore", "slow datastore operation");
+        });
+        assert!(logs.contains("slow datastore operation"), "{logs}");
+    }
+
+    #[test]
+    fn unset_enables_datastore_info_only_for_otel_filter() {
         let logs = logged(log_filter(None), info_from_relay_and_datastore);
         assert!(
             logs.contains("relay-info") && !logs.contains("datastore-info"),

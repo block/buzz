@@ -18,6 +18,7 @@ use buzz_datastore_tracing::datastore_span;
 use tracing::Instrument as _;
 
 use crate::error::{DbError, Result};
+use crate::query_shape::EventQueryShape;
 use crate::store::recent_pass::Range;
 use crate::{CommunityTx, Db, Scope};
 
@@ -2913,7 +2914,11 @@ impl Db {
     ///
     /// Scope: [`EventQuery::scope`]. Any other scope is rejected, so the
     /// scope names the same channels the query filters on.
-    #[datastore_span(name = "query_events", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events(&self, scope: Scope, q: &EventQuery) -> Result<Vec<StoredEvent>> {
         check_query_scope(&scope, q)?;
         crate::event::query_events_with_operation(
@@ -2986,7 +2991,11 @@ impl Db {
     /// mutation or its post-commit side effects.
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "query_events_for_event_write", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events_for_event_write",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events_for_event_write(
         &self,
         scope: Scope,
@@ -3004,7 +3013,11 @@ impl Db {
     /// Query authoritative event state for background reconciliation or repair.
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "query_events_for_maintenance", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events_for_maintenance",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events_for_maintenance(
         &self,
         scope: Scope,
@@ -3049,7 +3062,11 @@ impl Db {
     /// which rejects the read as retryable (see [`Db::route_read`]).
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "query_events_routed", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events_routed",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events_routed(
         &self,
         scope: Scope,
@@ -3077,7 +3094,11 @@ impl Db {
     /// [`Db::query_events_routed`].
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "query_events_live_history", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events_live_history",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events_live_history(
         &self,
         scope: Scope,
@@ -3134,7 +3155,11 @@ impl Db {
     /// [`Db::query_events_routed`].
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "query_events_routed_bounded", system = "postgresql")]
+    #[datastore_span(
+        name = "query_events_routed_bounded",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn query_events_routed_bounded(
         &self,
         scope: Scope,
@@ -3243,7 +3268,11 @@ impl Db {
     /// writer-vs-routed rule.
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "count_events", system = "postgresql")]
+    #[datastore_span(
+        name = "count_events",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn count_events(&self, scope: Scope, q: &EventQuery) -> Result<i64> {
         check_query_scope(&scope, q)?;
         crate::event::count_events(&self.pool, q).await
@@ -3261,7 +3290,11 @@ impl Db {
     /// the error to the accepted budget `B`.
     ///
     /// Scope: as [`Db::query_events`].
-    #[datastore_span(name = "count_events_routed", system = "postgresql")]
+    #[datastore_span(
+        name = "count_events_routed",
+        system = "postgresql",
+        shape = EventQueryShape(q)
+    )]
     pub async fn count_events_routed(
         &self,
         scope: Scope,

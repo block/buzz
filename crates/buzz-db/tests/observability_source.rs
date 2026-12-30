@@ -29,7 +29,8 @@ fn database_metrics_and_slow_logs_exclude_sensitive_or_unbounded_fields() {
 
     // Only the advisory-lock observer carries `kind`, bounded by the kind
     // registry so client-chosen kinds collapse to one fallback value. Every
-    // other database metric and slow warning stays kind-free.
+    // other database metric stays kind-free. A slow warning names kinds only
+    // inside `db.query.shape`, bounded the same way (see `query_shape`).
     let (before_lock_observer, lock_observer) = implementation
         .split_once("async fn observe_lock<")
         .expect("advisory locks must record through one observer");

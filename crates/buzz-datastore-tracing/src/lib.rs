@@ -8,7 +8,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::{
-    parenthesized, parse_macro_input, Error, Ident, ItemFn, LitStr, Result, ReturnType, Token, Type,
+    parenthesized, parse_macro_input, Error, Expr, Ident, ItemFn, LitStr, Result, ReturnType,
+    Token, Type,
 };
 
 /// Pools a span may name in `db.pool.role` (labels of `buzz_db::DbPoolRole`).
@@ -18,6 +19,7 @@ struct DatastoreArgs {
     name: LitStr,
     system: LitStr,
     pool: Option<LitStr>,
+    shape: Option<Expr>,
     fields: Option<TokenStream2>,
 }
 
@@ -26,6 +28,7 @@ impl Parse for DatastoreArgs {
         let mut name = None;
         let mut system = None;
         let mut pool = None;
+        let mut shape = None;
         let mut fields = None;
 
         while !input.is_empty() {
@@ -52,6 +55,13 @@ impl Parse for DatastoreArgs {
                     input.parse::<Token![=]>()?;
                     pool = Some(input.parse()?);
                 }
+                "shape" => {
+                    if shape.is_some() {
+                        return Err(Error::new(key.span(), "duplicate `shape` argument"));
+                    }
+                    input.parse::<Token![=]>()?;
+                    shape = Some(input.parse()?);
+                }
                 "fields" => {
                     if fields.is_some() {
                         return Err(Error::new(key.span(), "duplicate `fields` argument"));
@@ -63,7 +73,7 @@ impl Parse for DatastoreArgs {
                 _ => {
                     return Err(Error::new(
                         key.span(),
-                        "expected `name`, `system`, `pool`, or `fields`",
+                        "expected `name`, `system`, `pool`, `shape`, or `fields`",
                     ))
                 }
             }
@@ -76,6 +86,7 @@ impl Parse for DatastoreArgs {
             name: name.ok_or_else(|| Error::new(input.span(), "missing `name`"))?,
             system: system.ok_or_else(|| Error::new(input.span(), "missing `system`"))?,
             pool,
+            shape,
             fields,
         })
     }
@@ -98,9 +109,16 @@ impl Parse for DatastoreArgs {
 /// recorded once, when the operation finishes or is dropped (see
 /// `buzz_db::datastore_span`).
 ///
+/// The optional `shape` argument is a `Display` expression that says which
+/// constraints a read used, never their values (see `buzz_db`'s
+/// `query_shape`). It becomes the span's `db.query.shape`. The expression is
+/// evaluated once for the span and again for a logged slow completion, so it
+/// may only borrow the function's arguments.
+///
 /// The literal `name` also labels a logical-operation duration histogram. Slow
-/// completions are sampled and logged with only that name, outcome, and elapsed
-/// time; arguments, error values, and return values are never formatted.
+/// completions are sampled and logged with only that name, outcome, elapsed
+/// time, and shape; arguments, error values, and return values are never
+/// formatted.
 #[proc_macro_attribute]
 pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args as DatastoreArgs);
@@ -137,6 +155,7 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
 
     let name = args.name;
     let extra_fields = args.fields.map(|tokens| quote!(, #tokens));
+    let shape_field = args.shape.map(|shape| quote!(db.query.shape = %#shape,));
     // The span is built here and every field is recorded through this handle,
     // never through `Span::current()`. When a filter disables this span the
     // handle is disabled and records nothing; `Span::current()` would be the
@@ -149,6 +168,7 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
             #name,
             otel.kind = "client",
             db.system.name = "postgresql",
+            #shape_field
             otel.status_code = ::tracing::field::Empty,
             error.type = ::tracing::field::Empty,
             db.response.status_code = ::tracing::field::Empty,
@@ -228,6 +248,7 @@ pub fn datastore_span(args: TokenStream, item: TokenStream) -> TokenStream {
                     operation = #name,
                     outcome = __buzz_datastore_outcome_7f3a9c,
                     elapsed_ms = __buzz_datastore_elapsed_ms_7f3a9c,
+                    #shape_field
                     "slow datastore operation"
                 );
             }
@@ -263,11 +284,21 @@ mod tests {
     }
 
     #[test]
+    fn parses_shape_argument() {
+        let args: DatastoreArgs = syn::parse_str(
+            r#"name = "read", system = "postgresql", shape = Shape(q), fields(limit = limit)"#,
+        )
+        .expect("valid arguments");
+        assert!(args.shape.is_some() && args.fields.is_some());
+    }
+
+    #[test]
     fn rejects_duplicate_arguments() {
         for args in [
             r#"name = "one", name = "two", system = "postgresql""#,
             r#"name = "one", system = "postgresql", pool = "writer", pool = "search""#,
             r#"name = "one", system = "postgresql", system = "postgresql""#,
+            r#"name = "one", system = "postgresql", shape = a, shape = b"#,
             r#"name = "one", system = "postgresql", fields(a = 1), fields(b = 2)"#,
         ] {
             let error = match syn::parse_str::<DatastoreArgs>(args) {
