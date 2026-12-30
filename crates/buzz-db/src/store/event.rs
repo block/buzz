@@ -740,7 +740,7 @@ fn reference_tag_fence(q: &EventQuery) -> bool {
 /// Generic SQL for [`query_events_on`], after [`answer_without_db`]: the rows
 /// of `q` inside `range` (see [`crate::store::recent_pass`]), at most
 /// `limit_val`.
-fn build_query_events_sql(
+pub(super) fn build_query_events_sql(
     q: &EventQuery,
     range: Range,
     limit_val: i64,
@@ -777,11 +777,10 @@ fn build_query_events_sql(
                 .push_bind(ids.to_vec())
                 .push("::uuid[]) AS ch) c CROSS JOIN LATERAL (");
         }
-        b.push(
-            "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-             FROM events WHERE community_id = ",
-        );
-        b.push_bind(q.community_id.as_uuid());
+        b.push("SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id");
+        push_events_source(&mut b, q);
+        b.push(" WHERE community_id = ")
+            .push_bind(q.community_id.as_uuid());
         b.push(" AND deleted_at IS NULL");
         b
     };
@@ -1094,8 +1093,8 @@ const PER_CHANNEL_CANDIDATE_BUDGET: usize = 8_192;
 
 /// The channels of a read that takes them one at a time: an explicit `#h` set
 /// (no global events), without a `#p` join, reference-tag fence
-/// ([`reference_tag_fence`]) or offset, whose
-/// channels × page limit fit [`PER_CHANNEL_CANDIDATE_BUDGET`].
+/// ([`reference_tag_fence`]), artifact lookup ([`artifact_head_keys`]) or
+/// offset, whose channels × page limit fit [`PER_CHANNEL_CANDIDATE_BUDGET`].
 ///
 /// `channel_id = ANY($set) ORDER BY created_at DESC LIMIT n` leaves the
 /// planner to guess how many rows the set matches. With the ids as literals
@@ -1116,6 +1115,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
         && !q.global_only
         && q.p_tag_hex.is_none()
         && !reference_tag_fence(q)
+        && artifact_head_keys(q).is_none()
         && q.offset.unwrap_or(0) == 0
         && usize::try_from(page_limit(q))
             .is_ok_and(|n| ids.len().saturating_mul(n) <= PER_CHANNEL_CANDIDATE_BUDGET);
@@ -1573,6 +1573,51 @@ fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &st
     qb.push(")");
 }
 
+/// The `artifact_heads` keys of a read that names current artifact revisions:
+/// only that kind, by `#d`, with no explicit ids (which also read earlier
+/// revisions) and no `#p` join. `None` for any other read.
+///
+/// A head's key is its revision's one `d` tag
+/// ([`buzz_core::artifact::validate`]), so the keys select every match. A
+/// value that is not a canonical UUID names no artifact.
+fn artifact_head_keys(q: &EventQuery) -> Option<Vec<Uuid>> {
+    let values = q.d_tag_values.as_deref().filter(|v| !v.is_empty())?;
+    let [revision, _] = ARTIFACT_KINDS;
+    let by_key =
+        q.kinds.as_deref() == Some(&[revision]) && q.ids.is_none() && q.p_tag_hex.is_none();
+    by_key.then(|| {
+        values
+            .iter()
+            .filter_map(|value| buzz_core::artifact::canonical_uuid(value).ok())
+            .collect()
+    })
+}
+
+// scope-lint: manual: the lookup binds ah.community_id and joins events on it; callers bind events.community_id
+/// Push the `FROM` of a read without a `#p` join. The caller's predicates
+/// name the row `events` either way.
+///
+/// An artifact lookup ([`artifact_head_keys`]) reads each named head by
+/// primary key, then its event by id. Matching the `d` tag instead reads every
+/// revision the other predicates select. The inner `LIMIT` keeps those
+/// predicates out of the events scan: with a reader's channel list beside the
+/// id, a cached generic plan still walks the channel indexes.
+fn push_events_source(qb: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery) {
+    let Some(keys) = artifact_head_keys(q) else {
+        qb.push(" FROM events");
+        return;
+    };
+    qb.push(
+        " FROM (SELECT e.* FROM artifact_heads ah CROSS JOIN LATERAL (SELECT * FROM events \
+         WHERE community_id = ah.community_id AND id = ah.event_id LIMIT 1) e \
+         WHERE ah.community_id = ",
+    )
+    .push_bind(q.community_id.as_uuid())
+    .push(" AND ah.artifact_id = ANY(")
+    .push_bind(keys)
+    .push(")) events");
+}
+
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Match `#d` on artifact rows before `LIMIT` while leaving other kinds to the
 /// caller's post-filter: `(kind NOT IN (artifact kinds) OR <exact d match>)`.
@@ -1708,7 +1753,7 @@ async fn count_events_with_probe(
 }
 
 /// SQL for [`count_events_on`], after its match-nothing early returns.
-fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
+pub(super) fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: both FROM branches bind events.community_id; mention join binds it too
     let mut qb = QueryBuilder::new("SELECT COUNT(*) as cnt");
     if probe_git {
@@ -1725,7 +1770,8 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         qb.push(" FROM events e INNER JOIN event_mentions m ON ");
         push_mention_join(&mut qb, q, p_hex);
     } else {
-        qb.push(" FROM events WHERE community_id = ")
+        push_events_source(&mut qb, q);
+        qb.push(" WHERE community_id = ")
             .push_bind(q.community_id.as_uuid())
             .push(" AND deleted_at IS NULL");
     }
