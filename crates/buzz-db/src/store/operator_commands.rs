@@ -410,7 +410,6 @@ impl crate::ControlPlane {
         ids: &[Uuid],
         digests: &[String],
     ) -> Result<Vec<(Uuid, Uuid, String)>> {
-        // scope-lint: manual: deletion requests are deployment-global operator records keyed by request id
         let rows = sqlx::query(
             "SELECT wanted.command_id, r.community_id, r.community_host \
              FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS wanted(command_id, id, digest) \
@@ -439,7 +438,6 @@ impl crate::ControlPlane {
         ids: &[Uuid],
         digests: &[String],
     ) -> Result<Vec<(Uuid, String)>> {
-        // scope-lint: manual: deletion requests are deployment-global operator records keyed by request id
         let rows = sqlx::query(
             "SELECT wanted.command_id, r.target \
              FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS wanted(command_id, id, digest) \
