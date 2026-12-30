@@ -220,7 +220,8 @@ pub enum SearchModeArg {
     /// Every word is a whole word.
     #[value(name = "fulltext")]
     FullText,
-    /// The last word may be the start of a longer one, as in the app.
+    /// As in the app. Postgres also takes the last word as the start of a
+    /// longer one. OpenSearch doesn't, so use complete words.
     #[value(name = "prefix")]
     Prefix,
 }
@@ -883,7 +884,7 @@ pub enum MessagesCmd {
     /// but no text. For a person at a terminal, not with an agent's
     /// credentials, on a relay that advertises `buzz-search-backend`.
     #[command(
-        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release check' --mode prefix\n  buzz messages compare --summary"
+        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release checklist' --mode prefix\n  buzz messages compare --summary"
     )]
     Compare {
         /// What to search for

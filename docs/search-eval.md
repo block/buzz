@@ -205,14 +205,16 @@ flag provider). The relay needs OpenSearch configured. Each person then runs:
 
 ```bash
 buzz messages compare "quarterly planning notes"
-buzz messages compare "quarterly plan" --mode prefix
+buzz messages compare "quarterly planning" --mode prefix
 ```
 
 - It shows the first five hits of each engine without saying which is whose, and
   asks for the better list or a tie. It finds only what that person can read.
-- `--mode` is `fulltext` unless given. `prefix` searches as the app does, where
-  the last word may be the start of a longer one. In that mode quotes and `-word`
-  mean nothing, and the app searches in `fulltext` for those.
+- `--mode` is `fulltext` unless given. `prefix` searches as the app does. Use
+  complete words there too: Postgres also takes the last word as the start of a
+  longer one, but OpenSearch doesn't, so a half-typed word counts against it. In
+  that mode quotes and `-word` mean nothing, and the app searches in `fulltext`
+  for those.
 - The answer is added to a file on their computer, one for each relay and
   account: message ids, the mode, the number of words, the length of the last
   word and the pick. No text is saved.
