@@ -703,7 +703,11 @@ pub(crate) fn answer_without_db(q: &EventQuery) -> Option<Result<Vec<StoredEvent
 /// reads (`max_limit`, the COUNT fallback) match a fixed set of rows wherever
 /// they sit, so a recent pass rarely fills their page. An `OFFSET` skips rows
 /// on both sides of the floor, so its split point is unknown.
-fn recent_pass_split(
+///
+/// An artifact lookup ([`artifact_head_keys`]) probes its events by id alone,
+/// in every partition, so a recent `since` still gives it the recent pass: that
+/// is then the whole read, and its literal bounds prune the probes.
+pub(super) fn recent_pass_split(
     q: &EventQuery,
     now: DateTime<Utc>,
 ) -> Option<crate::store::recent_pass::Split> {
@@ -715,10 +719,11 @@ fn recent_pass_split(
         || q.d_tags.is_some()
         || q.d_tag_values.is_some()
         || q.max_limit.is_some();
+    let split = crate::store::recent_pass::split_for(now, q.kinds.as_deref(), q.since, q.until);
     if lookup {
-        return None;
+        return split.filter(|split| !split.older && artifact_head_keys(q).is_some());
     }
-    crate::store::recent_pass::split_for(now, q.kinds.as_deref(), q.since, q.until)
+    split
 }
 
 /// The `LIMIT` [`query_events_on`] applies: the requested page, clamped.
@@ -1609,7 +1614,8 @@ fn artifact_head_keys(q: &EventQuery) -> Option<Vec<Uuid>> {
 ///
 /// So the lookup repeats two of them. The channel tests on the head, which
 /// has its event's channel, skip the event of an artifact outside the read's
-/// channels. The literal bounds of `range` prune the event's partitions.
+/// channels. The literal bounds of `range`, which a recent `since` sets
+/// ([`recent_pass_split`]), prune the event's partitions.
 fn push_events_source(qb: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery, range: Range) {
     let Some(keys) = artifact_head_keys(q) else {
         qb.push(" FROM events");
@@ -3954,7 +3960,8 @@ mod e_tag_filter_shape_tests {
     }
 
     /// Which reads are split: page reads are; offset reads, lookups that
-    /// match a fixed row set and fetch-everything reads are not.
+    /// match a fixed row set and fetch-everything reads are not. An artifact
+    /// lookup with a recent `since` gets the recent pass, as its whole read.
     #[test]
     fn recent_pass_skips_lookups() {
         let now = Utc::now();
@@ -3984,6 +3991,21 @@ mod e_tag_filter_shape_tests {
             let mut q = base();
             set(&mut q);
             assert!(recent_pass_split(&q, now).is_none(), "{label}");
+            q.since = Some(now);
+            assert!(recent_pass_split(&q, now).is_none(), "recent {label}");
+        }
+
+        let mut artifact = base();
+        artifact.kinds = Some(vec![45010]);
+        artifact.d_tag_values = Some(vec![uuid::Uuid::from_u128(1).to_string()]);
+        for (since, recent) in [
+            (None, false),
+            (Some(now - chrono::Duration::days(400)), false),
+            (Some(now), true),
+        ] {
+            artifact.since = since;
+            let split = recent_pass_split(&artifact, now);
+            assert_eq!(split.map(|s| s.older), recent.then_some(false), "{since:?}");
         }
     }
 

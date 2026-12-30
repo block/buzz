@@ -1,7 +1,7 @@
 //! PostgreSQL regression tests for the production artifact transaction/query seams.
 use super::artifact::ArtifactOutcome;
-use super::event::EventQuery;
-use super::recent_pass::{split_for, Range};
+use super::event::{recent_pass_split, EventQuery};
+use super::recent_pass::Range;
 use crate::{Db, Scope};
 use buzz_core::{artifact, CommunityId};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag};
@@ -1035,7 +1035,8 @@ async fn artifact_query_settings_bound_the_statement_and_turn_off_jit() {
 /// predicates select.
 /// Mutations: return `None` from `artifact_head_keys`, drop `LIMIT 1`, the
 /// range or either `ah.` channel test from `push_events_source`, or drop the
-/// lookup from `per_channel_scope` or `push_artifact_d_tag_predicate` → RED.
+/// lookup from `per_channel_scope`, `recent_pass_split` or
+/// `push_artifact_d_tag_predicate` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_read_finds_heads_by_key() {
@@ -1070,9 +1071,7 @@ async fn generic_d_read_finds_heads_by_key() {
         .flat_map(|q| [(q.clone(), false), (q, true)])
     {
         q.since = recent.then(|| now - chrono::Duration::hours(1));
-        let range = split_for(now, q.kinds.as_deref(), q.since, None)
-            .filter(|_| recent)
-            .map_or(Range::All, Range::Recent);
+        let range = recent_pass_split(&q, now).map_or(Range::All, Range::Recent);
         let page = super::event::build_query_events_sql(&q, range, 1);
         let count = super::event::count_events_sql(&q, false);
         for qb in [page, count] {
