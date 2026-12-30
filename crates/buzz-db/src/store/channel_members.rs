@@ -1869,7 +1869,9 @@ pub async fn membership_pairs(
 /// authors: a community can have thousands of lease authors, and a channel
 /// usually has few of them. The role is compared without a cast so the
 /// members come from `idx_channel_members_active`, and the channels are
-/// checked once, not once per member.
+/// checked once, not once per member. OFFSET 0 keeps PostgreSQL from joining
+/// every lease in the community, which it does when channels are large on
+/// average, even for a small one.
 pub const MEMBERS_WITH_PUSH_LEASES_SQL: &str = "SELECT cm.channel_id, cm.pubkey \
      FROM channel_members cm \
      WHERE cm.community_id = $1 AND cm.channel_id = ANY(ARRAY( \
@@ -1877,7 +1879,7 @@ pub const MEMBERS_WITH_PUSH_LEASES_SQL: &str = "SELECT cm.channel_id, cm.pubkey 
          WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL)) \
        AND cm.removed_at IS NULL AND cm.role <> 'writer' \
        AND EXISTS (SELECT 1 FROM push_leases l \
-         WHERE l.community_id = cm.community_id AND l.author = cm.pubkey)";
+         WHERE l.community_id = cm.community_id AND l.author = cm.pubkey OFFSET 0)";
 
 /// The active (channel, pubkey) memberships in `channel_ids` whose member has
 /// a push lease row, in one statement. Membership per pair matches

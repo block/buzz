@@ -341,28 +341,42 @@ impl<'a> Recipients<'a> {
     }
 }
 
-/// The lease authors `batch` can wake when it can only wake `members` of its
-/// channels and the people its events mention, or `None` when it could wake
-/// anyone: an event with no channel has no members to start from, and a group
-/// tag reaches people its event does not name.
+/// The most lease authors looked up one by one, about four buffers each. Past
+/// this, one read of every lease in a community of thousands costs less. It
+/// also bounds what a sender's `p` tags can add to the read.
+const MAX_LEASE_AUTHORS: usize = 1_000;
+
+/// The lease authors `batch` can wake, or `None` to read everyone's leases.
+/// They are the `members` of its channels, plus the people mentioned in a
+/// listed channel, the only place a mention reaches a non-member. `None` when
+/// that leaves someone out (an event with no channel, or a group tag in a
+/// listed channel while groups are on) or names more than
+/// [`MAX_LEASE_AUTHORS`].
 fn wakeable_authors(
     batch: &buzz_db::push::ClaimedMatchBatch,
     members: &HashSet<(uuid::Uuid, Vec<u8>)>,
+    listed: &HashSet<uuid::Uuid>,
+    groups_enabled: bool,
 ) -> Option<Vec<Vec<u8>>> {
     let mut authors: HashSet<Vec<u8>> = members.iter().map(|(_, author)| author.clone()).collect();
     for job in &batch.jobs {
-        if job.event.channel_id.is_none()
-            || !crate::handlers::groups::mentioned_groups_lenient(&job.event).is_empty()
+        if !listed.contains(&job.event.channel_id?) {
+            continue;
+        }
+        if groups_enabled
+            && !crate::handlers::groups::mentioned_groups_lenient(&job.event).is_empty()
         {
             return None;
         }
         authors.extend(
             mentioned_readers(&job.event.event)
                 .into_iter()
+                // Matching compares lowercase hex, so nothing else can match.
+                .filter(|reader| buzz_core::membership_authority::is_lower_hex_key(reader))
                 .filter_map(|reader| hex::decode(reader).ok()),
         );
     }
-    Some(authors.into_iter().collect())
+    (authors.len() <= MAX_LEASE_AUTHORS).then(|| authors.into_iter().collect())
 }
 
 /// Load what one batch's jobs share. The channels' members come first, so the
@@ -384,11 +398,18 @@ async fn load_match_context(
         .await?
         .into_iter()
         .collect();
+    let listed = state
+        .db
+        .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
+        .await?
+        .into_iter()
+        .collect();
+    let groups_enabled = state.config.mentionable_groups;
     let leases = state
         .db
         .active_push_match_leases(
             Scope::Community(batch.community),
-            wakeable_authors(batch, &memberships).as_deref(),
+            wakeable_authors(batch, &memberships, &listed, groups_enabled).as_deref(),
         )
         .await?;
     let named_only = NamedOnlyChannels::from_typed(
@@ -397,19 +418,13 @@ async fn load_match_context(
             .named_only_channels_among(Scope::Channels(batch.community, channels.to_vec()))
             .await?,
     );
-    let listed = state
-        .db
-        .listed_channels_among(Scope::Channels(batch.community, channels.to_vec()))
-        .await?
-        .into_iter()
-        .collect();
     Ok(MatchContext {
         skip_agents_only: state.config.push_skip_agents_only_enabled,
         leases,
         memberships,
         named_only,
         listed,
-        groups_enabled: state.config.mentionable_groups,
+        groups_enabled,
     })
 }
 
@@ -1600,6 +1615,85 @@ mod tests {
             event: buzz_core::StoredEvent::new(event, Some(channel)),
             attempt: 1,
         }
+    }
+
+    /// The leases read for a batch: its channels' members, and mentioned
+    /// people only where a mention reaches a non-member.
+    /// Mutations: drop the listed check, the switch, the key check or the
+    /// limit, or stop returning `None` for a group or a missing channel → RED.
+    #[test]
+    fn wakeable_authors_are_bounded_and_leave_nobody_out() {
+        let (listed, private) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let member = vec![7_u8; 32];
+        let person = |i: usize| format!("{i:064x}");
+        let group = uuid::Uuid::new_v4().to_string();
+        let authors = |jobs: Vec<buzz_db::push::BatchedMatch>, groups_enabled: bool| {
+            let batch = buzz_db::push::ClaimedMatchBatch {
+                community: buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4()),
+                claim_id: uuid::Uuid::new_v4(),
+                jobs,
+            };
+            let members = [(private, member.clone())].into_iter().collect();
+            wakeable_authors(
+                &batch,
+                &members,
+                &[listed].into_iter().collect(),
+                groups_enabled,
+            )
+            .map(|mut authors| {
+                authors.sort();
+                authors
+            })
+        };
+        let me = person(1);
+        let mentioned = hex::decode(&me).unwrap();
+        let mention: &[&str] = &["p", &me];
+        let tagged: &[&str] = &["g", &group];
+
+        assert_eq!(
+            authors(vec![channel_job(listed, &[mention])], true),
+            Some(vec![mentioned.clone(), member.clone()])
+        );
+        assert_eq!(
+            authors(vec![channel_job(private, &[mention, tagged])], true),
+            Some(vec![member.clone()]),
+            "a private channel wakes only its members"
+        );
+        let malformed: &[&[&str]] = &[&["p", "abcdef"], &["p", &"AB".repeat(32)], &["p", ""]];
+        assert_eq!(
+            authors(vec![channel_job(listed, malformed)], true),
+            Some(vec![member.clone()]),
+            "a value no lease author can equal"
+        );
+
+        assert_eq!(authors(vec![channel_job(listed, &[tagged])], true), None);
+        assert_eq!(
+            authors(vec![channel_job(listed, &[mention, tagged])], false),
+            Some(vec![mentioned, member.clone()]),
+            "with groups off, a group tag wakes nobody"
+        );
+        let mut global = channel_job(listed, &[]);
+        global.event.channel_id = None;
+        assert_eq!(
+            authors(vec![channel_job(private, &[]), global], false),
+            None
+        );
+
+        // The member is one of them. The limit counts the whole batch.
+        let crowd = |people: std::ops::RangeInclusive<usize>| {
+            let people: Vec<String> = people.map(person).collect();
+            let tags: Vec<[&str; 2]> = people.iter().map(|key| ["p", key.as_str()]).collect();
+            let tags: Vec<&[&str]> = tags.iter().map(|tag| tag.as_slice()).collect();
+            channel_job(listed, &tags)
+        };
+        let half = MAX_LEASE_AUTHORS / 2;
+        let at_limit = vec![crowd(1..=half), crowd(half + 1..=MAX_LEASE_AUTHORS - 1)];
+        assert_eq!(
+            authors(at_limit, false).map(|authors| authors.len()),
+            Some(MAX_LEASE_AUTHORS)
+        );
+        let over = vec![crowd(1..=half), crowd(half + 1..=MAX_LEASE_AUTHORS)];
+        assert_eq!(authors(over, false), None);
     }
 
     #[test]

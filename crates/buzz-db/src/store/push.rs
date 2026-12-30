@@ -2252,7 +2252,8 @@ mod postgres_tests {
     /// authors it was given, still without the inactive ones.
     /// Mutations: look up every lease author's membership instead of the
     /// channel's members, drop the removed, writer, deleted or lease
-    /// condition, or drop `author = ANY($2)` or make it optional → RED.
+    /// condition or its OFFSET 0, or drop `author = ANY($2)` or make it
+    /// optional → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_small_channels_push_reads_do_not_grow_with_the_community() {
@@ -2320,14 +2321,14 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .expect("disable an endpoint");
-        // Strangers: a lease each, in other channels of ten. With one big
-        // channel the planner expects many members here too, and scans.
+        // Strangers: a lease each, in other channels of 100. The planner
+        // expects as many members here, enough to prefer reading every lease.
         sqlx::query(
             "WITH strangers AS ( \
-                 SELECT i / 10 AS n, sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
+                 SELECT i / 100 AS n, sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
                  FROM generate_series(1, $2) AS i \
              ), elsewhere AS MATERIALIZED ( \
-                 SELECT n, gen_random_uuid() AS id FROM generate_series(0, $2 / 10) AS n \
+                 SELECT n, gen_random_uuid() AS id FROM generate_series(0, $2 / 100) AS n \
              ), new_channels AS ( \
                  INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
                  SELECT $1, id, id::text, 'stream', 'open', $3 FROM elsewhere \
