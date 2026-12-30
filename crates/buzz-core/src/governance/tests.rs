@@ -261,7 +261,10 @@ fn nip_gg_names_every_kind_and_wire_variant() {
     ] {
         assert!(nip.contains(d), "{d}");
     }
-    assert!(nip.contains("max_grant"), "NIP-GG does not name max_grant");
+    assert!(
+        nip.contains(r#""max_grant""#),
+        "NIP-GG does not name max_grant"
+    );
 }
 
 #[test]
@@ -354,7 +357,7 @@ fn label_max_grant_validates_preserves_legacy_bytes_and_takes_strictest_ceiling(
         .contains("outside enum"));
 
     // Reject unknown grant level.
-    let bad_level = serde_json::json!({
+    let mut bad_level = serde_json::json!({
         "version": 1,
         "body": {
             "type": "floor",
@@ -369,6 +372,10 @@ fn label_max_grant_validates_preserves_legacy_bytes_and_takes_strictest_ceiling(
             "max_grant_seconds": 3600
         }
     });
+    assert!(Document::parse(&bad_level.to_string(), &DocumentId::Floor).is_err());
+
+    // A unit variant encoded as an object is not a NIP-GG grant string.
+    bad_level["body"]["labels"]["tier"]["max_grant"]["core"] = serde_json::json!({"read": null});
     assert!(Document::parse(&bad_level.to_string(), &DocumentId::Floor).is_err());
 
     // Reject duplicate keys inside max_grant.

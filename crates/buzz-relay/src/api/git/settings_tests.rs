@@ -8659,8 +8659,22 @@ mod external_infra {
         state.land_tracer = tracer.clone();
         let state = Arc::new(state);
         f.state = state.clone();
+        // Observe the actual POST, independently of Git's exit status and
+        // the preceding info/refs advertisement.
+        let post_status = Arc::new(std::sync::Mutex::new(None));
+        let observed = post_status.clone();
         let router = super::super::super::transport::git_router(state.clone())
             .merge(super::super::super::git_policy_router(state.clone()))
+            .layer(axum::middleware::map_response(
+                move |method: axum::http::Method, uri: axum::http::Uri, response: Response| {
+                    if method == axum::http::Method::POST
+                        && uri.path().ends_with("/git-receive-pack")
+                    {
+                        *observed.lock().unwrap() = Some(response.status());
+                    }
+                    std::future::ready(response)
+                },
+            ))
             .into_make_service_with_connect_info::<std::net::SocketAddr>();
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
@@ -8970,7 +8984,13 @@ mod external_infra {
             "main",
         ]);
         super::super::super::transport::harden_git_env(&mut fresh_push);
+        *post_status.lock().unwrap() = None;
         let fresh_out = fresh_push.output().await.unwrap();
+        assert_eq!(
+            *post_status.lock().unwrap(),
+            Some(StatusCode::NOT_FOUND),
+            "fresh receive-pack POST must return 404 before the hook"
+        );
         assert!(
             !fresh_out.status.success(),
             "fresh push after read cap must be refused at receive-pack preflight"
