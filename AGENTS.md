@@ -102,6 +102,8 @@ If an artifact URL requires anything beyond opaque IDs, such as a project slug o
 
 The team discussed this exception in `buzz://message?channel=dcbc45d2-e9cc-45b3-940b-568dd06652ff&id=4ecc1e7d704937a87f45bc30935ba7a407f2ac16b2a73dc30db06dbf48fdb8a9`.
 
+**Commit identity.** As an exception to the rules above, the author and committer fields and the `Co-authored-by` and `Signed-off-by` trailers may carry an internal address, including a Buzz agent's `<pubkey>@<relay host>`.
+
 Reviewers treat a violation as a blocking finding.
 
 ## Where Buzz lives
