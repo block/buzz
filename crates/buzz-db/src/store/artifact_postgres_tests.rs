@@ -1032,13 +1032,15 @@ async fn artifact_query_settings_bound_the_statement_and_turn_off_jit() {
 /// then reads those events by id alone, even in a cached generic plan for a
 /// reader with many channels. The tag match alone reads every revision the
 /// other predicates select.
-/// Mutations: return `None` from `artifact_head_keys`, or drop `LIMIT 1` from
-/// `push_events_source` → RED.
+/// Mutations: return `None` from `artifact_head_keys`, drop `LIMIT 1` from
+/// `push_events_source`, or drop the lookup from `per_channel_scope` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn generic_d_read_finds_heads_by_key() {
     let f = Fixture::new().await;
     let mut q = f.d_read(&[&Uuid::new_v4().to_string()]);
+    // Small enough for a read without global events to go channel by channel.
+    q.limit = Some(1);
     let mut conn = f.db.pool.acquire().await.unwrap();
     // The tables are too small for an index to win on cost.
     sqlx::raw_sql("SET enable_seqscan = off; SET plan_cache_mode = force_generic_plan")
@@ -1054,7 +1056,8 @@ async fn generic_d_read_finds_heads_by_key() {
             let mut statement = qb.build();
             let args = statement.take_arguments().unwrap().unwrap();
             // Only the production SQL is prefixed; all values stay bound.
-            let sql = format!("EXPLAIN (FORMAT JSON) {}", statement.sql().as_str());
+            let sql_text = statement.sql().as_str().to_owned();
+            let sql = format!("EXPLAIN (FORMAT JSON) {sql_text}");
             let plan: serde_json::Value = sqlx::query_scalar_with(sqlx::AssertSqlSafe(sql), args)
                 .fetch_one(&mut *conn)
                 .await
@@ -1065,6 +1068,7 @@ async fn generic_d_read_finds_heads_by_key() {
                 name == "artifact_heads" && conditions.contains("artifact_id = ANY")
             };
             assert!(scans.iter().any(head_lookup), "{plan}");
+            assert!(!sql_text.contains("unnest"), "once per channel: {sql_text}");
             let events: Vec<_> = scans
                 .iter()
                 .filter(|(name, _)| name.starts_with("events"))
@@ -1093,7 +1097,8 @@ async fn generic_d_read_returns_the_named_heads() {
         assert!(matches!(outcome, ArtifactOutcome::Accepted(_)), "{op}");
         event
     };
-    let (edited, deleted) = (Uuid::new_v4(), Uuid::new_v4());
+    // Letters, so that the uppercase form differs.
+    let (edited, deleted) = (Uuid::from_u128(0xabcdef), Uuid::new_v4());
     let create = revise(edited, "create", None).await;
     let update = revise(edited, "update", Some(&create)).await.id;
     let live = revise(deleted, "create", None).await;
