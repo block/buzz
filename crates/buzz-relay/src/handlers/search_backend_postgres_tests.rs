@@ -1751,15 +1751,24 @@ async fn a_bridge_search_can_name_its_engine_where_the_community_allows_it() {
     let filters = json!([search("postgres", &in_postgres), {"kinds": [9], "limit": 1}]);
     let body = refused(state.clone(), filters).await;
     assert!(body.contains("only filter"), "{body}");
-    // Neither serving traffic nor a shadow comparison.
+    // Counted once each in all three rounds, and neither as serving traffic nor as a shadow
+    // comparison.
     recorded.collect();
+    let named = "buzz_search_named_requests_total";
     let counted: Vec<_> = recorded
         .counters
         .keys()
         .chain(recorded.histograms.keys())
-        .filter(|name| name.starts_with("buzz_search_"))
+        .filter(|name| name.starts_with("buzz_search_") && !name.starts_with(named))
         .collect();
     assert!(counted.is_empty(), "{counted:?}");
+    let named =
+        |backend, outcome| recorded.counter(named, &[("backend", backend), ("outcome", outcome)]);
+    for (backend, hits, none, unsupported) in [("postgres", 15, 3, 9), ("opensearch", 9, 6, 15)] {
+        assert_eq!(named(backend, "hits"), hits, "{backend}");
+        assert_eq!(named(backend, "zero_results"), none, "{backend}");
+        assert_eq!(named(backend, "unsupported"), unsupported, "{backend}");
+    }
     f.delete().await;
 }
 

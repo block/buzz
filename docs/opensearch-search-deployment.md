@@ -524,6 +524,7 @@ while OpenSearch is unhealthy. Alert on `buzz_search_indexer_enabled` being
 | `buzz_search_shadow_comparison_total` | In shadow mode: counts each comparison by `outcome` (`both_hits`, `both_empty`, `pg_only`, `os_only`, `pg_failed`, `os_failed`, `os_timeout`), `mode` (`fulltext`, `prefix`), and `sort` (`relevance`, `newest`). Watch `outcome="pg_only"` (Postgres found hits, OpenSearch returned none) and `os_failed` / `os_timeout`; triage anomalies via the `"search shadow comparison"` log line (`pg_only_ids` and `min_pg_only_age_secs`). |
 | `buzz_search_shadow_overlap_ratio` | In shadow mode: the share of the top 10 hits both backends returned, labeled by `mode` and `sort`. `sort="newest"` should stay near `1.0` outside refresh lag and edited messages. |
 | `buzz_search_requests_total{backend="opensearch", outcome="error"}` | It rises: at `2` each one is a failed search. `outcome="timeout"` counts the searches that ran out of time apart. |
+| `buzz_search_named_requests_total` | `outcome="error"` or `"timeout"` rises: people who [compare the engines](search-eval.md#compare-on-your-own-searches) get errors. Counts each page an engine was asked for by a search that names it, by `backend` and `outcome` (`hits`, `zero_results`, `empty_page`, `unsupported`, `timeout`, `error`). `unsupported` is a search that engine can't serve, such as one with a `"phrase"` on OpenSearch. These searches are in no other search metric. With OpenSearch configured, every series starts at `0`. |
 | `buzz_search_opensearch_skipped_total` | Searches at `1` or `2` that ran on Postgres anyway, by `reason`. `unindexed_kinds` is a search naming a kind the index does not hold (people search) or no kinds, and `unsupported_syntax` a full-text search with a `"phrase"`, a `-word` exclusion or `or`, which the index does not parse yet. `shadow_busy` rising means shadows are being dropped because 32 are already in flight. `shadow_sampled_out` counts first-page shadow-eligible searches at `1` left unshadowed by `buzz.relay.search.shadow-sample-percent`; searches skipped as `unindexed_kinds` or `unsupported_syntax` keep those reasons. |
 | `buzz_setting_rejected_total{key="buzz.relay.search.backend"}` | It is not zero: the provider holds a value other than `0`, `1` or `2`; the relay uses the env value or the default instead. |
 | `buzz_search_indexer_workers` | The drain workers in effect: `BUZZ_SEARCH_INDEXER_WORKERS`, lowered by `buzz.relay.search.indexer-workers`. Plot it beside `buzz_search_indexed_documents_total`. It reports the setting even while indexing is paused. |
@@ -681,8 +682,9 @@ To let people [compare the engines on their own
 searches](search-eval.md#compare-on-your-own-searches), turn on
 `buzz.relay.search.backend-choice-enabled` for their community. A `/query`
 search can then name its engine with `search_backend`, and the answer confirms
-which engine it is from. Other searches still go where the table says, and named
-ones count in neither the search nor the shadow metrics.
+which engine it is from. Other searches still go where the table says. Named
+ones count in neither the search nor the shadow metrics, but in
+`buzz_search_named_requests_total`.
 
 The backends differ on edited messages: Postgres matches the text a message
 was stored with, and the index holds its latest edit. In a multi-word

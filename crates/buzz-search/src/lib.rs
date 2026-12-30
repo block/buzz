@@ -100,12 +100,14 @@ impl SearchService {
 
     /// Build a search service that chooses Postgres, shadow or OpenSearch
     /// for the whole relay from `get`, read on every search, which also gives
-    /// the shadow sample percent; see [`backend`].
+    /// the shadow sample percent; see [`backend`]. Exports the counter of
+    /// searches that name their engine at zero.
     pub fn with_opensearch_switch(
         store: SearchStore,
         index: opensearch::SearchIndex,
         get: BackendGetter,
     ) -> Self {
+        backend::export_named_zeros();
         Self::with_selection(store, index, backend::Selection::Live(get))
     }
 
@@ -192,28 +194,36 @@ impl SearchService {
     /// Search on the named `engine`, whatever the relay's setting says: for
     /// comparing the two engines. Fails with [`SearchError::Unsupported`] when
     /// that engine can't serve the search; it never answers from the other
-    /// one. It starts no shadow search and records no search metrics, so
-    /// comparisons don't show up as serving traffic.
+    /// one. It starts no shadow search and is counted apart, so comparisons
+    /// don't show up as serving traffic.
     pub async fn search_on(
         &self,
         engine: backend::Engine,
         query: &SearchQuery,
         reader: Option<buzz_db::git_visibility::Reader>,
     ) -> Result<SearchResult, SearchError> {
-        match self.named_index(engine, query).await? {
-            Some(index) => index.search(query, opensearch::SEARCH_TIMEOUT).await,
-            None => self.search_postgres(query, reader).await,
-        }
+        let result = match self.named_index(engine, query).await {
+            Ok(Some(index)) => index.search(query, opensearch::SEARCH_TIMEOUT).await,
+            Ok(None) => self.search_postgres(query, reader).await,
+            Err(error) => Err(error),
+        };
+        backend::count_named(engine, query, result.as_ref());
+        result
     }
 
     /// Fail as [`SearchService::search_on`] would if `engine` can't serve
-    /// `query`, without searching.
+    /// `query`, without searching. Only a failure is counted: the caller
+    /// searches next.
     pub async fn ensure_engine_serves(
         &self,
         engine: backend::Engine,
         query: &SearchQuery,
     ) -> Result<(), SearchError> {
-        self.named_index(engine, query).await.map(drop)
+        let served = self.named_index(engine, query).await;
+        if let Err(error) = &served {
+            backend::count_named(engine, query, Err(error));
+        }
+        served.map(drop)
     }
 
     /// Whether this service has an OpenSearch index, serving or not.
@@ -355,7 +365,8 @@ impl SearchService {
         }
     }
 
-    /// [`SearchService::search_on`] with each hit's score parts.
+    /// [`SearchService::search_on`] with each hit's score parts, and counted
+    /// nowhere.
     pub(crate) async fn search_scored_on(
         &self,
         engine: backend::Engine,
