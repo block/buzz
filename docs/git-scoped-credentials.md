@@ -29,6 +29,12 @@ routing for that one invocation only. Nothing is written to Git config.
 `buzz git` needs a running Buzz desktop that acts on the relay, either
 inherited by an agent or paired with `buzz auth desktop pair`.
 
+For agent shells, use `buzz git --agent-only clone <url>` and put
+`--agent-only` before each subsequent Git subcommand. If a shell filter drops
+`BUZZ_CREDENTIAL_PROVIDER`, the launcher refuses before starting Git or
+consulting a human pairing. The flag leaves CI signer precedence unchanged.
+It cannot protect a command that omits the flag.
+
 ## Which repository
 
 Each command reaches exactly one repository:
@@ -55,7 +61,8 @@ HTTPS remote. That handle is scoped to the default remote.
 from the one Git contacts:
 
 - Git options before the subcommand (`buzz git -c … push`). Put them after
-  the subcommand, or `cd` first.
+  the subcommand, or `cd` first. The only launcher flag accepted before
+  the subcommand is `--agent-only`.
 - Inherited Git options (non-empty `GIT_CONFIG_PARAMETERS`), including those
   passed through an outer `git -c`, alias or hook. They can override the
   launcher's credential and submodule settings.

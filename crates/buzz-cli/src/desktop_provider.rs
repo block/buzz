@@ -1981,6 +1981,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     struct MemoryStore {
+        reads: std::sync::atomic::AtomicUsize,
         json: StdMutex<Option<String>>,
         lock: StdMutex<()>,
     }
@@ -2014,6 +2015,8 @@ pub(crate) mod tests {
 
     impl PairingStore for MemoryStore {
         fn read(&self) -> Result<Option<String>, CliError> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.json.lock().unwrap().clone())
         }
         fn write(&self, json: Option<&str>) -> Result<(), CliError> {
@@ -2031,6 +2034,122 @@ pub(crate) mod tests {
             .iter()
             .map(|(_, _, r)| r["method"].as_str().unwrap_or_default().to_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_only_refuses_before_git_or_pairing_when_filtered() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+
+        // Run in a filtered shell without mutating the test runner's environment.
+        if std::env::var_os("BUZZ_FILTERED_GIT_TEST").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let git = dir.path().join("git");
+            std::fs::write(
+                &git,
+                r#"#!/bin/sh
+echo "$1" >> git.calls
+case "$1" in
+    --list-cmds=main) echo clone ;;
+    remote) ;;
+    ls-remote) echo "$4" ;;
+    clone) test -n "$BUZZ_GIT_HANDLE" ;;
+    *) exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(git, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("agent_only_refuses_before_git_or_pairing_when_filtered")
+                .arg("--nocapture")
+                .current_dir(dir.path())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("PATH", dir.path())
+                .env("BUZZ_FILTERED_GIT_TEST", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(dir.path().join("git.calls").exists());
+            return;
+        }
+
+        let store = MemoryStore::with(&[("xyz.block.buzz", "owner-token", &[RELAY])]);
+        let git_provider = || {
+            provider(|_, req| match req["method"].as_str().unwrap() {
+                "describe" => describe(&[RELAY]),
+                "git_scope" => {
+                    let handle = serde_json::json!({
+                        "url": "http://127.0.0.1:1/rpc",
+                        "token": "git.scope",
+                        "repo_url": req["params"][0],
+                    });
+                    serde_json::json!({"result": handle.to_string()})
+                }
+                method => panic!("unexpected provider method {method}"),
+            })
+        };
+        let (owner, seen) = git_provider().await;
+        let discover = async |relay: &str| {
+            discover_with(
+                inherited()?,
+                &store,
+                || vec![("xyz.block.buzz".into(), owner.clone())],
+                relay,
+            )
+            .await
+        };
+        let args = ["--agent-only", "clone", "https://community.example/git/o/r"].map(String::from);
+        let result = crate::git_launcher::run_with(&args, &discover).await;
+        assert_eq!(store.reads.load(Ordering::Relaxed), 0);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(!std::path::Path::new("git.calls").exists());
+        assert!(
+            matches!(result, Err(CliError::Auth(ref msg)) if msg.contains("environment filter")),
+            "{result:?}"
+        );
+
+        // The same shell and pairing still work for a plain human invocation.
+        assert_eq!(
+            crate::git_launcher::run_with(&args[1..], &discover)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(methods(&seen), ["describe", "git_scope"]);
+        assert_eq!(
+            seen.lock().unwrap()[1].0.as_deref(),
+            Some("Bearer owner-token")
+        );
+        assert!(std::fs::read_to_string("git.calls")
+            .unwrap()
+            .ends_with("clone\n"));
+
+        // Only this test runs in the isolated child. Restore the agent credential.
+        let reads = store.reads.load(Ordering::Relaxed);
+        let (agent, agent_seen) = git_provider().await;
+        std::env::set_var(
+            PROVIDER_ENV,
+            serde_json::json!({
+                "url": format!("http://127.0.0.1:{}/rpc", agent.port),
+                "token": "agent-token"
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            crate::git_launcher::run_with(&args, &discover)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(methods(&agent_seen), ["describe", "git_scope"]);
+        assert_eq!(
+            agent_seen.lock().unwrap()[1].0.as_deref(),
+            Some("Bearer agent-token")
+        );
+        assert_eq!(store.reads.load(Ordering::Relaxed), reads);
+        assert_eq!(methods(&seen), ["describe", "git_scope"]);
     }
 
     /// An agent whose inherited token is revoked or not bound to the relay

@@ -10,7 +10,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
+use crate::desktop_provider::Provider;
 use crate::error::CliError;
 use crate::git_carrier::HANDLE_ENV;
 
@@ -504,19 +506,32 @@ impl Drop for HelperDir {
 
 /// Run `buzz git <args…>` and return Git's exit code.
 pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
+    run_with(&args, crate::desktop_provider::discover).await
+}
+
+pub(crate) async fn run_with(
+    args: &[String],
+    discover: impl AsyncFnOnce(&str) -> Result<Option<Arc<Provider>>, CliError>,
+) -> Result<i32, CliError> {
     // Git applies inherited -c settings after the carrier's GIT_CONFIG_COUNT entries.
     if std::env::var_os("GIT_CONFIG_PARAMETERS").is_some_and(|v| !v.is_empty()) {
         return Err(CliError::Usage(
             "inherited GIT_CONFIG_PARAMETERS detected. Run `buzz git` directly outside Git aliases, hooks and `git -c`".into(),
         ));
     }
+    let (agent_only, args) = launcher_args(args);
+    if agent_only && crate::desktop_provider::inherited()?.is_none() {
+        return Err(CliError::Auth(
+            "the agent's credential is missing from this shell. An environment filter may have removed it. Allow BUZZ_CREDENTIAL_PROVIDER through the filter. Do not retry without --agent-only.".into(),
+        ));
+    }
     let dir = std::env::current_dir()
         .map_err(|e| CliError::Other(format!("no working directory: {e}")))?;
     let mut cmd = git(&dir);
-    cmd.args(&args);
+    cmd.args(args);
     // Held until Git exits: the CI proxy, or the helper's PATH entry.
     let mut _carrier: Option<(Option<buzz_git_carrier::Proxy>, Option<HelperDir>)> = None;
-    if let Some(target) = resolve(&dir, &args)? {
+    if let Some(target) = resolve(&dir, args)? {
         let repo = canonical(&target.url)?;
         let relay = repo.origin().ascii_serialization();
         // An enrolled CI agent signs in this process; Git talks to its proxy.
@@ -531,13 +546,11 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
         } else {
             let to = format!("buzz::{}", target.url);
             check_routed(&dir, &target, &to)?;
-            let provider = crate::desktop_provider::discover(&relay)
-                .await?
-                .ok_or_else(|| {
-                    CliError::Auth(format!(
-                        "no Buzz desktop acts on {relay}; open Buzz, or run `buzz auth desktop pair`"
-                    ))
-                })?;
+            let provider = discover(&relay).await?.ok_or_else(|| {
+                CliError::Auth(format!(
+                    "no Buzz desktop acts on {relay}; open Buzz, or run `buzz auth desktop pair`"
+                ))
+            })?;
             let handle = provider.git_handle(repo.as_str(), target.service).await?;
             let helper = HelperDir::create()?;
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -560,9 +573,31 @@ pub async fn run(args: Vec<String>) -> Result<i32, CliError> {
     Ok(status.code().unwrap_or(128))
 }
 
+fn launcher_args(args: &[String]) -> (bool, &[String]) {
+    match args {
+        [flag, rest @ ..] if flag == "--agent-only" => (true, rest),
+        _ => (false, args),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_only_is_an_exact_leading_flag() {
+        for (argv, flagged) in [
+            (vec!["--agent-only", "clone", "--agent-only"], true),
+            (vec!["clone", "--agent-only"], false),
+            (vec!["--agent-only=x"], false),
+        ] {
+            let args = argv.into_iter().map(String::from).collect::<Vec<_>>();
+            assert_eq!(
+                launcher_args(&args),
+                (flagged, &args[usize::from(flagged)..])
+            );
+        }
+    }
 
     fn sh(dir: &Path, args: &[&str]) {
         let out = git(dir).args(args).output().unwrap();
