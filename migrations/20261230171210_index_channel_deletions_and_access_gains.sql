@@ -46,6 +46,6 @@ BEGIN
               'CREATE INDEX idx_channels_deleted ON public.channels USING btree (community_id, deleted_at) WHERE (deleted_at IS NOT NULL)',
               'CREATE INDEX idx_channels_artifact_access_gain ON public.channels USING btree (community_id, artifact_access_modified_at) WHERE (artifact_access_modified_at > ''1970-01-01 00:00:00+00''::timestamp with time zone)')
     ) <> 2 THEN
-        RAISE EXCEPTION 'Migration 20261230171210 stopped: idx_channels_deleted or idx_channels_artifact_access_gain is invalid or has a different definition; rebuild it with the CREATE INDEX CONCURRENTLY statement in this file';
+        RAISE EXCEPTION 'Migration 20261230171210 stopped: idx_channels_deleted or idx_channels_artifact_access_gain is invalid or has a different definition; remove it with DROP INDEX CONCURRENTLY, rebuild it with the CREATE INDEX CONCURRENTLY statement in this file, then retry';
     END IF;
 END $$;
