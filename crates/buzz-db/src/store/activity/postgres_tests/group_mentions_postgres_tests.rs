@@ -47,7 +47,7 @@ impl Fixture {
         .expect("join");
     }
 
-    async fn leave(&self, channel: Uuid, member: &Keys) {
+    async fn leave_group(&self, channel: Uuid, member: &Keys) {
         sqlx::query(
             "UPDATE channel_members SET removed_at = now() \
              WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
@@ -197,7 +197,7 @@ async fn a_former_member_has_no_group_mention() {
     let group = f.group(&[&f.me, &f.other]).await;
     f.post_g("while a member", 20, &[group]).await;
     assert_eq!(f.total_g().await, 1);
-    f.leave(group, &f.me).await;
+    f.leave_group(group, &f.me).await;
     assert!(f.feed_g(false).await.is_empty());
     assert_eq!(f.total_g().await, 0);
     f.join(group, &f.me).await;
@@ -234,7 +234,7 @@ async fn a_group_mention_from_before_the_join_does_not_count() {
     assert_eq!(f.total_g().await, 1);
 
     // Leave, a mention while away, rejoin.
-    f.leave(group, &f.me).await;
+    f.leave_group(group, &f.me).await;
     f.post_g("while I was away", 22, &[group]).await;
     f.join(group, &f.me).await;
     assert!(
@@ -366,7 +366,7 @@ async fn reading_a_group_mention_from_before_the_join_writes_no_marker() {
 
     // A rejoin moves the start past it: reading it again, or one received
     // while away, writes nothing more.
-    f.leave(group, &f.me).await;
+    f.leave_group(group, &f.me).await;
     let away = f.post_g("while I was away", 22, &[group]).await;
     f.join(group, &f.me).await;
     for message in [&counted, &away] {
@@ -842,7 +842,7 @@ async fn the_feed_group_source_keeps_the_activity_rules() {
     let mine = f.group(&[&f.me, &f.other]).await;
     let theirs = f.group(&[&f.other]).await;
     let left = f.group(&[&f.me, &f.other]).await;
-    f.leave(left, &f.me).await;
+    f.leave_group(left, &f.me).await;
     f.post_g("not my group", 20, &[theirs]).await;
     f.post_g("a group I left", 21, &[left]).await;
     let own = f.g_event(&f.me, "my own", 22, &[mine]);
@@ -908,7 +908,7 @@ async fn the_feed_lists_no_group_mention_from_before_the_join() {
         [counted.id.to_hex()]
     );
     // A rejoin moves the start past it.
-    f.leave(group, &f.me).await;
+    f.leave_group(group, &f.me).await;
     f.join(group, &f.me).await;
     assert!(f.mentions_feed(true, &[f.channel], 10).await.is_empty());
 }
@@ -1050,7 +1050,7 @@ async fn a_group_membership_change_brings_fresh_totals() {
     // group before and after, and the total changes.
     let marker = f.calm_marker().await;
     assert!(f.read_g(&Fixture::since(marker)).await.totals.is_none());
-    f.leave(group, &f.me).await;
+    f.leave_group(group, &f.me).await;
     f.join(group, &f.me).await;
     let totals = f
         .read_g(&Fixture::since(marker))
