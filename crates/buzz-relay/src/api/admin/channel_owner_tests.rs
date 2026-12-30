@@ -64,7 +64,9 @@ async fn post_at(
     body: &Value,
     created_at: Timestamp,
 ) -> (StatusCode, Value) {
-    let path = format!("/members/{receiver}/channel-owner?communityHost={host}");
+    let path = format!("/channel-owners?communityHost={host}");
+    let mut body = body.clone();
+    body["pubkey"] = receiver.into();
     let body = body.to_string();
     let request = Request::builder()
         .method("POST")
@@ -114,6 +116,33 @@ async fn a_moderator_is_refused_and_an_operator_is_not() {
         (status, &body["error"]["code"]),
         (StatusCode::NOT_FOUND, &Value::from("channel_not_found")),
         "{body}"
+    );
+}
+
+/// A malformed `pubkey` is a 400 for an operator, and only after
+/// authorization: a moderator still gets 403.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_malformed_pubkey_is_rejected_after_authorization() {
+    let (state, host) = state_with(|_| {}).await;
+    let moderator = Keys::generate();
+    let moderator_bytes = moderator.public_key().to_bytes();
+    state
+        .db
+        .control_plane()
+        .upsert_relay_operator(&moderator_bytes, "moderator", &moderator_bytes, true)
+        .await
+        .expect("seed moderator");
+    let body = json!({ "requestId": Uuid::new_v4(), "channelName": "missing" });
+
+    let (status, reply) = post(&state, &moderator, &host, "not-hex", &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+
+    let (status, reply) = post(&state, &test_operator_keys(), &host, "not-hex", &body).await;
+    assert_eq!(
+        (status, &reply["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &Value::from("invalid_pubkey")),
+        "{reply}"
     );
 }
 

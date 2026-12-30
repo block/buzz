@@ -46,14 +46,11 @@ pub struct Args {
 
 /// The grant's URL and JSON body, in the shape the relay's route decodes.
 fn request(args: &Args, request_id: Uuid) -> Result<(url::Url, Vec<u8>)> {
-    let mut url = endpoint(&args.origin, "/api/admin/v1/members")?;
-    url.path_segments_mut()
-        .map_err(|()| anyhow::anyhow!("invalid admin origin"))?
-        .push(&args.pubkey.to_ascii_lowercase())
-        .push("channel-owner");
+    let mut url = endpoint(&args.origin, "/api/admin/v1/channel-owners")?;
     url.query_pairs_mut()
         .append_pair("communityHost", &args.host);
     let body = serde_json::to_vec(&serde_json::json!({
+        "pubkey": args.pubkey.to_ascii_lowercase(),
         "requestId": request_id,
         "channelId": &args.channel_id,
         "channelName": &args.channel_name,
@@ -105,8 +102,7 @@ mod tests {
     }
 
     /// The relay decodes `communityHost` and the camelCase body with
-    /// `deny_unknown_fields`, so any other spelling is a 400 before
-    /// authorization.
+    /// `deny_unknown_fields`, so any other spelling is a 400.
     #[test]
     fn the_request_uses_the_names_the_relay_route_decodes() {
         let pubkey = "ab".repeat(32);
@@ -127,14 +123,13 @@ mod tests {
         let (url, body) = request(&cli.args, request_id).expect("request");
         assert_eq!(
             url.as_str(),
-            format!(
-                "https://admin.example/api/admin/v1/members/{pubkey}/channel-owner?communityHost=team.example"
-            )
+            "https://admin.example/api/admin/v1/channel-owners?communityHost=team.example"
         );
         let body: Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(
             body,
             serde_json::json!({
+                "pubkey": pubkey,
                 "requestId": request_id,
                 "channelId": null,
                 "channelName": "general",

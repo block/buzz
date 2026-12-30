@@ -1,5 +1,5 @@
-//! `POST /members/{pubkey}/channel-owner`: a relay operator makes a person
-//! an owner of a channel, named by id or by name.
+//! `POST /channel-owners`: a relay operator makes a person, named by
+//! `pubkey` in the body, an owner of a channel, named by id or by name.
 //!
 //! Explicit relay operators only. The receiver must be a person with a user
 //! record in the community, not an agent, not banned and not relay staff
@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Query, State},
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
     Json,
@@ -34,6 +34,7 @@ use crate::state::AppState;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct GrantBody {
+    pubkey: String,
     request_id: Uuid,
     channel_id: Option<Uuid>,
     channel_name: Option<String>,
@@ -48,14 +49,12 @@ fn conflict(code: &'static str, message: &str) -> ApiError {
     }
 }
 
-#[allow(clippy::too_many_arguments)] // one Axum extractor per argument
 pub(super) async fn grant(
     State(state): State<Arc<AppState>>,
     slot: crate::access::AccessSlot,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
-    Path(receiver_hex): Path<String>,
     Query(q): Query<CommunityQuery>,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -65,7 +64,8 @@ pub(super) async fn grant(
         .await?;
     let body: GrantBody = serde_json::from_slice(&body)
         .map_err(|_| ApiError::bad_request("invalid_body", "invalid JSON body"))?;
-    let receiver = decode_hex_pubkey(&receiver_hex)?;
+    let receiver = decode_hex_pubkey(&body.pubkey)
+        .map_err(|_| ApiError::bad_request("invalid_pubkey", "pubkey must be 64 hex characters"))?;
     let host = buzz_core::tenant::validate_community_host(&q.community_host)
         .map_err(|msg| ApiError::bad_request("invalid_community_host", msg))?;
     let community = tenant_for_host(&state, &host).await?.community();

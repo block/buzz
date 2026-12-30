@@ -88,10 +88,7 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route("/members/{pubkey}/ban", delete(unban_member))
         .route("/members/{pubkey}/timeout", delete(untimeout_member))
         .route("/members/{pubkey}/ban", axum::routing::post(direct::ban))
-        .route(
-            "/members/{pubkey}/channel-owner",
-            axum::routing::post(channel_owner::grant),
-        )
+        .route("/channel-owners", axum::routing::post(channel_owner::grant))
         .route(
             "/members/{pubkey}/timeout",
             axum::routing::post(direct::timeout),
