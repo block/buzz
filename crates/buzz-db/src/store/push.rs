@@ -2252,15 +2252,16 @@ mod postgres_tests {
     /// authors it was given, still without the inactive ones.
     /// Mutations: look up every lease author's membership instead of the
     /// channel's members, drop the removed, writer, deleted or lease
-    /// condition, or drop `author = ANY($2)` → RED.
+    /// condition, or drop `author = ANY($2)` or make it optional → RED.
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn a_small_channels_push_reads_do_not_grow_with_the_community() {
         use crate::channel_members::{members_with_push_leases, MEMBERS_WITH_PUSH_LEASES_SQL};
 
-        const STRANGERS: i32 = 4_000;
-        /// Shared buffers one read may touch. Looking up each stranger costs
-        /// at least one, so a read of them all cannot fit.
+        /// Enough leases that scanning them all costs more than `MAX_BUFFERS`:
+        /// a page holds about 35.
+        const STRANGERS: i32 = 20_000;
+        /// Shared buffers one read may touch.
         const MAX_BUFFERS: i64 = 200;
         let pool = setup_pool().await;
         let community = make_community(&pool).await;
@@ -2319,28 +2320,28 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .expect("disable an endpoint");
-        // Strangers: a lease each, and all of them in another channel, so
-        // both tables have the community's real shape.
-        let elsewhere = Uuid::new_v4();
+        // Strangers: a lease each, in other channels of ten. With one big
+        // channel the planner expects many members here too, and scans.
         sqlx::query(
             "WITH strangers AS ( \
-                 SELECT sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
-                 FROM generate_series(1, $3) AS i \
-             ), channel AS ( \
+                 SELECT i / 10 AS n, sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
+                 FROM generate_series(1, $2) AS i \
+             ), elsewhere AS MATERIALIZED ( \
+                 SELECT n, gen_random_uuid() AS id FROM generate_series(0, $2 / 10) AS n \
+             ), new_channels AS ( \
                  INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
-                 VALUES ($1, $2, 'elsewhere', 'stream', 'open', $4) \
+                 SELECT $1, id, id::text, 'stream', 'open', $3 FROM elsewhere \
              ), members AS ( \
                  INSERT INTO channel_members (community_id, channel_id, pubkey) \
-                 SELECT $1, $2, pubkey FROM strangers \
+                 SELECT $1, id, pubkey FROM strangers JOIN elsewhere USING (n) \
              ) \
              INSERT INTO push_leases (community_id, author, installation_id, source_event_id, \
                  source_created_at, generation, active, endpoint_hash, endpoint_grant, max_class, \
                  subscriptions, expires_at) \
              SELECT $1, pubkey, 'phone', pubkey, 10, 1, true, pubkey, 'opaque-grant', 'default', \
-                 '[]'::jsonb, $5 FROM strangers",
+                 '[]'::jsonb, $4 FROM strangers",
         )
         .bind(community.as_uuid())
-        .bind(elsewhere)
         .bind(STRANGERS)
         .bind(person(9))
         .bind(i64::MAX / 2)
