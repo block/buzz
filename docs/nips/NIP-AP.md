@@ -301,6 +301,8 @@ Changing who is on a team is a change to the channel's membership, under the cha
 - anyone can leave;
 - the channel's last owner cannot leave, be removed, or be demoted, except that its owner can remove a last-owner agent as above, becoming an owner in the same change.
 
+In a channel with a membership authority ([NIP-MA](NIP-MA.md)), these rules decide which requests the relay accepts. The authority decides whether each change happens, and the relay makes no one an owner because of a removal.
+
 ### Team instructions
 
 A team's current instructions are the `instructions` field of its current `buzz.team` artifact (see "Config artifacts"). A team whose `buzz.team` artifact is absent has no name and empty instructions. A team whose `buzz.team` artifact is invalid, deleted, or unavailable has invalid instructions (see "Artifact state").
