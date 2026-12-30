@@ -213,9 +213,11 @@ A relay query matches a `ref` value exactly. So clients that link the same thing
 | `github:pr` | `github:pr:<owner>/<repo>#<number>`, owner and repo in lowercase | `github:pr:example-org/example-repo#42` |
 | `github:issue` | `github:issue:<owner>/<repo>#<number>`, owner and repo in lowercase | `github:issue:example-org/example-repo#7` |
 | `linear:issue` | `linear:issue:<identifier>`, identifier in uppercase | `linear:issue:ENG-123` |
+| `buzz:message` | `buzz:message:<event id>`, the 64 hex characters in lowercase | `buzz:message:5f0c…e1a2` (shortened here) |
+| `buzz:task` | `buzz:task:<d>`, the `d` as the task has it | `buzz:task:0b9f6a3e-6f0a-4c1d-9a55-2f7f4f1f3c10` |
 | `url` | `url:<absolute URL>`, scheme and host in lowercase, no fragment, the rest as written | `url:https://example.org/design` |
 
-`github` means `github.com`. A `url` key matches only the same written URL, so use a system prefix when one exists. A client MAY use any other prefix with no change to this NIP. A new prefix SHOULD name the system first and keep each part in one fixed form, so that independent clients write the same key. The relay does not check key forms; a key is any string within the limits.
+`github` means `github.com`. A `buzz` key names a message or a task in the same community. For a message, `url` MAY be the relay's web link, `https://<relay host>/open/message?channel=<channel id>&id=<event id>`. A `buzz:task` reference is a link only: it does not replace `parent`, and it gives no access to the other task. A `url` key matches only the same written URL, so use a system prefix when one exists. A client MAY use any other prefix with no change to this NIP. A new prefix SHOULD name the system first and keep each part in one fixed form, so that independent clients write the same key. The relay does not check key forms; a key is any string within the limits.
 
 A reference holds no live state of the linked thing, such as review, CI or ticket state. A plugin keeps that state in its own record. A reference does not give access to the linked thing; that service keeps its own access rules.
 
