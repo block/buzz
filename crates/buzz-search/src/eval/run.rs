@@ -100,12 +100,30 @@ impl Evaluator<'_> {
         source: ProbeSource,
         options: &ProbeOptions,
     ) -> Result<ProbeReport, EvalError> {
+        let mut measured = Measured::default();
+        self.measure(engines, source, options, &mut measured)
+            .await?;
+        Ok(ProbeReport::new(
+            *self.community.as_uuid(),
+            options.now,
+            options.seed,
+            engines,
+            measured,
+        ))
+    }
+
+    /// Run probes on `engines` without scoring them. `measured`, empty at
+    /// first, holds what was gathered even if the run doesn't finish.
+    pub(super) async fn measure(
+        &self,
+        engines: &[Engine],
+        source: ProbeSource,
+        options: &ProbeOptions,
+        measured: &mut Measured,
+    ) -> Result<(), EvalError> {
         self.check_engines(engines)?;
         let channels = self.channels().await?;
-        let mut measured = Measured {
-            index: self.searched_index(engines).await?,
-            ..Measured::default()
-        };
+        measured.index = self.searched_index(engines).await?;
         let probes = match source {
             ProbeSource::Sample => {
                 let sample = self.sample(options).await?;
@@ -139,13 +157,15 @@ impl Evaluator<'_> {
             let mut pages = Vec::with_capacity(engines.len());
             for &engine in engines {
                 let searched = self.page_with_retry(engine, &search).await;
-                match failures.count(engine, searched)? {
-                    Ok(page) => pages.push((engine, page)),
-                    Err(kind) => measured.failed.push(FailedSearch {
+                if let Err(EvalError::Search { engine, kind }) = &searched {
+                    measured.failed.push(FailedSearch {
                         probe: probe.clone(),
-                        engine,
-                        kind,
-                    }),
+                        engine: *engine,
+                        kind: kind.clone(),
+                    });
+                }
+                if let Ok(page) = failures.count(engine, searched)? {
+                    pages.push((engine, page));
                 }
             }
             // Scoring one engine alone would unpair the shape's means.
@@ -167,13 +187,7 @@ impl Evaluator<'_> {
             });
         }
         self.check_same_index(engines, &measured.index).await?;
-        Ok(ProbeReport::new(
-            *self.community.as_uuid(),
-            options.now,
-            options.seed,
-            engines,
-            measured,
-        ))
+        Ok(())
     }
 
     /// The message of `key` as it is now, if it can still be searched for.

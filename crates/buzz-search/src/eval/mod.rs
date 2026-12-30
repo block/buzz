@@ -13,6 +13,9 @@
 //! - **It never changes what search serves.** Searches name their engine,
 //!   take no shadow slot, and record no search metrics.
 //!
+//! The relay can also run probes and invariants on a schedule, for the trend
+//! between reports: see [`Monitor`].
+//!
 //! `docs/search-eval.md` says how to run it and read the results.
 
 mod canary;
@@ -20,6 +23,7 @@ mod compare;
 mod gate;
 mod invariants;
 mod judge;
+mod monitor;
 mod probes;
 mod report;
 mod run;
@@ -48,6 +52,9 @@ pub use invariants::{
 pub use judge::{
     Graded, JudgingSummary, Judgment, Judgments, Pick, Picks, ShownHit, SideBySide, SkipReason,
     Skipped, WinRate, JUDGED_HITS, TOP_GRADE,
+};
+pub use monitor::{
+    Monitor, MonitorSettings, MONITOR_INTERVAL, RECIPROCAL_RANK_HISTOGRAM, RUN_SECONDS_HISTOGRAM,
 };
 pub use probes::{EventId, Probe, Selector, Shape};
 pub use report::{
@@ -85,6 +92,9 @@ pub enum EvalError {
         /// [`SearchError::kind`] of the failure.
         kind: String,
     },
+    /// There is no message to search for.
+    #[error("the community has no listed public channel to search")]
+    NoListedChannel,
     /// The run can't be done as asked.
     #[error("{0}")]
     Invalid(String),
@@ -346,9 +356,7 @@ impl Evaluator<'_> {
             .listed_channel_ids(self.community)
             .await?;
         if channels.is_empty() {
-            return Err(EvalError::Invalid(
-                "the community has no listed public channel to search".into(),
-            ));
+            return Err(EvalError::NoListedChannel);
         }
         Ok(channels)
     }

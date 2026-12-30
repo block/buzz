@@ -1301,6 +1301,13 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
 
     if let Some((indexer, pool)) = search_indexer {
+        let monitor = buzz_search::eval::Monitor::new(
+            SearchService::clone(&state.search),
+            state.db.clone(),
+            state.relay_keypair.public_key().to_bytes(),
+            search_monitor_settings(&state.feature_flags),
+        );
+        let indexer = indexer.with_lease_task(monitor.lease_task());
         let gauges = indexer.queue_gauges();
         tokio::spawn(indexer.run());
         info!("search indexer started");
@@ -2782,6 +2789,72 @@ mod tests {
         assert!(served.indexing);
         assert!(served.backfill);
         assert_eq!(served.workers, 0);
+    }
+
+    /// Serves the search monitor's settings: on for one community only, and
+    /// runs `interval` seconds apart.
+    struct Probing {
+        community: buzz_core::CommunityId,
+        interval: i64,
+    }
+
+    impl buzz_relay::settings::flags::FlagEvaluator for Probing {
+        fn bool_value(
+            &self,
+            key: &str,
+            context: &buzz_relay::settings::flags::EvaluationContext,
+            _: bool,
+        ) -> Option<bool> {
+            let on = context.community() == Some(self.community);
+            (key == "buzz.relay.search.probe-enabled" && on).then_some(true)
+        }
+        fn int_value(
+            &self,
+            key: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: i64,
+        ) -> Option<i64> {
+            (key == "buzz.relay.search.probe-interval-secs").then_some(self.interval)
+        }
+        fn str_value(
+            &self,
+            _: &str,
+            _: &buzz_relay::settings::flags::EvaluationContext,
+            _: &str,
+        ) -> Option<String> {
+            None
+        }
+        fn initialized(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn the_search_monitor_is_off_unless_a_community_turns_it_on() {
+        let settings = |evaluator: Arc<dyn buzz_relay::settings::flags::FlagEvaluator>| {
+            super::search_monitor_settings(&Arc::new(
+                buzz_relay::settings::provider::FeatureFlags::from_evaluator("test", evaluator),
+            ))
+        };
+        let [on, off] = [1, 2].map(|n| buzz_core::CommunityId::from_uuid(uuid::Uuid::from_u128(n)));
+        let default = settings(Arc::new(buzz_relay::settings::flags::StaticEvaluator));
+        assert!(!(default.enabled)(on));
+        assert_eq!((default.interval)(), Duration::from_secs(6 * 3_600));
+
+        let probing = |interval| {
+            settings(Arc::new(Probing {
+                community: on,
+                interval,
+            }))
+        };
+        let served = probing(60);
+        assert!((served.enabled)(on));
+        assert!(!(served.enabled)(off));
+        assert_eq!((served.interval)(), Duration::from_secs(60));
+        // An interval that would search without a pause is refused.
+        for interval in [59, 0, -1] {
+            assert_eq!((probing(interval).interval)(), (default.interval)());
+        }
     }
     use metrics::GaugeFn;
     use metrics_util::{
@@ -4504,6 +4577,22 @@ fn search_indexer_flags_getter(
             workers: settings.get(&SEARCH_INDEXER_WORKER_LIMIT, &context),
         })
     })
+}
+
+/// Read whether and how often the search monitor runs.
+fn search_monitor_settings(
+    feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
+) -> buzz_search::eval::MonitorSettings {
+    use settings::{SEARCH_PROBE_ENABLED, SEARCH_PROBE_INTERVAL_SECS};
+    let (enabled, interval) = (Arc::clone(feature_flags), Arc::clone(feature_flags));
+    buzz_search::eval::MonitorSettings {
+        enabled: Arc::new(move |community| enabled.for_community(&SEARCH_PROBE_ENABLED, community)),
+        interval: Arc::new(move || {
+            let context = buzz_relay::settings::flags::EvaluationContext::for_process();
+            let settings = interval.settings();
+            std::time::Duration::from_secs(settings.get(&SEARCH_PROBE_INTERVAL_SECS, &context))
+        }),
+    }
 }
 
 /// Read the live search backend mode and shadow sample percent on each query.
