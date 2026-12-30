@@ -7,8 +7,8 @@ description: |
   PostgreSQL and Redis. Configurable for single-node evaluation
   (subcharts on) and HA production (external services, existingSecret).
 type: application
-version: 0.1.14
-appVersion: "0.4.0"
+version: 0.1.15
+appVersion: "0.5.0"
 home: https://github.com/block/buzz
 sources:
   - https://github.com/block/buzz
@@ -24,9 +24,7 @@ maintainers:
 annotations:
   artifacthub.io/changes: |
     - kind: changed
-      description: Default the relay image to release 0.4.0. An upgrade from relay 0.3.0 needs downtime and a backup, so read Upgrades in the chart README first.
-    - kind: changed
-      description: The acceptance probe (acceptance.enabled) no longer needs image.tag or image.digest, because relay 0.4.0 includes it.
+      description: Default the relay image to release 0.5.0. Read Upgrades in the chart README first. Some databases need a cleanup script before 0.5.0, and relay 0.3.0 has to go to 0.4.0 first.
   artifacthub.io/license: Apache-2.0
 
 # Optional eval-only subcharts. Production deploys disable both and point
