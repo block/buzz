@@ -807,6 +807,10 @@ counts as neither. Relays from before the id lists log short lines, and still
 older ones uncounted lines, so expect them while a rollout is under way. An
 empty `missed` then does not mean that nothing was missed.
 
+A search that failed or timed out says nothing about misses either. `outcomes`
+counts them for each query shape and stderr names them. The script exits 1 for
+them only when no search in the run gave an answer to compare.
+
 ## Changing the mapping
 
 The index name carries its mapping version (see

@@ -417,6 +417,7 @@ test("only unmatched ids that gate nothing are sampled", () => {
   );
   assert.deepEqual(report.shapes["fulltext/relevance"], {
     comparisons: SAMPLE + 5,
+    outcomes: { both_hits: SAMPLE + 5 },
     checks: { ok: SAMPLE + 5 },
     missed: { unmatched: { text_difference: SAMPLE, not_sampled: 5 } },
     incomplete: { short_lines: 0, unnamed_ids: 0, uncounted_lines: 0 },
@@ -483,6 +484,26 @@ test("a line that names fewer misses than it counts is incomplete", () => {
     unnamed_ids: 6,
   });
   assert.deepEqual(shapes["fulltext/newest"].incomplete, short(3));
+});
+
+test("the outcomes of the searches are counted by shape", () => {
+  const outcomes = ["both_hits", "os_failed", "os_failed", "os_timeout", "pg_failed"];
+  const { shapes } = triage(
+    [
+      ...outcomes.map((outcome) => line({ outcome })),
+      line({ outcome: "os_failed", sort: "newest" }),
+      line({ outcome: "secretword" }),
+    ],
+    neverCalled,
+  );
+  assert.deepEqual(shapes["fulltext/relevance"].outcomes, {
+    both_hits: 1,
+    os_failed: 2,
+    os_timeout: 1,
+    pg_failed: 1,
+    unknown: 1,
+  });
+  assert.deepEqual(shapes["fulltext/newest"].outcomes, { os_failed: 1 });
 });
 
 test("a failed lookup leaves its ids unresolved and is reported", () => {
@@ -609,6 +630,21 @@ test("the command runs the lookup and reports its failure", () => {
     const uncounted = run("in-pod", JSON.stringify(line({ recall_at_page: undefined })));
     assert.equal(uncounted.status, 1);
     assert.match(uncounted.stderr, /fulltext\/relevance: lines without a count of misses: 1/);
+    // Searches that failed say nothing about misses. Among others that did
+    // not, they are only named: their rate has its own gate.
+    const failed = ["os_failed", "os_timeout", "pg_failed", "os_failed"]
+      .map((outcome) => JSON.stringify(line({ outcome })))
+      .join("\n");
+    const named = /fulltext\/relevance: .* to compare: os_failed 2, os_timeout 1, pg_failed 1/;
+    const none = run("in-pod", failed);
+    assert.equal(none.status, 1);
+    assert.match(none.stderr, named);
+    assert.match(none.stderr, /no search gave an answer to compare/);
+    for (const outcome of ["both_hits", "both_empty", "os_only"]) {
+      const some = run("in-pod", `${failed}\n${JSON.stringify(line({ outcome }))}`);
+      assert.equal(some.status, 0, some.stderr);
+      assert.match(some.stderr, named);
+    }
     // Lines wrapped by a log exporter, or a fetch that returned nothing, must
     // not read as "nothing missed".
     const wrapped = JSON.stringify({ log: line({ pg_unindexed_ids: id(1) }) });

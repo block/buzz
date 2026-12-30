@@ -3,8 +3,8 @@
 //
 // Reads "search shadow comparison" log lines, one JSON object per line, on
 // stdin. Looks the missed ids up with `buzz-admin search-index lookup` and
-// prints a JSON report: counts by query shape, list and cause, and one entry
-// per missed id. Neither holds message or query text.
+// prints a JSON report: counts by query shape, outcome, list and cause, and
+// one entry per missed id. Neither holds message or query text.
 //
 //   node scripts/triage-search-shadow.mjs [--freshness-secs 120] [-- buzz-admin]
 //
@@ -13,9 +13,9 @@
 // 1 when one failed (its ids are "unresolved" in the report), when the index
 // could not answer and is not retired, when a line names fewer missed ids than
 // it counts or cannot say how many it missed (`incomplete` in the report), or
-// when no shadow line was given, 2 on bad usage. A failure is named by kind
-// only: what the command printed can name an operator, so run it yourself to
-// see that.
+// when no shadow line was given or none of the searches gave an answer to
+// compare, 2 on bad usage. A failure is named by kind only: what the command
+// printed can name an operator, so run it yourself to see that.
 //
 // A prefix/relevance line with hits on both sides names no ids by design, and
 // is not held to its count.
@@ -47,9 +47,12 @@ const LISTS = {
   pg_only_ids: "past_page",
 };
 
-/** The outcomes with no miss to name: Postgres had no hits, or one of the two
- * gave no answer to compare. */
-const NO_MISSES = new Set(["both_empty", "os_only", "os_timeout", "os_failed", "pg_failed"]);
+/** The outcomes of a search that both answered, and of one that lacks an
+ * answer, which says nothing about misses. */
+const ANSWERED = new Set(["both_hits", "both_empty", "pg_only", "os_only"]);
+const NO_ANSWER = new Set(["os_timeout", "os_failed", "pg_failed"]);
+/** The outcomes with no miss to name. */
+const NO_MISSES = new Set(["both_empty", "os_only", ...NO_ANSWER]);
 
 const EVENT_ID = /^[0-9a-f]{64}$/;
 const COMMUNITY = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -409,6 +412,7 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
   const shapeOf = (name) => {
     shapes[name] ??= {
       comparisons: 0,
+      outcomes: {},
       checks: {},
       missed: {},
       incomplete: { short_lines: 0, unnamed_ids: 0, uncounted_lines: 0 },
@@ -418,6 +422,9 @@ export function triage(lines, look, freshness = FRESHNESS_SECS) {
   for (const line of lines) {
     const shape = shapeOf(category(line).shape);
     shape.comparisons += 1;
+    const known = ANSWERED.has(line.outcome) || NO_ANSWER.has(line.outcome);
+    const outcome = known ? line.outcome : "unknown";
+    shape.outcomes[outcome] = (shape.outcomes[outcome] ?? 0) + 1;
     if (line.pg_only_check) {
       shape.checks[line.pg_only_check] = (shape.checks[line.pg_only_check] ?? 0) + 1;
     }
@@ -488,14 +495,23 @@ async function main() {
   console.log(JSON.stringify({ lines: lines.length, ignored_lines: ignored, ...report }, null, 2));
   for (const { index, error } of report.failures) console.error(`${index}: ${error}`);
   let incomplete = false;
-  for (const [shape, { incomplete: found }] of Object.entries(report.shapes)) {
+  for (const [shape, { outcomes, incomplete: found }] of Object.entries(report.shapes)) {
     const { short_lines: short, unnamed_ids: unnamed, uncounted_lines: uncounted } = found;
+    const failed = Object.entries(outcomes).filter(([outcome]) => NO_ANSWER.has(outcome));
+    if (failed.length) {
+      const kinds = failed.map(([outcome, count]) => `${outcome} ${count}`).join(", ");
+      console.error(`${shape}: searches without an answer to compare: ${kinds}`);
+    }
     if (short) console.error(`${shape}: misses without an id: ${unnamed} (lines: ${short})`);
     if (uncounted) console.error(`${shape}: lines without a count of misses: ${uncounted}`);
     incomplete ||= short + uncounted > 0;
   }
   if (!lines.length) {
     console.error("no shadow lines were given, so this says nothing about misses");
+    return 1;
+  }
+  if (!lines.some((line) => ANSWERED.has(line.outcome))) {
+    console.error("no search gave an answer to compare, so this says nothing about misses");
     return 1;
   }
   return report.failures.length || incomplete ? 1 : 0;
