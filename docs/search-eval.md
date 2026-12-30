@@ -205,16 +205,16 @@ flag provider). The relay needs OpenSearch configured. Each person then runs:
 
 ```bash
 buzz messages compare "quarterly planning notes"
-buzz messages compare "quarterly planning" --mode prefix
+buzz messages compare --summary
 ```
 
 - It shows the first five hits of each engine without saying which is whose, and
   asks for the better list or a tie. It finds only what that person can read.
-- `--mode` is `fulltext` unless given. `prefix` searches as the app does. Use
-  complete words there too: Postgres also takes the last word as the start of a
-  longer one, but OpenSearch doesn't, so a half-typed word counts against it. In
-  that mode quotes and `-word` mean nothing, and the app searches in `fulltext`
-  for those.
+- It searches in `prefix` mode, as the app does. Use complete words: Postgres
+  also takes the last word as the start of a longer one, but OpenSearch doesn't,
+  so a half-typed word counts against it. Quotes and `-word` mean nothing in that
+  mode. The app searches in `fulltext` for those, and `--mode fulltext` does the
+  same here.
 - The answer is added to a file on their computer, one for each relay and
   account: message ids, the mode, the number of words, the length of the last
   word and the pick. No text is saved.
@@ -224,11 +224,11 @@ buzz messages compare "quarterly planning" --mode prefix
 - Nothing is compared unless each engine confirms that it answered, so a relay
   that is part-way through an upgrade gives an error. So does a message that was
   deleted while the lists were being fetched. Run it again.
-- A search that OpenSearch can't serve, such as a `"quoted phrase"`, is an
-  error. Postgres never answers in its place.
+- A search that OpenSearch can't serve, such as a `"quoted phrase"` in
+  `fulltext` mode, is an error. Postgres never answers in its place.
 
-`buzz messages compare --summary` prints the counts and the share of picks
-OpenSearch won, with its 95% interval. It is no part of the
+`--summary` prints a list with one entry for each `mode`: the counts, and the
+share of picks OpenSearch won, with its 95% interval. It is no part of the
 [verdict](#reach-a-verdict): a few people's searches are too few to decide on.
 
 ## Reach a verdict

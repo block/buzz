@@ -2,7 +2,7 @@
 //! side by side, without saying which is which. Temporary: it goes when the
 //! relay has one engine again.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -48,9 +48,10 @@ struct Comparison {
     pick: Pick,
 }
 
-/// What a results file adds up to.
+/// What the comparisons made in one mode add up to.
 #[derive(Debug, PartialEq, Serialize)]
 struct Summary {
+    mode: String,
     comparisons: usize,
     postgres: u32,
     opensearch: u32,
@@ -89,20 +90,9 @@ pub(super) async fn compare(
     let path = file.map_or_else(|| default_file(client), Ok)?;
     // Before the search, so an answer is never lost to a bad path.
     let mut results = open(&path)?;
-    let mode = mode.unwrap_or(SearchModeArg::FullText);
-    let lists = search_both(client, query, mode).await?;
-    let now = nostr::Timestamp::now().as_secs() as i64;
     let mut out = std::io::stdout();
-    let judged = judge(
-        &mut std::io::stdin().lock(),
-        &mut out,
-        query,
-        mode,
-        &lists,
-        rand::random(),
-        now,
-    )
-    .map_err(terminal)?;
+    let (mut input, first) = (std::io::BufReader::new(std::io::stdin()), rand::random());
+    let judged = search_and_judge(client, query, mode, &mut input, &mut out, first).await?;
     let Some(comparison) = judged else {
         return Ok(());
     };
@@ -116,7 +106,24 @@ pub(super) async fn compare(
     writeln!(out, "Saved to {}.", path.display()).map_err(terminal)
 }
 
-/// Print what the comparisons in `file` add up to, in `mode` if given.
+/// Search on both engines and ask for a pick, in `mode` or as the app does.
+/// `None` when the person stops.
+async fn search_and_judge(
+    client: &BuzzClient,
+    query: &str,
+    mode: Option<SearchModeArg>,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+    postgres_first: bool,
+) -> Result<Option<Comparison>, CliError> {
+    let mode = mode.unwrap_or(SearchModeArg::Prefix);
+    let lists = search_both(client, query, mode).await?;
+    let now = nostr::Timestamp::now().as_secs() as i64;
+    judge(input, out, query, mode, &lists, postgres_first, now).map_err(terminal)
+}
+
+/// Print what the comparisons in `file` add up to in each mode, or in `mode`
+/// alone.
 pub(super) fn summary(
     client: &BuzzClient,
     mode: Option<SearchModeArg>,
@@ -124,8 +131,8 @@ pub(super) fn summary(
 ) -> Result<(), CliError> {
     let path = file.map_or_else(|| default_file(client), Ok)?;
     let text = std::fs::read_to_string(&path).map_err(|e| file_error(&path, &e))?;
-    let summary = summarize(&text, mode)?;
-    let json = serde_json::to_string(&summary)
+    let summaries = summarize(&text, mode)?;
+    let json = serde_json::to_string(&summaries)
         .map_err(|e| CliError::Other(format!("cannot write the summary: {e}")))?;
     println!("{json}");
     Ok(())
@@ -354,19 +361,32 @@ fn ask(
     }
 }
 
-fn summarize(lines: &str, mode: Option<SearchModeArg>) -> Result<Summary, CliError> {
-    let mut comparisons = Vec::new();
+/// One summary for each mode in `lines`, or for `mode` alone. The engines read
+/// a query differently in each, so one win rate over both would mean nothing.
+fn summarize(lines: &str, mode: Option<SearchModeArg>) -> Result<Vec<Summary>, CliError> {
+    let mut by_mode = BTreeMap::<String, Vec<Comparison>>::new();
     for (index, line) in lines.lines().enumerate() {
         let comparison: Comparison = serde_json::from_str(line)
             .map_err(|e| CliError::Other(format!("line {} of the file: {e}", index + 1)))?;
-        if mode.is_none_or(|mode| comparison.mode == mode.label()) {
-            comparisons.push(comparison);
-        }
+        let of_mode = by_mode.entry(comparison.mode.clone()).or_default();
+        of_mode.push(comparison);
     }
+    if let Some(mode) = mode.map(SearchModeArg::label) {
+        let comparisons = by_mode.remove(mode).unwrap_or_default();
+        return Ok(vec![summary_of(mode.into(), &comparisons)]);
+    }
+    let summaries = by_mode.into_iter();
+    Ok(summaries
+        .map(|(mode, comparisons)| summary_of(mode, &comparisons))
+        .collect())
+}
+
+fn summary_of(mode: String, comparisons: &[Comparison]) -> Summary {
     let count = |pick| comparisons.iter().filter(|c| c.pick == pick).count() as u32;
     let (postgres, opensearch) = (count(Pick::Postgres), count(Pick::OpenSearch));
     let win_rate = wilson(opensearch, postgres + opensearch);
-    Ok(Summary {
+    Summary {
+        mode,
         comparisons: comparisons.len(),
         postgres,
         opensearch,
@@ -374,7 +394,7 @@ fn summarize(lines: &str, mode: Option<SearchModeArg>) -> Result<Summary, CliErr
         identical: comparisons.iter().filter(|c| c.identical).count() as u32,
         opensearch_win_rate: win_rate.map(|(rate, _)| rate),
         interval: win_rate.map(|(_, interval)| interval),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -471,20 +491,29 @@ mod tests {
             serde_json::to_string(&comparison).unwrap() + "\n"
         };
         let file = line("a\n") + &line("b\n").repeat(3) + &line("t\n");
-        let summary = summarize(&file, None).unwrap();
+        let mut summary = summarize(&file, None).unwrap();
+        let summary = summary.remove(0);
+        assert_eq!(summary.mode, "prefix");
         assert_eq!((summary.comparisons, summary.ties), (5, 1));
         assert_eq!((summary.postgres, summary.opensearch), (1, 3));
         assert_eq!(summary.opensearch_win_rate, Some(0.75));
         assert_eq!(summary.interval, wilson(3, 4).map(|(_, interval)| interval));
-        // One mode's rate, without the other's.
+        // Each mode has its own rate, and there is none over both.
         let fulltext = line("a\n").replace("prefix", "fulltext");
         let both = file + &fulltext.repeat(2);
         let of = |mode| summarize(&both, mode).unwrap();
-        assert_eq!((of(None).comparisons, of(None).postgres), (7, 3));
-        assert_eq!(of(Some(SearchModeArg::Prefix)), summary);
-        let fulltext = of(Some(SearchModeArg::FullText));
+        let [fulltext] = of(Some(SearchModeArg::FullText)).try_into().unwrap();
+        assert_eq!(fulltext.mode, "fulltext");
         assert_eq!((fulltext.comparisons, fulltext.postgres), (2, 2));
-        assert_eq!(summarize("", None).unwrap().opensearch_win_rate, None);
+        let prefix = of(Some(SearchModeArg::Prefix));
+        assert_eq!(prefix, std::slice::from_ref(&summary));
+        assert_eq!(of(None), [fulltext, summary]);
+        assert!(summarize("", None).unwrap().is_empty());
+        let [none] = summarize("", Some(SearchModeArg::Prefix))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!((none.comparisons, none.opensearch_win_rate), (0, None));
         let error = summarize(&(line("a\n") + "{}\n"), None)
             .unwrap_err()
             .to_string();
@@ -610,6 +639,25 @@ mod tests {
             .partition(|filter| filter.get("search_backend").is_some());
         assert_eq!((searches.len(), reads.len()), (2, 6));
         assert!(searches.iter().all(|s| s["search_mode"] == "prefix"));
+    }
+
+    #[tokio::test]
+    async fn a_search_is_made_as_the_app_makes_it_unless_told_otherwise() {
+        for (mode, label) in [
+            (None, "prefix"),
+            (Some(SearchModeArg::Prefix), "prefix"),
+            (Some(SearchModeArg::FullText), "fulltext"),
+        ] {
+            let (client, relay) = serve(relay()).await;
+            let (mut answer, mut out) = (&b"a\n"[..], Vec::new());
+            let judged = search_and_judge(&client, "jam", mode, &mut answer, &mut out, true);
+            let judged = judged.await.unwrap().unwrap();
+            assert_eq!(judged.mode, label, "saved with the answer");
+            let asked = relay.asked.lock().unwrap();
+            let searches = asked.iter().filter(|f| f.get("search_backend").is_some());
+            let modes: Vec<_> = searches.map(|s| s["search_mode"].clone()).collect();
+            assert_eq!(modes, [label, label]);
+        }
     }
 
     #[tokio::test]

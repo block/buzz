@@ -884,17 +884,18 @@ pub enum MessagesCmd {
     /// but no text. For a person at a terminal, not with an agent's
     /// credentials, on a relay that advertises `buzz-search-backend`.
     #[command(
-        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release checklist' --mode prefix\n  buzz messages compare --summary"
+        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release checklist' --mode fulltext\n  buzz messages compare --summary"
     )]
     Compare {
         /// What to search for
         #[arg(required_unless_present = "summary", conflicts_with = "summary")]
         query: Option<String>,
-        /// How to read the last word (default: fulltext). With --summary, count
-        /// only the comparisons made in this mode (default: all of them)
+        /// How to read the last word (default: prefix, as in the app). With
+        /// --summary, print this mode alone (default: each one on its own)
         #[arg(long)]
         mode: Option<SearchModeArg>,
-        /// Print how often each engine was picked, instead of searching
+        /// Print how often each engine was picked in each mode, instead of
+        /// searching
         #[arg(long)]
         summary: bool,
         /// Results file (default: one for each relay and account, under
