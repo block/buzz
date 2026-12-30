@@ -1103,6 +1103,128 @@ async fn service_operator_makes_only_its_role_calls() {
     assert_eq!(put.0, StatusCode::FORBIDDEN, "{}", put.1);
 }
 
+/// Insert a community deletion request at `stage` with `digest` frozen.
+async fn community_request(state: &AppState, stage: &str, digest: &str, blocked: bool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO community_deletion_requests \
+           (community_id, community_host, stage, requested_by, inventory_digest, \
+            inventory_frozen_at, blocked_at, blocked_reason) \
+         VALUES (gen_random_uuid(), 'gone.example', $1, 'op', decode($2, 'hex'), now(), \
+                 CASE WHEN $3 THEN now() END, CASE WHEN $3 THEN 'held' END) \
+         RETURNING id",
+    )
+    .bind(stage)
+    .bind(digest)
+    .bind(blocked)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("community request")
+}
+
+/// Insert a user deletion request for `target` at `status` with `digest`.
+async fn user_request(state: &AppState, target: &str, status: &str, digest: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO entity_deletion_requests (target, status, requested_by, inventory_digest) \
+         VALUES ($1, $2, 'op', $3) RETURNING id",
+    )
+    .bind(target)
+    .bind(status)
+    .bind(digest)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("user request")
+}
+
+/// A pending deletion approval names what it would delete only while its
+/// request is still an unblocked `inventoried` original with the command's
+/// exact digest; every other command, and every settled one, has `null`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn pending_deletion_approvals_name_only_their_exact_inventoried_target() {
+    let a = Keys::generate();
+    let (state, _scratch) = relay("cmd_deletion_target", &a).await;
+    let (b, _c) = operators(&state).await;
+    set_signer_mode(&state, 2).await;
+    let (d1, d2) = ("1".repeat(64), "2".repeat(64));
+    let user = Keys::generate().public_key().to_hex();
+    let community = community_request(&state, "inventoried", &d1, false).await;
+    let blocked = community_request(&state, "inventoried", &d1, true).await;
+    let submitted = community_request(&state, "submitted", &d1, false).await;
+    let original = user_request(&state, &user, "inventoried", &d1).await;
+    let preview = user_request(&state, &format!("read-only:{user}"), "inventoried", &d1).await;
+    let approved = user_request(&state, &user, "approved", &d1).await;
+    let cases = [
+        (
+            "community_deletion_approve",
+            community,
+            &d1,
+            json!({"community_host": "gone.example"}),
+        ),
+        ("community_deletion_approve", community, &d2, Value::Null),
+        (
+            "community_deletion_approve",
+            Uuid::new_v4(),
+            &d1,
+            Value::Null,
+        ),
+        ("community_deletion_approve", blocked, &d1, Value::Null),
+        ("community_deletion_approve", submitted, &d1, Value::Null),
+        ("community_deletion_approve", original, &d1, Value::Null),
+        (
+            "user_deletion_approve",
+            original,
+            &d1,
+            json!({"pubkey": user}),
+        ),
+        ("user_deletion_approve", original, &d2, Value::Null),
+        ("user_deletion_approve", preview, &d1, Value::Null),
+        ("user_deletion_approve", approved, &d1, Value::Null),
+    ];
+    let mut ids = Vec::new();
+    for (kind, request, digest, _) in &cases {
+        let id = Uuid::new_v4();
+        let intent = json!({"request_id": request, "inventory_digest": digest});
+        let (status, command) = propose(&state, &a, id, kind, intent).await;
+        assert_eq!(status, StatusCode::OK, "{command}");
+        ids.push(id);
+    }
+    let (_, list) = op(&state, &a, "GET", "/operator/commands?status=pending", None).await;
+    for ((kind, request, digest, expected), id) in cases.iter().zip(&ids) {
+        let listed = list["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id.to_string())
+            .unwrap();
+        let (_, single) = op(&state, &a, "GET", &format!("/operator/commands/{id}"), None).await;
+        let case = format!("{kind} {request} {digest}");
+        for target in [&listed["target"], &single["target"]] {
+            match expected.get("community_host") {
+                Some(host) => {
+                    assert_eq!(target["community_host"], *host, "{case}");
+                    assert!(target["community_id"].is_string(), "{case}");
+                }
+                None => assert_eq!(target, expected, "{case}"),
+            }
+        }
+    }
+    // Settled: once cancelled, the matched command no longer names its target.
+    let cancel = format!("/operator/commands/{}/cancel", ids[6]);
+    let (status, settled) = op(&state, &b, "POST", &cancel, None).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(settled["status"], "cancelled", "{settled}");
+    assert_eq!(settled["target"], Value::Null, "{settled}");
+    let (_, single) = op(
+        &state,
+        &a,
+        "GET",
+        &format!("/operator/commands/{}", ids[6]),
+        None,
+    )
+    .await;
+    assert_eq!(single["target"], Value::Null, "{single}");
+}
+
 /// With no configured operator keys, the relay owner is an operator by
 /// fallback, so a roster operator can't also give that key the service role.
 #[tokio::test]

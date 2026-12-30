@@ -400,6 +400,66 @@ impl crate::ControlPlane {
         fetch(&self.pool, id, false).await
     }
 
+    /// The community each `(request id, digest)` pair would delete, for pairs
+    /// naming an unblocked `inventoried` request with exactly that digest.
+    #[datastore_span(name = "inventoried_community_deletion_targets", system = "postgresql")]
+    pub async fn inventoried_community_deletion_targets(
+        &self,
+        ids: &[Uuid],
+        digests: &[String],
+    ) -> Result<Vec<(Uuid, String, Uuid, String)>> {
+        // scope-lint: manual: deletion requests are deployment-global operator records keyed by request id
+        let rows = sqlx::query(
+            "SELECT r.id, wanted.digest, r.community_id, r.community_host \
+             FROM unnest($1::uuid[], $2::text[]) AS wanted(id, digest) \
+             JOIN community_deletion_requests r \
+               ON r.id = wanted.id AND encode(r.inventory_digest, 'hex') = wanted.digest \
+             WHERE r.stage = 'inventoried' AND r.blocked_at IS NULL",
+        )
+        .bind(ids)
+        .bind(digests)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0)?,
+                    row.try_get(1)?,
+                    row.try_get(2)?,
+                    row.try_get(3)?,
+                ))
+            })
+            .collect::<std::result::Result<_, sqlx::Error>>()?)
+    }
+
+    /// The user each `(request id, digest)` pair would delete, for pairs
+    /// naming an original `inventoried` user request with exactly that digest.
+    #[datastore_span(name = "inventoried_user_deletion_targets", system = "postgresql")]
+    pub async fn inventoried_user_deletion_targets(
+        &self,
+        ids: &[Uuid],
+        digests: &[String],
+    ) -> Result<Vec<(Uuid, String, String)>> {
+        // scope-lint: manual: deletion requests are deployment-global operator records keyed by request id
+        let rows = sqlx::query(
+            "SELECT r.id, wanted.digest, r.target \
+             FROM unnest($1::uuid[], $2::text[]) AS wanted(id, digest) \
+             JOIN entity_deletion_requests r \
+               ON r.id = wanted.id AND r.inventory_digest = wanted.digest \
+             WHERE r.status = 'inventoried' AND r.entity_type = 'user' \
+               AND r.target ~ '^[0-9a-f]{64}$'",
+        )
+        .bind(ids)
+        .bind(digests)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+            .collect::<std::result::Result<_, sqlx::Error>>()?)
+    }
+
     /// Commands waiting for a quorum or cancel, oldest first.
     #[datastore_span(name = "list_pending_operator_commands", system = "postgresql")]
     pub async fn list_pending_operator_commands(&self) -> Result<Vec<OperatorCommand>> {

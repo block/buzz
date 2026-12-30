@@ -4,8 +4,10 @@
 //! two-signer mode only such a linked approval lets a worker claim the
 //! deletion.
 
+use std::collections::HashMap;
+
 use axum::{http::StatusCode, Json};
-use buzz_db::operator_commands::CommandCompletion;
+use buzz_db::operator_commands::{CommandCompletion, OperatorCommand};
 use buzz_db::DbError;
 use nostr::PublicKey;
 use serde::Deserialize;
@@ -113,4 +115,65 @@ pub(super) async fn approve_user(
         "status": request.status,
         "approved_by": approver.to_hex(),
     }))
+}
+
+/// What each pending deletion approval among `commands` would delete, keyed
+/// by command id: only when its request is still `inventoried` with exactly
+/// the command's digest. Settled commands and unreadable intents get none.
+pub(super) async fn pending_targets(
+    state: &AppState,
+    commands: &[&OperatorCommand],
+) -> HashMap<Uuid, Value> {
+    let (mut community, mut user) = (Vec::new(), Vec::new());
+    for command in commands {
+        if command.status() != buzz_db::operator_commands::CommandStatus::Pending {
+            continue;
+        }
+        let Ok(intent) = parse(&command.intent) else {
+            continue;
+        };
+        let wanted = (command.id, intent.request_id, intent.inventory_digest);
+        match command.kind.as_str() {
+            "community_deletion_approve" => community.push(wanted),
+            "user_deletion_approve" => user.push(wanted),
+            _ => {}
+        }
+    }
+    let cp = state.db.control_plane();
+    let mut targets = HashMap::new();
+    if !community.is_empty() {
+        let (ids, digests) = request_columns(&community);
+        let found = cp
+            .inventoried_community_deletion_targets(&ids, &digests)
+            .await
+            .unwrap_or_default();
+        for (id, digest, community_id, host) in found {
+            for (command, ..) in community.iter().filter(|w| w.1 == id && w.2 == digest) {
+                targets.insert(
+                    *command,
+                    json!({ "community_id": community_id, "community_host": host }),
+                );
+            }
+        }
+    }
+    if !user.is_empty() {
+        let (ids, digests) = request_columns(&user);
+        let found = cp
+            .inventoried_user_deletion_targets(&ids, &digests)
+            .await
+            .unwrap_or_default();
+        for (id, digest, pubkey) in found {
+            for (command, ..) in user.iter().filter(|w| w.1 == id && w.2 == digest) {
+                targets.insert(*command, json!({ "pubkey": pubkey }));
+            }
+        }
+    }
+    targets
+}
+
+fn request_columns(wanted: &[(Uuid, Uuid, String)]) -> (Vec<Uuid>, Vec<String>) {
+    wanted
+        .iter()
+        .map(|(_, id, digest)| (*id, digest.clone()))
+        .unzip()
 }

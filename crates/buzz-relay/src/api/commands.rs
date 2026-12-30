@@ -373,12 +373,20 @@ async fn render_one(state: &AppState, command: &OperatorCommand) -> Value {
         }
         _ => None,
     };
-    render(command, signers, live)
+    let target = deletion::pending_targets(state, &[command])
+        .await
+        .remove(&command.id);
+    render(command, signers, live, target)
 }
 
 /// Render a command for the API. `receipt` is the result saved at execution
 /// (history); `live`, when present, is the current state of what it changed.
-fn render(command: &OperatorCommand, signers: Option<u8>, live: Option<Value>) -> Value {
+fn render(
+    command: &OperatorCommand,
+    signers: Option<u8>,
+    live: Option<Value>,
+    target: Option<Value>,
+) -> Value {
     let mut rendered = json!({
         "id": command.id,
         "kind": command.kind,
@@ -395,6 +403,9 @@ fn render(command: &OperatorCommand, signers: Option<u8>, live: Option<Value>) -
         "effects_pending": command.effects_pending,
         "status": command.status().as_str(),
         "signers_required": signers,
+        // What a pending deletion approval would delete; see
+        // [`deletion::pending_targets`].
+        "target": target,
     });
     if let Some(live) = live {
         rendered["live"] = live;
@@ -428,10 +439,11 @@ pub(crate) async fn list(
         .list_pending_operator_commands()
         .await
         .map_err(db_error)?;
+    let mut targets = deletion::pending_targets(state, &pending.iter().collect::<Vec<_>>()).await;
     // Pending commands have no receipt, so nothing live to read.
     let commands: Vec<Value> = pending
         .iter()
-        .map(|command| render(command, Some(signers), None))
+        .map(|command| render(command, Some(signers), None, targets.remove(&command.id)))
         .collect();
     Ok(Json(json!({ "signers": signers, "commands": commands })))
 }
