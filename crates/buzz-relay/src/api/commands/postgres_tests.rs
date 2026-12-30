@@ -1160,6 +1160,13 @@ async fn pending_deletion_approvals_name_only_their_exact_inventoried_target() {
             &d1,
             json!({"community_host": "gone.example"}),
         ),
+        // A second pending command for the same request and digest.
+        (
+            "community_deletion_approve",
+            community,
+            &d1,
+            json!({"community_host": "gone.example"}),
+        ),
         ("community_deletion_approve", community, &d2, Value::Null),
         (
             "community_deletion_approve",
@@ -1209,7 +1216,7 @@ async fn pending_deletion_approvals_name_only_their_exact_inventoried_target() {
         }
     }
     // Settled: once cancelled, the matched command no longer names its target.
-    let cancel = format!("/operator/commands/{}/cancel", ids[6]);
+    let cancel = format!("/operator/commands/{}/cancel", ids[7]);
     let (status, settled) = op(&state, &b, "POST", &cancel, None).await;
     assert_eq!(status, StatusCode::OK, "{settled}");
     assert_eq!(settled["status"], "cancelled", "{settled}");
@@ -1218,7 +1225,7 @@ async fn pending_deletion_approvals_name_only_their_exact_inventoried_target() {
         &state,
         &a,
         "GET",
-        &format!("/operator/commands/{}", ids[6]),
+        &format!("/operator/commands/{}", ids[7]),
         None,
     )
     .await;

@@ -142,44 +142,42 @@ pub(super) async fn pending_targets(
     let cp = state.db.control_plane();
     let mut targets = HashMap::new();
     if !community.is_empty() {
-        let (ids, digests) = request_columns(&community);
+        let (commands, ids, digests) = columns(community);
         let found = cp
-            .inventoried_community_deletion_targets(&ids, &digests)
+            .inventoried_community_deletion_targets(&commands, &ids, &digests)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "community deletion target lookup failed");
                 Vec::new()
             });
-        for (id, digest, community_id, host) in found {
-            for (command, ..) in community.iter().filter(|w| w.1 == id && w.2 == digest) {
-                targets.insert(
-                    *command,
-                    json!({ "community_id": community_id, "community_host": host }),
-                );
-            }
+        for (command, community_id, host) in found {
+            let target = json!({ "community_id": community_id, "community_host": host });
+            targets.insert(command, target);
         }
     }
     if !user.is_empty() {
-        let (ids, digests) = request_columns(&user);
+        let (commands, ids, digests) = columns(user);
         let found = cp
-            .inventoried_user_deletion_targets(&ids, &digests)
+            .inventoried_user_deletion_targets(&commands, &ids, &digests)
             .await
             .unwrap_or_else(|e| {
                 tracing::warn!(error = %e, "user deletion target lookup failed");
                 Vec::new()
             });
-        for (id, digest, pubkey) in found {
-            for (command, ..) in user.iter().filter(|w| w.1 == id && w.2 == digest) {
-                targets.insert(*command, json!({ "pubkey": pubkey }));
-            }
+        for (command, pubkey) in found {
+            targets.insert(command, json!({ "pubkey": pubkey }));
         }
     }
     targets
 }
 
-fn request_columns(wanted: &[(Uuid, Uuid, String)]) -> (Vec<Uuid>, Vec<String>) {
-    wanted
-        .iter()
-        .map(|(_, id, digest)| (*id, digest.clone()))
-        .unzip()
+/// `(command id, request id, digest)` rows as the lookup's parallel columns.
+fn columns(wanted: Vec<(Uuid, Uuid, String)>) -> (Vec<Uuid>, Vec<Uuid>, Vec<String>) {
+    let (mut commands, mut ids, mut digests) = (Vec::new(), Vec::new(), Vec::new());
+    for (command, id, digest) in wanted {
+        commands.push(command);
+        ids.push(id);
+        digests.push(digest);
+    }
+    (commands, ids, digests)
 }
