@@ -273,15 +273,19 @@ tests:
           path: spec.jobTemplate.spec.template.spec.containers[0].args
           content: image_revision:sha-abcdef1
 
-  # The chart's default appVersion image predates the probe binary.
-  - it: requires an explicit image tag or digest
+  - it: runs the default appVersion image without an image tag or digest
     chart:
       appVersion: "1.2.3"
     set:
       acceptance.enabled: true
+      acceptance.privateKeySecret.name: buzz-acceptance-key
     asserts:
-      - failedTemplate:
-          errorPattern: "acceptance.enabled requires image.tag or image.digest"
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          value: ghcr.io/block/buzz:1.2.3
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args
+          content: probe_revision:1.2.3
 
   - it: reads a key an init container writes
     set:

@@ -409,8 +409,7 @@ storageAccounting:
 
 # Relay acceptance probe: a CronJob that runs `buzz-acceptance` from the relay
 # image, checks the relay's core jobs once per run, and exits (see README
-# "Acceptance probe"). Requires image.tag or image.digest: the chart's default
-# appVersion image does not include the probe.
+# "Acceptance probe"). Relay images include the probe from release 0.4.0.
 acceptance:
   enabled: false
   schedule: "*/5 * * * *"
