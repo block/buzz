@@ -205,13 +205,17 @@ flag provider). The relay needs OpenSearch configured. Each person then runs:
 
 ```bash
 buzz messages compare "quarterly planning notes"
+buzz messages compare "quarterly plan" --mode prefix
 ```
 
 - It shows the first five hits of each engine without saying which is whose, and
   asks for the better list or a tie. It finds only what that person can read.
+- `--mode` is `fulltext` unless given. `prefix` searches as the app does, where
+  the last word may be the start of a longer one. In that mode quotes and `-word`
+  mean nothing, and the app searches in `fulltext` for those.
 - The answer is added to a file on their computer, one for each relay and
-  account: message ids, the number of words, the length of the last word and the
-  pick. No text is saved.
+  account: message ids, the mode, the number of words, the length of the last
+  word and the pick. No text is saved.
 - The lists are for a person to judge, so it needs a terminal and refuses an
   agent's credentials when they have an auth tag or come from the desktop app.
   It can't recognize a bare agent key, or tell who types the answer.

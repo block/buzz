@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{channel_id_from_event, search_filter};
 use crate::commands::channels::relay_supports;
-use crate::{client::BuzzClient, error::CliError};
+use crate::{client::BuzzClient, error::CliError, SearchModeArg};
 
 const EXTENSION: &str = "buzz-search-backend";
 
@@ -68,6 +68,7 @@ struct Summary {
 pub(super) async fn compare(
     client: &BuzzClient,
     query: &str,
+    mode: Option<SearchModeArg>,
     file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     // The lists hold whatever the person can read, direct messages included,
@@ -88,13 +89,15 @@ pub(super) async fn compare(
     let path = file.map_or_else(|| default_file(client), Ok)?;
     // Before the search, so an answer is never lost to a bad path.
     let mut results = open(&path)?;
-    let lists = search_both(client, query).await?;
+    let mode = mode.unwrap_or(SearchModeArg::FullText);
+    let lists = search_both(client, query, mode).await?;
     let now = nostr::Timestamp::now().as_secs() as i64;
     let mut out = std::io::stdout();
     let judged = judge(
         &mut std::io::stdin().lock(),
         &mut out,
         query,
+        mode,
         &lists,
         rand::random(),
         now,
@@ -113,11 +116,15 @@ pub(super) async fn compare(
     writeln!(out, "Saved to {}.", path.display()).map_err(terminal)
 }
 
-/// Print what the comparisons in `file` add up to.
-pub(super) fn summary(client: &BuzzClient, file: Option<PathBuf>) -> Result<(), CliError> {
+/// Print what the comparisons in `file` add up to, in `mode` if given.
+pub(super) fn summary(
+    client: &BuzzClient,
+    mode: Option<SearchModeArg>,
+    file: Option<PathBuf>,
+) -> Result<(), CliError> {
     let path = file.map_or_else(|| default_file(client), Ok)?;
     let text = std::fs::read_to_string(&path).map_err(|e| file_error(&path, &e))?;
-    let summary = summarize(&text)?;
+    let summary = summarize(&text, mode)?;
     let json = serde_json::to_string(&summary)
         .map_err(|e| CliError::Other(format!("cannot write the summary: {e}")))?;
     println!("{json}");
@@ -173,15 +180,19 @@ struct Hit {
     text: String,
 }
 
-async fn search_both(client: &BuzzClient, query: &str) -> Result<Lists, CliError> {
+async fn search_both(
+    client: &BuzzClient,
+    query: &str,
+    mode: SearchModeArg,
+) -> Result<Lists, CliError> {
     if !relay_supports(client, EXTENSION).await? {
         return Err(CliError::Other(format!(
             "this relay does not let a search choose its engine (missing \"{EXTENSION}\" in supported_extensions)"
         )));
     }
     let (postgres, opensearch) = futures_util::try_join!(
-        search(client, query, "postgres"),
-        search(client, query, "opensearch"),
+        search(client, query, mode, "postgres"),
+        search(client, query, mode, "opensearch"),
     )?;
     // Postgres finds a message by the text it was posted with and OpenSearch
     // by its latest edit, so show the latest edit in both.
@@ -222,9 +233,15 @@ struct Answer {
     events: Vec<Event>,
 }
 
-async fn search(client: &BuzzClient, query: &str, engine: &str) -> Result<Vec<Event>, CliError> {
+async fn search(
+    client: &BuzzClient,
+    query: &str,
+    mode: SearchModeArg,
+    engine: &str,
+) -> Result<Vec<Event>, CliError> {
     let mut filter = search_filter(Some(query), None, None, None, None, Some(FETCHED))?;
     filter["search_backend"] = serde_json::json!(engine);
+    filter["search_mode"] = serde_json::json!(mode.label());
     let mut events = serde_json::from_str::<Answer>(&client.query(&filter).await?)
         .ok()
         .filter(|answer| answer.search_backend == engine)
@@ -257,6 +274,7 @@ fn judge(
     input: &mut impl BufRead,
     out: &mut impl Write,
     query: &str,
+    mode: SearchModeArg,
     lists: &Lists,
     postgres_first: bool,
     now: i64,
@@ -278,7 +296,7 @@ fn judge(
     let words: Vec<&str> = query.split_whitespace().collect();
     Ok(pick.map(|pick| Comparison {
         at: now,
-        mode: "fulltext".into(),
+        mode: mode.label().into(),
         sort: "relevance".into(),
         word_count: words.len(),
         last_word_len: words.last().map_or(0, |word| word.chars().count()),
@@ -336,12 +354,14 @@ fn ask(
     }
 }
 
-fn summarize(lines: &str) -> Result<Summary, CliError> {
+fn summarize(lines: &str, mode: Option<SearchModeArg>) -> Result<Summary, CliError> {
     let mut comparisons = Vec::new();
     for (index, line) in lines.lines().enumerate() {
         let comparison: Comparison = serde_json::from_str(line)
             .map_err(|e| CliError::Other(format!("line {} of the file: {e}", index + 1)))?;
-        comparisons.push(comparison);
+        if mode.is_none_or(|mode| comparison.mode == mode.label()) {
+            comparisons.push(comparison);
+        }
     }
     let count = |pick| comparisons.iter().filter(|c| c.pick == pick).count() as u32;
     let (postgres, opensearch) = (count(Pick::Postgres), count(Pick::OpenSearch));
@@ -390,6 +410,7 @@ mod tests {
             &mut typed.as_bytes(),
             &mut out,
             query,
+            SearchModeArg::Prefix,
             lists,
             postgres_first,
             3 * 86_400,
@@ -416,7 +437,7 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(&comparison).unwrap(),
                 json!({
-                    "at": 259_200, "mode": "fulltext", "sort": "relevance",
+                    "at": 259_200, "mode": "prefix", "sort": "relevance",
                     "word_count": 2, "last_word_len": 9,
                     "postgres": ["01", "02"], "opensearch": ["02", "03"],
                     "identical": false, "pick": pick,
@@ -450,13 +471,23 @@ mod tests {
             serde_json::to_string(&comparison).unwrap() + "\n"
         };
         let file = line("a\n") + &line("b\n").repeat(3) + &line("t\n");
-        let summary = summarize(&file).unwrap();
+        let summary = summarize(&file, None).unwrap();
         assert_eq!((summary.comparisons, summary.ties), (5, 1));
         assert_eq!((summary.postgres, summary.opensearch), (1, 3));
         assert_eq!(summary.opensearch_win_rate, Some(0.75));
         assert_eq!(summary.interval, wilson(3, 4).map(|(_, interval)| interval));
-        assert_eq!(summarize("").unwrap().opensearch_win_rate, None);
-        let error = summarize(&(line("a\n") + "{}\n")).unwrap_err().to_string();
+        // One mode's rate, without the other's.
+        let fulltext = line("a\n").replace("prefix", "fulltext");
+        let both = file + &fulltext.repeat(2);
+        let of = |mode| summarize(&both, mode).unwrap();
+        assert_eq!((of(None).comparisons, of(None).postgres), (7, 3));
+        assert_eq!(of(Some(SearchModeArg::Prefix)), summary);
+        let fulltext = of(Some(SearchModeArg::FullText));
+        assert_eq!((fulltext.comparisons, fulltext.postgres), (2, 2));
+        assert_eq!(summarize("", None).unwrap().opensearch_win_rate, None);
+        let error = summarize(&(line("a\n") + "{}\n"), None)
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with("line 2"), "{error}");
     }
 
@@ -562,7 +593,9 @@ mod tests {
     #[tokio::test]
     async fn each_engine_is_asked_by_name_and_edits_are_shown() {
         let (client, relay) = serve(relay()).await;
-        let lists = search_both(&client, "jam").await.unwrap();
+        let lists = search_both(&client, "jam", SearchModeArg::Prefix)
+            .await
+            .unwrap();
         let texts = |hits: &[Hit]| hits.iter().map(|h| h.text.clone()).collect::<Vec<_>>();
         assert_eq!(
             texts(&lists.postgres),
@@ -576,6 +609,7 @@ mod tests {
             .iter()
             .partition(|filter| filter.get("search_backend").is_some());
         assert_eq!((searches.len(), reads.len()), (2, 6));
+        assert!(searches.iter().all(|s| s["search_mode"] == "prefix"));
     }
 
     #[tokio::test]
@@ -585,7 +619,9 @@ mod tests {
         let mut old = relay();
         old.extensions = json!([]);
         let (client, old) = serve(old).await;
-        assert!(search_both(&client, "jam").await.is_err());
+        assert!(search_both(&client, "jam", SearchModeArg::FullText)
+            .await
+            .is_err());
         assert!(old.asked.lock().unwrap().is_empty());
 
         // Behind one address, one relay can advertise it and another answer.
@@ -593,7 +629,10 @@ mod tests {
             let mut mixed = relay();
             mixed.answers_as = Some(answers_as.clone());
             let (client, _) = serve(mixed).await;
-            let error = search_both(&client, "jam").await.err().unwrap();
+            let error = search_both(&client, "jam", SearchModeArg::FullText)
+                .await
+                .err()
+                .unwrap();
             assert!(
                 error.to_string().contains("did not answer as"),
                 "{answers_as}: {error}"
@@ -606,7 +645,9 @@ mod tests {
         let mut relay = relay();
         relay.gone = Some(relay.postgres[2].id.to_hex());
         let (client, _) = serve(relay).await;
-        assert!(search_both(&client, "jam").await.is_err());
+        assert!(search_both(&client, "jam", SearchModeArg::FullText)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -647,7 +688,7 @@ mod tests {
         let file = dir.path().join("results.jsonl");
         for credentials in agents {
             let client = BuzzClient::new(client.relay_url().into(), credentials).unwrap();
-            let error = compare(&client, "jam", Some(file.clone()))
+            let error = compare(&client, "jam", None, Some(file.clone()))
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("an agent's"), "{error}");

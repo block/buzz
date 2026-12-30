@@ -214,6 +214,27 @@ impl std::fmt::Display for ChannelVisibility {
     }
 }
 
+/// How a search reads its last word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchModeArg {
+    /// Every word is a whole word.
+    #[value(name = "fulltext")]
+    FullText,
+    /// The last word may be the start of a longer one, as in the app.
+    #[value(name = "prefix")]
+    Prefix,
+}
+
+impl SearchModeArg {
+    /// Its name on the relay and in saved comparisons.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullText => "fulltext",
+            Self::Prefix => "prefix",
+        }
+    }
+}
+
 /// The role a new person gets in a channel (`join_role`).
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum ChannelJoinRoleArg {
@@ -862,12 +883,16 @@ pub enum MessagesCmd {
     /// but no text. For a person at a terminal, not with an agent's
     /// credentials, on a relay that advertises `buzz-search-backend`.
     #[command(
-        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare --summary"
+        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release check' --mode prefix\n  buzz messages compare --summary"
     )]
     Compare {
         /// What to search for
         #[arg(required_unless_present = "summary", conflicts_with = "summary")]
         query: Option<String>,
+        /// How to read the last word (default: fulltext). With --summary, count
+        /// only the comparisons made in this mode (default: all of them)
+        #[arg(long)]
+        mode: Option<SearchModeArg>,
         /// Print how often each engine was picked, instead of searching
         #[arg(long)]
         summary: bool,
