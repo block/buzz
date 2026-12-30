@@ -1696,8 +1696,9 @@ mod postgres_tests {
         // Hot-path indexes both bootstrap paths must build with the same shape:
         // the e-tag containment index serves channel catch-up reads
         // (`store/event.rs`), the operator listener indexes serve the outbox's
-        // due and recovery scans, and the last two serve the lookup of a
-        // person's channels (`store/channel_members.rs`).
+        // due and recovery scans, the next two channel indexes serve artifact
+        // sync, and the last two serve the lookup of a person's channels
+        // (`store/channel_members.rs`).
         async fn index_definition(pool: &PgPool, index: &str) -> Option<String> {
             sqlx::query_scalar(
                 "SELECT pg_get_indexdef(c.oid) FROM pg_class c \
@@ -1722,6 +1723,11 @@ mod postgres_tests {
                 "(lease_until, created_at, id)",
             ),
             ("operator_listener_outbox_created_at", ""),
+            ("idx_channels_deleted", "(community_id, deleted_at)"),
+            (
+                "idx_channels_artifact_access_gain",
+                "(community_id, artifact_access_modified_at)",
+            ),
             (
                 "idx_channel_members_pubkey_channel",
                 "(community_id, pubkey, channel_id, role)",
@@ -2981,7 +2987,7 @@ mod postgres_tests {
         }
         let pool = connect_test_pool().await;
         reset_public_schema(&pool).await;
-        run_migrations_through(&pool, 20261222170021).await.unwrap();
+        run_migrations_through(&pool, 20261230171210).await.unwrap();
 
         // Wrong member index, no channels index, and a writer that would block
         // the missing build.
