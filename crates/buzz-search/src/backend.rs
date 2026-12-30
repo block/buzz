@@ -215,16 +215,18 @@ impl OpenSearchBackend {
         query: &SearchQuery,
     ) -> Result<crate::opensearch::SearchIndex, SearchError> {
         if let Some(reason) = postgres_only(query) {
-            return Err(SearchError::Unsupported(reason.label()));
+            return Err(SearchError::Unsupported(match reason {
+                PostgresOnly::UnindexedKinds => "OpenSearch can only search message kinds",
+                PostgresOnly::UnsupportedSyntax => {
+                    "OpenSearch cannot search for a phrase, an exclusion, or OR"
+                }
+            }));
         }
         let index = self.index.resolve().await?;
-        if !query.has.is_empty() {
-            validate_search_has_filter(query.kinds.as_deref(), &query.q, query.mode)?;
-            if !index.supports_has() {
-                return Err(SearchError::Unsupported(
-                    crate::opensearch::HAS_REQUIRES_NEWER_MAPPING,
-                ));
-            }
+        if !query.has.is_empty() && !index.supports_has() {
+            return Err(SearchError::Unsupported(
+                crate::opensearch::HAS_REQUIRES_NEWER_MAPPING,
+            ));
         }
         Ok(index)
     }
@@ -378,13 +380,57 @@ pub(crate) async fn primary(
 ) -> Result<SearchResult, SearchError> {
     let started = Instant::now();
     let result = search.await;
-    let outcome = match &result {
-        Ok(result) => hits_outcome(query, result),
-        Err(error) if error.is_timeout() => "timeout",
-        Err(_) => "error",
-    };
-    record(engine, "primary", started.elapsed(), outcome);
+    record(
+        engine,
+        "primary",
+        started.elapsed(),
+        outcome(query, result.as_ref()),
+    );
     result
+}
+
+/// Counts the searches that named their engine, apart from
+/// `buzz_search_requests_total`, whose numbers are of serving and shadow
+/// searches.
+const NAMED_SEARCHES: &str = "buzz_search_named_requests_total";
+
+/// Count `result`, what `engine` answered to a search that named it.
+pub(crate) fn count_named<'a>(
+    engine: Engine,
+    query: &SearchQuery,
+    result: Result<&'a SearchResult, &'a SearchError>,
+) {
+    let outcome = match result {
+        Err(SearchError::Unsupported(_)) => "unsupported",
+        _ => outcome(query, result),
+    };
+    add_named(engine, outcome, 1);
+}
+
+/// Export the counter of named searches at zero, so an alert on its increase
+/// sees the first one.
+pub(crate) fn export_named_zeros() {
+    for engine in [Engine::Postgres, Engine::OpenSearch] {
+        for outcome in [
+            "hits",
+            "zero_results",
+            "empty_page",
+            "unsupported",
+            "timeout",
+            "error",
+        ] {
+            add_named(engine, outcome, 0);
+        }
+    }
+}
+
+fn add_named(engine: Engine, outcome: &'static str, count: u64) {
+    metrics::counter!(
+        NAMED_SEARCHES,
+        "backend" => engine.label(),
+        "outcome" => outcome,
+    )
+    .increment(count);
 }
 
 /// The shadow OpenSearch search: run it under its deadline, wait for
@@ -659,6 +705,17 @@ fn overlap(a: &[[u8; 32]], b: &[[u8; 32]]) -> Option<f64> {
     let a: HashSet<_> = a.iter().collect();
     let shared = b.iter().filter(|id| a.contains(id)).count();
     Some(shared as f64 / larger as f64)
+}
+
+fn outcome<'a>(
+    query: &SearchQuery,
+    result: Result<&'a SearchResult, &'a SearchError>,
+) -> &'static str {
+    match result {
+        Ok(result) => hits_outcome(query, result),
+        Err(error) if error.is_timeout() => "timeout",
+        Err(_) => "error",
+    }
 }
 
 fn hits_outcome(query: &SearchQuery, result: &SearchResult) -> &'static str {

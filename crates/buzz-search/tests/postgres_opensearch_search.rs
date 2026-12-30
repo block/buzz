@@ -2446,10 +2446,13 @@ async fn drain_failure_in_one_community_does_not_starve_parked_retry_in_another(
 
 /// With the registry unreachable, searches at `buzz.relay.search.backend` 0 and 1
 /// (shadow) are still served by Postgres; only 2, which serves from
-/// OpenSearch, fails.
+/// OpenSearch, fails. So does one that names OpenSearch, which is counted.
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
     let db = sync_db().await;
     let (index, _) = sync_index(&db).await;
     let community = search_suite::mk_community(db.pool(), "registry.example").await;
@@ -2485,6 +2488,33 @@ async fn an_unreachable_index_registry_fails_only_opensearch_served_searches() {
     )
     .await
     .expect_err("OpenSearch cannot be served without the registry");
+
+    // The counter of named searches starts at zero, and holds only those.
+    let named = || -> Vec<String> {
+        let text = scrape.render();
+        let lines = text.lines().map(str::to_owned);
+        lines
+            .filter(|line| line.starts_with("buzz_search_named_requests_total{"))
+            .collect()
+    };
+    assert_eq!(named().len(), 12);
+    assert!(named().iter().all(|line| line.ends_with(" 0")));
+    service(BackendSetting::Postgres)
+        .search_on(
+            buzz_search::backend::Engine::OpenSearch,
+            &buzz_search::SearchQuery {
+                kinds: Some(vec![9]),
+                ..search_suite::search_query(community, "registryword")
+            },
+            None,
+        )
+        .await
+        .expect_err("a named search never answers from the other engine");
+    let counted: Vec<_> = named().into_iter().filter(|l| !l.ends_with(" 0")).collect();
+    assert_eq!(
+        counted,
+        [r#"buzz_search_named_requests_total{backend="opensearch",outcome="error"} 1"#]
+    );
 
     // A registry whose connections hang: concurrent searches share one wait
     // and all fail within the read timeout, not one timeout after another.

@@ -214,6 +214,28 @@ impl std::fmt::Display for ChannelVisibility {
     }
 }
 
+/// How a search reads its last word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SearchModeArg {
+    /// Every word is a whole word.
+    #[value(name = "fulltext")]
+    FullText,
+    /// As in the app. Postgres also takes the last word as the start of a
+    /// longer one. OpenSearch doesn't, so use complete words.
+    #[value(name = "prefix")]
+    Prefix,
+}
+
+impl SearchModeArg {
+    /// Its name on the relay and in saved comparisons.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullText => "fulltext",
+            Self::Prefix => "prefix",
+        }
+    }
+}
+
 /// The role a new person gets in a channel (`join_role`).
 #[derive(Clone, Copy, clap::ValueEnum)]
 pub enum ChannelJoinRoleArg {
@@ -853,6 +875,33 @@ pub enum MessagesCmd {
         /// Maximum number of results to return
         #[arg(long)]
         limit: Option<u32>,
+    },
+    /// Compare the relay's two search engines on a search of your own
+    ///
+    /// Shows the first 5 results of each, without saying which engine they
+    /// are from, and asks which list is better. Your answer is added to a
+    /// file on this computer with the message ids and the number of words,
+    /// but no text. For a person at a terminal, not with an agent's
+    /// credentials, on a relay that advertises `buzz-search-backend`.
+    #[command(
+        after_help = "Examples:\n  buzz messages compare 'release checklist'\n  buzz messages compare 'release checklist' --mode fulltext\n  buzz messages compare --summary"
+    )]
+    Compare {
+        /// What to search for
+        #[arg(required_unless_present = "summary", conflicts_with = "summary")]
+        query: Option<String>,
+        /// How to read the last word (default: prefix, as in the app). With
+        /// --summary, print this mode alone (default: each one on its own)
+        #[arg(long)]
+        mode: Option<SearchModeArg>,
+        /// Print how often each engine was picked in each mode, instead of
+        /// searching
+        #[arg(long)]
+        summary: bool,
+        /// Results file (default: one for each relay and account, under
+        /// `buzz-cli/search-comparisons` in your data directory)
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
     },
     /// Upvote or downvote a forum post
     Vote {
@@ -3422,6 +3471,7 @@ mod tests {
         assert_eq!(
             names(&cmd, "messages"),
             vec![
+                "compare",
                 "delete",
                 "edit",
                 "get",
@@ -3590,7 +3640,7 @@ mod tests {
             ("huddles", 2),
             ("issues", 6),
             ("media", 1),
-            ("messages", 9),
+            ("messages", 10),
             ("pack", 2),
             ("patches", 4),
             ("pr", 5),

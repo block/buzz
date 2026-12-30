@@ -42,43 +42,7 @@ pub(super) async fn edit_message(
         println!("{}", crate::client::normalize_write_response(&resp));
         return Ok(());
     }
-    let raw = client
-        .query(&serde_json::json!({
-            "kinds": buzz_core::media::EDIT_GOVERNED_KINDS, "ids": [target.to_hex()], "#h": [channel.to_string()],
-            "effective_edit": 1, "consistency": "strong",
-        }))
-        .await?;
-    let snapshot: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|e| CliError::Other(format!("invalid effective edit response: {e}")))?;
-    if snapshot.get("effective_edit") != Some(&serde_json::json!(1))
-        || snapshot.get("edit").is_none()
-    {
-        return Err(CliError::Other(
-            "relay does not support effective_edit v1; upgrade the relay before editing".into(),
-        ));
-    }
-    let original: Event = serde_json::from_value(snapshot["original"].clone())
-        .map_err(|e| CliError::Other(format!("invalid effective original: {e}")))?;
-    if original.id != target
-        || !buzz_core::media::EDIT_GOVERNED_KINDS.contains(&original.kind.as_u16())
-        || channel_id_from_event(event_id, &snapshot["original"])? != channel
-    {
-        return Err(CliError::Other(
-            "effective edit response has the wrong original".into(),
-        ));
-    }
-    let edits: Vec<Event> = if snapshot["edit"].is_null() {
-        vec![]
-    } else {
-        vec![serde_json::from_value(snapshot["edit"].clone())
-            .map_err(|e| CliError::Other(format!("invalid effective edit: {e}")))?]
-    };
-    let effective = latest_edit(&original, &edits);
-    if !edits.is_empty() && effective.id == original.id {
-        return Err(CliError::Other(
-            "effective edit response has the wrong replacement".into(),
-        ));
-    }
+    let effective = current_version(client, target, channel).await?;
     let media = if clear_attachments {
         Vec::new()
     } else {
@@ -109,6 +73,55 @@ pub(super) async fn edit_message(
     Ok(())
 }
 
+/// The event that holds the text and tags message `target` has now: its newest
+/// edit, or itself. A strong read, and an error if the message is gone.
+/// Only for [`EDIT_GOVERNED_KINDS`](buzz_core::media::EDIT_GOVERNED_KINDS).
+pub(super) async fn current_version(
+    client: &BuzzClient,
+    target: nostr::EventId,
+    channel: uuid::Uuid,
+) -> Result<Event, CliError> {
+    let raw = client
+        .query(&serde_json::json!({
+            "kinds": buzz_core::media::EDIT_GOVERNED_KINDS, "ids": [target.to_hex()], "#h": [channel.to_string()],
+            "effective_edit": 1, "consistency": "strong",
+        }))
+        .await?;
+    let snapshot: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| CliError::Other(format!("invalid effective edit response: {e}")))?;
+    if snapshot.get("effective_edit") != Some(&serde_json::json!(1))
+        || snapshot.get("edit").is_none()
+    {
+        return Err(CliError::Other(
+            "relay does not support effective_edit v1; upgrade the relay first".into(),
+        ));
+    }
+    let original: Event = serde_json::from_value(snapshot["original"].clone())
+        .map_err(|e| CliError::Other(format!("invalid effective original: {e}")))?;
+    if original.id != target
+        || !buzz_core::media::EDIT_GOVERNED_KINDS.contains(&original.kind.as_u16())
+        || channel_id_from_event(&target.to_hex(), &snapshot["original"])? != channel
+    {
+        return Err(CliError::Other(
+            "effective edit response has the wrong original".into(),
+        ));
+    }
+    let edits: Vec<Event> = if snapshot["edit"].is_null() {
+        vec![]
+    } else {
+        vec![serde_json::from_value(snapshot["edit"].clone())
+            .map_err(|e| CliError::Other(format!("invalid effective edit: {e}")))?]
+    };
+    let effective = latest_edit(&original, &edits);
+    if !edits.is_empty() && effective.id == original.id {
+        return Err(CliError::Other(
+            "effective edit response has the wrong replacement".into(),
+        ));
+    }
+    Ok(effective.clone())
+}
+
+/// The text and tags `original` has now: its newest edit in `edits`, or itself.
 fn latest_edit<'a>(original: &'a Event, edits: &'a [Event]) -> &'a Event {
     let channel = |event: &Event| {
         event
