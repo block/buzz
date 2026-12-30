@@ -16,8 +16,8 @@
 
 use std::fmt;
 
-use crate::event::EventQuery;
-use crate::search::{ChannelScope, SearchQuery};
+use crate::event::{page_limit, EventQuery};
+use crate::search::{page_bounds, ChannelScope, PageBounds, SearchQuery};
 
 /// Kinds a shape lists before it only counts the rest.
 const MAX_KINDS: usize = 8;
@@ -70,13 +70,38 @@ fn write_tag(f: &mut fmt::Formatter<'_>, name: &str, values: usize) -> fmt::Resu
     write!(f, " #{name}={}", Count(values))
 }
 
-/// The shape of an [`EventQuery`]: the constraints in its SQL. A filter part
-/// the caller applies after the read is not in the query, so not here.
-///
-/// `d_tag=` is the indexed column and `#d=` a match on the JSON tags.
+/// The shape of an [`EventQuery`] page read: [`EventFilterShape`], then the
+/// page the SQL asks for.
 pub(crate) struct EventQueryShape<'a>(pub(crate) &'a EventQuery);
 
 impl fmt::Display for EventQueryShape<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let q = self.0;
+        EventFilterShape(q).fmt(f)?;
+        if q.before_id.is_some() {
+            f.write_str(" before_id")?;
+        }
+        if let Some(offset) = q.offset.filter(|offset| *offset > 0) {
+            write!(f, " offset={}", size(offset))?;
+        }
+        write!(f, " limit={}", size(page_limit(q)))
+    }
+}
+
+fn size(value: i64) -> Count {
+    Count(usize::try_from(value).unwrap_or(0))
+}
+
+/// The constraints in an [`EventQuery`]'s SQL, and the whole shape of a
+/// count, which ignores the page. A filter part the caller applies after the
+/// read is not in the query, so not here.
+///
+/// `d_tag=` is the indexed column and `#d=` a match on the JSON tags. The SQL
+/// tests `reader` only when the kinds can include shared-gated or author-only
+/// ones.
+pub(crate) struct EventFilterShape<'a>(pub(crate) &'a EventQuery);
+
+impl fmt::Display for EventFilterShape<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let EventQuery {
             community_id: _,
@@ -85,12 +110,12 @@ impl fmt::Display for EventQueryShape<'_> {
             pubkey,
             since,
             until,
-            limit,
-            offset,
+            limit: _,
+            offset: _,
             p_tag_hex,
             d_tag,
             d_tags,
-            before_id,
+            before_id: _,
             global_only,
             authors,
             ids,
@@ -102,7 +127,7 @@ impl fmt::Display for EventQueryShape<'_> {
             channel_ids,
             channel_ids_include_global,
             max_limit: _,
-            reader: _,
+            reader,
             git_reader,
             notice_channel_types: _,
             exact_match,
@@ -121,7 +146,7 @@ impl fmt::Display for EventQueryShape<'_> {
         if d_tag.is_some() {
             f.write_str(" d_tag=1")?;
         }
-        if let Some(values) = d_tags {
+        if let (None, Some(values)) = (d_tag, d_tags) {
             write!(f, " d_tag={}", Count(values.len()))?;
         }
         if p_tag_hex.is_some() {
@@ -140,8 +165,7 @@ impl fmt::Display for EventQueryShape<'_> {
         }
         if channel_id.is_some() {
             f.write_str(" channel=1")?;
-        }
-        if *global_only {
+        } else if *global_only {
             f.write_str(" channel=global")?;
         }
         if let Some(channels) = channel_ids {
@@ -155,7 +179,7 @@ impl fmt::Display for EventQueryShape<'_> {
         for (set, name) in [
             (since.is_some(), " since"),
             (until.is_some(), " until"),
-            (before_id.is_some(), " before_id"),
+            (reader.is_some(), " reader"),
             (git_reader.is_some(), " git_reader"),
             (*exact_match, " exact"),
         ] {
@@ -163,17 +187,16 @@ impl fmt::Display for EventQueryShape<'_> {
                 f.write_str(name)?;
             }
         }
-        for (name, value) in [("offset", offset), ("limit", limit)] {
-            if let Some(value) = value {
-                write!(f, " {name}={}", Count(usize::try_from(*value).unwrap_or(0)))?;
-            }
-        }
         Ok(())
     }
 }
 
 /// The shape of a [`SearchQuery`]. The text is only counted, in words.
-pub(crate) struct SearchQueryShape<'a>(pub(crate) &'a SearchQuery);
+pub(crate) struct SearchQueryShape<'a> {
+    pub(crate) query: &'a SearchQuery,
+    /// Whether the SQL also tests Git visibility.
+    pub(crate) git_reader: bool,
+}
 
 impl fmt::Display for SearchQueryShape<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -185,13 +208,14 @@ impl fmt::Display for SearchQueryShape<'_> {
             authors,
             since,
             until,
-            page,
-            per_page,
+            page: _,
+            per_page: _,
             mode,
             sort,
             from,
             has,
-        } = self.0;
+        } = self.query;
+        let PageBounds { page, per_page, .. } = page_bounds(self.query);
 
         write_kinds(f, kinds.as_deref())?;
         write!(f, " mode={mode:?} sort={sort:?} words={}", Words(q))?;
@@ -211,6 +235,7 @@ impl fmt::Display for SearchQueryShape<'_> {
             (until.is_some(), " until"),
             (from.is_some(), " from"),
             (!has.is_empty(), " has"),
+            (self.git_reader, " git_reader"),
         ] {
             if set {
                 f.write_str(name)?;
@@ -219,8 +244,8 @@ impl fmt::Display for SearchQueryShape<'_> {
         write!(
             f,
             " page={} limit={}",
-            Count(*page as usize),
-            Count(*per_page as usize)
+            Count(page as usize),
+            Count(per_page as usize)
         )
     }
 }
@@ -276,7 +301,6 @@ mod tests {
             q.kinds = Some(vec![9, 1_234_567]);
             q.authors = Some(vec![SECRET.into(); 2]);
             q.ids = Some(vec![SECRET.into(); 20]);
-            q.d_tag = Some(SECRET.into());
             q.d_tags = secrets(200);
             q.p_tag_hex = Some(SECRET.into());
             q.d_tag_values = secrets(3);
@@ -288,7 +312,6 @@ mod tests {
                 (SECRET.into(), vec![SECRET.into(); 2]),
             ];
             q.channel_id = Some(Uuid::from_u128(0xabc));
-            q.global_only = true;
             q.channel_ids = Some(vec![Uuid::from_u128(0xabc)]);
             q.channel_ids_include_global = false;
             q.since = at;
@@ -297,13 +320,13 @@ mod tests {
             q.reader = Some(SECRET.into());
             q.exact_match = true;
             q.offset = Some(5_000);
-            q.limit = Some(-1);
+            q.limit = Some(5);
         });
         assert_eq!(
             shape,
-            "kinds=9,other authors=<=10 ids=<=100 d_tag=1 d_tag=<=1000 #p=1 #d=<=10 #e=1 #a=0 \
-             #buzz-channel=1 #P=1 #other=<=10 channel=1 channel=global channels=1 since until \
-             before_id exact offset=<=10000 limit=0"
+            "kinds=9,other authors=<=10 ids=<=100 d_tag=<=1000 #p=1 #d=<=10 #e=1 #a=0 \
+             #buzz-channel=1 #P=1 #other=<=10 channel=1 channels=1 since until reader exact \
+             before_id offset=<=10000 limit=<=10"
         );
     }
 
@@ -311,14 +334,43 @@ mod tests {
     fn long_kind_lists_are_cut() {
         assert_eq!(
             shape(|q| q.kinds = Some(vec![1; 12])),
-            "kinds=1,1,1,1,1,1,1,1,+<=10"
+            "kinds=1,1,1,1,1,1,1,1,+<=10 limit=<=100"
         );
-        assert_eq!(shape(|_| {}), "kinds=any");
+    }
+
+    /// A shape shows the page the SQL asks for, which the relay defaults and
+    /// caps, and a count has none.
+    #[test]
+    fn event_shape_shows_the_page_that_runs() {
+        assert_eq!(shape(|_| {}), "kinds=any limit=<=100");
+        assert_eq!(
+            shape(|q| (q.limit, q.max_limit, q.offset) = (Some(500), Some(10), Some(0))),
+            "kinds=any limit=<=10"
+        );
+        let mut q = EventQuery::for_community(community());
+        q.until = chrono::DateTime::from_timestamp(1, 0);
+        q.before_id = Some(vec![7; 32]);
+        (q.limit, q.offset) = (Some(5), Some(5));
+        assert_eq!(EventFilterShape(&q).to_string(), "kinds=any until");
+    }
+
+    /// Where the SQL uses only one of two fields, so does the shape.
+    #[test]
+    fn event_shape_follows_the_sql_precedence() {
+        assert_eq!(
+            shape(|q| {
+                q.d_tag = Some("a".into());
+                q.d_tags = Some(vec!["b".into(); 20]);
+                q.channel_id = Some(Uuid::from_u128(1));
+                q.global_only = true;
+            }),
+            "kinds=any d_tag=1 channel=1 limit=<=100"
+        );
     }
 
     #[test]
     fn search_shape_counts_the_text() {
-        let query = SearchQuery {
+        let mut query = SearchQuery {
             community: community(),
             q: "quarterly secret plan".into(),
             channel_scope: ChannelScope::ChannelsOrChannelLess(vec![Uuid::from_u128(1); 50]),
@@ -333,10 +385,19 @@ mod tests {
             from: None,
             has: Vec::new(),
         };
+        let shape =
+            |query: &SearchQuery, git_reader| SearchQueryShape { query, git_reader }.to_string();
         assert_eq!(
-            SearchQueryShape(&query).to_string(),
+            shape(&query, false),
             "kinds=9 mode=FullText sort=Relevance words=<=10 authors=1 channels=<=100+global \
              since page=1 limit=<=100"
         );
+        assert!(shape(&query, true).contains(" since git_reader page=1 "));
+
+        // The page the SQL asks for, not the one the caller sent.
+        (query.page, query.per_page) = (0, 0);
+        assert!(shape(&query, false).ends_with(" page=1 limit=<=100"));
+        query.per_page = u32::MAX;
+        assert!(shape(&query, false).ends_with(" page=1 limit=<=1000"));
     }
 }

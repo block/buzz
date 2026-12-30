@@ -141,7 +141,7 @@ impl SearchStore {
                 Ok(_) | Err(_) => {}
             }
         }
-        search(self.primary_pool(), query, Some(reader)).await
+        search(self.primary_pool(), query, Some(&reader)).await
     }
 
     fn primary_pool(&self) -> &PgPool {
@@ -596,12 +596,12 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
     name = "search",
     system = "postgresql",
     pool = "search",
-    shape = SearchQueryShape(query)
+    shape = SearchQueryShape { query, git_reader: git_reader.is_some() }
 )]
 pub(crate) async fn search(
     pool: &PgPool,
     query: &SearchQuery,
-    git_reader: Option<crate::git_visibility::Reader>,
+    git_reader: Option<&crate::git_visibility::Reader>,
 ) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
@@ -747,7 +747,7 @@ pub(crate) async fn search(
     }
 
     if let Some(reader) = git_reader {
-        crate::git_visibility::push_filter(&mut qb, "events", &reader);
+        crate::git_visibility::push_filter(&mut qb, "events", reader);
     }
 
     if let Some(window) = rank_window {
@@ -818,8 +818,8 @@ pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
         "words={} verified={} page={} limit={}",
         Words(q),
         verified_by.is_some(),
-        Count(page as usize),
-        Count(per_page as usize)
+        Count(page.clamp(1, PAGE_MAX) as usize),
+        Count(per_page.clamp(1, PROFILE_NAMES_PER_PAGE_MAX) as usize)
     )
 )]
 pub(crate) async fn search_profile_names(

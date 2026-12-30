@@ -3007,6 +3007,13 @@ mod span_route_tests {
             assert!(db.count_events(wrong(), q).await.is_err());
             assert!(db.count_events_routed(wrong(), "test", q).await.is_err());
             assert!(session.query_events(q).await.is_err());
+            // An invalid timestamp and an empty batch, so neither reads.
+            let hits = [([0; 32], -1); 11];
+            assert!(db
+                .get_events_by_ids_at_routed(wrong(), "test", &hits)
+                .await
+                .is_err());
+            assert!(db.get_events_by_ids(wrong(), &[]).await.is_ok());
             assert!(search.search(&search_query).await.is_ok());
             assert!(search
                 .search_profile_names(community, "", None, 1, 1)
@@ -3021,15 +3028,21 @@ mod span_route_tests {
             "query_events_routed",
             "query_events_routed_bounded",
             "query_events_live_history",
-            "count_events",
-            "count_events_routed",
             "read_session_query_events",
         ] {
             assert_eq!(
                 fields.once(span, "db.query.shape"),
-                Some("kinds=1 before_id"),
+                Some("kinds=1 before_id limit=<=100"),
                 "{span}"
             );
+        }
+        for (span, shape) in [
+            ("count_events", "kinds=1"),
+            ("count_events_routed", "kinds=1"),
+            ("get_events_by_ids_at_routed", "ids=<=100"),
+            ("get_events_by_ids", "ids=0"),
+        ] {
+            assert_eq!(fields.once(span, "db.query.shape"), Some(shape), "{span}");
         }
         assert_eq!(
             fields.once("search", "db.query.shape"),

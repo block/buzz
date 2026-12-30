@@ -18,7 +18,7 @@ use buzz_datastore_tracing::datastore_span;
 use tracing::Instrument as _;
 
 use crate::error::{DbError, Result};
-use crate::query_shape::EventQueryShape;
+use crate::query_shape::{Count, EventFilterShape, EventQueryShape};
 use crate::store::recent_pass::Range;
 use crate::{CommunityTx, Db, Scope};
 
@@ -728,7 +728,7 @@ pub(super) fn recent_pass_split(
 }
 
 /// The `LIMIT` [`query_events_on`] applies: the requested page, clamped.
-fn page_limit(q: &EventQuery) -> i64 {
+pub(crate) fn page_limit(q: &EventQuery) -> i64 {
     q.limit
         .unwrap_or(100)
         .min(q.max_limit.unwrap_or(DEFAULT_MAX_PAGE_LIMIT))
@@ -3271,7 +3271,7 @@ impl Db {
     #[datastore_span(
         name = "count_events",
         system = "postgresql",
-        shape = EventQueryShape(q)
+        shape = EventFilterShape(q)
     )]
     pub async fn count_events(&self, scope: Scope, q: &EventQuery) -> Result<i64> {
         check_query_scope(&scope, q)?;
@@ -3293,7 +3293,7 @@ impl Db {
     #[datastore_span(
         name = "count_events_routed",
         system = "postgresql",
-        shape = EventQueryShape(q)
+        shape = EventFilterShape(q)
     )]
     pub async fn count_events_routed(
         &self,
@@ -3642,7 +3642,11 @@ impl Db {
     /// Batch-fetch non-deleted events by their raw IDs.
     ///
     /// Scope: as [`Db::get_event_by_id`].
-    #[datastore_span(name = "get_events_by_ids", system = "postgresql")]
+    #[datastore_span(
+        name = "get_events_by_ids",
+        system = "postgresql",
+        shape = format_args!("ids={}", Count(ids.len()))
+    )]
     pub async fn get_events_by_ids(&self, scope: Scope, ids: &[&[u8]]) -> Result<Vec<StoredEvent>> {
         let community_id = scope.community_key()?;
         crate::event::get_events_by_ids_with_operation(
