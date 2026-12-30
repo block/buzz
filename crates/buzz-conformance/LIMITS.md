@@ -96,15 +96,16 @@ The read checker sees what the trace carries, and no more:
   not see which objects upload-pack sent. Whether a filter was honoured,
   or whether an unreachable object id was served, is for the laps and Git's
   own config to show.
-- **Governance is read once.** The harness emits `governed` from storage
-  before the reads it judges. Governance only grows, so a repository that
-  becomes governed during a run can make early reads look unrecorded. That
-  is a false failure, never a false pass.
+- **The harness must observe governance transitions.** Read governance
+  from storage before the first read. If a repository becomes governed,
+  pause requests at the transition, read storage again and emit a fresh
+  `governed` step for that community and repository before resuming.
+  A late or missing step can hide an unrecorded read. An early step can
+  incorrectly flag a read made before governance took effect.
 - **A cancelled request reads as a silent door.** If a client goes away
   while the door awaits its decision, the handler's future is dropped
-  before it emits, and the guard records `impl_bug`. That is a false
-  failure, never a false pass; the replay's clients wait for every
-  response.
+  before it emits, and the guard records `impl_bug`. The replay's clients wait for
+  every response to avoid this false failure.
 
 ## What turning the harness off means
 

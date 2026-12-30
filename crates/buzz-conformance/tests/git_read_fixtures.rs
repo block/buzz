@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 
 use buzz_conformance::git_read::{check_read_trace, ReadAction, ReadDoor, ReadOutcome, ReadStep};
 use buzz_conformance::transitions::TransitionError;
-use buzz_conformance::{ActorLabel, OpaqueId};
+use buzz_conformance::{ActorLabel, CommunityLabel, OpaqueId};
 
+const A: CommunityLabel = CommunityLabel::from_uuid(uuid::Uuid::from_u128(1));
+const B: CommunityLabel = CommunityLabel::from_uuid(uuid::Uuid::from_u128(2));
 const ALL: &[&str] = &["read", "governed", "receipt"];
 
 fn id(s: &str) -> OpaqueId {
@@ -25,11 +27,15 @@ fn id(s: &str) -> OpaqueId {
 }
 
 fn governed() -> ReadStep {
-    ReadStep::new(ReadAction::Governed { repo: id("r1") })
+    ReadStep::new(ReadAction::Governed {
+        community: A,
+        repo: id("r1"),
+    })
 }
 
 fn served(actor: &str, door: ReadDoor, filter: Option<&str>, record: Option<u64>) -> ReadStep {
     ReadStep::new(ReadAction::Read {
+        community: A,
         repo: id("r1"),
         actor: ActorLabel(actor.to_string()),
         door,
@@ -42,6 +48,7 @@ fn served(actor: &str, door: ReadDoor, filter: Option<&str>, record: Option<u64>
 
 fn refused(actor: &str, door: ReadDoor) -> ReadStep {
     ReadStep::new(ReadAction::Read {
+        community: A,
         repo: id("r1"),
         actor: ActorLabel(actor.to_string()),
         door,
@@ -54,6 +61,7 @@ fn refused(actor: &str, door: ReadDoor) -> ReadStep {
 
 fn receipt(seq: u64, actor: &str, manifest: &str) -> ReadStep {
     ReadStep::new(ReadAction::Receipt {
+        community: A,
         seq,
         repo: id("r1"),
         actor: ActorLabel(actor.to_string()),
@@ -294,6 +302,51 @@ fn a_silent_door_fails() {
         None,
         "git_upload_pack exited",
     );
+}
+
+fn in_b(mut step: ReadStep) -> ReadStep {
+    match &mut step.action {
+        ReadAction::Read { community, .. }
+        | ReadAction::Governed { community, .. }
+        | ReadAction::Receipt { community, .. } => *community = B,
+        ReadAction::ImplBug { .. } => unreachable!("a silent door has no community"),
+    }
+    step
+}
+
+#[test]
+fn a_receipt_from_another_community_cannot_settle_a_read() {
+    let trace = [
+        governed(),
+        served("a", ReadDoor::UploadPack, None, Some(7)),
+        in_b(receipt(7, "a", "m1")),
+    ];
+    assert!(matches!(
+        check_read_trace(&trace, ALL),
+        Err(TransitionError::IllegalTransition { step_index: 2, .. })
+    ));
+}
+
+#[test]
+fn communities_can_share_an_audit_sequence_number() {
+    let trace = [
+        governed(),
+        in_b(governed()),
+        served("a", ReadDoor::UploadPack, None, Some(7)),
+        in_b(served("b", ReadDoor::UploadPack, None, Some(7))),
+        in_b(receipt(7, "b", "m1")),
+        receipt(7, "a", "m1"),
+    ];
+    check_read_trace(&trace, ALL).unwrap();
+}
+
+#[test]
+fn governance_is_local_to_the_community() {
+    let trace = [
+        governed(),
+        in_b(served("a", ReadDoor::InfoRefs, None, None)),
+    ];
+    check_read_trace(&trace, &["governed", "read"]).unwrap();
 }
 
 /// Reads of an ungoverned repository owe nothing, and a receipt for one is

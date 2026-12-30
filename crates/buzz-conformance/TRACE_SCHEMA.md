@@ -157,9 +157,9 @@ Each fact comes from one place, so neither side can vouch for the other:
 
 | Step | Source | Fields |
 |------|--------|--------|
-| `read` | relay, one per request at a Git read door, from the decision it acted on | `repo`, `actor`, `door` (`info_refs` / `upload_pack`), `filter` (or `null`), `outcome` (`served` / `refused`), `manifest` (or `null` when refused), `record`: the audit `seq` its `git_read` row was written at, as returned by the write (or `null`) |
-| `governed` | harness, read from storage | `repo` |
-| `receipt` | harness, one per committed `git_read` audit row of the fetch door | `seq`, `repo`, `actor`, `manifest` |
+| `read` | relay, one per request at a Git read door, from the decision it acted on | `community`, `repo`, `actor`, `door` (`info_refs` / `upload_pack`), `filter` (or `null`), `outcome` (`served` / `refused`), `manifest` (or `null` when refused), `record`: the audit `seq` its `git_read` row was written at, as returned by the write (or `null`) |
+| `governed` | harness, read from storage | `community`, `repo` |
+| `receipt` | harness, one per committed `git_read` audit row of the fetch door | `community`, `seq`, `repo`, `actor`, `manifest` |
 | `impl_bug` | `ReadGuard::drop`, when a door recorded nothing | `seam` |
 
 `filter`, `manifest` and `record` are required on the wire: an emitter
@@ -178,10 +178,10 @@ read.
 - **State mismatch.** The row a read names records another repository,
   reader or manifest than the read was shown.
 
-Each request is matched to its own row by `seq`, which the audit write
-already returns, so correlation needs no new stored field. The relay
-reports which row it wrote; storage reports what that row says and whether
-it committed.
+The relay takes `community` from the resolved tenant. The harness reads
+governance and receipts in the storage scope of that community. Governance
+applies to `(community, repo)`. Each request names its row by
+`(community, seq)`, so different communities can reuse a sequence number.
 
 ## Failure modes — what makes the gate bite
 

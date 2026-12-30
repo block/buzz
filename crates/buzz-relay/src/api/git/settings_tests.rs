@@ -3153,7 +3153,7 @@ mod external_infra {
         use buzz_conformance::git_read::{
             check_read_trace, ReadAction, ReadDoor, ReadOutcome, ReadStep,
         };
-        use buzz_conformance::{ActorLabel, OpaqueId};
+        use buzz_conformance::{ActorLabel, CommunityLabel, OpaqueId};
         let mut f = Fixture::new().await;
         let tracer = Arc::new(VecReadTracer::default());
         let mut state = (*f.state).clone();
@@ -3163,6 +3163,7 @@ mod external_infra {
         let owner = f.owner.public_key().to_hex();
         let coordinate = super::super::super::land::coordinate(&owner, &f.repo);
         let repo = coordinate.to_string();
+        let community = CommunityLabel::from_uuid(*f.tenant.community().as_uuid());
         // The governed fact, from storage.
         let (fixture, repo_label) = (&f, &repo);
         let coordinate = &coordinate;
@@ -3181,6 +3182,7 @@ mod external_infra {
             tx.rollback().await.unwrap();
             governed.then(|| {
                 ReadStep::new(ReadAction::Governed {
+                    community,
                     repo: OpaqueId(repo_label.clone()),
                 })
             })
@@ -3493,6 +3495,7 @@ mod external_infra {
             .into_iter()
             .map(|(seq, actor, manifest)| {
                 ReadStep::new(ReadAction::Receipt {
+                    community,
                     seq: u64::try_from(seq).unwrap(),
                     repo: OpaqueId(repo.clone()),
                     actor: ActorLabel(hex::encode(actor)),

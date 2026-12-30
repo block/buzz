@@ -280,11 +280,17 @@ two partial-clone filters, `blob:none` and `tree:0`. It refuses every other
 filter. A partial clone fetches deferred blobs later, by id, and each of
 those fetches is a separate read that is decided and recorded.
 
-An authorized reader can fetch any object still in the packs, commits
-included, by id until compaction. Force-push is not a purge. A force-push or
-a branch delete removes refs, but the manifest keeps the earlier packs until
-compaction rebuilds them from the current refs. Removing content that has
-landed is an operator action.
+The relay previously spoke only protocol v0, which refused requests by id
+for unadvertised commits. With v2, any authorized reader who knows an
+object's id can fetch it while it remains in the repository's packs. This
+includes readers granted access after a force-push or branch deletion made
+the object unreachable from the current refs.
+
+Compaction rebuilds the packs from the current refs. It runs only when a
+later push finds at least 96 packs, so deleted history may remain fetchable
+indefinitely. Once compaction drops that history, an older partial clone
+may no longer be able to fetch objects it omitted. Operators must take
+separate action to purge sensitive content.
 
 ### NIP-34 ancestry limit
 

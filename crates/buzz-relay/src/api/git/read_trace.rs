@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use buzz_conformance::git_read::{
     ReadAction, ReadDoor, ReadGuard, ReadOutcome, ReadStep, ReadTracer,
 };
-use buzz_conformance::{ActorLabel, OpaqueId};
+use buzz_conformance::{ActorLabel, CommunityLabel, OpaqueId};
 use buzz_core::governance::RepoCoordinate;
 
 use super::transport::{GitAuth, GitRepoParams};
@@ -34,6 +34,7 @@ struct Armed {
     /// The repository as the request named it, for a refusal that may come
     /// before its id is validated.
     named: String,
+    community: CommunityLabel,
     actor: String,
     door: ReadDoor,
     emitted: AtomicBool,
@@ -64,6 +65,7 @@ impl ReadTrace {
                 params.repo.strip_suffix(".git").unwrap_or(&params.repo),
             )
             .to_string(),
+            community: CommunityLabel::from_uuid(*auth.tenant.community().as_uuid()),
             actor: auth.pubkey.to_hex(),
             door,
             emitted: AtomicBool::new(false),
@@ -129,6 +131,7 @@ impl Armed {
     ) {
         self.emitted.store(true, Ordering::Relaxed);
         self.tracer.record(ReadStep::new(ReadAction::Read {
+            community: self.community,
             repo: OpaqueId(repo),
             actor: ActorLabel(self.actor.clone()),
             door: self.door,

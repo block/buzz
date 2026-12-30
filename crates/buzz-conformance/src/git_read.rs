@@ -14,8 +14,8 @@
 //! not reported by the relay: the harness reads the committed `git_read`
 //! audit rows from storage and appends one [`ReadAction::Receipt`] per row,
 //! and reads the repository's governance from storage as
-//! [`ReadAction::Governed`]. Each request is matched to its own row by that
-//! sequence number. A governed read served with no record, or with one that
+//! [`ReadAction::Governed`]. Each request is matched to its own row by community
+//! and audit sequence number. A governed read served with no record, or with one that
 //! never committed, fails the trace; the relay cannot hide either by emitting
 //! less, because the guard turns a silent request into [`ReadAction::ImplBug`].
 //!
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::transitions::TransitionError;
-use crate::{ActorLabel, OpaqueId};
+use crate::{ActorLabel, CommunityLabel, OpaqueId};
 
 /// Read-record schema version. Bump on any backwards-incompatible change.
 pub const READ_SCHEMA_VERSION: u32 = 1;
@@ -63,6 +63,8 @@ pub enum ReadAction {
     /// One HTTP request at a Git read door, emitted by the relay from the
     /// decision it acted on, never re-read.
     Read {
+        /// Community that owns the repository and audit sequence.
+        community: CommunityLabel,
         /// Opaque repository label.
         repo: OpaqueId,
         /// The authenticated reader.
@@ -88,12 +90,16 @@ pub enum ReadAction {
     /// The repository is governed, read from storage. Reads served after
     /// this step must be recorded; governance only grows.
     Governed {
+        /// Community that owns the repository and audit sequence.
+        community: CommunityLabel,
         /// Opaque repository label.
         repo: OpaqueId,
     },
     /// One committed `git_read` audit row of the fetch door, read from
     /// storage rather than reported by the relay.
     Receipt {
+        /// Community that owns the repository and audit sequence.
+        community: CommunityLabel,
         /// The row's audit sequence number.
         seq: u64,
         /// The row's object: the repository.
@@ -237,11 +243,11 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
     if trace.is_empty() {
         return Err(breach("empty read trace"));
     }
-    let mut governed: BTreeSet<&OpaqueId> = BTreeSet::new();
-    // audit seq -> (repo, reader, manifest) a served read says it recorded.
-    let mut owed: BTreeMap<u64, (&OpaqueId, &ActorLabel, &OpaqueId)> = BTreeMap::new();
-    // Every seq any read has named, settled or not: a row records one read.
-    let mut named: BTreeSet<u64> = BTreeSet::new();
+    let mut governed = BTreeSet::new();
+    // (community, seq) -> (repo, reader, manifest) claimed by a served read.
+    let mut owed = BTreeMap::new();
+    // Even after settlement, a row can only be named once.
+    let mut named = BTreeSet::new();
     let mut seen: BTreeSet<&'static str> = BTreeSet::new();
 
     for (i, step) in trace.iter().enumerate() {
@@ -264,6 +270,7 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
                 outcome,
                 manifest,
                 record,
+                community,
             } => {
                 if *door == ReadDoor::InfoRefs && filter.is_some() {
                     return Err(illegal(i, "an advertisement carries a filter".into()));
@@ -278,46 +285,47 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
                         return Err(illegal(i, "refused read shows a manifest".into()))
                     }
                 };
-                match (shown, governed.contains(repo), record) {
+                match (shown, governed.contains(&(community, repo)), record) {
                     (Some(m), true, Some(seq)) => {
-                        if !named.insert(*seq) {
-                            return Err(illegal(i, format!("two reads name audit row {seq}")));
+                        if !named.insert((community, seq)) {
+                            return Err(illegal(i, format!("community {community}: two reads name audit row {seq}")));
                         }
-                        owed.insert(*seq, (repo, actor, m));
+                        owed.insert((community, seq), (repo, actor, m));
                     }
                     (Some(_), true, None) => {
                         return Err(breach(&format!(
-                            "governed read of {repo:?} at step {i} served unrecorded"
+                            "community {community}: governed read of {repo:?} at step {i} served unrecorded"
                         )))
                     }
                     (_, _, Some(seq)) => {
                         return Err(illegal(
                             i,
-                            format!("a refused or ungoverned read names audit row {seq}"),
+                            format!("community {community}: a refused or ungoverned read names audit row {seq}"),
                         ))
                     }
                     (_, _, None) => {}
                 }
             }
-            ReadAction::Governed { repo } => {
-                governed.insert(repo);
+            ReadAction::Governed { community, repo } => {
+                governed.insert((community, repo));
             }
             ReadAction::Receipt {
                 seq,
                 repo,
                 actor,
                 manifest,
+                community,
             } => {
-                let Some(named) = owed.remove(seq) else {
+                let Some(named) = owed.remove(&(community, seq)) else {
                     return Err(illegal(
                         i,
-                        format!("audit row {seq} records no served read"),
+                        format!("community {community}: audit row {seq} records no served read"),
                     ));
                 };
                 if named != (repo, actor, manifest) {
                     return Err(TransitionError::StateMismatch {
                         step_index: i,
-                        detail: format!("audit row {seq} records another read than was shown"),
+                        detail: format!("community {community}: audit row {seq} records another read than was shown"),
                     });
                 }
             }
@@ -327,9 +335,9 @@ pub fn check_read_trace(trace: &[ReadStep], required: &[&str]) -> Result<(), Tra
         }
     }
 
-    if let Some((seq, (repo, _, _))) = owed.iter().next() {
+    if let Some(((community, seq), (repo, _, _))) = owed.iter().next() {
         return Err(breach(&format!(
-            "governed read of {repo:?} names audit row {seq}, which never committed"
+            "community {community}: governed read of {repo:?} names audit row {seq}, which never committed"
         )));
     }
     if let Some(missing) = required.iter().find(|k| !seen.contains(**k)) {
