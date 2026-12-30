@@ -168,7 +168,7 @@ struct MatchContext {
     groups_enabled: bool,
 }
 
-use buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP;
+use buzz_db::channel_members::MENTIONED_GROUP_READ_CAP;
 
 /// The members (hex) of a group at the moment the relay received a message,
 /// keyed by the group and that moment in microseconds. A group recipient is a
@@ -208,11 +208,11 @@ static GROUP_READ_GATES: std::sync::Mutex<
     Option<HashMap<buzz_core::CommunityId, Arc<tokio::sync::Notify>>>,
 > = std::sync::Mutex::new(None);
 
-/// The members of the mentionable groups `jobs` tag, at most
-/// [`MENTIONABLE_GROUP_READ_CAP`] per group, with each group's eligibility in
-/// the same statement. One read serves the whole batch, within
-/// [`GROUP_READ_DEADLINE`]; the group stage is a single serial loop, so no
-/// other group read runs beside it on this pod.
+/// The members of the groups `jobs` tag, at most
+/// [`MENTIONED_GROUP_READ_CAP`] per group. The same statement checks that each
+/// is a group that still exists, not whether it is mentionable now. One read
+/// serves the whole batch, within [`GROUP_READ_DEADLINE`]; the group stage is a
+/// single serial loop, so no other group read runs beside it on this pod.
 async fn group_members_for_jobs(
     state: &AppState,
     community: buzz_core::CommunityId,
@@ -245,10 +245,10 @@ async fn group_members_for_jobs(
     let mut members = GroupMembers::new();
     for (group, at, pubkey) in state
         .db
-        .mentionable_group_members_capped(
+        .mentioned_group_members_capped(
             Scope::Channels(community, groups),
             &received,
-            MENTIONABLE_GROUP_READ_CAP,
+            MENTIONED_GROUP_READ_CAP,
             GROUP_READ_DEADLINE,
         )
         .await?
@@ -263,13 +263,13 @@ async fn group_members_for_jobs(
 
 /// The people an event mentions as push sees it. Literal: its `p` tags, for
 /// every subscription that did not opt into groups, exactly as before groups
-/// existed. With groups: also every member of a mentionable group it tags
+/// existed. With groups: also every member of an existing group it tags
 /// with `g`, as if the author had tagged them one by one (never the author
 /// for a group).
 ///
 /// Matching reads this set rather than a copy of the event with one `p` tag
 /// per member, so `#p` filters and `p_tags_max` cost a set lookup each. A
-/// group is read only up to [`MENTIONABLE_GROUP_READ_CAP`] members, which
+/// group is read only up to [`MENTIONED_GROUP_READ_CAP`] members, which
 /// suffices: a group subscription's `p_tags_max` is at most
 /// [`crate::handlers::push_lease::GROUP_P_TAGS_MAX`], so a group that fills
 /// the cap exceeds it even without the author, and `count` saturates.
@@ -306,7 +306,7 @@ impl<'a> Recipients<'a> {
             else {
                 continue;
             };
-            if members.len() as i64 >= MENTIONABLE_GROUP_READ_CAP {
+            if members.len() as i64 >= MENTIONED_GROUP_READ_CAP {
                 recipients.count = u64::MAX;
             }
             for member in members {
@@ -769,7 +769,7 @@ fn match_job(
 ) -> anyhow::Result<Vec<buzz_db::push::WakeRequest>> {
     let mut wakes = Vec::new();
     // A subscription that opted into groups reads the members of the
-    // mentionable groups the event tags as `p`-tagged for every mention
+    // groups the event tags as `p`-tagged for every mention
     // rule below: `#p` filters, ignore filters, the non-member exception and
     // `p_tags_max`. Every other subscription reads only literal `p` tags.
     // Authorization still reads the event as sent. Both sets are built once
@@ -1951,7 +1951,7 @@ mod tests {
 
         // A group read to the cap may hold more: the count saturates.
         let mut full = members;
-        while (full.len() as i64) < MENTIONABLE_GROUP_READ_CAP {
+        while (full.len() as i64) < MENTIONED_GROUP_READ_CAP {
             full.push(nostr::Keys::generate().public_key().to_hex());
         }
         let group_members: GroupMembers = [((group, at), full)].into_iter().collect();
@@ -2099,13 +2099,13 @@ mod tests {
         assert!(!needs_group_pass(&tagged, &dm));
     }
 
-    /// A member of a mentionable group the event tags with `g` counts as
+    /// A member of a group the event tags with `g` counts as
     /// `p`-tagged: their `#p` lease matches, the non-member exception lets
     /// them wake in a listed channel, and the deduplicated union of `p`
     /// tags and the group members it read is what
     /// `p_tags_max` compares, and an ignore filter's `#p` sees group
     /// members as it sees `p` tags. A `g` naming a
-    /// group with no members in the context (not mentionable, unknown or
+    /// group with no members in the context (not a group, unknown or
     /// not a UUID) changes nothing.
     /// A subscription that did not opt into groups reads literal `p` tags
     /// for all of it.
@@ -3146,17 +3146,17 @@ mod postgres_tests {
     }
 
     /// Real rows, a group of thousands: matching reads at most
-    /// `MENTIONABLE_GROUP_READ_CAP` members per group, with the group's
-    /// eligibility in the same statement, never its roster. A lease that
+    /// `MENTIONED_GROUP_READ_CAP` members per group, never its roster. A lease that
     /// opted into groups is suppressed by the overflow; one that did not
     /// keeps today's literal matching, so a direct mention plus the group
     /// still wakes it under `p_tags_max: 1`. A group that stops taking
-    /// mentions reads as no members. The plan reads no more than the cap
+    /// mentions or is archived reads the same, and a deleted one has no
+    /// members. The plan reads no more than the cap
     /// from channel_members per group, from the active-member index, so a
     /// group's 3,000 former members are never read.
     /// A read past its budget fails in time and leaves nothing running on
     /// the writer.
-    /// Mutations: drop the per-group limit, the eligibility join or the
+    /// Mutations: drop the per-group limit, the deleted check or the
     /// active-member index (or its predicate match), expand a lease that
     /// did not opt in, or drop both the statement_timeout and the
     /// connection close on timeout → RED.
@@ -3166,7 +3166,7 @@ mod postgres_tests {
         use crate::handlers::group_state_postgres_tests::{
             create_channel, edit_channel, make_group,
         };
-        use buzz_db::channel_members::MENTIONABLE_GROUP_READ_CAP;
+        use buzz_db::channel_members::MENTIONED_GROUP_READ_CAP;
 
         let base = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
@@ -3241,10 +3241,10 @@ mod postgres_tests {
             async move {
                 let received: Vec<_> = groups.iter().map(|group| (*group, read_at)).collect();
                 on.db
-                    .mentionable_group_members_capped(
+                    .mentioned_group_members_capped(
                         Scope::Channels(community, groups),
                         &received,
-                        MENTIONABLE_GROUP_READ_CAP,
+                        MENTIONED_GROUP_READ_CAP,
                         super::GROUP_READ_DEADLINE,
                     )
                     .await
@@ -3254,7 +3254,7 @@ mod postgres_tests {
         let rows = read(vec![team, crew]).await;
         assert_eq!(
             rows.iter().filter(|(g, ..)| *g == team).count() as i64,
-            MENTIONABLE_GROUP_READ_CAP
+            MENTIONED_GROUP_READ_CAP
         );
         assert_eq!(
             rows.iter().filter(|(g, ..)| *g == crew).count(),
@@ -3263,11 +3263,11 @@ mod postgres_tests {
         );
         let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {}",
-            buzz_db::channel_members::MENTIONABLE_GROUP_MEMBERS_SQL
+            buzz_db::channel_members::MENTIONED_GROUP_MEMBERS_SQL
         )))
         .bind(community.as_uuid())
         .bind(vec![team, crew])
-        .bind(MENTIONABLE_GROUP_READ_CAP)
+        .bind(MENTIONED_GROUP_READ_CAP)
         .bind(vec![team, crew])
         .bind(vec![read_at, read_at])
         .fetch_all(on.db.pool())
@@ -3310,7 +3310,7 @@ mod postgres_tests {
                 .and_then(|n| n.parse().ok())
                 .unwrap_or_else(|| panic!("{plan:#?}"));
             assert!(
-                rows <= MENTIONABLE_GROUP_READ_CAP,
+                rows <= MENTIONED_GROUP_READ_CAP,
                 "a roster scan read {rows} rows: {plan:#?}"
             );
         }
@@ -3326,10 +3326,10 @@ mod postgres_tests {
         let started = std::time::Instant::now();
         let cut = on
             .db
-            .mentionable_group_members_capped(
+            .mentioned_group_members_capped(
                 Scope::Channels(community, vec![team]),
                 &[(team, read_at)],
-                MENTIONABLE_GROUP_READ_CAP,
+                MENTIONED_GROUP_READ_CAP,
                 std::time::Duration::from_millis(300),
             )
             .await;
@@ -3437,11 +3437,27 @@ mod postgres_tests {
             "direct plus the group: the legacy lease counts its own p tags only"
         );
 
-        // A group that stops taking mentions reads as no members.
+        // A group that stops taking mentions, or is archived, keeps the ones
+        // the relay accepted. A deleted group has no members.
         edit_channel(&on, &tenant, &owner, team, &[&["mentionable", "false"]])
             .await
             .expect("not mentionable");
-        assert!(read(vec![team]).await.is_empty());
+        for column in ["archived_at", "deleted_at"] {
+            assert_eq!(
+                read(vec![team]).await.len() as i64,
+                MENTIONED_GROUP_READ_CAP,
+                "before setting {column}"
+            );
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE channels SET {column} = now() WHERE community_id = $1 AND id = $2"
+            )))
+            .bind(community.as_uuid())
+            .bind(team)
+            .execute(on.db.pool())
+            .await
+            .expect("set the time");
+        }
+        assert!(read(vec![team]).await.is_empty(), "deleted");
     }
 
     /// Real rows, through the real join, leave and rejoin events: a group
@@ -3451,7 +3467,7 @@ mod postgres_tests {
     /// who left and rejoined after it is not (their first join predates the
     /// message, their current membership does not). A later message in the
     /// same batch wakes all three.
-    /// Mutations: drop the start filter from `MENTIONABLE_GROUP_MEMBERS_SQL`,
+    /// Mutations: drop the start filter from `MENTIONED_GROUP_MEMBERS_SQL`,
     /// or drop `member_since` from the membership writer a rejoin goes
     /// through (`put_members_on`) → RED.
     #[tokio::test]
@@ -3955,15 +3971,18 @@ mod postgres_tests {
         );
     }
 
-    /// Real rows: a message in a listed channel that tags a mentionable
-    /// group with `g` wakes a group member who is not in the channel, and
+    /// Real rows: a message in a listed channel that tags a group
+    /// with `g` wakes a group member who is not in the channel, and
     /// send-time revalidation lets it through from the stored event alone,
-    /// as for `p`. With the relay's switch off, or for a group that is not
-    /// mentionable, the `g` wakes nobody.
+    /// as for `p`. The group no longer taking mentions when the match runs
+    /// changes nothing, so a group that was never mentionable, tagged while
+    /// the switch was off, wakes its members too. With the relay's switch off,
+    /// or for a stream named in a `g` tag, the `g` wakes nobody.
     /// The sender is never mentioned by their own group mention, and a
     /// channel member's wake survives their leaving the group.
-    /// Mutations: drop the group expansion at match, the `g` path at
-    /// delivery, the sender or switch check in `was_in_tagged_group`, the
+    /// Mutations: read `mentionable` or drop the channel type in
+    /// `MENTIONED_GROUP_MEMBERS_SQL`, drop the group expansion at match, the
+    /// `g` path at delivery, the sender or switch check in `was_in_tagged_group`, the
     /// membership read there, or the switch check in `mentionable_groups` → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
@@ -4003,6 +4022,17 @@ mod postgres_tests {
             .await
             .expect("mentionable");
         let quiet = make_group(&on, &tenant, &owner, &[&reader]).await;
+        let stream = create_channel(&on, &tenant, &owner, &[]).await;
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey, role) \
+             VALUES ($1, $2, $3, 'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(stream)
+        .bind(&reader_bytes)
+        .execute(on.db.pool())
+        .await
+        .expect("join stream");
 
         let subscriptions = serde_json::json!([{
             "filter": {"kinds": [9], "#p": [me]},
@@ -4037,15 +4067,15 @@ mod postgres_tests {
         );
 
         let mut jobs = Vec::new();
-        for group in [team, quiet] {
+        for group in [team, quiet, stream] {
             let event = EventBuilder::new(Kind::Custom(9), "hi @team")
                 .tag(Tag::parse(["h", &open.to_string()]).unwrap())
                 .tag(Tag::parse(["g", &group.to_string()]).unwrap())
                 .sign_with_keys(&owner)
                 .unwrap();
             let id = event.id;
-            // Stored with the switch off, so the unmentionable group's `g`
-            // is accepted as inert.
+            // Stored with the switch off, so any channel id is accepted in a
+            // `g` tag: a group that was never mentionable, or a stream.
             let stored = ingest_event(&off, &tenant, event, http_auth(&owner))
                 .await
                 .expect("ingest message");
@@ -4078,12 +4108,21 @@ mod postgres_tests {
         }
         assert_eq!(
             woken(&on, &batch).await,
-            vec![1, 0],
-            "only the mentionable group wakes"
+            vec![1, 1, 0],
+            "a group wakes its member, mentionable or not; a stream wakes nobody"
+        );
+        // The group stops taking mentions between receipt and match.
+        edit_channel(&on, &tenant, &owner, team, &[&["mentionable", "false"]])
+            .await
+            .expect("not mentionable");
+        assert_eq!(
+            woken(&on, &batch).await,
+            vec![1, 1, 0],
+            "turning the flag off does not take back a mention already received"
         );
         assert_eq!(
             woken(&off, &batch).await,
-            vec![0, 0],
+            vec![0, 0, 0],
             "switch off wakes nobody"
         );
 
