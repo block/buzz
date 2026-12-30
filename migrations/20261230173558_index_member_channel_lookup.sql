@@ -23,6 +23,8 @@ SET LOCAL search_path = public, pg_catalog;
 -- whether the index exists. Bypass CREATE entirely for a prebuilt index, then
 -- validate it below; a failed concurrent build must never count as success.
 DO $$
+DECLARE
+    wrong text;
 BEGIN
     IF to_regclass('public.idx_channel_members_pubkey_channel') IS NULL THEN
         CREATE INDEX idx_channel_members_pubkey_channel
@@ -35,17 +37,22 @@ BEGIN
             WHERE deleted_at IS NULL;
     END IF;
 
-    IF (
-        SELECT count(*) FROM pg_index i
-        JOIN pg_class c ON c.oid = i.indexrelid
-        JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = 'public'
-          AND i.indisvalid AND i.indisready AND i.indislive
-          AND pg_get_indexdef(i.indexrelid) IN (
-              'CREATE INDEX idx_channel_members_pubkey_channel ON public.channel_members USING btree (community_id, pubkey, channel_id, role) WHERE (removed_at IS NULL)',
-              'CREATE INDEX idx_channels_live_type ON public.channels USING btree (community_id, id, channel_type) WHERE (deleted_at IS NULL)'
-          )
-    ) <> 2 THEN
-        RAISE EXCEPTION 'Migration 20261230173558 stopped: idx_channel_members_pubkey_channel or idx_channels_live_type is invalid or has a different definition; rebuild it with the CREATE INDEX CONCURRENTLY statement in this file';
+    -- Look up only these two indexes. Rendering every definition in the schema
+    -- would wait on a lock held on an unrelated table.
+    SELECT string_agg(expected.name, ', ') INTO wrong
+    FROM (VALUES
+        ('idx_channel_members_pubkey_channel',
+         'CREATE INDEX idx_channel_members_pubkey_channel ON public.channel_members USING btree (community_id, pubkey, channel_id, role) WHERE (removed_at IS NULL)'),
+        ('idx_channels_live_type',
+         'CREATE INDEX idx_channels_live_type ON public.channels USING btree (community_id, id, channel_type) WHERE (deleted_at IS NULL)')
+    ) AS expected (name, definition)
+    WHERE pg_get_indexdef(to_regclass('public.' || expected.name)) IS DISTINCT FROM expected.definition
+       OR NOT EXISTS (
+           SELECT 1 FROM pg_index i
+           WHERE i.indexrelid = to_regclass('public.' || expected.name)
+             AND i.indisvalid AND i.indisready AND i.indislive
+       );
+    IF wrong IS NOT NULL THEN
+        RAISE EXCEPTION 'Migration 20261230173558 stopped: % is invalid or has a different definition; remove it with DROP INDEX CONCURRENTLY, rebuild it with the CREATE INDEX CONCURRENTLY statement in this file, then retry', wrong;
     END IF;
 END $$;
