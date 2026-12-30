@@ -146,7 +146,10 @@ pub(super) async fn pending_targets(
         let found = cp
             .inventoried_community_deletion_targets(&ids, &digests)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "community deletion target lookup failed");
+                Vec::new()
+            });
         for (id, digest, community_id, host) in found {
             for (command, ..) in community.iter().filter(|w| w.1 == id && w.2 == digest) {
                 targets.insert(
@@ -161,7 +164,10 @@ pub(super) async fn pending_targets(
         let found = cp
             .inventoried_user_deletion_targets(&ids, &digests)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "user deletion target lookup failed");
+                Vec::new()
+            });
         for (id, digest, pubkey) in found {
             for (command, ..) in user.iter().filter(|w| w.1 == id && w.2 == digest) {
                 targets.insert(*command, json!({ "pubkey": pubkey }));

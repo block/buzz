@@ -20,6 +20,8 @@ Community owners and admins still edit allowlist keys themselves (kind `9037` an
 
 The command API is mounted on the admin host at `/api/admin/v1/commands` and on the operator origin at `/operator/commands`, with each host's usual NIP-98 authentication. Only explicit operators (configured keys or `operator` roster rows, without the owner fallback) can propose, approve or cancel.
 
+Each command also carries a top-level `target` naming what a deletion approval would delete. A pending `community_deletion_approve` has `{"community_id": "<uuid>", "community_host": "<host>"}`, and a pending `user_deletion_approve` has `{"pubkey": "<64 hex>"}`. Each is filled only while its request is still `inventoried`, not blocked, and has exactly the command's digest. A user deletion must also be the original request, not a read-only preview. In every other case `target` is `null`: other kinds, executed or cancelled commands, a missing or changed request, and a failed lookup. Nothing about the target is stored on the command.
+
 ```sh
 buzz operator --origin https://ops.example propose operator-upsert --pubkey <hex> --role operator
 buzz operator --origin https://ops.example list
