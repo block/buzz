@@ -21,7 +21,37 @@ use super::{text, Changed, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAU
 
 /// Failed searches in a row, retries included, after which a run gives up:
 /// the engine is down, and each search can take its whole timeout to fail.
-const MAX_FAILURES_IN_A_ROW: u32 = 5;
+pub(super) const MAX_FAILURES_IN_A_ROW: u32 = 5;
+
+/// Failed searches in a row on each engine.
+#[derive(Debug, Default)]
+pub(super) struct Failures(BTreeMap<Engine, u32>);
+
+impl Failures {
+    /// Count `searched`, a search on `engine`. A failure is the inner error,
+    /// as its kind, until there are too many in a row: then it ends the run.
+    pub(super) fn count(
+        &mut self,
+        engine: Engine,
+        searched: Result<Page, EvalError>,
+    ) -> Result<Result<Page, String>, EvalError> {
+        let in_a_row = self.0.entry(engine).or_default();
+        match searched {
+            Ok(page) => {
+                *in_a_row = 0;
+                Ok(Ok(page))
+            }
+            Err(EvalError::Search { engine, kind }) => {
+                *in_a_row += 1;
+                if *in_a_row >= MAX_FAILURES_IN_A_ROW {
+                    return Err(EvalError::Search { engine, kind });
+                }
+                Ok(Err(kind))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
 
 /// How a probe run draws its messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +103,10 @@ impl Evaluator<'_> {
     ) -> Result<ProbeReport, EvalError> {
         self.check_engines(engines)?;
         let channels = self.channels().await?;
-        let mut measured = Measured::default();
+        let mut measured = Measured {
+            index: self.searched_index(engines).await?,
+            ..Measured::default()
+        };
         let probes = match source {
             ProbeSource::Sample => {
                 let sample = self.sample(options).await?;
@@ -90,7 +123,7 @@ impl Evaluator<'_> {
             }
         };
         let canary = canary_texts()?;
-        let mut failures: BTreeMap<Engine, u32> = BTreeMap::new();
+        let mut failures = Failures::default();
         for probe in probes {
             let key = (probe.event_id.0, probe.created_at);
             let Some(target) = measured.dropped.or_count(self.current(key).await?) else {
@@ -106,24 +139,14 @@ impl Evaluator<'_> {
             let search = EvalSearch::new(q, probe.shape.mode(), RANK_LIMIT, &channels);
             let mut pages = Vec::with_capacity(engines.len());
             for &engine in engines {
-                match self.page_with_retry(engine, &search).await {
-                    Ok(page) => {
-                        failures.insert(engine, 0);
-                        pages.push((engine, page));
-                    }
-                    Err(EvalError::Search { engine, kind }) => {
-                        let in_a_row = failures.entry(engine).or_insert(0);
-                        *in_a_row += 1;
-                        if *in_a_row >= MAX_FAILURES_IN_A_ROW {
-                            return Err(EvalError::Search { engine, kind });
-                        }
-                        measured.failed.push(FailedSearch {
-                            probe: probe.clone(),
-                            engine,
-                            kind,
-                        });
-                    }
-                    Err(error) => return Err(error),
+                let searched = self.page_with_retry(engine, &search).await;
+                match failures.count(engine, searched)? {
+                    Ok(page) => pages.push((engine, page)),
+                    Err(kind) => measured.failed.push(FailedSearch {
+                        probe: probe.clone(),
+                        engine,
+                        kind,
+                    }),
                 }
             }
             // Scoring one engine alone would unpair the shape's means.
@@ -144,6 +167,7 @@ impl Evaluator<'_> {
                 probe,
             });
         }
+        self.check_same_index(engines, &measured.index).await?;
         Ok(ProbeReport::new(
             *self.community.as_uuid(),
             options.now,

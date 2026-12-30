@@ -39,7 +39,7 @@ pub use invariants::{
 pub use probes::{EventId, Probe, Selector, Shape};
 pub use report::{
     Age, AgentShare, Author, Difference, Dropped, EngineRank, FailedSearch, MeanReport, Paired,
-    ProbeReport, ProbeResult, Scores, ShapeReport, Splits, REPORT_VERSION,
+    ProbeReport, ProbeResult, Scores, SearchedIndex, ShapeReport, Splits, REPORT_VERSION,
 };
 pub use run::{ProbeOptions, ProbeSource};
 pub use score::{RANK_LIMIT, RESAMPLES};
@@ -278,6 +278,44 @@ impl Evaluator<'_> {
             Some(message) if message.edited => Err(Changed::Edited),
             Some(message) => Ok(message.clone()),
         })
+    }
+
+    /// The index OpenSearch searches read now, if it is among `engines`.
+    async fn searched_index(&self, engines: &[Engine]) -> Result<Option<SearchedIndex>, EvalError> {
+        let Some(opensearch) = &self.service.opensearch else {
+            return Ok(None);
+        };
+        if !engines.contains(&Engine::OpenSearch) {
+            return Ok(None);
+        }
+        let target = opensearch.target();
+        let index = match target.resolve().await {
+            Err(_) => target.resolve().await,
+            resolved => resolved,
+        };
+        let index = index.map_err(|error| EvalError::Search {
+            engine: Engine::OpenSearch,
+            kind: error.kind(),
+        })?;
+        Ok(Some(SearchedIndex {
+            name: index.index_name().to_owned(),
+            mapping_version: index.mapping_version(),
+        }))
+    }
+
+    /// Fail if searches stopped reading `index` since the run began: its
+    /// results would be of no one index.
+    async fn check_same_index(
+        &self,
+        engines: &[Engine],
+        index: &Option<SearchedIndex>,
+    ) -> Result<(), EvalError> {
+        if self.searched_index(engines).await? == *index {
+            return Ok(());
+        }
+        Err(EvalError::Invalid(
+            "another search index became active during the run, so run it again".into(),
+        ))
     }
 
     /// Every listed public channel, which is where the evaluation searches.

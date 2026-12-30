@@ -34,7 +34,8 @@ pub enum SearchEvalCommand {
     },
     /// Check rules any sound engine follows, on the canary messages and on
     /// live ones, and print the result as JSON. A broken rule is in the
-    /// report and does not change the exit code.
+    /// report and does not change the exit code. A run that had to stop early
+    /// prints what it checked until then, and exits with 1.
     Invariants {
         #[command(flatten)]
         target: Target,
@@ -191,7 +192,14 @@ pub async fn run(command: SearchEvalCommand) -> Result<i32> {
                 .evaluator()
                 .invariants(target.engines(), &options)
                 .await?;
-            print(&report)
+            print(&report)?;
+            Ok(match &report.stopped {
+                Some(reason) => {
+                    eprintln!("the run stopped early: {reason}");
+                    1
+                }
+                None => 0,
+            })
         }
     }
 }
@@ -258,6 +266,7 @@ mod tests {
             "started_at": 0,
             "seed": 0,
             "engines": ["postgres"],
+            "index": null,
             "corpus": 0,
             "dropped": { "unreadable": 0, "edited": 0, "unfit": 0 },
             "failed": [],

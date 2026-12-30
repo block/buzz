@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::canary::{filter_messages, Canary, FILTER_WORD, PAIR_QUERY};
 use super::probes::{EventId, Rarity, MIN_CANDIDATES};
-use super::run::ProbeOptions;
+use super::report::SearchedIndex;
+use super::run::{Failures, ProbeOptions};
 use super::{text, Engine, EvalError, EvalSearch, Evaluator, Page, DEFAULT_MIN_AGE};
 use crate::backend::uses_search_syntax;
 use crate::{SearchMode, SearchSort};
@@ -151,6 +152,12 @@ pub struct InvariantReport {
     pub seed: u64,
     /// The engines that ran.
     pub engines: Vec<Engine>,
+    /// The index OpenSearch searched, if it ran.
+    pub index: Option<SearchedIndex>,
+    /// Why the run ended early, if it did. The report holds the checks made
+    /// until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
     /// Whether each engine follows every rule on the canary: the gated part.
     pub canary: BTreeMap<Engine, Outcome>,
     /// Checks per rule, source and engine.
@@ -188,7 +195,7 @@ impl InvariantOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Finding {
     outcome: Outcome,
-    reason: Option<&'static str>,
+    reason: Option<String>,
     events: Vec<[u8; 32]>,
 }
 
@@ -202,15 +209,15 @@ impl Finding {
     fn fail(reason: &'static str, events: Vec<[u8; 32]>) -> Self {
         Self {
             outcome: Outcome::Fail,
-            reason: Some(reason),
+            reason: Some(reason.into()),
             events,
         }
     }
 
-    fn unknown(reason: &'static str) -> Self {
+    fn unknown(reason: impl Into<String>) -> Self {
         Self {
             outcome: Outcome::Inconclusive,
-            reason: Some(reason),
+            reason: Some(reason.into()),
             events: Vec::new(),
         }
     }
@@ -218,7 +225,10 @@ impl Finding {
 
 /// The checks of a run so far.
 #[derive(Default)]
-struct Checks(Vec<Check>);
+struct Checks {
+    done: Vec<Check>,
+    failures: Failures,
+}
 
 impl Checks {
     fn add(
@@ -235,12 +245,12 @@ impl Checks {
         } else {
             about.into_iter().chain(broke).map(EventId).collect()
         };
-        self.0.push(Check {
+        self.done.push(Check {
             invariant,
             source,
             engine,
             outcome: finding.outcome,
-            reason: finding.reason.map(str::to_owned),
+            reason: finding.reason,
             events,
         });
     }
@@ -252,6 +262,10 @@ impl Evaluator<'_> {
     /// Check every rule on `engines`, on the canary and on live messages.
     /// An engine not named is never contacted, except that the canary is
     /// always found through Postgres.
+    ///
+    /// A check whose search fails, retry included, is inconclusive. When an
+    /// engine keeps failing, or a message can't be read, the run ends and the
+    /// report holds the checks made until then.
     pub async fn invariants(
         &self,
         engines: &[Engine],
@@ -262,17 +276,41 @@ impl Evaluator<'_> {
         // Every search stops here, so a message posted or indexed during the
         // run can't make two searches disagree.
         let until = options.now - i64::try_from(options.min_age.as_secs()).unwrap_or(i64::MAX);
+        let index = self.searched_index(engines).await?;
         let mut checks = Checks::default();
-        self.check_canary(engines, &channels, until, &mut checks)
-            .await?;
-        self.check_live(engines, &channels, until, options, &mut checks)
-            .await?;
-        Ok(InvariantReport::new(
-            *self.community.as_uuid(),
-            options,
-            engines,
-            checks.0,
-        ))
+        let checked = async {
+            self.check_canary(engines, &channels, until, &mut checks)
+                .await?;
+            self.check_live(engines, &channels, until, options, &mut checks)
+                .await
+        };
+        let stopped = match checked.await {
+            Ok(()) => {
+                self.check_same_index(engines, &index).await?;
+                None
+            }
+            Err(error) if checks.done.is_empty() => return Err(error),
+            Err(error) => Some(error.to_string()),
+        };
+        Ok(InvariantReport {
+            index,
+            stopped,
+            ..InvariantReport::new(*self.community.as_uuid(), options, engines, checks.done)
+        })
+    }
+
+    /// Search `engine` for a check. A failed search is the finding of the
+    /// check, unless the engine has failed too often in a row.
+    async fn search(
+        &self,
+        engine: Engine,
+        search: &EvalSearch<'_>,
+        checks: &mut Checks,
+    ) -> Result<Result<Page, Finding>, EvalError> {
+        let searched = self.page_with_retry(engine, search).await;
+        let failed =
+            |kind| Finding::unknown(format!("the {} search failed: {kind}", engine.label()));
+        Ok(checks.failures.count(engine, searched)?.map_err(failed))
     }
 
     async fn check_canary(
@@ -282,14 +320,21 @@ impl Evaluator<'_> {
         until: i64,
         checks: &mut Checks,
     ) -> Result<(), EvalError> {
-        let seeded = match self.canary(channels, until).await? {
+        let canary = match self.canary(channels, until).await {
+            Err(EvalError::Search { engine, kind }) => Canary::Unusable(format!(
+                "the {} search for it failed: {kind}",
+                engine.label()
+            )),
+            canary => canary?,
+        };
+        let seeded = match canary {
             Canary::Seeded(seeded) => seeded,
             Canary::Unusable(why) => {
                 for (&engine, invariant) in engines
                     .iter()
                     .flat_map(|engine| Invariant::ALL.map(|invariant| (engine, invariant)))
                 {
-                    checks.0.push(Check {
+                    checks.done.push(Check {
                         invariant,
                         source: Source::Canary,
                         engine,
@@ -303,9 +348,6 @@ impl Evaluator<'_> {
         };
         let filter_messages = filter_messages(&seeded)?;
         for &engine in engines {
-            let mut add = |invariant, about, finding| {
-                checks.add(invariant, Source::Canary, engine, about, finding);
-            };
             // No date limit here, so OpenSearch ranks as it does for people,
             // with its age factor.
             for messages in seeded.values() {
@@ -314,49 +356,59 @@ impl Evaluator<'_> {
                     continue;
                 }
                 let search = first_hits(message.text.clone(), channels);
-                let finding = self.exact_text(engine, &search, message).await?;
-                add(Invariant::ExactTextFirst, Some(message.event_id), finding);
+                let finding = self.exact_text(engine, &search, message, checks).await?;
+                checks.add(
+                    Invariant::ExactTextFirst,
+                    Source::Canary,
+                    engine,
+                    Some(message.event_id),
+                    finding,
+                );
             }
 
             let search = first_hits(PAIR_QUERY.into(), channels);
-            let page = self.page_with_retry(engine, &search).await?;
             let ids = |key: &str| -> HashSet<[u8; 32]> {
                 let messages = seeded.get(key).into_iter().flatten();
                 messages.map(|message| message.event_id).collect()
             };
-            add(
-                Invariant::ShortBeatsScattered,
-                None,
-                short_first(&page, &ids("short"), &ids("long")),
-            );
+            let finding = match self.search(engine, &search, checks).await? {
+                Ok(page) => short_first(&page, &ids("short"), &ids("long")),
+                Err(failed) => failed,
+            };
+            let rule = Invariant::ShortBeatsScattered;
+            checks.add(rule, Source::Canary, engine, None, finding);
 
             let everything = all_hits(FILTER_WORD.into(), channels, until);
-            let unfiltered = self.page_with_retry(engine, &everything).await?;
+            let unfiltered = self.search(engine, &everything, checks).await?;
             for filter in Filter::for_messages(&filter_messages) {
-                let filtered = self
-                    .page_with_retry(engine, &filter.apply(&everything, self.relay))
-                    .await?;
-                let expected = filter_messages
-                    .iter()
-                    .filter(|message| filter.keeps(message))
-                    .map(|message| message.event_id)
-                    .collect();
-                add(
-                    Invariant::FilterSubset,
-                    None,
-                    exact_filter(&unfiltered, &filtered, &expected),
-                );
+                let finding = match &unfiltered {
+                    Ok(unfiltered) => {
+                        let search = filter.apply(&everything, self.relay);
+                        let expected = filter_messages
+                            .iter()
+                            .filter(|message| filter.keeps(message))
+                            .map(|message| message.event_id)
+                            .collect();
+                        match self.search(engine, &search, checks).await? {
+                            Ok(filtered) => exact_filter(unfiltered, &filtered, &expected),
+                            Err(failed) => failed,
+                        }
+                    }
+                    Err(failed) => failed.clone(),
+                };
+                let rule = Invariant::FilterSubset;
+                checks.add(rule, Source::Canary, engine, None, finding);
             }
 
             let mut newest = everything;
             newest.sort = SearchSort::Newest;
-            let page = self.page_with_retry(engine, &newest).await?;
             let expected = filter_messages.iter().map(|m| m.event_id).collect();
-            add(
-                Invariant::NewestSameSet,
-                None,
-                exact_newest(&page, &expected),
-            );
+            let finding = match self.search(engine, &newest, checks).await? {
+                Ok(page) => exact_newest(&page, &expected),
+                Err(failed) => failed,
+            };
+            let rule = Invariant::NewestSameSet;
+            checks.add(rule, Source::Canary, engine, None, finding);
         }
         Ok(())
     }
@@ -395,12 +447,13 @@ impl Evaluator<'_> {
                 let mut search = first_hits(target.text.clone(), channels);
                 // A newer message that quotes this one may rank above it.
                 search.until = Some(target.created_at);
+                let finding = self.exact_text(engine, &search, &target, checks).await?;
                 checks.add(
                     Invariant::ExactTextFirst,
                     Source::Live,
                     engine,
                     Some(target.event_id),
-                    self.exact_text(engine, &search, &target).await?,
+                    finding,
                 );
             }
         }
@@ -436,25 +489,37 @@ impl Evaluator<'_> {
         checks: &mut Checks,
     ) -> Result<(), EvalError> {
         for &engine in engines {
-            let mut add = |finding| {
+            let add = |checks: &mut Checks, finding| {
+                let about = Some(target.event_id);
                 checks.add(
                     Invariant::FilterSubset,
                     Source::Live,
                     engine,
-                    Some(target.event_id),
+                    about,
                     finding,
                 );
             };
-            let unfiltered = self.page_with_retry(engine, everything).await?;
-            if !unfiltered.complete(FULL_PAGE) {
-                add(Finding::unknown(CUT_PAGE));
-                continue;
-            }
+            let unfiltered = match self.search(engine, everything, checks).await? {
+                Ok(page) if page.complete(FULL_PAGE) => page,
+                Ok(_) => {
+                    add(checks, Finding::unknown(CUT_PAGE));
+                    continue;
+                }
+                Err(failed) => {
+                    // None of its filters can be checked.
+                    for _ in Filter::around(target) {
+                        add(checks, failed.clone());
+                    }
+                    continue;
+                }
+            };
             for filter in Filter::around(target) {
-                let filtered = self
-                    .page_with_retry(engine, &filter.apply(everything, self.relay))
-                    .await?;
-                add(filter_subset(&unfiltered, &filtered, &filter));
+                let search = filter.apply(everything, self.relay);
+                let finding = match self.search(engine, &search, checks).await? {
+                    Ok(filtered) => filter_subset(&unfiltered, &filtered, &filter),
+                    Err(failed) => failed,
+                };
+                add(checks, finding);
             }
         }
         Ok(())
@@ -470,23 +535,27 @@ impl Evaluator<'_> {
         newest.sort = SearchSort::Newest;
         let mut pages = BTreeMap::new();
         for &engine in engines {
-            pages.insert(engine, self.page_with_retry(engine, &newest).await?);
+            pages.insert(engine, self.search(engine, &newest, checks).await?);
         }
         let postgres = match pages.get(&Engine::Postgres) {
             // Read after every engine has searched, so a message deleted
             // between two searches isn't one the later engine missed.
-            Some(page) => {
+            Some(Ok(page)) => {
                 let keys: Vec<_> = page.hits.iter().map(key).collect();
-                Some((page, self.listed(&keys).await?))
+                Some(Ok((page, self.listed(&keys).await?)))
             }
+            Some(Err(failed)) => Some(Err(failed)),
             None => None,
         };
         for (&engine, page) in &pages {
-            let finding = match &postgres {
-                Some((postgres, readable)) if engine == Engine::OpenSearch => {
+            let finding = match (page, &postgres) {
+                (Err(failed), _) => failed.clone(),
+                (Ok(page), Some(Ok((postgres, readable)))) if engine == Engine::OpenSearch => {
                     newest_holds(page, postgres, readable)
                 }
-                _ => newest_first(page),
+                // There is nothing to compare OpenSearch's hits with.
+                (Ok(_), Some(Err(failed))) => (*failed).clone(),
+                (Ok(page), _) => newest_first(page),
             };
             checks.add(
                 Invariant::NewestSameSet,
@@ -505,8 +574,12 @@ impl Evaluator<'_> {
         engine: Engine,
         search: &EvalSearch<'_>,
         target: &EvalMessage,
+        checks: &mut Checks,
     ) -> Result<Finding, EvalError> {
-        let mut page = self.page_with_retry(engine, search).await?;
+        let mut page = match self.search(engine, search, checks).await? {
+            Ok(page) => page,
+            Err(failed) => return Ok(failed),
+        };
         Ok(match self.recheck(key(target), [&mut page]).await? {
             Ok(target) => exact_text_first(&page, &target),
             Err(_) => Finding::unknown("the message changed during the check"),
@@ -742,6 +815,8 @@ impl InvariantReport {
             started_at: options.now,
             seed: options.seed,
             engines: engines.to_vec(),
+            index: None,
+            stopped: None,
             canary,
             counts: counts
                 .into_iter()

@@ -263,6 +263,11 @@ impl SearchIndex {
         &self.index
     }
 
+    /// The mapping version of this client's index, when known.
+    pub(crate) fn mapping_version(&self) -> Option<i32> {
+        self.mapping_version
+    }
+
     /// The physical index this client is aimed at, or an error for a
     /// client from [`SearchIndex::new`] that is not aimed yet, so no request
     /// meant for one index goes out without one.

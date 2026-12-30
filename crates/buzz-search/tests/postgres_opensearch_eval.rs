@@ -11,6 +11,7 @@
 mod search_suite;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use buzz_core::channel::{ChannelType, ChannelVisibility};
@@ -224,10 +225,14 @@ impl World {
             .expect("probe run")
     }
 
+    /// A search service with `index` in place of the real OpenSearch.
+    fn service_with(&self, index: SearchIndex) -> SearchService {
+        SearchService::with_opensearch(SearchStore::from_pool(self.pool.clone()), index)
+    }
+
     /// A probe run with `index` in place of the real OpenSearch.
     async fn probe_with(&self, index: SearchIndex, source: ProbeSource) -> ProbeReport {
-        let service =
-            SearchService::with_opensearch(SearchStore::from_pool(self.pool.clone()), index);
+        let service = self.service_with(index);
         let evaluator = Evaluator {
             service: &service,
             ..self.evaluator()
@@ -265,11 +270,20 @@ impl World {
     }
 
     async fn invariants(&self) -> InvariantReport {
+        self.invariants_with(self.index.clone()).await
+    }
+
+    /// An invariants run with `index` in place of the real OpenSearch.
+    async fn invariants_with(&self, index: SearchIndex) -> InvariantReport {
         let options = InvariantOptions {
             messages: 20,
             ..InvariantOptions::new(7, self.now)
         };
-        self.evaluator()
+        let evaluator = Evaluator {
+            service: &self.service_with(index),
+            ..self.evaluator()
+        };
+        evaluator
             .invariants(&BOTH, &options)
             .await
             .expect("invariants run")
@@ -303,6 +317,9 @@ async fn each_shape_ranks_as_its_engine_can() {
     let report = world.probe(ProbeSource::Sample).await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.dropped, Default::default());
+    let index = report.index.as_ref().expect("the index searched");
+    assert_eq!(index.name, world.index.index_name());
+    assert_eq!(index.mapping_version, Some(MAPPING_VERSION as i32));
     for shape in &report.shapes {
         assert!(shape.probes >= 5, "{:?}: {}", shape.shape, shape.probes);
         assert!(shape.paired.is_some());
@@ -455,6 +472,7 @@ async fn postgres_alone_needs_no_opensearch_and_the_other_engine_is_never_guesse
         .await
         .expect("postgres run");
     assert_eq!(report.engines, [Engine::Postgres]);
+    assert_eq!(report.index, None);
     assert!(report.gated_mean.engines.contains_key(&Engine::Postgres));
     assert!(report.gated_mean.paired.is_none());
     assert!(!report.results.is_empty());
@@ -483,6 +501,8 @@ async fn both_engines_follow_every_rule_on_the_canary_and_live_messages() {
     world.index_all().await;
 
     let report = world.invariants().await;
+    let index = report.index.as_ref().expect("the index searched");
+    assert_eq!(index.name, world.index.index_name());
     // Postgres reads the `https:` of a link apart from the rest in a query,
     // but not in a message, so it can't find a message by a text that holds
     // a link.
@@ -678,10 +698,10 @@ where
         })
         .collect();
     let answer = json!({ "timed_out": false, "hits": { "hits": hits } });
-    let searches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let searches = Arc::new(AtomicUsize::new(0));
     let app = axum::Router::new().fallback(move || {
         let (before, answer) = (before.clone(), answer.clone());
-        let search = searches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let search = searches.fetch_add(1, Ordering::SeqCst);
         async move {
             before(search).await;
             axum::Json(answer)
@@ -698,17 +718,248 @@ where
 /// A client of the cluster at `url`, aimed at an index as at a recorded
 /// generation, so a search of it reaches `url`.
 fn opensearch_at(url: &str) -> SearchIndex {
+    let names = search_suite::opensearch_client_at(url, "eval-").generation_names(1);
+    opensearch_index_at(url, &names.index_name)
+}
+
+/// The same, aimed at the index `name`.
+fn opensearch_index_at(url: &str, name: &str) -> SearchIndex {
     let base = search_suite::opensearch_client_at(url, "eval-");
     let names = base.generation_names(1);
     base.at(&IndexGeneration {
         generation: 1,
-        index_name: names.index_name,
+        index_name: name.into(),
         write_alias: names.write_alias,
         mapping_version: MAPPING_VERSION as i32,
         state: IndexState::Active,
         created_age: None,
         promoted_age: None,
     })
+}
+
+/// The real OpenSearch, except that it refuses each search whose number,
+/// counted from 0, `fails`. Also gives how many searches it was asked.
+async fn failing_opensearch(
+    index: &SearchIndex,
+    fails: impl Fn(usize) -> bool + Clone + Send + Sync + 'static,
+) -> (SearchIndex, Arc<AtomicUsize>) {
+    let real = search_suite::opensearch_url();
+    let searches = Arc::new(AtomicUsize::new(0));
+    let asked = searches.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let search = searches.fetch_add(1, Ordering::SeqCst);
+        let refused = fails(search);
+        let url = format!("{}{}", real.trim_end_matches('/'), request.uri());
+        async move {
+            if refused {
+                return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
+            }
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX);
+            let answer = reqwest::Client::new()
+                .post(url)
+                .header("content-type", "application/json")
+                .body(body.await.expect("search"))
+                .send()
+                .await
+                .expect("OpenSearch");
+            (
+                answer.status(),
+                answer.bytes().await.expect("answer").into(),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (opensearch_index_at(&url, index.index_name()), asked)
+}
+
+/// A search that fails twice says nothing about its rule, and nothing about
+/// the checks before and after it.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_failed_search_leaves_its_check_inconclusive_and_the_run_goes_on() {
+    let world = World::new().await;
+    world.seed().await;
+    world.post_canary().await;
+    world.index_all().await;
+    let (index, asked) = failing_opensearch(&world.index, |_| false).await;
+    let sound = world.invariants_with(index).await;
+    assert_eq!(sound.canary[&Engine::OpenSearch], Outcome::Pass);
+    let all = asked.load(Ordering::SeqCst);
+    let live_checks = |report: &buzz_search::eval::InvariantReport| -> Vec<_> {
+        let live = report.counts.iter().filter(|c| c.source == Source::Live);
+        live.map(|c| (c.invariant, c.engine, c.pass + c.fail + c.inconclusive))
+            .collect()
+    };
+
+    // Every search of the canary, and one of each kind on live messages.
+    let canary: u32 = sound
+        .counts
+        .iter()
+        .filter(|c| (c.source, c.engine) == (Source::Canary, Engine::OpenSearch))
+        .map(|c| c.pass)
+        .sum();
+    // One search has no filter, and is no check of its own.
+    let canary = canary as usize + 1;
+    for failing in (0..canary).chain([canary, all - 6, all - 5, all - 1]) {
+        let (index, _) =
+            failing_opensearch(&world.index, move |n| n == failing || n == failing + 1).await;
+        let report = world.invariants_with(index).await;
+        assert_eq!(report.stopped, None);
+        assert_eq!(report.canary[&Engine::Postgres], Outcome::Pass);
+        let opensearch = report.canary[&Engine::OpenSearch];
+        let expected = if failing < canary {
+            Outcome::Inconclusive
+        } else {
+            Outcome::Pass
+        };
+        assert_eq!(opensearch, expected, "search {failing}");
+        let failed: Vec<_> = report
+            .problems
+            .iter()
+            .filter(|problem| problem.engine == Engine::OpenSearch)
+            .collect();
+        assert!(!failed.is_empty(), "search {failing}");
+        for problem in failed {
+            assert_eq!(problem.outcome, Outcome::Inconclusive, "{problem:?}");
+            let reason = problem.reason.as_deref().unwrap_or_default();
+            assert!(
+                reason.starts_with("the opensearch search failed"),
+                "{reason}"
+            );
+        }
+        // A failed search counts against every check that needed it.
+        assert_eq!(
+            live_checks(&report),
+            live_checks(&sound),
+            "search {failing}"
+        );
+        // The rules are still checked on live messages.
+        let live = report.counts.iter().filter(|c| c.source == Source::Live);
+        assert_eq!(live.filter(|c| c.pass > 0).count(), 6, "search {failing}");
+    }
+    world.close().await;
+}
+
+/// An engine that stays down ends the run, and what was checked is kept.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn an_invariants_run_that_gives_up_keeps_what_it_checked() {
+    let world = World::new().await;
+    world.seed().await;
+    world.post_canary().await;
+    world.index_all().await;
+    for (from, opensearch) in [(0, Outcome::Inconclusive), (40, Outcome::Pass)] {
+        let (index, asked) = failing_opensearch(&world.index, move |n| n >= from).await;
+        let report = world.invariants_with(index).await;
+        let stopped = report.stopped.as_deref().unwrap_or_default();
+        assert!(stopped.starts_with("opensearch search failed"), "{stopped}");
+        // Five searches in a row, each tried twice.
+        assert_eq!(asked.load(Ordering::SeqCst), from + 10);
+        assert_eq!(report.canary[&Engine::Postgres], Outcome::Pass);
+        assert_eq!(report.canary[&Engine::OpenSearch], opensearch);
+    }
+    world.close().await;
+}
+
+/// Without the canary the run goes on too, and says why it has none.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_canary_that_cannot_be_looked_up_is_inconclusive() {
+    let world = World::new().await;
+    world.seed().await;
+    world.post_canary().await;
+    world.index_all().await;
+    // Connections that can read messages but not search them.
+    let schema = format!("broken_{}", Uuid::new_v4().simple());
+    let down = format!(
+        "CREATE SCHEMA {schema}; \
+         CREATE FUNCTION {schema}.websearch_to_tsquery(regconfig, text) RETURNS tsquery \
+         LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'down'; END $$"
+    );
+    let run = |sql| sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(&world.pool);
+    run(down).await.expect("break search");
+    let path = format!("{schema},pg_catalog,public");
+    let options = world.pool.connect_options().as_ref().clone();
+    let pool = PgPool::connect_with(options.options([("search_path", path)]))
+        .await
+        .expect("connect");
+    let service = SearchService::with_opensearch(SearchStore::from_pool(pool), world.index.clone());
+    let evaluator = Evaluator {
+        service: &service,
+        ..world.evaluator()
+    };
+    let options = InvariantOptions::new(7, world.now);
+    let report = evaluator.invariants(&BOTH, &options).await;
+    run(format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .expect("drop schema");
+    let report = report.expect("a report");
+    assert!(report.stopped.is_some());
+    for engine in BOTH {
+        assert_eq!(report.canary[&engine], Outcome::Inconclusive);
+    }
+    let reason = report.problems[0].reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.starts_with("canary not usable: the postgres search for it failed"),
+        "{reason}"
+    );
+    let live = |c: &&buzz_search::eval::CheckCounts| {
+        (c.source, c.engine) == (Source::Live, Engine::OpenSearch) && c.pass > 0
+    };
+    assert_eq!(report.counts.iter().filter(live).count(), 1);
+    world.close().await;
+}
+
+/// Half the results would be of one index and half of another.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn a_run_over_two_indexes_gives_no_report() {
+    let world = Arc::new(World::new().await);
+    let text = "the deploy of brambleqa waits for tolberqa";
+    let target = world.post(&world.person, world.channel, text, DAY).await;
+    // Under the prefix of the stand-in's client.
+    let activate = "UPDATE search_index_generations SET index_name = $1";
+    let activated = |name| sqlx::query(activate).bind(name).execute(&world.pool);
+    for invariants in [false, true] {
+        activated("eval-messages-v1").await.expect("name the index");
+        let changed = world.clone();
+        let index = fake_opensearch(&[(target, world.now - DAY)], move |search| {
+            let world = changed.clone();
+            async move {
+                if search == 0 {
+                    sqlx::query(activate)
+                        .bind("eval-messages-v2")
+                        .execute(&world.pool)
+                        .await
+                        .expect("change the active index");
+                    tokio::time::sleep(buzz_search::target::CACHE_AGE).await;
+                }
+            }
+        })
+        .await;
+        let service = world
+            .service_with(index)
+            .with_index_registry(world.db.search_index_store());
+        let evaluator = Evaluator {
+            service: &service,
+            ..world.evaluator()
+        };
+        let options = world.options();
+        let ran = if invariants {
+            let options = InvariantOptions::new(7, world.now);
+            evaluator.invariants(&BOTH, &options).await.map(drop)
+        } else {
+            let probed = evaluator.probe(&BOTH, ProbeSource::Sample, &options);
+            probed.await.map(drop)
+        };
+        let error = ran.expect_err("two indexes").to_string();
+        assert!(error.contains("another search index"), "{error}");
+    }
+    world.index.delete().await.expect("delete test index");
 }
 
 /// Postgres splits some words, and a search in prefix mode finds nothing

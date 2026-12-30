@@ -40,8 +40,12 @@ A probe run makes up to 450 searches per engine, one at a time. It leaves out
 messages younger than an hour (`--min-age-secs`), so OpenSearch's indexing
 delay doesn't count against it. A search that fails, or whose hits can't be
 read, is tried once more. If it fails again, its probe is left out of the
-scores and listed under `failed`. After five failures in a row the command
-gives up and prints no report.
+scores and listed under `failed`. After five failures in a row on one engine the
+command gives up and prints no report.
+
+`index` names the OpenSearch index that was searched and its mapping version,
+and is `null` in a report of Postgres alone. If another index becomes active
+during a run, the command fails, and you can run it again.
 
 Messages are drawn around random times, in equal parts by age and by author
 (person or agent). One that follows a quiet spell is likelier to be drawn than
@@ -133,6 +137,11 @@ expected:
   `https:` apart from the rest in a query, but not in a message.
 - A check is `inconclusive` when a search matches 500 messages or more, since
   neither engine returns more than that.
+
+A check whose search fails twice is `inconclusive` too, and the run goes on. One
+such check on the canary keeps its verdict from being `pass`, so run it again.
+After five failures in a row on one engine the run ends. It still prints what it
+checked until then, with the reason under `stopped`, and exits with 1.
 
 ## Post the canary
 

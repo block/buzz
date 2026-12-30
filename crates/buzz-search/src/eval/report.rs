@@ -216,6 +216,15 @@ pub struct MeanReport {
     pub paired: Option<Paired>,
 }
 
+/// The index the OpenSearch searches of a run read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchedIndex {
+    /// Its name on the cluster.
+    pub name: String,
+    /// The mapping version it was created with.
+    pub mapping_version: Option<i32>,
+}
+
 /// The result of one probe run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
@@ -229,6 +238,8 @@ pub struct ProbeReport {
     pub seed: u64,
     /// The engines that ran.
     pub engines: Vec<Engine>,
+    /// The index OpenSearch searched, if it ran.
+    pub index: Option<SearchedIndex>,
     /// Messages the rarity of words was counted over. Zero when the probes
     /// came from a saved report.
     pub corpus: usize,
@@ -255,6 +266,7 @@ pub struct ProbeReport {
 /// What a run measured, before scoring.
 #[derive(Debug, Default)]
 pub(super) struct Measured {
+    pub(super) index: Option<SearchedIndex>,
     pub(super) corpus: usize,
     pub(super) dropped: Dropped,
     pub(super) failed: Vec<FailedSearch>,
@@ -284,6 +296,7 @@ impl ProbeReport {
             started_at,
             seed,
             engines: engines.to_vec(),
+            index: measured.index,
             corpus: measured.corpus,
             dropped: measured.dropped,
             failed: measured.failed,
