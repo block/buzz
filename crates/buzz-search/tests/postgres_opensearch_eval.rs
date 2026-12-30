@@ -784,16 +784,17 @@ where
     let real = search_suite::opensearch_url();
     let searches = Arc::new(AtomicUsize::new(0));
     let asked = searches.clone();
+    let client = reqwest::Client::new();
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let search = searches.fetch_add(1, Ordering::SeqCst);
-        let refused = fails.clone();
+        let (refused, client) = (fails.clone(), client.clone());
         let url = format!("{}{}", real.trim_end_matches('/'), request.uri());
         async move {
             if refused(search).await {
                 return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Vec::new());
             }
             let body = axum::body::to_bytes(request.into_body(), usize::MAX);
-            let answer = reqwest::Client::new()
+            let answer = client
                 .post(url)
                 .header("content-type", "application/json")
                 .body(body.await.expect("search"))
@@ -1569,17 +1570,18 @@ async fn scraped(
     scrape: &metrics_exporter_prometheus::PrometheusHandle,
     ready: impl Fn(&Series) -> bool,
 ) -> Series {
-    tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let series = series(scrape);
-            if ready(&series) {
-                return series;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    // Only for a monitor that hangs: a busy computer can take a minute. Not
+    // tokio's clock, which a test can move.
+    let started = std::time::Instant::now();
+    loop {
+        let series = series(scrape);
+        if ready(&series) {
+            return series;
         }
-    })
-    .await
-    .expect("the monitor gets there")
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(240), "the monitor gets there");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 impl World {
@@ -1787,7 +1789,8 @@ async fn the_monitor_stops_when_turned_off_and_says_how_a_run_ended() {
 #[tokio::test]
 #[ignore = "requires Postgres and OpenSearch"]
 async fn the_monitor_counts_failed_searches() {
-    const DEADLINE: Duration = Duration::from_secs(5);
+    // More than any run takes, so only the jump below gets there.
+    const DEADLINE: Duration = Duration::from_secs(600);
     let world = World::new().await;
     world.seed().await;
     world.post_canary().await;
@@ -1802,9 +1805,11 @@ async fn the_monitor_counts_failed_searches() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let scrape = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        let (index, _) = failing_opensearch(&world.index, move |search| {
+        let (index, _) = proxied_opensearch(&world.index, move |search| async move {
             if slow && search == refused + 5 {
-                std::thread::sleep(DEADLINE);
+                tokio::time::pause();
+                tokio::time::advance(DEADLINE).await;
+                tokio::time::resume();
             }
             search < refused
         })
