@@ -740,9 +740,9 @@ async fn required_virtual_only_http_accepts_listed_client() {
 #[ignore = "requires PostgreSQL and Redis"]
 async fn off_database_with_external_issuers_accepts_virtual_evidence() {
     // Off must not need a live JWKS service for a community-managed grant.
+    let [jwks_port] = reserve_closed_ports();
     let issuers = super::super::nip_fi_jwt_baseline_postgres_tests::issuer_env_json(&format!(
-        "http://localhost:{}/.well-known/jwks.json",
-        reserve_closed_port()
+        "http://localhost:{jwks_port}/.well-known/jwks.json"
     ));
     let relay = Relay::start(&[
         ("BUZZ_NIP_FI_MODE", "off"),

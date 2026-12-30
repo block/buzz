@@ -4004,8 +4004,9 @@ pub(crate) fn is_atomic_deletion(kind: u32, event: &Event) -> bool {
 /// a stored deletion soft-deletes any target still live and then reports
 /// itself as inserted, like a workflow deletion that repairs its target. That
 /// repair reaches only a deletion still inside the ingest timestamp window:
-/// rows torn by the earlier, non-atomic write stay torn, and the bridge aux
-/// closure's deletion-of-aux hop is what still cancels their targets.
+/// rows torn by the earlier, non-atomic write stay torn until an operator
+/// removes their targets. The channel window still returns the deletion of a
+/// live row, but not the deletion of a live reaction or edit.
 ///
 /// Projections of a deleted target (live thread counts, the reaction table and
 /// the 9005 system message) run after the commit and stay best-effort.
