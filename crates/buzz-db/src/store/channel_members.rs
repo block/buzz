@@ -3810,11 +3810,32 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .unwrap();
+        // An autovacuum worker in this database can hold a snapshot from before
+        // the inserts. VACUUM then leaves pages unmarked and the planner rightly
+        // reads the table, so vacuum until every page is all-visible.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         for table in ["channels", "channel_members"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
-                .execute(&pool)
+            loop {
+                sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                let (visible, pages): (i32, i32) = sqlx::query_as(
+                    "SELECT relallvisible, relpages FROM pg_class WHERE oid = $1::text::regclass",
+                )
+                .bind(table)
+                .fetch_one(&pool)
                 .await
                 .unwrap();
+                if visible == pages {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{table}: only {visible} of {pages} pages are all-visible"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
         }
 
         let read = get_member_channels_read_at(&pool, CommunityId::from_uuid(community), &viewer)
