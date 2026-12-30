@@ -399,6 +399,7 @@ pub async fn handle_side_effects(
     event: &Event,
     state: &Arc<AppState>,
     repo_reservation: Option<RepoReservation>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     match kind {
         0 => handle_kind0_profile(tenant, event, state).await,
@@ -411,7 +412,7 @@ pub async fn handle_side_effects(
         9002 => Err(anyhow::anyhow!("kind:9002 requires atomic persistence")),
         // kind:9005 belongs to the atomic deletion path in ingest.
         9005 => Err(anyhow::anyhow!("kind:9005 requires persist_deletion")),
-        9007 => handle_create_group(tenant, event, state).await,
+        9007 => handle_create_group(tenant, event, state, co_owner).await,
         9008 => handle_delete_group(tenant, event, state).await,
         9009 => {
             warn!(
@@ -815,6 +816,25 @@ pub async fn validate_admin_event(
                             || has_agent_removal_authority(
                                 state,
                                 tenant.community(),
+                                &target_pubkey,
+                                &actor_bytes,
+                            )
+                            .await?
+                        {
+                            Ok(())
+                        } else {
+                            Err(ChannelAuthzError::ActorNotAuthorized.into())
+                        }
+                    }
+                    // Only the agent's verified owner, never a delegate, may
+                    // remove an agent that holds the owner role. The locked
+                    // write promotes the owner first when the agent is the
+                    // last owner.
+                    RemoveOtherDecision::CheckOwnsOwnerAgent => {
+                        if state
+                            .db
+                            .is_agent_owner(
+                                Scope::Home(tenant.community()),
                                 &target_pubkey,
                                 &actor_bytes,
                             )
@@ -2334,8 +2354,7 @@ pub(crate) async fn persist_put_user(
         None
     };
 
-    // A group gets no "joined" notices. An unknown type skips them too.
-    let group = channel_type.as_deref().is_none_or(super::groups::is_group);
+    let mut accepted = Vec::with_capacity(allowed.len());
     for (target, result) in allowed.iter().zip(results) {
         let put = match result {
             Ok(put) => put,
@@ -2363,57 +2382,60 @@ pub(crate) async fn persist_put_user(
         {
             disable_departed_member_workflows(tenant, state, channel_id, &target.pubkey).await;
         }
-        let target_hex = hex::encode(&target.pubkey);
-        match put.prior_role {
-            // A no-op re-add posts no second "joined" notice, but still sends
-            // the member-added notification, which re-signals an agent that
-            // missed the first one.
-            Some(prior) if prior == put.member.role => report.already_member.push(target_hex),
-            prior => {
-                if let Err(e) = emit_member_notice(
+        // Even an unchanged member gets a reconnect notice.
+        let (bucket, joined) = match put.prior_role {
+            Some(prior) if prior == put.member.role => (&mut report.already_member, false),
+            Some(_) => (&mut report.updated, true),
+            None => (&mut report.added, true),
+        };
+        bucket.push(hex::encode(&target.pubkey));
+        accepted.push((target.pubkey.as_slice(), joined));
+    }
+
+    if !accepted.is_empty() {
+        // Publish discovery (including kind:39002) once for the batch before
+        // sending any kind:44100 notice, so a client that re-reads its channel
+        // list on receipt already sees the updated roster.
+        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+        }
+        if let Some(channel_type) = &channel_type {
+            let group = super::groups::is_group(channel_type);
+            // Let each client retry as soon as its own joined message is done.
+            for (target_pubkey, joined) in accepted {
+                if joined {
+                    if let Err(e) = emit_member_notice(
+                        tenant,
+                        state,
+                        channel_id,
+                        group,
+                        serde_json::json!({
+                            "type": "member_joined",
+                            "actor": actor_hex,
+                            "target": hex::encode(target_pubkey),
+                        }),
+                        chrono::Utc::now(),
+                    )
+                    .await
+                    {
+                        warn!(channel = %channel_id, error = %e, "member_joined system message failed");
+                    }
+                }
+                if let Err(e) = emit_typed_membership_notification(
                     tenant,
                     state,
                     channel_id,
-                    group,
-                    serde_json::json!({
-                        "type": "member_joined",
-                        "actor": actor_hex,
-                        "target": target_hex,
-                    }),
-                    chrono::Utc::now(),
+                    channel_type,
+                    target_pubkey,
+                    &actor_bytes,
+                    KIND_MEMBER_ADDED_NOTIFICATION,
+                    &[],
                 )
                 .await
                 {
-                    warn!(channel = %channel_id, error = %e, "member_joined system message failed");
-                }
-                match prior {
-                    Some(_) => report.updated.push(target_hex),
-                    None => report.added.push(target_hex),
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
                 }
             }
-        }
-
-        if let Some(channel_type) = &channel_type {
-            if let Err(e) = emit_typed_membership_notification(
-                tenant,
-                state,
-                channel_id,
-                channel_type,
-                &target.pubkey,
-                &actor_bytes,
-                KIND_MEMBER_ADDED_NOTIFICATION,
-                &[],
-            )
-            .await
-            {
-                warn!(channel = %channel_id, error = %e, "membership notification emission failed");
-            }
-        }
-    }
-
-    if !report.added.is_empty() || !report.updated.is_empty() || !report.already_member.is_empty() {
-        if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
-            warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
         }
     }
 
@@ -2981,10 +3003,13 @@ async fn emit_group_deletion_tombstone(
     Ok(())
 }
 
+/// `co_owner` is the agent creator's owner that ingest's create added beyond
+/// the event's `p` tags.
 async fn handle_create_group(
     tenant: &TenantContext,
     event: &Event,
     state: &Arc<AppState>,
+    co_owner: Option<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let name =
         extract_tag_value(event, "name").ok_or_else(|| anyhow::anyhow!("missing name tag"))?;
@@ -3106,7 +3131,9 @@ async fn handle_create_group(
     // kind:9000 would. A failed announcement for one member must not cost the
     // rest theirs: a resend writes nothing, so nothing would retry them.
     let members = if members_added {
-        initial_members(event)?
+        let mut members = initial_members(event)?;
+        members.extend(co_owner);
+        members
     } else {
         Vec::new()
     };
@@ -3886,8 +3913,9 @@ pub(crate) fn is_atomic_deletion(kind: u32, event: &Event) -> bool {
 /// a stored deletion soft-deletes any target still live and then reports
 /// itself as inserted, like a workflow deletion that repairs its target. That
 /// repair reaches only a deletion still inside the ingest timestamp window:
-/// rows torn by the earlier, non-atomic write stay torn, and the bridge aux
-/// closure's deletion-of-aux hop is what still cancels their targets.
+/// rows torn by the earlier, non-atomic write stay torn until an operator
+/// removes their targets. The channel window still returns the deletion of a
+/// live row, but not the deletion of a live reaction or edit.
 ///
 /// Projections of a deleted target (live thread counts, the reaction table and
 /// the 9005 system message) run after the commit and stay best-effort.

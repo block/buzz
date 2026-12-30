@@ -3,8 +3,7 @@
 //!
 //! [`crate::outbox_metrics`]'s index lag stops when the bulk write is
 //! acknowledged, but a written document is found by a search only after the
-//! index refreshes, which on a managed or serverless engine can take seconds
-//! more. So the indexer lease holder samples: when a batch it completed
+//! index refreshes, which on a managed cluster can take seconds more. So the indexer lease holder samples: when a batch it completed
 //! wrote a new message to the active generation, no probe is running and
 //! the last one started long enough ago, it starts one task that searches
 //! for that message (a non-real-time `_search` filtering on its id) until a
@@ -271,14 +270,7 @@ mod tests {
     #[tokio::test]
     async fn a_slot_closed_with_the_lease_stops_its_probe_and_starts_no_other() {
         // Nothing listens on the discard port, so a probe keeps retrying.
-        let index = SearchIndex::new(&crate::opensearch::OpenSearchConfig {
-            url: "http://127.0.0.1:9".into(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "unused-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = crate::opensearch::test_client("http://127.0.0.1:9", "unused-");
         let community = CommunityId::from_uuid(uuid::Uuid::nil());
         let message = NewMessage {
             event_id: [7; 32],

@@ -182,6 +182,7 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
     "identity_retirement_actions",
     "identity_retirement_holds",
     "identity_retirement_workflows",
+    "media_references",
     "thread_agent_reply_counts",
 ];
 
@@ -959,18 +960,10 @@ impl DeletionStore {
     }
 
     /// Every search index generation whose index may still exist; see
-    /// [`crate::search_index::live`]. Empty before a relay records one, or
-    /// before the migration that records them has run.
+    /// [`crate::search_index::live`]. Empty before a relay records one.
     pub async fn search_index_generations(
         &self,
     ) -> Result<Vec<crate::search_index::IndexGeneration>> {
-        let recorded: bool =
-            sqlx::query_scalar("SELECT to_regclass('public.search_index_generations') IS NOT NULL")
-                .fetch_one(&self.pool)
-                .await?;
-        if !recorded {
-            return Ok(Vec::new());
-        }
         crate::search_index::live(&self.pool).await
     }
 
@@ -3930,6 +3923,7 @@ pub(crate) async fn community_write_admission(
     community: CommunityId,
 ) -> Result<CommunityAdmission> {
     lock_community_deletion_shared(tx, community).await?;
+    crate::runtime::request_deadline::limit(tx).await?;
     let state: Option<String> = sqlx::query_scalar(
         "SELECT deletion_state FROM communities WHERE id = $1 AND deleted_at IS NULL",
     )
@@ -11227,7 +11221,6 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 write_alias: "test-messages-write".into(),
             },
             1,
-            true,
         )
         .await
         .expect("register first generation");

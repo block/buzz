@@ -18,8 +18,7 @@ use buzz_db::Scope;
 use std::sync::Arc;
 
 use auth::{
-    admin_role_str, admin_source_str, authorize_read, authorize_write, AdminAccess, AdminRole,
-    AdminSource,
+    admin_source_str, authorize_read, authorize_write, AdminAccess, AdminRole, AdminSource,
 };
 use axum::{
     body::Bytes,
@@ -44,7 +43,9 @@ pub(crate) fn is_admin_host(state: &crate::state::AppState, headers: &HeaderMap)
 /// [`auth::admin_api_origin`]). Re-exported so the NIP-11 builder can derive
 /// the advertised origin without reaching into the private `auth` module.
 pub(crate) use auth::admin_api_origin;
-pub(crate) use auth::{is_explicit_relay_operator, is_relay_operator};
+pub(crate) use auth::{
+    admin_role_str, is_explicit_relay_operator, is_relay_operator, lookup_admin_principal,
+};
 
 /// Build the deployment-admin routes.
 ///
@@ -157,8 +158,9 @@ fn validate(value: Option<&str>, allowed: &[&str], code: &'static str) -> Result
     }
 }
 
-/// Probe response — allows the desktop to discover the auth mode, role, and
-/// available capabilities before rendering the console UI.
+/// Probe response — allows older clients to discover the auth mode, role, and
+/// available capabilities before rendering the console UI. Newer ones ask the
+/// community relay (NIP-SR); see `docs/deprecations.md`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ProbeResponse {
@@ -185,6 +187,8 @@ async fn probe(
     method: Method,
     headers: HeaderMap,
 ) -> Result<Json<ProbeResponse>, ApiError> {
+    // Refused callers count too: they would also notice the route going away.
+    crate::metrics::record_deprecated_request(crate::metrics::DeprecatedEndpoint::AdminProbe);
     let (auth_mode, role, source, can_act, can_staff) =
         match authorize_read(&state, &slot, &headers, &method, &uri).await? {
             AdminAccess::NetworkTrusted => ("disabled", None, None, false, false),
@@ -3547,6 +3551,46 @@ mod postgres_tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn probe_requests_are_counted_whether_answered_or_refused() {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        for (state, expected) in [
+            (disabled_mode_state().await, StatusCode::OK),
+            (test_state().await, StatusCode::UNAUTHORIZED),
+        ] {
+            let request = status_request(
+                Request::builder()
+                    .uri("/probe")
+                    .header(header::HOST, "admin.example"),
+            );
+            assert_eq!(status_for(state, request).await.status(), expected);
+        }
+
+        let counted: Vec<_> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "buzz_deprecated_requests_total")
+            .map(|(key, _, _, value)| {
+                let labels: Vec<_> = key
+                    .key()
+                    .labels()
+                    .map(|label| (label.key().to_owned(), label.value().to_owned()))
+                    .collect();
+                (labels, value)
+            })
+            .collect();
+        assert_eq!(
+            counted,
+            [(
+                vec![("endpoint".to_owned(), "admin_probe".to_owned())],
+                metrics_util::debugging::DebugValue::Counter(2)
+            )]
+        );
     }
 
     // ── Query-bearing NIP-98 requests ────────────────────────────────────

@@ -50,9 +50,9 @@ PGPASSWORD=buzz_dev psql -h localhost -U buzz -d buzz -c \
 | **Reactions (kind:7)** | ✅ | Standard NIP-25; channel derived from target event's `#e` tag (client `#h` ignored) |
 | **Deletions (kind:5)** | ✅ | Standard NIP-09; self-authored only. `#h` optional, `#e` required |
 | **User profiles (kind:0)** | ✅ | NIP-01 metadata; synced to users table (display_name, avatar, about, NIP-05). NIP-05 handles must canonicalize to this relay's domain — off-domain or invalid handles are silently cleared. If a NIP-05 handle collides with another user's (UNIQUE constraint), the handle is skipped but other profile fields (display_name, avatar, about) are still synced. |
-| **Group creation (kind:9007)** | ✅ | NIP-29; include an `h` tag with the new channel id and a `name` tag, optional `visibility`, `channel_type`, label `t`, `unlisted` and `admin_adds` tags. The relay refuses a 9007 without `h`. It refuses a listed channel (open, not unlisted, stream or forum) whose name another listed channel already has, ignoring case and including archived ones: `invalid: an open channel named "<name>" already exists`. |
+| **Group creation (kind:9007)** | ✅ | NIP-29; include an `h` tag with the new channel id and a `name` tag, optional `visibility`, `channel_type`, label `t`, `unlisted` and `admin_adds` tags. The relay refuses a 9007 without `h`. It refuses a listed channel (open, not unlisted, stream or forum) whose name another listed channel already has, ignoring case and including archived ones: `invalid: an open channel named "<name>" already exists`. When the creator is an agent with a verified NIP-OA owner, a stream or forum create also adds that owner as a co-owner; DMs and groups don't. The NIP-CL `P` creator stays the signer. |
 | **Add user (kind:9000)** | ✅ | Anyone in the channel except a guest or writer may add people, in open and private channels. Anyone may join an open channel themselves. In an open channel with `join_role = member`, a non-member may also add other people; in a private channel, a non-member cannot add anyone, including themselves. Adding someone else, or changing or restating someone else's role, is subject to the target's `channel_add_policy` (`owner_only`/`nobody` can block); self-add bypasses it. An owner or admin may give a new member the admin role; only an owner may grant owner. To change an active member's role, an owner may make any change except demoting the last owner; an admin may change roles other than owner and cannot grant owner; any other member or bot may make a guest a member or bot. A guest or writer cannot add anyone, and only an owner or admin grants or changes `writer` (see [Writer role](#writer-role)). With [`admin_adds`](#admin-only-adds) on, only owners and admins can add anyone or change a role. Nobody may use kind:9000 in a DM (see kind:41011) or an archived channel. A new member with no role tag gets the channel's `join_role`; a non-member adding themselves may ask for `join_role` or a lower role. One event may name up to 100 people: one `p` tag each, with an optional role as the `p` tag's third element (NIP-29), falling back to the event's `role` tag. Each person is checked and added on their own. When the event names several people, the OK message is `members: ` followed by JSON listing the non-empty `added`, `updated` (role changed), `already_member` and `rejected` (`[{"reason", "pubkeys"}]`) results. The event is refused only when it is malformed or nobody it names may be added; then one person keeps the single-add error, and several get `invalid: members: {…}`. The event and its membership changes are stored together, so an `error:` rejection stores nothing and the same event can be resent; a resent stored event returns `duplicate:` without results. Re-adding someone at their current role posts no second `member_joined` notice. |
-| **Remove user (kind:9001)** | ✅ | Self-remove allowed (with last-owner guard). Removing others: owner/admin, or an active member removing their own agent. In a DM, any person in it may remove any agent; nobody may remove a person. Only a channel owner may remove another channel owner. |
+| **Remove user (kind:9001)** | ✅ | Self-remove allowed (with last-owner guard). Removing others: owner/admin, or an active member removing their own agent. In a DM, any person in it may remove any agent; nobody may remove a person. Only a channel owner may remove another channel owner, except that an agent's first verified NIP-OA owner who is an active owner, admin or member (never a writer or guest) may remove that agent even when it is an owner. When the agent is the last owner, the same write makes the signer an owner first; the agent still cannot leave as last owner. |
 | **Edit group metadata (kind:9002)** | ✅ | `name`/`about`/label `t`/`visibility`/`ttl`/`archived`/`join_role`/`unlisted`/`admin_adds` tags: owner/admin. `topic`/`purpose` tags: any member except a guest or writer. `auto_join` tag: relay owner/admin (see [Default channels](#default-channels)). A relay operator may also send a 9002 that changes only `name` on a listed channel, archived ones included, whatever its channel role, so that duplicate names can be repaired; the channel stays archived. The relay refuses a `name`, `visibility` or `unlisted` change that leaves a listed channel with a name another listed channel already has: `invalid: an open channel named "<name>" already exists`. The relay refuses a private-to-open `visibility` change while the channel has, or once had, a member who is neither the sender nor an agent the sender owns (NIP-OA); removed members count, because their posts stay in its history: `invalid: a private channel with other members cannot be made open; create a new open channel instead`. Buzz applies 9002 as a partial update: an absent tag leaves that setting unchanged. |
 | **Admin delete event (kind:9005)** | ✅ | Event author can always delete own. Otherwise owner/admin required. Target must be in same channel. |
 | **Group deletion (kind:9008)** | ✅ | Owner only. |
@@ -238,6 +238,32 @@ explicit `["join_role", ...]` tag so clients can tell what joining gives:
 
 `admin_adds` adds `restricted` and `closed` to an open channel, since a
 non-member can neither join it on their own nor write in it.
+
+### Listed channel lookup
+
+Relays advertising `buzz-channel-name` in NIP-11 `supported_extensions`
+accept this one-shot WebSocket REQ after authentication.
+
+```json
+["REQ", "lookup", {"kinds":[39000], "authors":["<relay public key hex>"], "#t":["buzz:channel-name"], "#n":["build-alerts"], "limit":2}]
+```
+
+Send exactly one filter in this form. The `#t` marker together with `#n`
+selects this query mode. The values are query parameters and need not occur
+on the event. Use one name (1–255 characters, no NUL, no display prefix).
+Matching ignores ASCII case and treats wildcards literally.
+
+The relay checks the connection's community, read permission and token scope.
+Only listed, undeleted, unarchived public streams and forums without the
+NIP-29 `closed` flag qualify, even for members. A hit returns the current
+relay-signed kind:39000 `EVENT` followed by `EOSE`. There is no live subscription.
+Verify the signature, author, name, flags, type and UUID before using the result.
+
+The relay sends `CLOSED` with `not-found: no matching listed channel` for
+no visible match or `invalid: ambiguous listed channel name` for multiple
+matches. Missing or stale metadata on an eligible channel is a read error.
+An empty `EOSE` from an older relay, a notice, or any other refusal leaves
+the result unknown. Clients must not cache those responses as misses.
 
 ### Unlisted channels
 
@@ -546,7 +572,9 @@ While group mentions are on, a message (kind:9 and kind:40002), an edit
 channel may carry up to 32 distinct `["g", "<group id>"]` tags, each naming
 a mentionable, unarchived group of the same community by its id in
 canonical lowercase hyphenated form; like a `p` mention, this does not
-depend on a channel-scoped token's channels. Anything else is refused
+depend on a channel-scoped token's channels. A DM is a channel here, as it is
+for `p`: a group mention there reaches only those of the group's members who
+are in that DM. Anything else is refused
 before the event is stored with
 `invalid: g tag must name a mentionable group in this community`, the same
 reason whether the group is missing, private, archived, not mentionable
@@ -555,6 +583,18 @@ with `invalid: at most 32 groups may be mentioned in one event`. While
 group mentions are off, and on every other kind, the relay leaves `g` tags
 alone: they mention nobody. Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
+
+For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
+docs/buzz-push.md, Group mentions), push (NIP-PL) treats each member
+of a mentionable group that an event tags with `g`, except the event's
+author, as `p`-tagged: `#p` lease filters match them, a group
+member who is not in a listed channel is woken there as a mentioned
+non-member is, and each member the group adds counts once toward
+`p_tags_max`, beside the event's own `p` tags. Only members who were in the
+group when the relay received the event count: someone who joins the group
+later is never woken for earlier messages, and leaving and rejoining moves
+the start to the rejoin. As for `p`, a mentioned non-member's wake is delivered
+while the channel is still listed.
 
 ### Community maintainers
 

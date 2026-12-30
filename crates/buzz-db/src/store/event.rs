@@ -684,9 +684,13 @@ pub(crate) fn answer_without_db(q: &EventQuery) -> Option<Result<Vec<StoredEvent
         )));
     }
 
-    // A zero page, or an empty list, means "match nothing".
+    // A zero page, or an empty list, means "match nothing". So does a read of
+    // ephemeral kinds alone, which [`insert_event_on`] never stores.
     let matches_nothing = page_limit(q) == 0
-        || q.kinds.as_deref().is_some_and(|k| k.is_empty())
+        || q.kinds.as_deref().is_some_and(|kinds| {
+            let ephemeral = |kind: &i32| u32::try_from(*kind).is_ok_and(is_ephemeral);
+            kinds.iter().all(ephemeral)
+        })
         || q.authors.as_deref().is_some_and(|a| a.is_empty())
         || q.ids.as_deref().is_some_and(|i| i.is_empty())
         || q.e_tags.as_deref().is_some_and(|e| e.is_empty())

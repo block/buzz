@@ -257,7 +257,7 @@ impl ChannelMembershipLocks<'_> {
         let community_id = self.tx.community();
         crate::store::reference_check::require_channel(self.tx.conn(), community_id, channel_id)
             .await?;
-        sqlx::query(
+        sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member'::member_role, $4)
@@ -266,11 +266,14 @@ impl ChannelMembershipLocks<'_> {
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(pubkey)
@@ -1180,7 +1183,7 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             r#"
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             SELECT $1, $2, t.pubkey, t.role::member_role, $5
@@ -1190,12 +1193,15 @@ async fn put_members_on(
                     OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
                         AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
                     THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+                "#,
+            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
+            r#",
                 removed_at = NULL,
                 removed_by = NULL,
                 role = EXCLUDED.role
             RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
             "#,
-        )
+        ))
         .bind(community_id.as_uuid())
         .bind(channel_id)
         .bind(&write_keys)
@@ -1243,8 +1249,9 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
 ///
 /// `actor_pubkey` must be an active owner/admin, the agent's owner, a person
 /// removing an agent from a DM, or the member removing themselves. Only a
-/// channel owner may remove another channel owner, even when the target is
-/// their own agent.
+/// channel owner, or an admin or member who is the target agent's verified
+/// owner, may remove another channel owner. When that agent is the last owner,
+/// its owner is made owner in the same transaction.
 ///
 /// Returns `Err(DbError::MemberNotFound)` if the target is not an active member.
 ///
@@ -1254,13 +1261,15 @@ fn member_put_denial_message(denial: buzz_core::channel::MemberPutDenial) -> &'s
 /// actor could commit after their role was read and this removal would proceed on
 /// a stale elevated role.
 ///
-/// The `actor_may_remove_member` lookup deliberately runs *before* the
+/// The `removal_authority` lookup deliberately runs *before* the
 /// transaction opens: it borrows a second connection from `pool`, and issuing
 /// it while holding the lock could deadlock against ourselves on a small pool.
 /// That is safe because a channel's type never changes and
 /// `agent_owner_pubkey` is immutable once set — [`crate::user::set_agent_owner`]
 /// only updates it when it `IS NULL` (first-mint-wins), so the answer cannot
-/// change under us in a way that needs serialization.
+/// change under us in a way that needs serialization. The target's owner role
+/// read alongside it is only a hint that chooses the locks; it is re-read
+/// under them.
 pub async fn remove_member(
     pool: &PgPool,
     community_id: CommunityId,
@@ -1270,11 +1279,15 @@ pub async fn remove_member(
 ) -> Result<()> {
     let is_self_remove = pubkey == actor_pubkey;
 
-    // Immutable, and must not be queried while holding the lock (second pool
-    // connection). Resolved up front so every *mutable* authorization read can
-    // sit behind the serialization point below.
-    let actor_may_remove_target = !is_self_remove
-        && actor_may_remove_member(pool, community_id, channel_id, pubkey, actor_pubkey).await?;
+    // Ownership is immutable and the target-role hint is re-read under the
+    // lock; neither may be queried while holding it (second pool connection).
+    // Resolved up front so every *mutable* authorization read can sit behind
+    // the serialization point below.
+    let authority = if is_self_remove {
+        RemovalAuthority::default()
+    } else {
+        removal_authority(pool, community_id, channel_id, pubkey, actor_pubkey).await?
+    };
 
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -1283,46 +1296,105 @@ pub async fn remove_member(
     )
     .await?;
 
-    // First statement: serialize the actor-role check, the last-owner count and
-    // the UPDATE against concurrent membership writes on this channel (same key
-    // as `add_member`).
+    lock_owner_removal_admission(&mut tx, authority).await?;
+    // Serialize the actor-role check, the last-owner count and the UPDATE
+    // against concurrent membership writes on this channel (same key as
+    // `add_member`).
     acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
 
-    remove_member_on(
-        &mut tx,
-        channel_id,
-        pubkey,
-        actor_pubkey,
-        actor_may_remove_target,
-    )
-    .await?;
+    remove_member_on(&mut tx, channel_id, pubkey, actor_pubkey, authority).await?;
     tx.commit().await?;
     Ok(())
 }
 
-/// Whether a member who is neither owner nor admin may still remove `pubkey`:
-/// they own the agent, or the channel is a DM and they are a person removing
-/// an agent. Read before the lock: a channel's type and a target's agent
-/// ownership never change, and an actor who is a person can only later become
-/// an agent, which is the same as this removal landing first.
-async fn actor_may_remove_member(
+/// What a member who is neither owner nor admin may still remove.
+#[derive(Clone, Copy, Default)]
+struct RemovalAuthority {
+    /// The actor is the target agent's verified owner, which also lets an
+    /// admin or member remove it when it holds the owner role.
+    owns_agent: bool,
+    /// The actor may remove the target as a non-owner member: they own the
+    /// agent, hold an admin delegation for it, or are a person removing an
+    /// agent from a DM.
+    may_remove: bool,
+    /// The target held the owner role when authority was read: only then
+    /// does the removal take the community fence and admission.
+    target_owner: bool,
+}
+
+impl RemovalAuthority {
+    /// An owner's removal of their owner-role agent, which takes the extra
+    /// locks and checks the signer's standing under them.
+    fn owner_target(self) -> bool {
+        self.owns_agent && self.target_owner
+    }
+}
+
+/// An agent's owner may remove it even as a channel owner, so neither a ban
+/// nor a relay-seat revocation of the owner may commit while that removal
+/// decides. Take the community fence, then invitation admission (which bans
+/// take exclusively), both shared, before the membership lock.
+async fn lock_owner_removal_admission(
+    tx: &mut CommunityTx,
+    authority: RemovalAuthority,
+) -> Result<()> {
+    if authority.owner_target() {
+        let community = tx.community();
+        crate::governance::fence_community_shared(tx, community).await?;
+        crate::relay_invite::lock_admission_shared(tx.conn(), community).await?;
+    }
+    Ok(())
+}
+
+/// Read before the lock: a channel's type and a target's agent ownership
+/// never change, and an actor who is a person can only later become an
+/// agent, which is the same as this removal landing first.
+async fn removal_authority(
     pool: &PgPool,
     community_id: CommunityId,
     channel_id: Uuid,
     pubkey: &[u8],
     actor_pubkey: &[u8],
-) -> Result<bool> {
-    Ok(
-        crate::user::is_agent_owner(pool, community_id, pubkey, actor_pubkey).await?
-            || crate::user::may_remove_agent_from_dm(
-                pool,
-                community_id,
-                channel_id,
-                pubkey,
-                actor_pubkey,
-            )
-            .await?,
+) -> Result<RemovalAuthority> {
+    let (owns_agent, target_owner) = crate::user::agent_ownership_and_owner_role(
+        pool,
+        community_id,
+        channel_id,
+        pubkey,
+        actor_pubkey,
     )
+    .await?;
+    let may_remove = owns_agent
+        || crate::user::may_remove_agent_from_dm(
+            pool,
+            community_id,
+            channel_id,
+            pubkey,
+            actor_pubkey,
+        )
+        .await?;
+    Ok(RemovalAuthority {
+        owns_agent,
+        may_remove,
+        target_owner,
+    })
+}
+
+/// The signer holds a relay seat, or neither the deployment nor the
+/// community requires one.
+async fn signer_holds_required_seat(tx: &mut CommunityTx, signer: &[u8]) -> Result<bool> {
+    let community = tx.community();
+    Ok(sqlx::query_scalar(
+        "SELECT NOT (co.require_relay_membership \
+                     OR current_setting('buzz.require_relay_membership', true) IS NOT DISTINCT FROM 'on') \
+           OR EXISTS (SELECT 1 FROM relay_members rm WHERE rm.community_id = $1 \
+             AND rm.pubkey = encode($2, 'hex')) \
+         FROM communities co WHERE co.id = $1",
+    )
+    .bind(community.as_uuid())
+    .bind(signer)
+    .fetch_one(tx.conn())
+    .await?)
 }
 
 async fn delegated_channel_removal(
@@ -1351,7 +1423,7 @@ async fn remove_member_on(
     channel_id: Uuid,
     pubkey: &[u8],
     actor_pubkey: &[u8],
-    actor_may_remove_target: bool,
+    authority: RemovalAuthority,
 ) -> Result<()> {
     let community_id = tx.community();
     let is_self_remove = pubkey == actor_pubkey;
@@ -1370,12 +1442,43 @@ async fn remove_member_on(
                 "a writer may not remove other members".to_string(),
             ));
         }
-        if target_role.as_deref() == Some("owner") && actor_role != MemberRole::Owner {
+        // An agent's verified owner who is a full member or admin may remove
+        // it even when it holds the owner role; an admin delegate may not.
+        if target_role.as_deref() == Some("owner")
+            && actor_role != MemberRole::Owner
+            && !(authority.owns_agent
+                && matches!(actor_role, MemberRole::Admin | MemberRole::Member))
+        {
             return Err(DbError::AccessDenied(
                 "only owners may remove another owner".to_string(),
             ));
         }
-        if !actor_role.is_elevated() && !actor_may_remove_target {
+        if target_role.as_deref() == Some("owner") && authority.owns_agent {
+            // The agent became an owner after authority was read, so this
+            // removal holds none of the locks below; refuse rather than take
+            // them out of order.
+            if !authority.target_owner {
+                return Err(DbError::AccessDenied(
+                    "the agent's role changed; retry the removal".to_string(),
+                ));
+            }
+            // The fence and admission are held shared (see
+            // `lock_owner_removal_admission`), so these reads are current.
+            let restriction =
+                crate::moderation::restriction_state_on(tx.conn(), community_id, actor_pubkey)
+                    .await?;
+            if restriction.banned
+                || restriction
+                    .muted_until
+                    .is_some_and(|until| until > chrono::Utc::now())
+            {
+                return Err(DbError::SignerRestricted(restriction));
+            }
+            if !signer_holds_required_seat(tx, actor_pubkey).await? {
+                return Err(DbError::SignerSeatRequired);
+            }
+        }
+        if !actor_role.is_elevated() && !authority.may_remove {
             return Err(DbError::AccessDenied(
                 "only owners/admins, the agent's owner, or a person removing an agent from a DM may remove other members".to_string(),
             ));
@@ -1396,9 +1499,22 @@ async fn remove_member_on(
         .await?;
         let owner_count: i64 = row.try_get("cnt")?;
         if owner_count <= 1 {
-            return Err(DbError::AccessDenied(
-                "cannot remove the last owner — transfer ownership first".to_string(),
-            ));
+            if is_self_remove {
+                return Err(DbError::AccessDenied(
+                    "cannot remove the last owner — transfer ownership first".to_string(),
+                ));
+            }
+            // Reaching here as a non-owner means the actor owns this
+            // last-owner agent: they become the owner before it leaves.
+            sqlx::query(
+                "UPDATE channel_members SET role = 'owner' \
+                 WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND removed_at IS NULL",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(actor_pubkey)
+            .execute(tx.conn())
+            .await?;
         }
     }
 
@@ -2216,6 +2332,130 @@ pub async fn listed_channels_among(
         .await?)
 }
 
+/// The rule for a group a `g` tag may mention, over `channels c`: a group
+/// with `mentionable` on that is neither archived nor deleted. Every read of
+/// mentionable groups below joins it, so eligibility and membership are read
+/// in one statement.
+macro_rules! mentionable_group {
+    () => {
+        "c.channel_type = 'group' AND c.mentionable \
+         AND c.archived_at IS NULL AND c.deleted_at IS NULL"
+    };
+}
+
+// scope-lint: manual: channels c WHERE c.community_id = $1; mentionable_group!() reads only c
+const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
+    "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
+    mentionable_group!()
+);
+
+/// The most members [`mentionable_group_members_capped`] reads per group.
+/// One more than any group lease's limit allows plus the sender, so reading
+/// this many proves the group overflows that limit.
+pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
+
+/// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
+/// groups, `$3` per-group cap, `$4`/`$5` the parallel (group, received-at)
+/// pairs to read the members for. Public so a test can pin its plan.
+///
+/// A member counts for a pair only if their current membership began at or
+/// before its received-at, and that applies before the cap: members who
+/// joined after the message never take one of the cap's slots.
+// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
+pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
+    "SELECT c.id AS channel_id, p.received_at, m.pubkey FROM channels c \
+     JOIN UNNEST($4::uuid[], $5::timestamptz[]) AS p(channel_id, received_at) \
+       ON p.channel_id = c.id \
+     CROSS JOIN LATERAL (SELECT cm.pubkey FROM channel_members cm \
+       WHERE cm.community_id = c.community_id AND cm.channel_id = c.id \
+         AND cm.removed_at IS NULL AND cm.role <> 'writer' \
+         AND ",
+    member_start_sql!("cm"),
+    " <= p.received_at \
+       ORDER BY cm.pubkey LIMIT $3) m \
+     WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
+    mentionable_group!()
+);
+
+/// Up to `per_group` active members (writers excluded) of each group in
+/// `channel_ids` that may be mentioned now, read with that eligibility in
+/// one statement, once for each (group, received-at) pair in `received`: the
+/// members whose current membership began at or before that instant, the
+/// moment the relay received a message that mentions the group. Each group
+/// is read from `idx_channel_members_active`, which holds only active
+/// non-writers, in key order and stops at the cap, so a group of any size or
+/// history costs at most `per_group` index rows per pair, plus any member
+/// who joined after the instant; a group that returns `per_group` members
+/// may have more. A group that may not be mentioned returns none. It does
+/// not read the relay's switch; the caller does.
+///
+/// The whole read, connection checkout included, fits in `budget`: the
+/// statement runs under a transaction-local `statement_timeout` of what is
+/// left, and a read cut off here closes its connection instead of returning
+/// it to the pool, so a slow read never holds a writer connection past it.
+pub async fn mentionable_group_members_capped(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    received: &[(Uuid, DateTime<Utc>)],
+    per_group: i64,
+    budget: std::time::Duration,
+) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
+    if channel_ids.is_empty() || received.is_empty() || per_group <= 0 {
+        return Ok(Vec::new());
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut connection = crate::observability::acquire_writer_until(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+        deadline,
+    )
+    .await?;
+    let read = async {
+        let mut tx = sqlx::Connection::begin(&mut *connection).await?;
+        // The statement stops at the database too, not only here.
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis()
+            .max(1);
+        sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+            .bind(format!("{left}ms"))
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
+            .bind(community_id.as_uuid())
+            .bind(channel_ids)
+            .bind(per_group)
+            .bind(received.iter().map(|(group, _)| *group).collect::<Vec<_>>())
+            .bind(received.iter().map(|(_, at)| *at).collect::<Vec<_>>())
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("channel_id")?,
+                    row.try_get("received_at")?,
+                    row.try_get("pubkey")?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    match tokio::time::timeout_at(deadline, read).await {
+        Ok(result) => result,
+        Err(_) => {
+            // Its protocol state is unknown: close it rather than hand it to
+            // the next writer.
+            drop(connection.detach());
+            Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "group member read exceeded its budget",
+            ))
+            .into())
+        }
+    }
+}
+
 /// The channels in `channel_ids` that a message may mention with a `g` tag:
 /// groups with `mentionable` on that are neither archived nor deleted. It
 /// does not read the relay's `mentionable_groups` switch; the caller does.
@@ -2232,15 +2472,60 @@ pub async fn mentionable_groups_among(
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
-    Ok(sqlx::query_scalar(
-        "SELECT id FROM channels WHERE community_id = $1 AND id = ANY($2) \
-         AND channel_type = 'group' AND mentionable \
-         AND archived_at IS NULL AND deleted_at IS NULL",
+    Ok(sqlx::query_scalar(MENTIONABLE_GROUPS_AMONG_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .fetch_all(&mut *connection)
+        .await?)
+}
+
+/// [`member_of_any_at`]'s statement: `$1` community, `$2` groups, `$3` the
+/// person, `$4` the instant. One primary-key probe per group. A tagged
+/// channel counts only if it is a group: a relay with the switch off stores
+/// any channel id in a `g` tag, and membership in a stream must not stand in
+/// for the one a reader lost. A deleted group no longer counts. Membership
+/// alone decides otherwise, whether or not the group is mentionable now.
+// scope-lint: manual: channel_members cm WHERE cm.community_id = $1, channels c ON c.community_id = cm.community_id
+const MEMBER_OF_ANY_AT_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM channel_members cm \
+     JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
+     WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = $3 \
+       AND cm.role <> 'writer' AND c.channel_type = 'group' \
+       AND c.deleted_at IS NULL AND ",
+    member_start_sql!("cm"),
+    " <= $4 AND (cm.removed_at IS NULL OR cm.removed_at > $4))"
+);
+
+/// Whether `pubkey` was a member (writers excluded) of any channel in
+/// `channel_ids` at `at`: its current membership began at or before that
+/// instant, and it had not been removed by then. A removal after `at` does
+/// not count against them, so a person who left the group between a
+/// message's arrival and its push still counts as a member at arrival. Push
+/// delivery uses this for a recipient who is not in the channel: the groups a
+/// message tags must have included them when the relay received it, and must
+/// still exist (a deleted group no longer counts, as on the read paths).
+pub async fn member_of_any_at(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    pubkey: &[u8],
+    at: DateTime<Utc>,
+) -> Result<bool> {
+    if channel_ids.is_empty() {
+        return Ok(false);
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
     )
-    .bind(community_id.as_uuid())
-    .bind(channel_ids)
-    .fetch_all(&mut *connection)
-    .await?)
+    .await?;
+    Ok(sqlx::query_scalar(MEMBER_OF_ANY_AT_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .bind(pubkey)
+        .bind(at)
+        .fetch_one(&mut *connection)
+        .await?)
 }
 
 /// A large channel whose canonical active-member count may need its legacy
@@ -3031,10 +3316,13 @@ impl Db {
     ) -> Result<(buzz_core::StoredEvent, bool)> {
         let (community_id, channel_id) = scope.channel_key()?;
         let actor = event.pubkey.to_bytes();
-        // Immutable authorization lookups, before taking a pooled transaction.
-        let actor_may_remove_target = pubkey != actor.as_slice()
-            && actor_may_remove_member(&self.pool, community_id, channel_id, pubkey, &actor)
-                .await?;
+        // Ownership is immutable and the target-role hint is re-read under the
+        // lock; look both up before taking a pooled transaction.
+        let mut authority = if pubkey == actor.as_slice() {
+            RemovalAuthority::default()
+        } else {
+            removal_authority(&self.pool, community_id, channel_id, pubkey, &actor).await?
+        };
         let mut tx = crate::begin_community_event_write_transaction(
             &self.pool,
             crate::WriteScope::Channel(community_id, channel_id),
@@ -3042,6 +3330,7 @@ impl Db {
         )
         .await?;
         tx.set_push_enqueue(self.push_enqueue.clone());
+        lock_owner_removal_admission(&mut tx, authority).await?;
         acquire_channel_membership_lock(tx.conn(), community_id, channel_id).await?;
         let (stored, inserted) = crate::event::insert_event_with_thread_metadata_tx(
             &mut tx,
@@ -3055,7 +3344,7 @@ impl Db {
             return Ok((stored, false));
         }
         crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
-        let actor_may_remove_target = actor_may_remove_target
+        authority.may_remove = authority.may_remove
             || (pubkey != actor.as_slice()
                 && delegated_channel_removal(
                     &mut tx,
@@ -3064,7 +3353,7 @@ impl Db {
                     self.nip_fi_community_policy,
                 )
                 .await?);
-        remove_member_on(&mut tx, channel_id, pubkey, &actor, actor_may_remove_target).await?;
+        remove_member_on(&mut tx, channel_id, pubkey, &actor, authority).await?;
         tx.commit().await?;
         Ok((stored, true))
     }
@@ -3296,6 +3585,46 @@ impl Db {
     pub async fn mentionable_groups_among(&self, scope: Scope) -> Result<Vec<Uuid>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         mentionable_groups_among(&self.pool, community_id, channel_ids).await
+    }
+
+    /// Whether `pubkey` was a member of any channel in the scope at `at`.
+    /// See [`member_of_any_at`].
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "member_of_any_at", system = "postgresql")]
+    pub async fn member_of_any_at(
+        &self,
+        scope: Scope,
+        pubkey: &[u8],
+        at: DateTime<Utc>,
+    ) -> Result<bool> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        member_of_any_at(&self.pool, community_id, channel_ids, pubkey, at).await
+    }
+
+    /// Up to `per_group` members of each mentionable group for each
+    /// (group, received-at) pair, read with its eligibility. See
+    /// [`mentionable_group_members_capped`].
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "mentionable_group_members_capped", system = "postgresql")]
+    pub async fn mentionable_group_members_capped(
+        &self,
+        scope: Scope,
+        received: &[(Uuid, DateTime<Utc>)],
+        per_group: i64,
+        budget: std::time::Duration,
+    ) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        mentionable_group_members_capped(
+            &self.pool,
+            community_id,
+            channel_ids,
+            received,
+            per_group,
+            budget,
+        )
+        .await
     }
 
     /// Returns large active-channel rosters whose relay-authored snapshots differ.
@@ -5874,13 +6203,9 @@ mod postgres_tests {
             .expect_err("admin must not change ownership");
             assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
         }
-        // Owning the agent is not a way around its channel-owner role.
-        set_agent_owner(&pool, community, &co_owner, &admin)
-            .await
-            .expect("set immutable agent ownership");
         let err = remove_member(&pool, community, channel_id, &co_owner, &admin)
             .await
-            .expect_err("admin must not remove an owner, even its own agent");
+            .expect_err("admin must not remove an owner");
         assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
         let members = get_members(&pool, community, channel_id)
             .await
@@ -5916,6 +6241,132 @@ mod postgres_tests {
         remove_member(&pool, community, channel_id, &owner, &owner)
             .await
             .expect_err("last-owner guard remains in force");
+    }
+
+    /// An agent that is a channel's only owner, with its verified owner
+    /// added as `human_role` (when given). Returns
+    /// `(community, channel_id, agent, human)`.
+    async fn last_owner_agent(
+        pool: &PgPool,
+        human_role: Option<MemberRole>,
+    ) -> (CommunityId, Uuid, Vec<u8>, Vec<u8>) {
+        let community = CommunityId::from_uuid(make_test_community(pool).await);
+        let (agent, human) = (random_pubkey(), random_pubkey());
+        for pk in [&agent, &human] {
+            ensure_user(pool, community, pk).await.expect("ensure user");
+        }
+        set_agent_owner(pool, community, &agent, &human)
+            .await
+            .expect("set agent owner");
+        let channel = create_test_channel(
+            pool,
+            *community.as_uuid(),
+            "agent-owned",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            &agent,
+            None,
+        )
+        .await
+        .expect("create channel");
+        if let Some(role) = human_role {
+            add_member(pool, community, channel.id, &human, role, Some(&agent))
+                .await
+                .expect("add human");
+        }
+        (community, channel.id, agent, human)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_owner_removes_its_last_owner_agent_and_becomes_owner() {
+        let pool = setup_pool().await;
+        for role in [MemberRole::Member, MemberRole::Admin] {
+            let (community, channel_id, agent, human) = last_owner_agent(&pool, Some(role)).await;
+            remove_member(&pool, community, channel_id, &agent, &human)
+                .await
+                .expect("owner removes its last-owner agent");
+            let members = get_members(&pool, community, channel_id)
+                .await
+                .expect("members");
+            assert_eq!(members.len(), 1, "{role:?}");
+            assert_eq!(members[0].pubkey, human);
+            assert_eq!(members[0].role, "owner");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn an_owner_removes_its_co_owner_agent_without_promotion() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner, agent) =
+            channel_with_two_owners(&pool, "agent-co-owner").await;
+        let human = random_pubkey();
+        ensure_user(&pool, community, &human)
+            .await
+            .expect("ensure user");
+        set_agent_owner(&pool, community, &agent, &human)
+            .await
+            .expect("set agent owner");
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &human,
+            MemberRole::Member,
+            Some(&owner),
+        )
+        .await
+        .expect("add human");
+        remove_member(&pool, community, channel_id, &agent, &human)
+            .await
+            .expect("owner removes its co-owner agent");
+        let members = get_members(&pool, community, channel_id)
+            .await
+            .expect("members");
+        assert!(!members.iter().any(|m| m.pubkey == agent));
+        assert!(members
+            .iter()
+            .any(|m| m.pubkey == owner && m.role == "owner"));
+        assert!(members
+            .iter()
+            .any(|m| m.pubkey == human && m.role == "member"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn only_a_full_member_owner_may_remove_its_owner_role_agent() {
+        let pool = setup_pool().await;
+        for role in [Some(MemberRole::Writer), Some(MemberRole::Guest), None] {
+            let (community, channel_id, agent, human) = last_owner_agent(&pool, role).await;
+            let err = remove_member(&pool, community, channel_id, &agent, &human)
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, DbError::AccessDenied(_)), "{role:?}: {err:?}");
+            let members = get_members(&pool, community, channel_id)
+                .await
+                .expect("members");
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m.pubkey == agent && m.role == "owner"),
+                "{role:?}"
+            );
+            assert!(
+                !members
+                    .iter()
+                    .any(|m| m.pubkey == human && m.role == "owner"),
+                "{role:?}"
+            );
+        }
+        // The agent still cannot leave as the last owner.
+        let (community, channel_id, agent, _) =
+            last_owner_agent(&pool, Some(MemberRole::Member)).await;
+        let err = remove_member(&pool, community, channel_id, &agent, &agent)
+            .await
+            .expect_err("last owner may not leave");
+        assert!(matches!(err, DbError::AccessDenied(_)), "{err:?}");
     }
 
     /// Sets up an open channel with exactly two owners, returning
@@ -6704,6 +7155,252 @@ mod postgres_tests {
             rejoined.as_deref(),
             Some("member"),
             "a kicked owner must rejoin at baseline privilege, not regain ownership"
+        );
+    }
+
+    /// A rejoin starts a new membership: `member_since` is stamped when a
+    /// removed member is added again, and only then. A first join leaves it
+    /// unset (the start is the join), and re-adding an active member, as a
+    /// role change does, keeps it. `joined_at` keeps the first join, so
+    /// `COALESCE(member_since, joined_at)` is the current start.
+    /// Mutation: drop the `member_since` assignment from the writer, or
+    /// stamp it on a row that was not removed → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_rejoin_starts_a_new_membership_for_every_writer() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner_a, _owner_b) =
+            channel_with_two_owners(&pool, "member-since-rejoin").await;
+        let db = Db::from_pool(pool.clone());
+        let member = random_pubkey();
+        let state = |pubkey: Vec<u8>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query_as::<_, (DateTime<Utc>, Option<DateTime<Utc>>)>(
+                    "SELECT joined_at, member_since FROM channel_members \
+                     WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+                )
+                .bind(community.as_uuid())
+                .bind(channel_id)
+                .bind(pubkey)
+                .fetch_one(&pool)
+                .await
+                .expect("member row")
+            }
+        };
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(20));
+
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Member,
+            Some(&owner_a),
+        )
+        .await
+        .expect("join");
+        let (joined, since) = state(member.clone()).await;
+        assert_eq!(since, None, "a first join leaves member_since unset");
+
+        // Re-adding an active member (a role change) is not a rejoin.
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Admin,
+            Some(&owner_a),
+        )
+        .await
+        .expect("role change");
+        assert_eq!(state(member.clone()).await, (joined, None));
+
+        // The put writer: remove, then add again.
+        pause().await;
+        remove_member(&pool, community, channel_id, &member, &owner_a)
+            .await
+            .expect("remove");
+        pause().await;
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Member,
+            Some(&owner_a),
+        )
+        .await
+        .expect("rejoin");
+        let (kept, since) = state(member.clone()).await;
+        assert_eq!(kept, joined, "joined_at keeps the first join");
+        let first_rejoin = since.expect("a rejoin stamps member_since");
+        assert!(first_rejoin > joined);
+
+        // The same member, active again: another role change keeps it.
+        add_member(
+            &pool,
+            community,
+            channel_id,
+            &member,
+            MemberRole::Admin,
+            Some(&owner_a),
+        )
+        .await
+        .expect("role change after rejoin");
+        assert_eq!(state(member.clone()).await.1, Some(first_rejoin));
+
+        // The auto-membership writer (huddle join): remove, then join again.
+        pause().await;
+        remove_member(&pool, community, channel_id, &member, &owner_a)
+            .await
+            .expect("remove again");
+        pause().await;
+        let mut tx = db
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await
+            .expect("begin join");
+        let mut locks = lock_channel_memberships_in_transaction(&mut tx, &[channel_id])
+            .await
+            .expect("membership lock");
+        locks
+            .insert_auto_membership(channel_id, &member, &owner_a)
+            .await
+            .expect("auto join");
+        drop(locks);
+        tx.commit().await.expect("commit join");
+        let (kept, since) = state(member.clone()).await;
+        assert_eq!(kept, joined);
+        assert!(
+            since.expect("the second rejoin stamps it") > first_rejoin,
+            "each rejoin moves the start"
+        );
+    }
+
+    /// A first join is stamped when its row is written, not when its
+    /// transaction began. An add that waits on the channel's membership lock
+    /// while a message arrives is dated after that message, so a group
+    /// mention the relay received during the wait does not count for the new
+    /// member. The same message counts for the owners, who were there. A
+    /// removal after the message does not undo a member's start, and
+    /// `member_of_any_at` reads the same rule at delivery.
+    /// Mutation: restore `now()` (the transaction start) as the default of
+    /// `channel_members.joined_at` → RED.
+    #[tokio::test]
+    #[ignore = "requires PostgreSQL"]
+    async fn a_first_join_is_dated_at_the_write_not_the_transaction_start() {
+        let pool = setup_pool().await;
+        let (community, channel_id, owner_a, owner_b) =
+            channel_with_two_owners(&pool, "first-join-write-time").await;
+        sqlx::query(
+            "UPDATE channels SET channel_type = 'group', mentionable = true \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(community.as_uuid())
+        .bind(channel_id)
+        .execute(&pool)
+        .await
+        .expect("make the channel a mentionable group");
+        let newcomer = random_pubkey();
+
+        // The add begins and waits on the membership key; the message arrives
+        // while it waits; then the add proceeds.
+        let mut holder = pool.begin().await.expect("begin lock holder");
+        acquire_channel_membership_lock(&mut holder, community, channel_id)
+            .await
+            .expect("holder acquires membership key");
+        let (add_pool, target, actor) = (pool.clone(), newcomer.clone(), owner_a.clone());
+        let mut add = tokio::spawn(async move {
+            add_member(
+                &add_pool,
+                community,
+                channel_id,
+                &target,
+                MemberRole::Member,
+                Some(&actor),
+            )
+            .await
+        });
+        let blocked = tokio::time::timeout(std::time::Duration::from_millis(750), &mut add).await;
+        assert!(blocked.is_err(), "the add must wait on the membership key");
+        let received_at = Utc::now();
+        holder.rollback().await.expect("release membership key");
+        let record = add.await.expect("join add").expect("add");
+        assert!(
+            record.joined_at > received_at,
+            "the first join is dated at the write, after the message"
+        );
+
+        let at = |received_at: DateTime<Utc>| {
+            let pool = pool.clone();
+            async move {
+                let mut members: Vec<Vec<u8>> = mentionable_group_members_capped(
+                    &pool,
+                    community,
+                    &[channel_id],
+                    &[(channel_id, received_at)],
+                    MENTIONABLE_GROUP_READ_CAP,
+                    std::time::Duration::from_secs(5),
+                )
+                .await
+                .expect("group read")
+                .into_iter()
+                .map(|(_, _, pubkey)| pubkey)
+                .collect();
+                members.sort();
+                members
+            }
+        };
+        let mut owners = vec![owner_a.clone(), owner_b.clone()];
+        owners.sort();
+        assert_eq!(
+            at(received_at).await,
+            owners,
+            "a message received during the add's wait does not count for the new member"
+        );
+        let mut everyone = owners.clone();
+        everyone.push(newcomer.clone());
+        everyone.sort();
+        assert_eq!(at(Utc::now()).await, everyone, "a later message does");
+
+        let was_member = |pubkey: Vec<u8>, at: DateTime<Utc>| {
+            let pool = pool.clone();
+            async move {
+                member_of_any_at(&pool, community, &[channel_id], &pubkey, at)
+                    .await
+                    .expect("membership at")
+            }
+        };
+        assert!(!was_member(newcomer.clone(), received_at).await);
+        assert!(was_member(owner_a.clone(), received_at).await);
+        let after_join = Utc::now();
+        assert!(was_member(newcomer.clone(), after_join).await);
+        remove_member(&pool, community, channel_id, &newcomer, &owner_a)
+            .await
+            .expect("remove");
+        assert!(
+            was_member(newcomer.clone(), after_join).await,
+            "removed after the message: still a member when it arrived"
+        );
+        assert!(
+            !was_member(newcomer.clone(), Utc::now()).await,
+            "a message after the removal does not count"
+        );
+        assert!(
+            !member_of_any_at(&pool, community, &[], &owner_a, after_join)
+                .await
+                .expect("no groups"),
+            "no groups, no membership"
+        );
+        sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(channel_id)
+            .execute(&pool)
+            .await
+            .expect("delete group");
+        assert!(
+            !was_member(owner_a.clone(), received_at).await,
+            "a deleted group no longer counts"
         );
     }
 

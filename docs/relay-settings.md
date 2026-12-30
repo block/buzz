@@ -125,14 +125,14 @@ Read once at startup.
 | `BUZZ_OPENSEARCH_URL` | `not set` | OpenSearch URL; unset turns OpenSearch off. |
 | `BUZZ_OPENSEARCH_USERNAME` | `not set` | OpenSearch basic-auth user. |
 | `BUZZ_OPENSEARCH_PASSWORD` | secret | OpenSearch basic-auth password. |
-| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service (es or aoss). |
+| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service: es (Amazon OpenSearch Service). Serverless (aoss) is not supported. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | `not set` | SigV4 region; defaults to AWS_REGION, then AWS_DEFAULT_REGION. |
-| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. Not with aoss. |
-| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. Not with aoss. |
+| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. |
+| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `not set` | Refresh interval of each new index (positive, default 30s). |
 | `AWS_REGION` | `not set` | AWS region, the fallback for SigV4 and S3. |
 | `AWS_DEFAULT_REGION` | `not set` | AWS region used when AWS_REGION is blank. |
-| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, at most half the primary pool. |
+| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2). |
 | `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | `2000` | Outbox rows claimed per OpenSearch indexer batch, 1 to 10000 (default 2000). |
 
 ### Media
@@ -178,6 +178,8 @@ Read once at startup.
 | Env var | Default | Description |
 | --- | --- | --- |
 | `BUZZ_PUSH_ENABLED` | `false` | Send push notifications; needs BUZZ_PUSH_GATEWAY_DELIVERY_URL. |
+| `BUZZ_PUSH_SKIP_AGENTS_ONLY_ENABLED` | `false` | Skip pushes for agents-only messages unless they tag the reader; agents-only thread titles always (exactly true). Applies only to NIP-PL v2 leases that set skip_aware. |
+| `BUZZ_PUSH_LEASE_V2_ADVERTISED` | `false` | Set to exactly true to list buzz-push-lease-v2 in NIP-11. Keep off until every node behind the origin accepts NIP-PL lease v2. This token only signals lease support. Clients must check buzz-v1-push-eligible separately for signed preview lookups. Disable advertisement before rollback. |
 | `BUZZ_PUSH_EXECUTOR_KEY_ID` | `relay-v1` | Key id the relay signs push deliveries with (1..=64 bytes). |
 | `BUZZ_PUSH_GATEWAY_DELIVERY_URL` | `not set` | Push gateway /v1/deliveries URL; validated against BUZZ_PUSH_ENABLED. |
 | `BUZZ_PUSH_GATEWAY_TIMEOUT_MS` | `2000` | Push gateway timeout in ms. |
