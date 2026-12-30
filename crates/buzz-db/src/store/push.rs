@@ -1236,21 +1236,41 @@ pub async fn reap_exhausted_matches(pool: &PgPool) -> Result<u64> {
     Ok(deleted.into_iter().sum())
 }
 
-/// Load active endpoint-enabled leases for one tenant.
-pub async fn active_match_leases(pool: &PgPool, community: CommunityId) -> Result<Vec<MatchLease>> {
+// Two literals, not one statement with an optional condition: a generic plan
+// for `$2 IS NULL OR author = ANY($2)` reads every lease either way.
+const ACTIVE_MATCH_LEASES_SQL: &str =
+    "SELECT author, installation_id, generation, subscriptions, expires_at, \
+     groups_generation IS NOT DISTINCT FROM generation AS groups, \
+     COALESCE(skip_aware_generation = generation, false) AS skip_aware \
+     FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
+     AND expires_at > EXTRACT(EPOCH FROM now())::bigint";
+const ACTIVE_MATCH_LEASES_OF_SQL: &str =
+    "SELECT author, installation_id, generation, subscriptions, expires_at, \
+     groups_generation IS NOT DISTINCT FROM generation AS groups, \
+     COALESCE(skip_aware_generation = generation, false) AS skip_aware \
+     FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
+     AND expires_at > EXTRACT(EPOCH FROM now())::bigint AND author = ANY($2)";
+
+/// Load active endpoint-enabled leases for one tenant: those of `authors`, or
+/// everyone's when it is `None`.
+pub async fn active_match_leases(
+    pool: &PgPool,
+    community: CommunityId,
+    authors: Option<&[Vec<u8>]>,
+) -> Result<Vec<MatchLease>> {
+    if authors.is_some_and(<[_]>::is_empty) {
+        return Ok(Vec::new());
+    }
     let mut connection =
         acquire_operation_connection(pool, crate::observability::WriterOperation::Maintenance)
             .await?;
-    let rows = sqlx::query(
-        "SELECT author, installation_id, generation, subscriptions, expires_at, \
-         groups_generation IS NOT DISTINCT FROM generation AS groups, \
-         COALESCE(skip_aware_generation = generation, false) AS skip_aware \
-         FROM push_leases WHERE community_id=$1 AND active AND endpoint_enabled \
-         AND expires_at > EXTRACT(EPOCH FROM now())::bigint",
-    )
-    .bind(community.as_uuid())
-    .fetch_all(&mut *connection)
-    .await?;
+    let query = match authors {
+        Some(authors) => sqlx::query(ACTIVE_MATCH_LEASES_OF_SQL)
+            .bind(community.as_uuid())
+            .bind(authors),
+        None => sqlx::query(ACTIVE_MATCH_LEASES_SQL).bind(community.as_uuid()),
+    };
+    let rows = query.fetch_all(&mut *connection).await?;
     rows.into_iter()
         .map(|row| {
             Ok(MatchLease {
@@ -1730,7 +1750,8 @@ impl Db {
         crate::push::claim_due_match_batch(&self.pool, stage, limit, lease_until).await
     }
 
-    /// Load active endpoint-enabled leases eligible for push matching.
+    /// Load active endpoint-enabled leases eligible for push matching: those
+    /// of `authors`, or everyone's when it is `None`.
     ///
     /// Scope: [`Scope::Community`]. A cross-scope read: it reads every user's
     /// active lease rows in the community. Lease writes address those rows
@@ -1739,9 +1760,10 @@ impl Db {
     pub async fn active_push_match_leases(
         &self,
         scope: Scope,
+        authors: Option<&[Vec<u8>]>,
     ) -> Result<Vec<crate::push::MatchLease>> {
         let community = scope.whole_community_key()?;
-        crate::push::active_match_leases(&self.pool, community).await
+        crate::push::active_match_leases(&self.pool, community, authors).await
     }
 
     /// Complete matcher jobs from one claimed batch while the fence holds.
@@ -2055,7 +2077,7 @@ mod scope_tests {
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
 
         let err = db
-            .active_push_match_leases(Scope::Home(community))
+            .active_push_match_leases(Scope::Home(community), None)
             .await
             .expect_err("home scope is not the whole community");
         assert!(matches!(err, DbError::InvalidData(_)), "{err:?}");
@@ -2221,6 +2243,180 @@ mod postgres_tests {
         );
     }
 
+    /// Thousands of people in a community have push, and a message goes to a
+    /// channel with a few of them. The two reads the matcher makes for it cost
+    /// what the channel costs, under a custom plan and under the generic one a
+    /// cached statement can switch to: an active reader with a lease comes
+    /// back, and a former member, a writer, a member without a lease and a
+    /// deleted channel's member do not. The lease read then returns only the
+    /// authors it was given, still without the inactive ones.
+    /// Mutations: look up every lease author's membership instead of the
+    /// channel's members, drop the removed, writer, deleted or lease
+    /// condition, or drop `author = ANY($2)` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_small_channels_push_reads_do_not_grow_with_the_community() {
+        use crate::channel_members::{members_with_push_leases, MEMBERS_WITH_PUSH_LEASES_SQL};
+
+        const STRANGERS: i32 = 4_000;
+        /// Shared buffers one read may touch. Looking up each stranger costs
+        /// at least one, so a read of them all cannot fit.
+        const MAX_BUFFERS: i64 = 200;
+        let pool = setup_pool().await;
+        let community = make_community(&pool).await;
+        let (live, deleted) = (Uuid::new_v4(), Uuid::new_v4());
+        for channel in [live, deleted] {
+            sqlx::query(
+                "INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by, deleted_at) \
+                 VALUES ($1, $2, $2::text, 'stream', 'open', $3, CASE WHEN $4 THEN now() END)",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(vec![1_u8; 32])
+            .bind(channel == deleted)
+            .execute(&pool)
+            .await
+            .expect("insert channel");
+        }
+        let person = |id: u8| vec![id; 32];
+        let (reader, quiet, former, writer, no_lease) =
+            (person(1), person(2), person(3), person(4), person(5));
+        for (channel, who, role, removed) in [
+            (live, &reader, "member", false),
+            (live, &quiet, "member", false),
+            (live, &former, "member", true),
+            (live, &writer, "writer", false),
+            (live, &no_lease, "member", false),
+            (deleted, &reader, "member", false),
+        ] {
+            sqlx::query(
+                "INSERT INTO channel_members (community_id, channel_id, pubkey, role, removed_at) \
+                 VALUES ($1, $2, $3, $4::member_role, CASE WHEN $5 THEN now() END)",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .bind(who)
+            .bind(role)
+            .bind(removed)
+            .execute(&pool)
+            .await
+            .expect("insert member");
+        }
+        for (endpoint, who) in [(61, &reader), (62, &quiet), (63, &former), (64, &writer)] {
+            activate(
+                &pool,
+                community,
+                who,
+                "phone",
+                &[endpoint; 32],
+                i64::from(who[0]),
+            )
+            .await;
+        }
+        sqlx::query("UPDATE push_leases SET endpoint_enabled = false WHERE community_id = $1 AND author = $2")
+            .bind(community.as_uuid())
+            .bind(&quiet)
+            .execute(&pool)
+            .await
+            .expect("disable an endpoint");
+        // Strangers: a lease each, and all of them in another channel, so
+        // both tables have the community's real shape.
+        let elsewhere = Uuid::new_v4();
+        sqlx::query(
+            "WITH strangers AS ( \
+                 SELECT sha256(convert_to('stranger-' || i, 'UTF8')) AS pubkey \
+                 FROM generate_series(1, $3) AS i \
+             ), channel AS ( \
+                 INSERT INTO channels (community_id, id, name, channel_type, visibility, created_by) \
+                 VALUES ($1, $2, 'elsewhere', 'stream', 'open', $4) \
+             ), members AS ( \
+                 INSERT INTO channel_members (community_id, channel_id, pubkey) \
+                 SELECT $1, $2, pubkey FROM strangers \
+             ) \
+             INSERT INTO push_leases (community_id, author, installation_id, source_event_id, \
+                 source_created_at, generation, active, endpoint_hash, endpoint_grant, max_class, \
+                 subscriptions, expires_at) \
+             SELECT $1, pubkey, 'phone', pubkey, 10, 1, true, pubkey, 'opaque-grant', 'default', \
+                 '[]'::jsonb, $5 FROM strangers",
+        )
+        .bind(community.as_uuid())
+        .bind(elsewhere)
+        .bind(STRANGERS)
+        .bind(person(9))
+        .bind(i64::MAX / 2)
+        .execute(&pool)
+        .await
+        .expect("insert strangers");
+        for table in ["channels", "channel_members", "push_leases"] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
+                .execute(&pool)
+                .await
+                .expect("analyze");
+        }
+
+        let mut pairs = members_with_push_leases(&pool, community, &[live, deleted])
+            .await
+            .expect("members");
+        pairs.sort();
+        assert_eq!(pairs, vec![(live, reader.clone()), (live, quiet.clone())]);
+        let authors: Vec<Vec<u8>> = pairs.into_iter().map(|(_, author)| author).collect();
+        let leases = active_match_leases(&pool, community, Some(&authors))
+            .await
+            .expect("leases");
+        assert_eq!(
+            leases.into_iter().map(|l| l.author).collect::<Vec<_>>(),
+            vec![reader],
+            "only the given authors' active leases"
+        );
+        assert!(active_match_leases(&pool, community, Some(&[]))
+            .await
+            .expect("no authors")
+            .is_empty());
+        assert_eq!(
+            active_match_leases(&pool, community, None)
+                .await
+                .expect("everyone")
+                .len(),
+            STRANGERS as usize + 3
+        );
+
+        let mut connection = pool.acquire().await.expect("connection");
+        for mode in ["force_custom_plan", "force_generic_plan"] {
+            sqlx::query("SELECT set_config('plan_cache_mode', $1, false)")
+                .bind(mode)
+                .execute(&mut *connection)
+                .await
+                .expect("plan mode");
+            let explain = |sql: &str| {
+                sqlx::AssertSqlSafe(format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}"))
+            };
+            let members: serde_json::Value =
+                sqlx::query_scalar(explain(MEMBERS_WITH_PUSH_LEASES_SQL))
+                    .bind(community.as_uuid())
+                    .bind(vec![live])
+                    .fetch_one(&mut *connection)
+                    .await
+                    .expect("explain members");
+            let leases: serde_json::Value = sqlx::query_scalar(explain(ACTIVE_MATCH_LEASES_OF_SQL))
+                .bind(community.as_uuid())
+                .bind(&authors)
+                .fetch_one(&mut *connection)
+                .await
+                .expect("explain leases");
+            for plan in [members, leases] {
+                let root = &plan[0]["Plan"];
+                let buffers = ["Shared Hit Blocks", "Shared Read Blocks"]
+                    .iter()
+                    .map(|key| root[key].as_i64().expect("buffer count"))
+                    .sum::<i64>();
+                assert!(
+                    buffers <= MAX_BUFFERS,
+                    "{mode}: {buffers} buffers for a channel of four: {plan:#}"
+                );
+            }
+        }
+    }
+
     /// A client that lost the relay's acknowledgment of its opt-out reads the
     /// lease back to learn what the relay holds: its own installation's
     /// newest event, which is the inactive replacement.
@@ -2317,7 +2513,7 @@ mod postgres_tests {
             skip_aware,
         };
         let read = || async {
-            active_match_leases(&pool, community)
+            active_match_leases(&pool, community, None)
                 .await
                 .expect("load leases")
                 .into_iter()

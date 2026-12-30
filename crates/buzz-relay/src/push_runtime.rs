@@ -151,8 +151,8 @@ async fn matcher_loop(state: &AppState, stage: MatchStage, handed_off: &tokio::s
     }
 }
 
-/// Per-batch state shared by every job: the community's active leases, the
-/// exact (channel, lease author) membership pairs the jobs can consult, the
+/// Per-batch state shared by every job: the active leases the jobs could wake,
+/// the exact (channel, lease author) membership pairs they can consult, the
 /// batch's named-only channels (system channels and any type added later), and
 /// its listed channels, where a mention reaches a non-member. The members of
 /// the groups the jobs tag are not part of it: the group stage reads them,
@@ -161,7 +161,7 @@ async fn matcher_loop(state: &AppState, stage: MatchStage, handed_off: &tokio::s
 struct MatchContext {
     skip_agents_only: bool,
     leases: Vec<buzz_db::push::MatchLease>,
-    memberships: std::collections::HashSet<(uuid::Uuid, Vec<u8>)>,
+    memberships: HashSet<(uuid::Uuid, Vec<u8>)>,
     named_only: NamedOnlyChannels,
     listed: std::collections::HashSet<uuid::Uuid>,
     /// The relay's `mentionable_groups` switch. Off, no lease waits on a group.
@@ -341,14 +341,36 @@ impl<'a> Recipients<'a> {
     }
 }
 
+/// The lease authors `batch` can wake when it can only wake `members` of its
+/// channels and the people its events mention, or `None` when it could wake
+/// anyone: an event with no channel has no members to start from, and a group
+/// tag reaches people its event does not name.
+fn wakeable_authors(
+    batch: &buzz_db::push::ClaimedMatchBatch,
+    members: &HashSet<(uuid::Uuid, Vec<u8>)>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut authors: HashSet<Vec<u8>> = members.iter().map(|(_, author)| author.clone()).collect();
+    for job in &batch.jobs {
+        if job.event.channel_id.is_none()
+            || !crate::handlers::groups::mentioned_groups_lenient(&job.event).is_empty()
+        {
+            return None;
+        }
+        authors.extend(
+            mentioned_readers(&job.event.event)
+                .into_iter()
+                .filter_map(|reader| hex::decode(reader).ok()),
+        );
+    }
+    Some(authors.into_iter().collect())
+}
+
+/// Load what one batch's jobs share. The channels' members come first, so the
+/// leases read are only those the batch could wake, not the whole community's.
 async fn load_match_context(
     state: &AppState,
     batch: &buzz_db::push::ClaimedMatchBatch,
 ) -> anyhow::Result<MatchContext> {
-    let leases = state
-        .db
-        .active_push_match_leases(Scope::Community(batch.community))
-        .await?;
     let mut channels: Vec<uuid::Uuid> = batch
         .jobs
         .iter()
@@ -356,18 +378,19 @@ async fn load_match_context(
         .collect();
     channels.sort_unstable();
     channels.dedup();
-    let mut authors: Vec<Vec<u8>> = leases.iter().map(|lease| lease.author.clone()).collect();
-    authors.sort_unstable();
-    authors.dedup();
     let memberships = state
         .db
-        .membership_pairs(
-            Scope::Channels(batch.community, channels.to_vec()),
-            &authors,
-        )
+        .members_with_push_leases(Scope::Channels(batch.community, channels.to_vec()))
         .await?
         .into_iter()
         .collect();
+    let leases = state
+        .db
+        .active_push_match_leases(
+            Scope::Community(batch.community),
+            wakeable_authors(batch, &memberships).as_deref(),
+        )
+        .await?;
     let named_only = NamedOnlyChannels::from_typed(
         state
             .db
@@ -2975,7 +2998,9 @@ mod postgres_tests {
     /// after matching stops the wake.
     /// Mutations: drop the listed check at match or delivery → RED (private,
     /// unlisted or system mentions wake, or the flip still delivers); drop
-    /// the mention check at delivery → RED (the plain message delivers).
+    /// the mention check at delivery → RED (the plain message delivers); drop
+    /// the mentioned readers from `wakeable_authors`, or make it return `None`
+    /// always or never → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn nonmember_mentions_wake_only_in_listed_channels() {
@@ -3084,6 +3109,19 @@ mod postgres_tests {
             claim_id: uuid::Uuid::new_v4(),
             jobs,
         };
+        // The batch reads the leases it could wake: the mentioned outsider's,
+        // not a stranger's, unless an event could wake anyone.
+        let stranger = nostr::Keys::generate().public_key().to_bytes();
+        sqlx::query(
+            "INSERT INTO push_leases SELECT (jsonb_populate_record(l, jsonb_build_object( \
+                 'author', $2::bytea, 'source_event_id', $2::bytea))).* \
+             FROM push_leases l WHERE community_id = $1",
+        )
+        .bind(community.as_uuid())
+        .bind(stranger.as_slice())
+        .execute(state.db.pool())
+        .await
+        .expect("a stranger's lease");
         let (context, members) = context_and_members(&state, &batch).await;
         let woken: Vec<usize> = batch
             .jobs
@@ -3094,6 +3132,19 @@ mod postgres_tests {
             woken,
             vec![1, 0, 0, 0, 0],
             "only the mention in the listed channel wakes the non-member"
+        );
+        assert_eq!(
+            context.leases.iter().map(|l| &l.author).collect::<Vec<_>>(),
+            vec![&outsider_bytes],
+            "a stranger's lease is not read"
+        );
+        let mut global = batch.clone();
+        global.jobs[1].event.channel_id = None;
+        let (context, _) = context_and_members(&state, &global).await;
+        assert_eq!(
+            context.leases.len(),
+            2,
+            "an event with no channel reads all"
         );
         assert!(
             !state
@@ -3947,7 +3998,7 @@ mod postgres_tests {
         assert_eq!(
             groups_of(
                 on.db
-                    .active_push_match_leases(Scope::Community(community))
+                    .active_push_match_leases(Scope::Community(community), None)
                     .await
                     .expect("leases")
             ),
@@ -3968,7 +4019,7 @@ mod postgres_tests {
         assert!(
             groups_of(
                 on.db
-                    .active_push_match_leases(Scope::Community(community))
+                    .active_push_match_leases(Scope::Community(community), None)
                     .await
                     .expect("leases")
             )

@@ -1547,6 +1547,7 @@ async fn remove_member_on(
 /// This is the one definition of "is a member" for every read, fan-out and
 /// notification decision, and so are the other membership readers below
 /// ([`get_active_membership_ids_read_at`], [`membership_pairs`],
+/// [`members_with_push_leases`],
 /// [`get_member_channels_read_at`], [`get_readable_named_only_channels`],
 /// [`get_accessible_channels`]): a `writer` row is active and counts for write
 /// authority (see [`get_member_role`]) but never for read authority. A writer
@@ -1856,6 +1857,50 @@ pub async fn membership_pairs(
     .bind(pubkeys)
     .fetch_all(&mut *connection)
     .await?;
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+        .collect()
+}
+
+/// [`members_with_push_leases`]'s statement: `$1` community, `$2` channels.
+/// Public so a test can pin its cost.
+///
+/// It starts from the channels' members, not from the community's lease
+/// authors: a community can have thousands of lease authors, and a channel
+/// usually has few of them. The role is compared without a cast so the
+/// members come from `idx_channel_members_active`, and the channels are
+/// checked once, not once per member.
+pub const MEMBERS_WITH_PUSH_LEASES_SQL: &str = "SELECT cm.channel_id, cm.pubkey \
+     FROM channel_members cm \
+     WHERE cm.community_id = $1 AND cm.channel_id = ANY(ARRAY( \
+         SELECT c.id FROM channels c \
+         WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL)) \
+       AND cm.removed_at IS NULL AND cm.role <> 'writer' \
+       AND EXISTS (SELECT 1 FROM push_leases l \
+         WHERE l.community_id = cm.community_id AND l.author = cm.pubkey)";
+
+/// The active (channel, pubkey) memberships in `channel_ids` whose member has
+/// a push lease row, in one statement. Membership per pair matches
+/// [`is_member`]. The lease may be inactive or expired: the caller loads the
+/// active ones for these members.
+pub async fn members_with_push_leases(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+) -> Result<Vec<(Uuid, Vec<u8>)>> {
+    if channel_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let rows = sqlx::query(MEMBERS_WITH_PUSH_LEASES_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        .fetch_all(&mut *connection)
+        .await?;
     rows.into_iter()
         .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
         .collect()
@@ -3405,6 +3450,16 @@ impl Db {
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
+    }
+
+    /// The active (channel, pubkey) memberships in the given channels whose
+    /// member has a push lease row, in one statement.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "members_with_push_leases", system = "postgresql")]
+    pub async fn members_with_push_leases(&self, scope: Scope) -> Result<Vec<(Uuid, Vec<u8>)>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        members_with_push_leases(&self.pool, community_id, channel_ids).await
     }
 
     /// Returns all active members of a channel.
