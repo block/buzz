@@ -203,7 +203,7 @@ pub(crate) const GROUP_MENTION_INVALID: &str =
 /// Whether events of `kind` mention groups with `g` tags: the kinds that
 /// mention people with `p` tags (messages, their edits, forum posts and
 /// comments). Every other kind keeps `g` for its own uses, such as a NIP-52
-/// geohash or a NIP-PMA generation.
+/// geohash.
 pub(crate) fn mentions_groups(kind: u32) -> bool {
     MENTIONS_GROUPS_KINDS.contains(&kind)
 }

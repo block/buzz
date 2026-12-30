@@ -1,112 +1,92 @@
-# NIP-PMA: Private Managed-Agent Aggregate
+# NIP-PMA: Agent records
 
-`draft` — protocol/codec reservation only. Relays MUST reject this kind until
-privacy, transactional CAS, backup/restore, revocation, and capability gates are
-deployed.
+`draft`
 
-## Purpose and kind
+An agent's settings live on the relay, but its private key and the choice of
+which computer runs it live on one computer. An agent record puts those two on
+the relay too, encrypted to the agent's owner, so the owner can move the agent
+to another computer even when the first one is gone.
 
-Kind `30179` is an owner-authored, addressable, owner-readable aggregate for one
-runnable managed agent. Its coordinate is `(owner pubkey, 30179, agent pubkey)`.
-It is the only durable authority after a per-agent migration is independently
-verified. Kinds `30175` and `30177` remain public/compatibility projections.
+## Event
 
-This reservation does not change current agent authority, storage, startup,
-mutation, deletion, catalog, or sharing behavior.
+Kind `30179`, signed by the owner. It is addressable by
+`(owner pubkey, 30179, agent pubkey)`.
 
-## Signed outer envelope
+| Tag | Value |
+| --- | --- |
+| `d` | The agent's public key, 64 lowercase hex characters. Exactly one. |
+| `expected-revision` | The ID of the version this one replaces, or `none` for the first. Exactly one, with exactly one value. |
 
-Exactly these two-element tags are permitted:
+`content` is NIP-44 v2 ciphertext from the owner's key to itself. The plaintext
+is one `0xff` byte followed by this JSON as UTF-8:
 
-- `d = <64 lowercase hex agent pubkey>` exactly once;
-- `g = <canonical positive decimal generation>` exactly once;
-- `prev = <64 lowercase hex predecessor event id>` exactly once after
-  generation 1 and absent at generation 1;
-- `state = active|deleted` exactly once.
+```json
+{
+  "version": 1,
+  "agent": "<agent public key>",
+  "key": "<agent private key, 64 lowercase hex>",
+  "runsOn": { "id": "<random UUID>", "name": "Studio Mac" },
+  "ready": true,
+  "protection": null
+}
+```
 
-Content is bounded NIP-44 v2 ciphertext encrypted owner-to-owner. Event ID and
-signature, exact kind/author/tag grammar, canonical curve-valid agent keys, and size
-are validated before decrypt. The decrypted payload repeats owner, agent,
-generation, predecessor, and state; any mismatch is corruption.
+- The `0xff` byte is not valid UTF-8. An interface that decrypts NIP-44 to text
+  therefore fails on a record instead of returning the key.
+- `agent` MUST equal `d`, and `key` MUST be its private key. A client MUST check
+  both before it uses or replaces a record. Every version carries the same key.
+- `runsOn.id` identifies the computer that runs the agent. Clients compare only
+  this. `runsOn.name` is a label for people.
+- `ready` says that the agent's other state is on the relay. Before moving an
+  agent whose record is not ready, a client MUST tell the owner that some of it
+  stays behind.
+- `protection` is the policy the agent must run under, or `null`. A client that
+  cannot apply it MUST NOT run the agent.
+- Other secrets, such as API keys, MUST NOT be included.
 
-## Decrypted v1 payload
+Deleting an agent replaces its record with
+`{"version": 1, "agent": "<agent public key>", "deleted": true}`. The record
+stays, so a computer that was offline learns that the agent is gone.
 
-Top-level and nested core schemas reject unknown and duplicate JSON member
-names. Forward-compatible data is confined to namespaced `extensions` entries;
-core semantics never depend on an extension. Projection recovery v1 contains
-the complete signed public event; validation verifies its signature and ID,
-owner, kind and `d` coordinate, and hashes its exact content bytes against the
-binding. This makes reconstruction deterministic rather than an agreement over
-an untyped JSON blob.
+## Relay behavior
 
-An active payload binds exact signed `30175` and `30177` event IDs, SHA-256 of
-their exact content bytes, and complete versioned recovery material. It also
-contains the preserved agent nsec and an optional NIP-OA attestation, plus
-explicitly allowlisted private runnable configuration. When present, the
-attestation MUST be a cryptographically valid unconditional (`conditions = ""`)
-owner-to-agent authorization: its owner equals the aggregate author and its
-agent equals the nsec-derived `d` coordinate. Conditional, malformed, wrong-owner,
-or wrong-agent attestations are rejected. The nsec MUST derive the `d`
-coordinate.
+A relay that supports this NIP lists `nip-pma` in its NIP-11
+`supported_extensions`. A client MUST NOT publish a record to a relay that does
+not list it: an older relay orders versions by time alone, so one computer could
+silently undo another's change.
 
-All active aggregates require a stable `30175` definition binding. Before a
-legacy definition-less agent can be encoded, the migrator MUST deterministically
-materialize its definition fields as a non-shared `30175` under the owner, with
-a stable collision-safe slug derived from the agent pubkey. Materialization and
-read-back verification are prerequisites: failure leaves the agent `LegacyOnly`
-and preserves its local record/key unchanged. No client may synthesize a default
-or mint a replacement identity to satisfy this schema.
+1. The relay returns a record, its count and its live delivery only to its
+   author.
+2. It refuses a record with a missing or malformed `d` or `expected-revision`
+   tag with `invalid:`.
+3. It compares `expected-revision` with the current version in the transaction
+   that stores the new one. If they differ, it answers `conflict:` and changes
+   nothing. Over HTTP the status is 409.
+4. It also answers `conflict:` if the new version is not later than the one it
+   replaces, by `created_at` and then by the lower ID. It never reports such a
+   write as a duplicate.
+5. Sending the current version again is accepted as `duplicate:`.
+6. Replacing or deleting a version removes it from storage. It is not kept as
+   history, because every version contains the key. Database backups can still
+   hold older versions.
 
-A deleted payload is minimal: it contains no active body, advances generation
-from its predecessor, and includes `deleted_at`. Relay anti-resurrection and
-undelete rules are specified by the later transactional CAS contract; generic
-NIP-33 LWW is explicitly insufficient.
+A NIP-09 deletion removes the record completely, and `none` is accepted again. A
+client SHOULD publish the deleted record above instead, so that an offline
+computer cannot bring the agent back.
 
-## Field authority
+## Running an agent
 
-- `30175` definition projection: display name, prompt, runtime/model/provider,
-  name pool, definition behavior defaults, sharing/provenance, public avatar.
-- `30177` instance projection: agent pubkey/name/definition linkage,
-  parallelism, `respond_to`, and allowlist.
-- private portable canonical: nsec, auth tag, env, durable timeout/team fields,
-  and secret-bearing backend configuration.
-- private but device-validated: relay URL, explicit command/args, backend remote
-  identity, and any explicitly portable path/provider reference.
-- local device policy/derived: start-on-launch, auto-restart, effective binary
-  paths, installed team directory, and catalog-derived commands.
-- legacy conversion only: create-time command/model/provider mirrors,
-  deprecated MCP/turn timeout, source-version drift markers, and relay-mesh
-  fallback markers where a definition is authoritative.
-- transient local only: PID and all last start/stop/exit/error receipts/logs.
+A computer runs an agent only while the current record names it. The record
+prevents accidents. It is not a security boundary: anyone who holds the key can
+run the agent with other software.
 
-Adding a `ManagedAgentRecord` field must update an exhaustive Desktop
-classification/conversion fixture before migration-writing code can merge.
-This inert core-only reservation does not yet depend on the Desktop type and
-therefore does not claim to provide that compile-time tripwire.
+After a `conflict:`, or when no answer arrived, a client reads the record again
+before it decides anything. It MUST NOT treat a read that failed, or a record it
+cannot open, as "no record".
 
-## Aggregate submission boundary
+## Security
 
-Three ordinary Nostr `EVENT` writes cannot atomically commit an aggregate. The
-future relay contract accepts independently signed projection candidates plus
-the signed private head through one authenticated aggregate submission and one
-PostgreSQL transaction. It validates CAS predecessor/generation, signatures,
-hashes, recovery material, definition revision, tombstone watermark, and all
-coordinates before exposing any candidate. Fan-out begins only after commit.
-
-Public catalog definitions require an independently verifiable public
-CAS/revision head; browsing must never require decrypting kind `30179`.
-
-## Required deployment order
-
-1. this inert codec/kind reservation while ingest still rejects `30179`;
-2. author-only privacy gates, SQL visibility before `LIMIT`, and verification
-   that the positive FTS allowlist continues to exclude `30179`;
-3. dark CAS schema/transaction;
-4. feature-gated aggregate submission;
-5. read/repair/export/import and destructive restore drill;
-6. tombstone revocation across authentication/ingest/session caches;
-7. owner rotation epoch/freeze/receipts/activation;
-8. Desktop reader and verified dual-write migration.
-
-No phase may publish secrets before step 2 or retire local recovery evidence
-before the complete migration exit gate passes.
+- Someone with the database or a backup sees which agents an owner has records
+  for and when they changed, but not their keys.
+- Someone who holds the owner's private key can read the key of every agent with
+  a record.

@@ -289,6 +289,9 @@ impl RelayInfo {
 
         let mut supported_extensions = vec![
             "nip-er".to_string(),
+            // NIP-PMA: a kind:30179 agent record must name the version it
+            // replaces. A client publishes one only where this is listed.
+            "nip-pma".to_string(),
             "nip-ar".to_string(),
             // NIP-CL: identity tags, labels and system channels.
             "nip-cl".to_string(),

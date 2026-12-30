@@ -126,13 +126,12 @@ pub const KIND_SCHEDULE_INSTRUCTION: u32 = 30360;
 /// `p` tag (see [`P_GATED_KINDS`] and [`RESULT_GATED_KINDS`]).
 pub const KIND_SCHEDULE_STATUS: u32 = 30361;
 
-/// NIP-PMA: owner-encrypted private managed-agent aggregate.
+/// NIP-PMA: agent record, owner-encrypted to the owner.
 ///
-/// Addressed by `(owner pubkey, kind, agent pubkey)`. The signed outer tags
-/// expose only the agent coordinate, CAS generation/predecessor, and active/deleted
-/// state required for relay enforcement. Content is NIP-44 v2 encrypted from
-/// the owner's key to itself and contains the runnable identity/configuration
-/// plus exact public projection bindings. See `docs/nips/NIP-PMA.md`.
+/// Addressed by `(owner pubkey, kind, agent pubkey)`. It holds the agent's
+/// private key and says which computer runs the agent. Every version names the
+/// one it replaces in an `expected-revision` tag, and the relay keeps only the
+/// current one. See `docs/nips/NIP-PMA.md`.
 pub const KIND_PRIVATE_MANAGED_AGENT: u32 = 30179;
 /// Custom emoji entry (parameterized replaceable) — one event per emoji.
 ///

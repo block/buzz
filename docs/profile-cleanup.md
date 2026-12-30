@@ -27,8 +27,7 @@ agent records (30177/30179), verified profiles (30382), archive requests and
 deltas (9035/9036/8002/8003), archive snapshots (13535), `nip_fi_profile_heads`,
 `archived_identities`, and final `users` rows. Event-dependent mention, reaction
 and delivery projections are removed before their source events. Agent identity
-rows go before the human row. Reserved kind 30179 is cleaned only if stored;
-this command does not enable its ingestion or decrypt its payload.
+rows go before the human row. This command does not decrypt kind 30179.
 
 Verified profiles are selected by their matching `d`/`p` subject, not the event
 author. Supply `--relay-pubkey <hex-or-npub>` for each independently verified
