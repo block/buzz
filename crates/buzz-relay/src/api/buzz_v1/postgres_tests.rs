@@ -2464,6 +2464,23 @@ impl GroupPreview {
         assert_eq!(removed.rows_affected(), 1);
     }
 
+    /// Turn the channel into one of `kind` and `visibility`.
+    async fn set_channel(&self, kind: &str, visibility: &str) {
+        let changed = sqlx::query(
+            "UPDATE channels SET channel_type = $3::channel_type,
+                    visibility = $4::channel_visibility
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(self.room.community.as_uuid())
+        .bind(self.room.channel)
+        .bind(kind)
+        .bind(visibility)
+        .execute(self.room.state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+    }
+
     /// A tag that mentions the group both people are in.
     fn group_tag(&self) -> Tag {
         g_tag(self.group)
@@ -2867,7 +2884,8 @@ async fn eligible_pushes_read_g_tags_as_push_does() {
 /// here a broad filter woke the reader for every message.
 /// Mutations, each RED: count any canonical `g` tag; drop the start, removal,
 /// role or `channel_type` condition of `member_of_any_at_sql!`; drop the
-/// `LIMIT`.
+/// `LIMIT`; count a repeated tag twice against it; drop the `visibility` or
+/// the `channel_type` condition of the listed-channel check.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn eligible_pushes_count_only_groups_the_reader_was_in() {
@@ -2912,6 +2930,10 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
     let stream = fx.post(&writer, 9, 7, vec![g_tag(channel)]).await;
     let last_read = fx.post(&writer, 9, 8, many(31)).await;
     let past_cap = fx.post(&writer, 9, 9, many(32)).await;
+    // 33 tags naming 32 groups: a repeat takes no place under the limit.
+    let mut repeated = many(31);
+    repeated.insert(0, repeated[0].clone());
+    let repeated = fx.post(&writer, 9, 12, repeated).await;
     let mine_agents = fx
         .post(&writer, 9, 10, vec![fx.group_tag(), agents()])
         .await;
@@ -2930,6 +2952,7 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
         &stream,
         &last_read,
         &past_cap,
+        &repeated,
         &mine_agents,
         &theirs_agents,
     ];
@@ -2940,12 +2963,12 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
     }
     fx.deliver_all().await;
     let want = |ids: &[&String]| ids.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
-    let counted = want(&[&mine, &both, &kept, &last_read, &mine_agents]);
+    let counted = want(&[&mine, &both, &kept, &last_read, &repeated, &mine_agents]);
     // A member of the channel: a skip-aware lease sees every message, less the
     // agents-only one that mentions someone else's group.
     assert_eq!(
         fx.eligible(&reader, "sa-groups", &all).await,
-        want(&all[..10]),
+        want(&all[..11]),
         "skip-aware member"
     );
     assert_eq!(
@@ -2953,8 +2976,27 @@ async fn eligible_pushes_count_only_groups_the_reader_was_in() {
         counted,
         "not skip-aware: group mentions alone"
     );
-    // No longer in the channel: only a mention lets a message through.
+    // In a private channel or a DM a group mention counts while the reader is
+    // in it, and shows them nothing once they have left.
+    for kind in ["stream", "dm"] {
+        fx.set_channel(kind, "private").await;
+        let seen = fx.eligible(&reader, "plain-groups", &all).await;
+        assert_eq!(seen, counted, "in a private {kind}");
+    }
     fx.leave(channel, &reader).await;
+    // `dm`, `open` is not a stored pair: it shows the type alone is enough.
+    for (kind, visibility) in [("stream", "private"), ("dm", "private"), ("dm", "open")] {
+        fx.set_channel(kind, visibility).await;
+        for name in ["sa-groups", "plain-groups"] {
+            let seen = fx.eligible(&reader, name, &all).await;
+            assert!(
+                seen.is_empty(),
+                "{name}, left {visibility} {kind}: {seen:?}"
+            );
+        }
+    }
+    // No longer in a listed channel: only a mention lets a message through.
+    fx.set_channel("stream", "open").await;
     for name in ["sa-groups", "plain-groups"] {
         assert_eq!(fx.eligible(&reader, name, &all).await, counted, "{name}");
     }

@@ -158,11 +158,15 @@ same statement that it is a group and not deleted, as delivery does. It does
 not read whether the group is mentionable now. Ingest checks that when it
 accepts a message, so a match that runs late or is retried still wakes the
 members of a group that has since stopped taking mentions or been archived.
-Ingest checks it only while the switch is on. A message accepted with the
-switch off, whose job is still queued when the switch turns on, can therefore
-wake the opted-in members of a group that was never mentionable, and that
-group's members count toward `p_tags_max`, so a large one can suppress the wake
-of an opted-in person the same message names in `p`. A `g` tag that
+Ingest checks it only while its own relay's switch is on. A message accepted
+with the switch off and matched by a relay with it on can therefore wake the
+opted-in members of a group that was never mentionable, and that group's
+members count toward `p_tags_max`, so a large one can suppress the wake of an
+opted-in person the same message names in `p`. During a rolling restart, relays
+whose switch is still off keep accepting such messages, so this lasts until the
+last of them stops and the jobs and wakes they queued are done. Such a message
+wakes no one, and gets no preview, from an hour after its signed `created_at`.
+A `g` tag that
 names a channel other than a group never wakes anyone. Only
 members who were in the group when the relay received the message count, and
 that applies before the 22 are taken, so people who joined later never use up
@@ -289,5 +293,8 @@ delivery. The wake carries no message ID, so the phone cannot tell which
 message triggered it. Neither the gateway nor the push provider receives
 candidate IDs.
 
-For a nonmember of a listed channel, a group mention can trigger a wake,
-but the preview lookup still requires a direct mention.
+For a listed channel the reader is not in, the lookup returns only messages
+that mention the reader: directly, or through a group if the lease opted into
+groups. The
+[activity API](buzz-v1-activity.md#push-preview-eligibility) says which group
+mentions count.
