@@ -371,6 +371,84 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for TraceRecords {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn agent_stream_traces_its_owner_once() {
+    use crate::channel::{ChannelType, ChannelVisibility, NewChannel};
+    use tracing_subscriber::prelude::*;
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "agent_owner").await;
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "agent-owner.example")
+        .await
+        .unwrap()
+        .id;
+    let agent = Keys::generate();
+    let creator = agent.public_key().to_bytes();
+    let owner = Keys::generate().public_key().to_bytes();
+    for key in [&creator, &owner] {
+        crate::user::ensure_user(&pool, community, key)
+            .await
+            .unwrap();
+    }
+    crate::user::set_agent_owner(&pool, community, &creator, &owner)
+        .await
+        .unwrap();
+
+    trace::set_enabled(true);
+    let owner_label = trace::actor(&owner);
+    for (name, members) in [("named", vec![owner.to_vec()]), ("unnamed", vec![])] {
+        let records = TraceRecords::default();
+        let _trace =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+        let channel = Uuid::new_v4();
+        let event = EventBuilder::new(Kind::Custom(9007), "")
+            .tags([
+                Tag::parse(["h", &channel.to_string()]).unwrap(),
+                Tag::parse(["name", name]).unwrap(),
+            ])
+            .sign_with_keys(&agent)
+            .unwrap();
+        db.create_channel_with_event(
+            Scope::Channel(community, channel),
+            NewChannel {
+                name,
+                channel_type: ChannelType::Stream,
+                visibility: ChannelVisibility::Private,
+                description: None,
+                created_by: &creator,
+                ttl_seconds: None,
+                labels: &[],
+                unlisted: false,
+                admin_adds: false,
+                handle: None,
+                mentionable: false,
+                members: &members,
+            },
+            &event,
+        )
+        .await
+        .unwrap();
+        let facts: Vec<_> = records
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|step| {
+                let action = &step["action"];
+                action["type"] == "member"
+                    && action["reader"] == owner_label.as_str()
+                    && action["channel"] == channel.to_string()
+            })
+            .map(|step| step["action"]["present"].clone())
+            .collect();
+        assert_eq!(facts, [true], "{name} owner");
+    }
+}
+
 // Deleting a bound private channel withholds its discussion as unbound, and
 // the trace must say so: replay of a bind, a delete and a read must pass.
 #[tokio::test]

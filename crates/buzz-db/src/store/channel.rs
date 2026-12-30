@@ -453,6 +453,9 @@ async fn add_agent_owner_as_co_owner(
     .bind(created_by)
     .execute(tx.conn())
     .await?;
+    if !named {
+        crate::git_visibility::trace::stage_member(tx, &owner, channel_id, true);
+    }
     Ok((!named).then_some(owner))
 }
 
