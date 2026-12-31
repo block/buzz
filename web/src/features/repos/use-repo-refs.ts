@@ -1,65 +1,32 @@
-import { useQuery } from "@tanstack/react-query";
-import { queryEvents, type NostrEvent } from "@/shared/lib/nostr-client";
-import { relayWsUrl } from "@/shared/lib/relay-url";
-import { dedup } from "./use-repos";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { queryEvents } from "@/shared/lib/nostr-client";
+import { fetchRelaySelfPubkey } from "@/shared/lib/relay-self";
+import { relayHttpBaseUrl, relayWsUrl } from "@/shared/lib/relay-url";
+import { fetchRepoRefs, type RepoRefs } from "./repo-refs";
 
-export interface RepoRefs {
-  branches: string[];
-  tags: string[];
-  head: { ref: string; sha: string } | null;
-}
+export type { RepoRefs } from "./repo-refs";
 
-function parseRefs(events: NostrEvent[]): RepoRefs {
-  const latest = dedup(events);
-  const branches: string[] = [];
-  const tags: string[] = [];
-  let head: RepoRefs["head"] = null;
+/**
+ * The relay `self` key rarely changes; share one `/info` lookup across all
+ * repo refs queries. Failures are not cached (fetchQuery keeps no data).
+ */
+const RELAY_SELF_STALE_MS = 5 * 60_000;
 
-  for (const event of latest) {
-    for (const tag of event.tags) {
-      const [name, value] = tag;
-      if (!name || !value) continue;
-
-      if (name === "HEAD" && value.startsWith("ref: refs/heads/")) {
-        // HEAD points to a branch ref — find its SHA from a matching branch tag
-        const branchName = value.replace("ref: refs/heads/", "");
-        head = { ref: branchName, sha: "" };
-      } else if (name.startsWith("refs/heads/")) {
-        branches.push(name.replace("refs/heads/", ""));
-      } else if (name.startsWith("refs/tags/")) {
-        tags.push(name.replace("refs/tags/", ""));
-      }
-    }
-  }
-
-  // Resolve HEAD SHA from the matching branch
-  if (head) {
-    for (const event of latest) {
-      for (const tag of event.tags) {
-        if (tag[0] === `refs/heads/${head.ref}` && tag[1]) {
-          head = { ref: head.ref, sha: tag[1] };
-          break;
-        }
-      }
-      if (head.sha) break;
-    }
-  }
-
-  return { branches, tags, head };
-}
-
-async function fetchRepoRefs(repoId: string): Promise<RepoRefs> {
-  // TODO: Filter by `authors: [relayPubkey]` once the relay's own pubkey is
-  // exposed to the client. Without this, a user with ReposWrite permission
-  // could publish fake kind:30618 events with spoofed refs.
-  const events = await queryEvents(relayWsUrl(), {
-    kinds: [30618],
-    "#d": [repoId],
-  });
-  return parseRefs(events);
-}
-
-export function useRepoRefs(repoId: string, { preview = false } = {}) {
+export function useRepoRefs(
+  repoId: string,
+  {
+    preview = false,
+    ownerPubkey,
+    enabled = true,
+  }: {
+    preview?: boolean;
+    ownerPubkey?: string | null;
+    /** Hold the query until the repo announcement (and its owner) settles. */
+    enabled?: boolean;
+  } = {},
+) {
+  const queryClient = useQueryClient();
+  const owner = ownerPubkey ? ownerPubkey.toLowerCase() : null;
   const mockRefs: RepoRefs = {
     branches: ["main"],
     tags: ["v0.1.0"],
@@ -67,9 +34,30 @@ export function useRepoRefs(repoId: string, { preview = false } = {}) {
   };
 
   return useQuery({
-    queryKey: preview ? ["repo-refs", "mock", repoId] : ["repo-refs", repoId],
-    queryFn: preview ? async () => mockRefs : () => fetchRepoRefs(repoId),
+    queryKey: preview
+      ? ["repo-refs", "mock", repoId]
+      : ["repo-refs", repoId, owner],
+    queryFn: preview
+      ? async () => mockRefs
+      : ({ signal }) =>
+          // Buzz signs authoritative kind:30618 events with the relay keypair
+          // (crates/buzz-relay/src/api/git/manifest_event.rs); fetchRepoRefs
+          // scopes the query to it so ReposWrite holders cannot spoof refs.
+          fetchRepoRefs(repoId, owner, {
+            getRelaySelf: () =>
+              queryClient.fetchQuery({
+                queryKey: ["relay-self"],
+                queryFn: ({ signal: selfSignal }) =>
+                  fetchRelaySelfPubkey(relayHttpBaseUrl(), {
+                    signal: selfSignal,
+                  }),
+                staleTime: RELAY_SELF_STALE_MS,
+              }),
+            queryEvents: (filter) => queryEvents(relayWsUrl(), filter),
+            signal,
+          }),
     initialData: preview ? mockRefs : undefined,
+    enabled: preview || enabled,
     staleTime: 60_000,
   });
 }

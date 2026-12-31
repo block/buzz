@@ -425,6 +425,7 @@ web:
 # Run web lint and format checks
 web-check:
     cd {{web_dir}} && pnpm check
+    cd {{web_dir}} && pnpm test:unit
 
 # Fix web lint and format issues
 web-fix:
