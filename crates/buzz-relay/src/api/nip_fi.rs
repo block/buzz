@@ -2300,6 +2300,7 @@ pub(crate) mod route_integration_tests {
         config.nip_fi = NipFiRelayConfig {
             enforce_percent: 0,
             profile_policies: Vec::new(),
+            device_dm_services: Default::default(),
             accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
@@ -5794,6 +5795,7 @@ pub(crate) mod route_integration_tests {
             config.nip_fi = NipFiRelayConfig {
                 enforce_percent: 0,
                 profile_policies: Vec::new(),
+                device_dm_services: Default::default(),
                 accept_shadow_disconnects: false,
                 source: Default::default(),
                 mode: NipFiMode::Shadow,

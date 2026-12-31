@@ -2869,6 +2869,7 @@ mod tests {
         config.nip_fi = NipFiRelayConfig {
             enforce_percent: 0,
             profile_policies: Vec::new(),
+            device_dm_services: Default::default(),
             accept_shadow_disconnects: false,
             source: Default::default(),
             mode,
@@ -4774,6 +4775,7 @@ mod tests {
         config.nip_fi = NipFiRelayConfig {
             enforce_percent: 0,
             profile_policies: Vec::new(),
+            device_dm_services: Default::default(),
             accept_shadow_disconnects: false,
             source: Default::default(),
             mode: NipFiMode::Enforce,
