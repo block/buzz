@@ -297,6 +297,11 @@ async fn store_role_grant(
                 "kind:30181 never stores replay-only".into(),
             ))
         }
+        ParameterizedReplaceStatus::AlreadyExists => {
+            return Err(DbError::InvalidData(
+                "kind:30181 never stores create-only".into(),
+            ))
+        }
     };
     Ok(GrantWrite::Refused(refusal))
 }

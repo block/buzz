@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use nostr::Event;
 use uuid::Uuid;
 
+use crate::store::replaceable::{workflow_d_tag_matches, workflow_uuid_hex};
 use crate::CommunityTx;
 use crate::{Db, DbError, Result, Scope};
 
@@ -21,9 +22,11 @@ pub struct WorkflowDeletionOutcome {
 impl Db {
     /// Delete an authorized workflow coordinate and its definition atomically.
     ///
-    /// Shares the replacement lock with definition saves. A deletion older than
-    /// the live definition is a no-op. Missing projections are tolerated so a
-    /// retry can remove definitions left behind by older relay versions.
+    /// Covers every spelling of a UUID `d` tag, since they all name the one
+    /// executable workflow. Shares the replacement lock with definition saves.
+    /// A deletion older than the live definition is a no-op. Missing projections
+    /// are tolerated so a retry can remove definitions left behind by older
+    /// relay versions.
     /// Reports committed changes independently of the optional workflow channel.
     /// No tombstone is retained: clients may intentionally publish backdated definitions.
     ///
@@ -115,15 +118,18 @@ async fn delete_workflow_in_transaction(
     )
     .await?;
 
-    let head: Option<DateTime<Utc>> = sqlx::query_scalar(
+    let workflow_uuid = workflow_uuid_hex(d_tag);
+    let head: Option<DateTime<Utc>> = sqlx::query_scalar(concat!(
         "SELECT created_at FROM events WHERE community_id = $1 AND kind = $2 \
-             AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
-             ORDER BY created_at DESC LIMIT 1",
-    )
+             AND pubkey = $3 AND ",
+        workflow_d_tag_matches!(),
+        " AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    ))
     .bind(community_id.as_uuid())
     .bind(KIND_WORKFLOW_DEF as i32)
     .bind(owner_pubkey)
     .bind(d_tag)
+    .bind(workflow_uuid.as_deref())
     .fetch_optional(tx.conn())
     .await?;
     if head.is_some_and(|created_at| created_at > cutoff) {
@@ -154,14 +160,17 @@ async fn delete_workflow_in_transaction(
         Some(id) => Some(delete_workflow_with_children(tx, id).await?),
         None => None,
     };
-    let definitions = sqlx::query(
+    let definitions = sqlx::query(concat!(
         "UPDATE events SET deleted_at = NOW() WHERE community_id = $1 AND kind = $2 \
-             AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL AND created_at <= $5",
-    )
+             AND pubkey = $3 AND ",
+        workflow_d_tag_matches!(),
+        " AND deleted_at IS NULL AND created_at <= $6",
+    ))
     .bind(community_id.as_uuid())
     .bind(KIND_WORKFLOW_DEF as i32)
     .bind(owner_pubkey)
     .bind(d_tag)
+    .bind(workflow_uuid.as_deref())
     .bind(cutoff)
     .execute(tx.conn())
     .await?;
