@@ -616,6 +616,20 @@ rejection, before authentication).
   Returns `409` if the target is config-backed.
 - `DELETE /api/admin/v1/operators/:pubkey`
   Returns `409` if the target is config-backed.
+- `POST /api/admin/v1/channel-owners?communityHost=<host>`
+  Body: `{"pubkey": "<hex>", "channelId": "<uuid>" | "channelName": "<name>", "requestId": "<uuid>", "reason": "<text>"?}`
+  Makes a person an owner of a channel: promotes a current member or adds
+  them as owner. Give exactly one of `channelId` and `channelName`
+  (`400 invalid_channel` otherwise); a malformed `pubkey` is
+  `400 invalid_pubkey`. Explicit operators only. Returns `200` with
+  `{"actionId", "channelId", "priorRole", "replayed"}`; repeating a
+  `requestId` returns the stored receipt with `replayed: true`, and reusing
+  it for a different request is `409 request_id_conflict`. Refusals: `404
+  channel_not_found` when no grantable channel has the name, `404
+  user_not_found` for a key with no user record, `409 channel_excluded`
+  for a missing or excluded `channelId`, and `409` for an ambiguous name or a receiver who is an agent,
+  banned, relay staff, or already an owner. `buzz-admin channel-owner`
+  signs and sends it.
 - `GET /api/admin/v1/agents/:pubkey/rate-tier`
 - `PUT /api/admin/v1/agents/:pubkey/rate-tier`
   Body: `{"tier": "standard|elevated|platform"}`
