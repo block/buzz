@@ -103,6 +103,11 @@ scope-lint-check:
     cargo run -q -p buzz-scope-lint -- crates/buzz-db
     cargo run -q -p buzz-scope-lint -- crates/buzz-relay
 
+# Fail when schema/schema.sql does not describe the schema that migrations/
+# build. Starts its own throwaway Postgres container.
+check-schema-drift:
+    ./scripts/check-schema-drift.sh
+
 # Fail when a migration or a desired-state schema file breaks a rule in
 # docs/database.md: migration timestamp naming, new triggers, functions or
 # foreign keys, data writes, a missing lock_timeout, community_id keys, or

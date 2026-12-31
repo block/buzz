@@ -352,6 +352,8 @@ jobs:
           VALUES ('00000000-0000-4000-8000-00000000c0de', 'localhost:3000')
           ON CONFLICT (lower(host)) DO NOTHING
           ;"
+      - name: Assert schema/schema.sql matches migrations/
+        run: ./scripts/check-schema-drift.sh
       - name: Git default-branch route and clone regressions
         env:
           # The preceding step already applied and reconciled schema/schema.sql.

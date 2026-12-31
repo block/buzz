@@ -46,10 +46,10 @@ CREATE TABLE community_deletion_requests (
     aborted_at TIMESTAMPTZ,
     completed_at TIMESTAMPTZ,
     CHECK ((blocked_at IS NULL) = (blocked_reason IS NULL)),
+    CHECK ((inventory_frozen_at IS NULL) = (inventory_digest IS NULL)),
     CHECK ((stage = 'aborted') = (aborted_at IS NOT NULL)),
     CHECK ((aborted_at IS NULL) = (aborted_by IS NULL)),
     CHECK ((aborted_at IS NULL) = (abort_reason IS NULL)),
-    CHECK ((inventory_frozen_at IS NULL) = (inventory_digest IS NULL)),
     CONSTRAINT community_deletion_owner_provenance CHECK (
         (request_origin = 'operator'
             AND owner_pubkey IS NULL
