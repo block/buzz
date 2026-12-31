@@ -84,6 +84,16 @@ pub(super) struct Principal {
     pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
 
+impl Principal {
+    pub(super) fn authorization_failure(&self, class: DenialClass, error: Error) -> Error {
+        if self.token_owner.is_some() {
+            Error::Admission(Box::new(crate::nip_fi_core::http_denial(class)))
+        } else {
+            error
+        }
+    }
+}
+
 pub(super) async fn authorize(
     state: &Arc<AppState>,
     slot: &crate::access::AccessSlot,
