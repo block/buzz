@@ -270,6 +270,8 @@ async fn git_owner_boundaries() {
             git_ref: "refs/heads/main".into(),
             head: tip.clone(),
             base: base.clone(),
+            context: Default::default(),
+            merge: None,
             body: EvidenceBody::Approval { approved: true },
         }
         .builder()

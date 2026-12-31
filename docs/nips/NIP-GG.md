@@ -57,8 +57,10 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
   resolved to.
 - Content is JSON of at most 65,536 bytes. A relay MUST reject content with a
   duplicate object key at any depth, an unknown field, an unknown `type` or
-  `op`, or a `version` other than `1`. Two clients must never read different
-  meanings from the same bytes.
+  `op`, or a `version` not defined for that kind and body type. Version `2`
+  is for `9061` check runs (`check_run`) only. Checks without a run (`check`),
+  approvals and other client commands use version `1`. Two clients must
+  never read different meanings from the same bytes.
 - Each named tag appears exactly once with exactly one value. A relay MUST
   reject a missing, repeated or malformed one, and any tag not listed for the
   kind. The three client kinds may carry an optional NIP-OA `auth` tag.
@@ -66,8 +68,14 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
   attestation under [NIP-OA](NIP-OA.md). The relay still applies the
   normal authorization checks, including any recorded owner link.
 - A relay MUST reject a command or evidence whose `created_at` is more than
-  120 seconds from its own clock. The exception is resubmitting an event it
-  already accepted, which it answers as accepted without applying it again.
+  120 seconds from its own clock, with two exceptions. Both exceptions
+  apply only within 15 minutes of the relay clock. Live ingest rejects
+  events outside that window. Within it, a relay MUST answer
+  `OK true` for an event it already accepted. It MUST also answer `OK true`
+  for a check status that repeats a recorded status or reports `pending`
+  after a terminal status for the same producer, check, bound subject and
+  run, even if the event ID is new. Neither exception appends an audit row
+  or applies the event again.
 - The relay MUST reject all three client kinds from a credential that is
   limited to particular channels.
 
@@ -146,7 +154,7 @@ requirement must then pass:
 | `{"type":"no_delete"}` | Deletion is refused |
 | `{"type":"review","count":N,"group":null}` | N distinct human approvals (1-128) |
 | `{"type":"fresh_target","required":true\|false}` | Whether approvals must have seen the current tip. Strict when absent; at most one per rule |
-| `{"type":"check","name":"<check>"}` | The newest result from a trusted producer of that check passed |
+| `{"type":"check","name":"<check>","context":"commit\|target\|merge","producer":"<key>"}` | A current run of that check passed, from the producers below. `context` defaults to `commit`; `producer` is optional |
 | `{"type":"codeowners"}` | Reserved |
 
 Limits: at most 128 rules, each with 1-32 patterns and 1-32 requirements,
@@ -231,22 +239,52 @@ A signed statement about one exact change: an approval, or a check result.
 ```
 
 `ref` is an exact ref, with no `*`. `head` and `base` are commit IDs of the
-same length, 40 or 64 lowercase hex. The body is one of these:
+same length, 40 or 64 lowercase hex. An approval is version 1:
 
 - `{"type":"approval","approved":true|false}`. `false` withdraws this
   signer's approval of the subject.
-- `{"type":"check","name":"<check>","passed":true|false}`. `false`
-  supersedes an earlier pass from this signer.
+
+A version 2 check result names one run of the check:
+
+- `{"type":"check_run","name":"<check>","run":N,"status":"pending|passed|failed"}`.
+  `run` is the producer's own sequence for this check and subject, 1 to
+  2^53−1; a higher run supersedes a lower one. A terminal status is final
+  for its run.
+
+A version 2 event also carries `["context","commit|target|merge"]`, and
+exactly in `merge` context `["merge","<merge commit ID>"]`, with the same
+length as `head`. A check result's `head` and `merge` are never all zeros;
+`base` is all zeros when the update creates the ref. The context says which fields the result binds, and only
+those are judged when the change lands:
+
+| Context | Binds | Signed provenance only |
+|---------|-------|------------------------|
+| `commit` | `head` | `ref`, `base` |
+| `target` | `head`, `ref`, `base` | |
+| `merge` | `merge`, `ref`, `base` | `head` |
+
+A version 1 `check` body (`{"type":"check","name":...,"passed":...}`) is
+also accepted during the transition. The relay reads each as a
+`commit` result in a run of its own, ordered by when it was accepted and
+older than any version 2 run.
 
 Evidence carries no claim about the signer's role or trust. The relay
-decides when the change lands: an approval counts only from an eligible
-human reviewer, and a check result only from a key the current `trusted`
-document lists for that name. An approval counts only while it is the
-signer's newest statement for the same ref, head and base. A check result
-counts for its head on any ref and base in the repository, while it is the
-newest result for that name from a trusted producer. The signer must be able
-to read the repository. Accepted evidence is private audit data and is never
-served as an event.
+decides when the change lands. An approval counts only from an eligible
+human reviewer, and only while it is the signer's newest statement for the
+same ref, head and base. For check results, the relay keeps one current run
+per producer, check and bound subject: the highest it has accepted, never
+the newest to arrive. A run passed when it has a `passed` statement. A
+`check` requirement's producers are the keys the current `trusted` document
+lists for the name, narrowed to `producer` when the rule names one. It is
+met when some producer's current run passed and no producer's current run is
+pending or failed. With a `producer`, no other key can satisfy or block it.
+A requirement with no producer is unmet.
+
+The relay accepts a lower run's statements as history; they never count. A
+statement that repeats a run's status, or a `pending` after its terminal
+status, is accepted and changes nothing. A terminal status that contradicts
+the run's is refused. The signer must be able to read the repository.
+Accepted evidence is private audit data and is never served as an event.
 
 ## Git grant command (`kind:9062`)
 
@@ -320,7 +358,8 @@ A relay that implements this NIP:
 - MUST apply each command atomically with its audit entry. If the entry
   cannot be written, nothing changes and the client gets an error.
 - MUST answer `OK true` for an accepted event, or for a resubmission of an
-  event already accepted, and `OK false` with a reason otherwise. A
+  event already accepted, and `OK false` with a reason otherwise. Live
+  resubmissions are also subject to the 15-minute clock limit above. A
   `conflict:` reason means `prev` no longer names the head: read it again.
 - MUST NOT return a `9060`, `9061` or `9062` from any read, or deliver one
   live.

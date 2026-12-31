@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use buzz_core::git_perms::{Denial, RefPattern, RefUpdate, UpdateKind};
 use buzz_core::governance::{
-    effective_labels, Body, Document, DocumentId, EvidenceBody, GrantAction, LabelDefinition,
-    RepoCoordinate, Requirement, Rule as DocRule,
+    effective_labels, Body, CheckContext, CheckStatus, Document, DocumentId, EvidenceBody,
+    GrantAction, LabelDefinition, RepoCoordinate, Requirement, Rule as DocRule,
 };
-use buzz_db::git_evidence::EvidenceRow;
+use buzz_db::git_evidence::{EvidenceRow, WantedCheck};
 use buzz_db::git_land;
 use buzz_db::{CommunityTx, DbError};
 use buzz_git_gate as gate;
@@ -128,14 +128,24 @@ pub(super) struct Counted {
     pub command: Option<buzz_conformance::git_land::Command>,
     /// Approvals that fill a human slot for this ref change.
     pub evidence: BTreeSet<String>,
-    /// The newest trusted passing result for each check its rules require.
+    /// The passed statements of current runs its check rules rely on.
     pub checks: BTreeSet<String>,
+}
+
+/// What check evaluation read for a push: each ref's effective check
+/// requirements, and every check row the land read.
+#[derive(Debug, Clone, Default)]
+pub(super) struct CheckInputs {
+    pub requirements: BTreeMap<String, Vec<(String, CheckContext, BTreeSet<String>)>>,
+    pub statements: Vec<EvidenceRow>,
 }
 
 /// The governed verdict for a push, with what each ref relied on.
 pub(super) struct Decision {
     pub verdict: Result<(), Vec<Denial>>,
     pub counted: BTreeMap<String, Counted>,
+    /// What check evaluation read, for the trace.
+    pub checks: CheckInputs,
     /// The governance heads in force (`None`: the change consults none).
     pub heads: Option<Heads>,
 }
@@ -163,6 +173,7 @@ pub(super) async fn push(
     brought: Option<&[Vec<String>]>,
     scan: gate::Scan,
     attested: bool,
+    trace_checks: bool,
 ) -> Result<Decision, axum::response::Response> {
     let legacy = match authority.role {
         Some(role) => buzz_core::git_perms::evaluate_push(updates, role, &authority.rules),
@@ -184,6 +195,7 @@ pub(super) async fn push(
         scan,
         authority.open,
         attested,
+        trace_checks,
     )
     .await
     .map_err(|e| {
@@ -204,18 +216,15 @@ pub(super) async fn push(
     Ok(Decision {
         verdict,
         counted: governed.counted,
+        checks: governed.checks,
         heads: governed.heads,
     })
 }
 
-fn evidence_subject<'a>(
-    policy: &'a Policy,
-    update: &'a RefUpdate,
-) -> Option<buzz_db::git_evidence::DecisionSubject<'a>> {
-    if update.new_oid == ZERO_OID {
-        return None;
-    }
-    let rules = policy
+/// The rules in force for `update`'s ref: the floor's for the repo's labels,
+/// then the repo's own.
+fn rules_for<'a>(policy: &'a Policy, update: &'a RefUpdate) -> impl Iterator<Item = &'a DocRule> {
+    policy
         .floor
         .value
         .0
@@ -231,20 +240,55 @@ fn evidence_subject<'a>(
                 .iter()
                 .filter_map(|p| RefPattern::parse(p).ok())
                 .any(|p| p.matches(&update.ref_name))
-        });
-    let mut reviews = false;
-    let mut checks = BTreeMap::new();
-    for requirement in rules.flat_map(|r| &r.require) {
-        match requirement {
-            Requirement::Review { .. } => reviews = true,
-            Requirement::Check { name } => {
-                if let Some(keys) = policy.trusted.value.get(name) {
-                    checks.insert(name.as_str(), keys);
-                }
-            }
-            _ => {}
-        }
+        })
+}
+
+/// Each check `update`'s rules require, with the keys whose results count:
+/// the trusted keys for the name, narrowed to the rule's pin. A check with
+/// none stays required, and is unmet.
+fn required_checks<'a>(policy: &'a Policy, update: &'a RefUpdate) -> Vec<WantedCheck<'a>> {
+    let mut checks: Vec<_> = rules_for(policy, update)
+        .flat_map(|r| &r.require)
+        .filter_map(|requirement| match requirement {
+            Requirement::Check {
+                name,
+                context,
+                producer,
+            } => Some(WantedCheck {
+                name,
+                context: *context,
+                producers: policy
+                    .trusted
+                    .value
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .filter(|k| producer.as_ref().is_none_or(|p| p == *k))
+                    .map(String::as_str)
+                    .collect(),
+            }),
+            _ => None,
+        })
+        .collect();
+    checks.sort();
+    checks.dedup();
+    checks
+}
+
+fn evidence_subject<'a>(
+    policy: &'a Policy,
+    update: &'a RefUpdate,
+) -> Option<buzz_db::git_evidence::DecisionSubject<'a>> {
+    if update.new_oid == ZERO_OID {
+        return None;
     }
+    let reviews = rules_for(policy, update)
+        .flat_map(|r| &r.require)
+        .any(|r| matches!(r, Requirement::Review { .. }));
+    let checks: Vec<_> = required_checks(policy, update)
+        .into_iter()
+        .filter(|c| !c.producers.is_empty())
+        .collect();
     (reviews || !checks.is_empty()).then_some(buzz_db::git_evidence::DecisionSubject {
         head: &update.new_oid,
         base: &update.old_oid,
@@ -269,6 +313,7 @@ pub(super) async fn decide(
     scan: gate::Scan,
     open: bool,
     attested: bool,
+    trace_checks: bool,
 ) -> Result<Decision, DbError> {
     let policy = read_policy(tx, repo).await?;
     let subjects: Vec<_> = updates
@@ -321,9 +366,29 @@ pub(super) async fn decide(
         };
         vec![prior; updates.len()]
     };
-    assemble(
+    let mut decision = assemble(
         &policy, repo, &pusher, updates, &authors, scan, &rows, &approvers, open, attested,
-    )
+    )?;
+    if trace_checks {
+        decision.checks.requirements = updates
+            .iter()
+            .map(|u| {
+                let wanted = required_checks(&policy, u)
+                    .into_iter()
+                    .map(|c| {
+                        let keys = c.producers.into_iter().map(String::from).collect();
+                        (c.name.to_string(), c.context, keys)
+                    })
+                    .collect();
+                (u.ref_name.clone(), wanted)
+            })
+            .collect();
+        decision.checks.statements = rows
+            .into_iter()
+            .filter(|row| !matches!(row.evidence.body, EvidenceBody::Approval { .. }))
+            .collect();
+    }
+    Ok(decision)
 }
 
 /// The pusher as the land read it.
@@ -369,6 +434,7 @@ fn assemble(
     attested: bool,
 ) -> Result<Decision, DbError> {
     let mut ids = Interner::default();
+    let mut post_seqs = Vec::new();
     let mut trusted = Vec::new();
     for (name, keys) in &policy.trusted.value {
         for key in keys {
@@ -437,16 +503,44 @@ fn assemble(
     let mut posts = Vec::new();
     for row in rows {
         let e = &row.evidence;
-        if let EvidenceBody::Check { name, passed } = &e.body {
-            posts.push(gate::Post {
-                by: ids.key(&row.actor),
-                check: ids.check(name),
-                head: ids.oid(&e.head),
-                pass: *passed,
-                seq: u64::try_from(row.seq)
-                    .map_err(|_| DbError::InvalidData("invalid evidence sequence".into()))?,
-            });
-        }
+        let seq = u64::try_from(row.seq)
+            .map_err(|_| DbError::InvalidData("invalid evidence sequence".into()))?;
+        // A stored version 1 result is a run of its own, ordered by its
+        // audit sequence and older than every signed run.
+        let (name, signed, run, status) = match &e.body {
+            EvidenceBody::Approval { .. } => continue,
+            EvidenceBody::Check { name, passed } => {
+                let status = if *passed {
+                    gate::Status::Passed
+                } else {
+                    gate::Status::Failed
+                };
+                (name, false, seq, status)
+            }
+            EvidenceBody::CheckRun { name, run, status } => (
+                name,
+                true,
+                *run,
+                match status {
+                    CheckStatus::Pending => gate::Status::Pending,
+                    CheckStatus::Passed => gate::Status::Passed,
+                    CheckStatus::Failed => gate::Status::Failed,
+                },
+            ),
+        };
+        posts.push(gate::Post {
+            by: ids.key(&row.actor),
+            check: ids.check(name),
+            context: context(e.context),
+            git_ref: ids.git_ref(&e.git_ref),
+            head: ids.oid(&e.head),
+            base: ids.oid(&e.base),
+            merge: e.merge.as_deref().map_or(gate::NO_COMMIT, |m| ids.oid(m)),
+            signed,
+            run,
+            status,
+        });
+        post_seqs.push(seq);
     }
     let (mut approvals, mut approval_seqs) = (Vec::new(), Vec::new());
     for row in latest_approvals(rows) {
@@ -493,7 +587,7 @@ fn assemble(
         approvals,
         posts,
     };
-    let counted = counted(&input, updates, &approval_seqs);
+    let counted = counted(&input, updates, &approval_seqs, &post_seqs);
     let verdict = if gate::decide(&input) {
         Ok(())
     } else {
@@ -538,8 +632,17 @@ fn assemble(
     Ok(Decision {
         verdict,
         counted,
+        checks: CheckInputs::default(),
         heads,
     })
+}
+
+fn context(c: CheckContext) -> gate::Context {
+    match c {
+        CheckContext::Commit => gate::Context::Commit,
+        CheckContext::Target => gate::Context::Target,
+        CheckContext::Merge => gate::Context::Merge,
+    }
 }
 
 /// The gate's view of a key from the facts read under the land's locks.
@@ -630,6 +733,8 @@ fn expand(
                 scope,
                 n,
                 check,
+                context: gate::Context::Commit,
+                pin: gate::NO_PIN,
             };
             if patterns.len() != rule.refs.len() {
                 out.push(mk(gate::Req::Unknown, 0, 0));
@@ -649,10 +754,15 @@ fn expand(
                     // No reviewer-group input yet.
                     Requirement::Review { group: Some(_), .. } => mk(gate::Req::Unknown, 0, 0),
                     Requirement::FreshTarget { .. } => continue,
-                    Requirement::Check { name } => {
-                        let check = ids.check(name);
-                        mk(gate::Req::Check, 0, check)
-                    }
+                    Requirement::Check {
+                        name,
+                        context: c,
+                        producer,
+                    } => gate::Rule {
+                        context: context(*c),
+                        pin: producer.as_deref().map_or(gate::NO_PIN, |k| ids.key(k)),
+                        ..mk(gate::Req::Check, 0, ids.check(name))
+                    },
                     // Owners from the old tree are not resolved yet; an
                     // empty owner list would pass vacuously.
                     Requirement::Codeowners => mk(gate::Req::Unknown, 0, 0),
@@ -670,6 +780,7 @@ fn counted(
     input: &gate::Input,
     updates: &[RefUpdate],
     approval_seqs: &[i64],
+    post_seqs: &[u64],
 ) -> BTreeMap<String, Counted> {
     let mut out = BTreeMap::new();
     for (u, c) in updates.iter().zip(&input.cmds) {
@@ -688,7 +799,7 @@ fn counted(
             .collect();
         let checks = (0..input.posts.len())
             .filter(|&j| gate::credits_post(input, c, j))
-            .map(|j| input.posts[j].seq.to_string())
+            .map(|j| post_seqs[j].to_string())
             .collect();
         let command = buzz_conformance::git_land::Command::Push {
             create: c.old == gate::NO_COMMIT,

@@ -28,5 +28,6 @@ CREATE INDEX idx_audit_governance_command ON audit_log (community_id, object_id,
 CREATE INDEX idx_audit_git_landed ON audit_log (community_id, object_id) WHERE action = 'git_landed';
 
 CREATE INDEX idx_audit_git_evidence_head ON audit_log (community_id, ((detail->'evidence')->>'repo'), ((detail->'evidence')->>'head'), seq) WHERE action = 'git_evidence';
+CREATE INDEX idx_audit_git_evidence_merge ON audit_log (community_id, ((detail->'evidence')->>'repo'), ((detail->'evidence')->>'merge'), seq) WHERE action = 'git_evidence';
 CREATE INDEX idx_audit_git_evidence_event ON audit_log (community_id, object_id) WHERE action = 'git_evidence';
 CREATE INDEX idx_audit_git_receipts ON audit_log (community_id, object_id, seq DESC) WHERE action::text IN ('git_landed','git_refused');
