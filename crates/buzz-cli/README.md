@@ -357,12 +357,28 @@ gets `artifact auth kind mismatch`.
 `BUZZ_PRIVATE_KEY`, or the desktop signer). The desktop signer signs only for
 its bound relay origin, so a separate admin host needs an explicit operator key. Each call is one NIP-98 request
 with no automatic retry. `--origin` (or `BUZZ_OPERATOR_ORIGIN`) is the base
-origin, without a path; `--api` picks which API to call:
+origin, without a path; `--api` picks the mount:
 
-- `--api operator` (default): the relay's `RELAY_OPERATOR_API_ORIGIN`. Policy
-  reads need this one.
-- `--api admin`: the relay's `BUZZ_ADMIN_HOST`. Backfill controls need this
-  one.
+- `--api operator` (default): `{origin}/operator/commands`, with the relay's
+  `RELAY_OPERATOR_API_ORIGIN` as the origin.
+- `--api admin`: `{origin}/api/admin/v1/commands`, with the relay's
+  `BUZZ_ADMIN_HOST` as the origin. Backfill controls need this one.
+
+Operator actions go through commands. `propose <kind>` creates one; with one
+required signer it runs now, with two it waits for a second operator's
+`approve <id>`. Kinds: `operator-upsert`, `operator-remove`,
+`service-operator-grant`, `service-operator-revoke`, `signer-mode`,
+`backfill-start`, `nip-fi-policy enable|disable --request <file>`,
+`membership-policy close|open`, `community-transfer`,
+`community-deletion-approve`, `user-deletion-approve`, `channel-rename` and
+`channel-owner-grant`.
+Each propose takes `--id <uuid>` and prints the ID it uses (a new one when
+omitted); after a lost response, re-run it with that `--id` to replay the
+stored command. `channel-rename` sends a kind:9002 signed by whichever
+operator completes it. `channel-owner-grant` needs both `--channel-id` and
+`--channel-name`; the relay refuses it if the channel's name no longer
+matches. `cancel <id>`, `show <id>` and `list` (pending
+commands) complete the set.
 
 `backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`
 calls `/api/admin/v1/backfills` directly (see `docs/data-backfills.md`).
@@ -374,7 +390,8 @@ for `applied`, 10 `pending`, 11 `superseded`, 12 `unavailable`.
 
 ```sh
 buzz operator --origin https://operator.example.org \
-  nip-fi-policy status --community-id <uuid> --host team.example.org
+  propose operator-upsert --pubkey <hex> --role moderator
+buzz operator --origin https://operator.example.org approve <id>
 buzz operator --api admin --origin https://admin.example.org backfill list
 ```
 

@@ -174,7 +174,7 @@ fn validate_domain_labels(domain: &str) -> Result<(), String> {
 /// Normalize and validate a host supplied to read-only operator endpoints.
 ///
 /// Unlike create, availability checks may accept non-canonical but normalizable
-/// authority values (uppercase host, trailing dot, default port) so kgoose can
+/// authority values (uppercase host, trailing dot, default port) so the service operator can
 /// ask the relay for the canonical spelling before creating. Schemes, paths,
 /// userinfo, whitespace/control characters, and oversized values are still
 /// rejected.
@@ -389,6 +389,12 @@ pub(crate) async fn provision_community(
             }
             buzz_db::relay_members::ProvisionOwnerResult::DeletionPending => {
                 return Err("owner_conflict: community deletion is pending".to_string());
+            }
+            buzz_db::relay_members::ProvisionOwnerResult::DualControlRequired => {
+                return Err(format!(
+                    "dual_control_required: {}",
+                    crate::api::commands::DUAL_CONTROL_REQUIRED
+                ));
             }
         }
         fan_out_membership_snapshot(state, record.id, &record.host, write.snapshot).await;

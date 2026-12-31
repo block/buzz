@@ -421,7 +421,12 @@ async fn mutate(
         // Conservatively require a surviving DB operator: local CLI environment
         // is not evidence of the configuration on every serving relay.
         if !crate::store::relay_operators::remove_in_transaction(
-            tx, &target, &actor, false, request,
+            tx,
+            &target,
+            &actor,
+            false,
+            request,
+            &[],
         )
         .await?
         {

@@ -75,8 +75,10 @@ Both use the same operator origin and NIP-98 signature as the `joined` route.
 closes a community to non-members (`false` reopens it) and drops this pod's
 live non-member sessions; other pods drop theirs on their next sweep.
 `GET /operator/communities/membership-policy?community_id=<uuid>&expected_host=<host>`
-returns the stored and effective setting. `buzz-admin membership-policy` wraps
-both (`close`, `open`, `status`). Open communities do not add users to
+returns the stored and effective setting; `buzz operator --origin <operator origin>
+membership-policy status --community-id <uuid> --host <host>` reads it. `buzz operator --origin <operator origin> propose membership-policy close|open
+--community-id <uuid> --host <host>` sends the POST as an operator command;
+read the setting with `membership-policy status`. Open communities do not add users to
 `relay_members`, so closing one drops everyone not on the roster: add members
 first.
 
@@ -628,8 +630,11 @@ rejection, before authentication).
   channel_not_found` when no grantable channel has the name, `404
   user_not_found` for a key with no user record, `409 channel_excluded`
   for a missing or excluded `channelId`, and `409` for an ambiguous name or a receiver who is an agent,
-  banned, relay staff, or already an owner. `buzz-admin channel-owner`
-  signs and sends it.
+  banned, relay staff (including a service operator), or already an owner.
+  When the relay requires two operators, a new request is `409
+  dual_control_required` and a stored one still returns its receipt; grant
+  through `buzz operator propose channel-owner-grant` instead (see
+  [`docs/operator-dual-control.md`](../operator-dual-control.md)).
 - `GET /api/admin/v1/agents/:pubkey/rate-tier`
 - `PUT /api/admin/v1/agents/:pubkey/rate-tier`
   Body: `{"tier": "standard|elevated|platform"}`

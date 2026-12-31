@@ -41,6 +41,43 @@ pub(super) struct GrantBody {
     reason: Option<String>,
 }
 
+/// The status, code and message of a refused grant, shared with the
+/// `channel_owner_grant` operator command.
+pub(crate) fn refusal_answer(
+    refusal: OwnerGrantRefusal,
+) -> (StatusCode, &'static str, &'static str) {
+    let conflict = StatusCode::CONFLICT;
+    match refusal {
+        OwnerGrantRefusal::ChannelNotGrantable => (
+            conflict,
+            "channel_excluded",
+            "the channel is missing, archived, or a DM, group, Solo, workflow or system channel",
+        ),
+        OwnerGrantRefusal::ChannelNameMismatch => (
+            conflict,
+            "channel_name_mismatch",
+            "the channel is no longer named as the command says",
+        ),
+        OwnerGrantRefusal::NoUserRecord => (
+            StatusCode::NOT_FOUND,
+            "user_not_found",
+            "this key has no user record in the community",
+        ),
+        OwnerGrantRefusal::Agent => (conflict, "receiver_is_agent", "the receiver is an agent"),
+        OwnerGrantRefusal::Banned => (conflict, "receiver_banned", "the receiver is banned"),
+        OwnerGrantRefusal::AlreadyOwner => (
+            conflict,
+            "already_owner",
+            "the receiver already owns the channel",
+        ),
+        OwnerGrantRefusal::Staff => (
+            conflict,
+            "target_is_staff",
+            "target is relay staff; an operator must remove them from staff first",
+        ),
+    }
+}
+
 fn conflict(code: &'static str, message: &str) -> ApiError {
     ApiError {
         status: StatusCode::CONFLICT,
@@ -98,6 +135,12 @@ pub(super) async fn grant(
         Some(stored) => stored,
         None => {
             let validated: Result<Uuid, Result<Response, ApiError>> = async {
+                crate::api::commands::require_single(
+                    &state,
+                    crate::api::commands::Action::ChannelOwnerGrant,
+                )
+                .await
+                .map_err(|refusal| Ok(super::error::nested(refusal)))?;
                 let channel_id = match selector {
                     ChannelSelector::Id(id) => id,
                     ChannelSelector::Name(name) => resolve_name(&state, community, name)
@@ -110,18 +153,22 @@ pub(super) async fn grant(
             }
             .await;
             match validated {
-                Ok(channel_id) => {
-                    state
-                        .db
-                        .grant_channel_owner(
-                            Scope::Channel(community, channel_id),
-                            &OwnerGrantInput {
-                                request,
-                                channel_id,
-                            },
-                        )
-                        .await?
-                }
+                Ok(channel_id) => match state
+                    .db
+                    .grant_channel_owner(
+                        Scope::Channel(community, channel_id),
+                        &OwnerGrantInput {
+                            request,
+                            channel_id,
+                        },
+                    )
+                    .await
+                {
+                    Err(buzz_db::DbError::DualControlRequired) => {
+                        return Err(ApiError::dual_control_required())
+                    }
+                    outcome => outcome?,
+                },
                 // A concurrent copy of this request may have committed
                 // since the first lookup; its receipt wins over the refusal.
                 Err(refusal) => match state
@@ -145,26 +192,12 @@ pub(super) async fn grant(
             ))
         }
         OwnerGrant::Refused(refusal) => {
-            return Err(match refusal {
-                OwnerGrantRefusal::ChannelNotGrantable => conflict(
-                    "channel_excluded",
-                    "the channel is missing, archived, or a DM, group, Solo, workflow or system channel",
-                ),
-                OwnerGrantRefusal::NoUserRecord => ApiError {
-                    status: StatusCode::NOT_FOUND,
-                    code: "user_not_found",
-                    message: "this key has no user record in the community".into(),
-                },
-                OwnerGrantRefusal::Agent => conflict("receiver_is_agent", "the receiver is an agent"),
-                OwnerGrantRefusal::Banned => conflict("receiver_banned", "the receiver is banned"),
-                OwnerGrantRefusal::AlreadyOwner => {
-                    conflict("already_owner", "the receiver already owns the channel")
-                }
-                OwnerGrantRefusal::Staff => conflict(
-                    "target_is_staff",
-                    "target is relay staff; an operator must remove them from staff first",
-                ),
-            })
+            let (status, code, message) = refusal_answer(refusal);
+            return Err(ApiError {
+                status,
+                code,
+                message: message.into(),
+            });
         }
     };
     Ok((
