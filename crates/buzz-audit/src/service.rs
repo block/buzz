@@ -3,7 +3,7 @@ use tracing::{debug, warn};
 
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
-use buzz_db::{AuditAppendError, AuditLog, AuditLogRow};
+use buzz_db::{AuditAppendError, AuditLog, AuditLogHead, AuditLogRow};
 
 use crate::{
     action::AuditAction,
@@ -19,6 +19,56 @@ use crate::{
 /// invariant is testable without a database.
 fn log_timestamp() -> DateTime<Utc> {
     to_storage_precision(Utc::now())
+}
+
+fn build_chain_entries(
+    community: CommunityId,
+    head: Option<AuditLogHead>,
+    entries: &[NewAuditEntry],
+    created_at: DateTime<Utc>,
+) -> Result<Vec<AuditEntry>, AuditError> {
+    if entries.iter().any(|entry| entry.community_id != community) {
+        return Err(AuditError::Admission(buzz_db::DbError::AccessDenied(
+            "audit community mismatch".into(),
+        )));
+    }
+    let (mut prev_seq, mut prev_hash) = match head {
+        Some(head) => (head.seq, Some(head.hash)),
+        None => (0, None),
+    };
+    let mut built = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let seq = prev_seq.checked_add(1).ok_or_else(|| {
+            AuditError::Database(buzz_db::DbError::InvalidData(
+                "audit sequence number overflow".into(),
+            ))
+        })?;
+        let mut audit_entry = AuditEntry {
+            community_id: *community.as_uuid(),
+            seq,
+            hash_version: CURRENT_HASH_VERSION,
+            hash: Vec::new(),
+            prev_hash,
+            action: entry.action.clone(),
+            actor_pubkey: entry.actor_pubkey.clone(),
+            object_id: entry.object_id.clone(),
+            detail: entry.detail.clone(),
+            created_at,
+        };
+        audit_entry.hash = compute_hash(&audit_entry)?.to_vec();
+        prev_seq = seq;
+        prev_hash = Some(audit_entry.hash.clone());
+        built.push(audit_entry);
+    }
+    Ok(built)
+}
+
+fn map_append_error(error: AuditAppendError<AuditError>) -> AuditError {
+    match error {
+        AuditAppendError::Admission(e) => AuditError::Admission(e),
+        AuditAppendError::Db(e) => AuditError::Database(e),
+        AuditAppendError::Build(e) => e,
+    }
 }
 
 /// Append-only, per-community hash-chain audit log.
@@ -53,36 +103,71 @@ impl AuditService {
         let row = self
             .log
             .append(community, |head| {
-                let (prev_seq, prev_hash) = match head {
-                    Some(head) => (head.seq, Some(head.hash)),
-                    None => (0, None), // community's first entry
-                };
-                let seq = prev_seq + 1;
-                let mut audit_entry = AuditEntry {
-                    // The stored row keys on the raw UUID; the typed
-                    // `CommunityId` on the input is the provenance fence.
-                    community_id: *community.as_uuid(),
-                    seq,
-                    hash_version: CURRENT_HASH_VERSION,
-                    hash: Vec::new(),
-                    prev_hash,
-                    action: entry.action,
-                    actor_pubkey: entry.actor_pubkey,
-                    object_id: entry.object_id,
-                    detail: entry.detail,
-                    created_at: log_timestamp(),
-                };
-                audit_entry.hash = compute_hash(&audit_entry)?.to_vec();
-                debug!(seq, "writing audit entry");
+                let mut built = build_chain_entries(
+                    community,
+                    head,
+                    std::slice::from_ref(&entry),
+                    log_timestamp(),
+                )?;
+                let audit_entry = built.pop().ok_or_else(|| {
+                    AuditError::Database(buzz_db::DbError::InvalidData(
+                        "audit chain build returned no entry".into(),
+                    ))
+                })?;
+                debug!(seq = audit_entry.seq, "writing audit entry");
                 Ok::<_, AuditError>(AuditLogRow::from(audit_entry))
             })
             .await
-            .map_err(|error| match error {
-                AuditAppendError::Admission(e) => AuditError::Admission(e),
-                AuditAppendError::Db(e) => AuditError::Database(e),
-                AuditAppendError::Build(e) => e,
-            })?;
+            .map_err(map_append_error)?;
         audit_entry_from_row(row)
+    }
+
+    /// Append a batch of entries to `community`'s chain in a single transaction.
+    ///
+    /// All entries must belong to `community`; any mismatch returns
+    /// [`AuditError::Admission`] before opening a transaction. An empty slice
+    /// returns `Ok(Vec::new())` without touching the database.
+    ///
+    /// Community admission precedes the transaction-scoped audit-chain lock.
+    /// The full contiguous hash chain is computed in memory against the locked
+    /// head and inserted in a single bulk `UNNEST` statement. Both locks are
+    /// released on commit or rollback, including a dropped future.
+    #[datastore_span(
+        name = "audit_log_batch",
+        system = "postgresql",
+        pool = "audit",
+        fields(batch_size = entries.len())
+    )]
+    pub async fn log_batch(
+        &self,
+        community: CommunityId,
+        entries: &[NewAuditEntry],
+    ) -> Result<Vec<AuditEntry>, AuditError> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        if entries.iter().any(|entry| entry.community_id != community) {
+            return Err(AuditError::Admission(buzz_db::DbError::AccessDenied(
+                "audit community mismatch".into(),
+            )));
+        }
+        let rows = self
+            .log
+            .append_batch(community, |head| {
+                let built = build_chain_entries(community, head, entries, log_timestamp())?;
+                if let (Some(first), Some(last)) = (built.first(), built.last()) {
+                    debug!(
+                        first_seq = first.seq,
+                        last_seq = last.seq,
+                        batch_size = built.len(),
+                        "writing audit entry batch"
+                    );
+                }
+                Ok::<_, AuditError>(built.into_iter().map(AuditLogRow::from).collect())
+            })
+            .await
+            .map_err(map_append_error)?;
+        rows.into_iter().map(audit_entry_from_row).collect()
     }
 
     /// Append to an already-admitted transaction, committing with its caller.
@@ -795,6 +880,105 @@ mod postgres_tests {
         ));
     }
 
+    #[test]
+    fn build_chain_entries_matches_sequential_single_builds() {
+        let id = Uuid::new_v4();
+        let community = CommunityId::from_uuid(id);
+        let ts = log_timestamp();
+        let inputs = vec![
+            NewAuditEntry {
+                community_id: community,
+                action: AuditAction::EventCreated,
+                actor_pubkey: Some(vec![0x01; 32]),
+                object_id: Some("evt-1".into()),
+                detail: serde_json::json!({"event_kind": 9, "n": 1}),
+            },
+            NewAuditEntry {
+                community_id: community,
+                action: AuditAction::EventCreated,
+                actor_pubkey: None,
+                object_id: None,
+                detail: serde_json::json!({}),
+            },
+            NewAuditEntry {
+                community_id: community,
+                action: AuditAction::ChannelCreated,
+                actor_pubkey: Some(vec![0x03; 32]),
+                object_id: Some("chan-3".into()),
+                detail: serde_json::json!({"name": "general"}),
+            },
+        ];
+
+        let batched = build_chain_entries(community, None, &inputs, ts).unwrap();
+        assert_eq!(batched.len(), 3);
+
+        let mut sequential = Vec::new();
+        let mut head: Option<AuditLogHead> = None;
+        for input in &inputs {
+            let mut one =
+                build_chain_entries(community, head.clone(), std::slice::from_ref(input), ts)
+                    .unwrap();
+            let entry = one.pop().unwrap();
+            head = Some(AuditLogHead {
+                seq: entry.seq,
+                hash: entry.hash.clone(),
+            });
+            sequential.push(entry);
+        }
+
+        assert_eq!(batched, sequential);
+
+        let next_inputs = vec![
+            new_entry(id, AuditAction::MemberAdded),
+            new_entry(id, AuditAction::EventDeleted),
+        ];
+        let continued = build_chain_entries(community, head, &next_inputs, ts).unwrap();
+        assert_eq!(continued.len(), 2);
+        assert_eq!(continued[0].seq, 4);
+        assert_eq!(
+            continued[0].prev_hash.as_deref(),
+            Some(batched[2].hash.as_slice())
+        );
+        assert_eq!(continued[1].seq, 5);
+        assert_eq!(
+            continued[1].prev_hash.as_deref(),
+            Some(continued[0].hash.as_slice())
+        );
+    }
+
+    #[test]
+    fn build_chain_entries_handles_empty_singleton_and_rejects_community_mismatch() {
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let community_a = CommunityId::from_uuid(a);
+        let ts = log_timestamp();
+
+        assert!(build_chain_entries(community_a, None, &[], ts)
+            .unwrap()
+            .is_empty());
+
+        let one = build_chain_entries(
+            community_a,
+            None,
+            &[new_entry(a, AuditAction::EventCreated)],
+            ts,
+        )
+        .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].seq, 1);
+        assert!(one[0].prev_hash.is_none());
+
+        let mixed = vec![
+            new_entry(a, AuditAction::EventCreated),
+            new_entry(b, AuditAction::EventCreated),
+        ];
+        let err = build_chain_entries(community_a, None, &mixed, ts).unwrap_err();
+        assert!(matches!(
+            err,
+            AuditError::Admission(buzz_db::DbError::AccessDenied(_))
+        ));
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn verify_empty_range_is_false() {
@@ -809,5 +993,152 @@ mod postgres_tests {
             .verify_chain(CommunityId::from_uuid(c), 1, 100)
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn log_batch_produces_valid_hash_chain_across_consecutive_and_mixed_appends() {
+        let _g = db_lock().lock().await;
+        let url = std::env::var("DATABASE_URL").expect("Postgres lane must provide DATABASE_URL");
+        let pool = PgPool::connect(&url).await.expect("connect test database");
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
+        let c = make_community(&pool).await;
+        let community = CommunityId::from_uuid(c);
+
+        assert!(svc.log_batch(community, &[]).await.unwrap().is_empty());
+
+        let b0 = svc
+            .log_batch(community, &[new_entry(c, AuditAction::EventCreated)])
+            .await
+            .unwrap();
+        assert_eq!(b0.len(), 1);
+        assert_eq!(b0[0].seq, 1);
+        assert!(b0[0].prev_hash.is_none());
+
+        let s1 = svc
+            .log(new_entry(c, AuditAction::ChannelCreated))
+            .await
+            .unwrap();
+        assert_eq!(s1.seq, 2);
+        assert_eq!(s1.prev_hash.as_deref(), Some(b0[0].hash.as_slice()));
+
+        let batch_1_inputs: Vec<NewAuditEntry> = (0..25)
+            .map(|i| NewAuditEntry {
+                community_id: community,
+                action: if i % 3 == 0 {
+                    AuditAction::EventCreated
+                } else if i % 3 == 1 {
+                    AuditAction::MemberAdded
+                } else {
+                    AuditAction::MediaUploaded
+                },
+                actor_pubkey: (i % 2 == 0).then(|| vec![(i as u8).wrapping_add(1); 32]),
+                object_id: (i % 4 != 0).then(|| format!("batch1-obj-{i}")),
+                detail: serde_json::json!({"batch": 1, "index": i}),
+            })
+            .collect();
+        let b1 = svc.log_batch(community, &batch_1_inputs).await.unwrap();
+        assert_eq!(b1.len(), 25);
+        assert_eq!(b1[0].seq, 3);
+        assert_eq!(b1[0].prev_hash.as_deref(), Some(s1.hash.as_slice()));
+        assert_eq!(b1[24].seq, 27);
+
+        let batch_2_inputs: Vec<NewAuditEntry> = (0..15)
+            .map(|i| NewAuditEntry {
+                community_id: community,
+                action: AuditAction::EventCreated,
+                actor_pubkey: Some(vec![0xcd; 32]),
+                object_id: Some(format!("batch2-obj-{i}")),
+                detail: serde_json::json!({"batch": 2, "index": i}),
+            })
+            .collect();
+        let b2 = svc.log_batch(community, &batch_2_inputs).await.unwrap();
+        assert_eq!(b2.len(), 15);
+        assert_eq!(b2[0].seq, 28);
+        assert_eq!(b2[0].prev_hash.as_deref(), Some(b1[24].hash.as_slice()));
+        assert_eq!(b2[14].seq, 42);
+
+        let s2 = svc
+            .log(new_entry(c, AuditAction::EventDeleted))
+            .await
+            .unwrap();
+        assert_eq!(s2.seq, 43);
+        assert_eq!(s2.prev_hash.as_deref(), Some(b2[14].hash.as_slice()));
+
+        assert!(svc.verify_chain(community, 1, 43).await.unwrap());
+        let verified_head = svc.verify_from_genesis(community).await.unwrap();
+        assert_eq!(verified_head, Some((43, s2.hash)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn log_batch_respects_community_deletion_guards_and_community_mismatch() {
+        let _g = db_lock().lock().await;
+        let url = std::env::var("DATABASE_URL").expect("Postgres lane must provide DATABASE_URL");
+        let pool = PgPool::connect(&url).await.expect("connect test database");
+        let svc = AuditService::new(AuditLog::from_pool(pool.clone()));
+
+        let active = make_community(&pool).await;
+        let other = make_community(&pool).await;
+
+        let mismatch = svc
+            .log_batch(
+                CommunityId::from_uuid(active),
+                &[
+                    new_entry(active, AuditAction::EventCreated),
+                    new_entry(other, AuditAction::EventCreated),
+                ],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            mismatch,
+            AuditError::Admission(buzz_db::DbError::AccessDenied(_))
+        ));
+        assert!(svc
+            .get_entries(CommunityId::from_uuid(active), 1, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        for state in ["quiescing", "fenced"] {
+            let id = make_community(&pool).await;
+            let mut tx = pool.begin().await.expect("begin lifecycle transition");
+            sqlx::query(
+                "SELECT set_config('buzz.deletion_executor_community', $1, true), \
+                        set_config('buzz.deletion_fence_generation', \
+                            (SELECT deletion_fence_generation::text FROM communities WHERE id = $2), true)",
+            )
+            .bind(id.to_string())
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .expect("authorize lifecycle transition");
+            sqlx::query("UPDATE communities SET deletion_state = $2 WHERE id = $1")
+                .bind(id)
+                .bind(state)
+                .execute(&mut *tx)
+                .await
+                .expect("set lifecycle state");
+            tx.commit().await.expect("commit lifecycle state");
+
+            let batch = vec![
+                new_entry(id, AuditAction::EventCreated),
+                new_entry(id, AuditAction::EventCreated),
+            ];
+            let err = svc
+                .log_batch(CommunityId::from_uuid(id), &batch)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AuditError::Admission(buzz_db::DbError::AccessDenied(ref msg)) if msg.contains("write-fenced")),
+                "expected write-fenced admission error for {state}, got {err:?}"
+            );
+            assert!(svc
+                .get_entries(CommunityId::from_uuid(id), 1, 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
     }
 }
