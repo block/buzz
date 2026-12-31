@@ -816,7 +816,9 @@ async fn put_first_member_with_pending(
         // Keep this lock through the channel write, on the same connection.
         let current = sqlx::query_scalar::<_, DateTime<Utc>>(
             "SELECT created_at FROM relay_members \
-             WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending = $3 FOR SHARE",
+             WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending = $3
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) FOR SHARE",
         )
         .bind(community_id.as_uuid())
         .bind(hex::encode(pubkey))

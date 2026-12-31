@@ -222,6 +222,7 @@ async fn typing_uses_cached_restriction_row() {
     f.state.seed_restriction(
         (f.community, f.member.public_key().to_bytes().to_vec()),
         buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: true,
             own_banned: true,
             muted_until: None,
@@ -256,6 +257,7 @@ async fn typing_ban_gate_uses_cached_restriction_row() {
     f.state.seed_restriction(
         (f.community, member),
         buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: false,
             own_banned: false,
             muted_until: None,
@@ -278,6 +280,7 @@ async fn persistent_post_ban_gate_uses_cached_restriction_row() {
     f.state.seed_restriction(
         (f.community, f.member.public_key().to_bytes().to_vec()),
         buzz_db::moderation::RestrictionState {
+            agent_key_revoked: false,
             banned: true,
             own_banned: true,
             muted_until: None,

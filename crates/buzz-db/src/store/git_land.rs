@@ -47,7 +47,7 @@ pub struct Held {
 /// land's locks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
-    /// An unexpired ban names the key.
+    /// An active ban or permanent revocation names the key.
     pub banned: bool,
     /// The key is a member of the community.
     pub community_member: bool,
@@ -390,6 +390,7 @@ async fn facts(
     // scope-lint: roster: returns the role; Git authority and governance deny a writer
     let row = sqlx::query(
         "SELECT \
+           EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$3) OR \
            EXISTS (SELECT 1 FROM community_bans WHERE community_id = $1 AND pubkey = $3 \
                    AND banned AND (ban_expires_at IS NULL OR ban_expires_at > clock_timestamp())) \
              AS banned, \
@@ -404,9 +405,11 @@ async fn facts(
     .fetch_one(&mut *conn)
     .await?;
     let membership_query = if lock_membership {
-        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex') FOR KEY SHARE"
+        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex')
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$2) FOR KEY SHARE"
     } else {
-        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex')"
+        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = encode($2, 'hex')
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$2)"
     };
     let member: Option<i32> = sqlx::query_scalar(membership_query)
         .bind(community.as_uuid())

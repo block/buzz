@@ -4596,6 +4596,7 @@ mod tests {
             state.seed_restriction(
                 key.clone(),
                 buzz_db::moderation::RestrictionState {
+                    agent_key_revoked: false,
                     banned: true,
                     own_banned: true,
                     muted_until: None,
@@ -4610,6 +4611,7 @@ mod tests {
             state.seed_restriction(
                 key,
                 buzz_db::moderation::RestrictionState {
+                    agent_key_revoked: false,
                     banned: false,
                     own_banned: false,
                     muted_until: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
@@ -4680,6 +4682,7 @@ mod tests {
             let (state, tenant, user) = unrestricted_fixture().await;
             let key = (tenant.community(), user.public_key().to_bytes().to_vec());
             let banned = buzz_db::moderation::RestrictionState {
+                agent_key_revoked: false,
                 banned: true,
                 own_banned: true,
                 muted_until: None,
@@ -4735,6 +4738,7 @@ mod tests {
                 state.seed_restriction(
                     (tenant.community(), user.public_key().to_bytes().to_vec()),
                     buzz_db::moderation::RestrictionState {
+                        agent_key_revoked: false,
                         banned: true,
                         own_banned: true,
                         muted_until: None,

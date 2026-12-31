@@ -58,7 +58,9 @@ pub(crate) async fn is_relay_member_on(
     community: CommunityId,
     pubkey: &str,
 ) -> Result<bool> {
-    let row = sqlx::query("SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2")
+    let row = sqlx::query("SELECT 1 FROM relay_members WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = $2")
         .bind(community.as_uuid())
         .bind(pubkey)
         .fetch_optional(conn)
@@ -77,7 +79,9 @@ pub(crate) async fn lock_member_role(
 ) -> Result<Option<String>> {
     Ok(sqlx::query_scalar(
         "SELECT role FROM relay_members \
-         WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+         WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = $2 FOR SHARE",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
@@ -94,6 +98,8 @@ pub(crate) fn is_admin(role: Option<String>) -> bool {
 /// role. Open relays don't *enforce* the roster, but startup
 /// (`bootstrap_owner`) and operator provisioning still populate it — this is
 /// how the workspace-profile gate detects whether a steward exists.
+/// A revoked steward still reserves the profile. Check the sender's active
+/// role separately before granting permission.
 pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result<bool> {
     let mut connection =
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
@@ -107,7 +113,7 @@ pub async fn has_admin_or_owner(pool: &PgPool, community: CommunityId) -> Result
     Ok(row.is_some())
 }
 
-/// Returns the relay member record for `pubkey` in `community`, or `None`.
+/// Returns the active relay member record for `pubkey` in `community`, or `None`.
 pub async fn get_relay_member(
     pool: &PgPool,
     community: CommunityId,
@@ -117,7 +123,9 @@ pub async fn get_relay_member(
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(
         "SELECT pubkey, role, grants, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 AND pubkey = $2",
+         FROM relay_members WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = $2",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
@@ -156,7 +164,9 @@ async fn list_relay_members_with_operation(
     let mut connection = observability::acquire_writer(pool, operation).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, grants, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 ORDER BY created_at ASC",
+         FROM relay_members WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) ORDER BY created_at ASC",
     )
     .bind(community.as_uuid())
     .fetch_all(&mut *connection)
@@ -190,7 +200,9 @@ pub async fn list_relay_members_page(
         observability::acquire_writer(pool, observability::WriterOperation::Authorization).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, grants, added_by, created_at, updated_at \
-         FROM relay_members WHERE community_id = $1 AND ($2::text IS NULL OR pubkey > $2) \
+         FROM relay_members WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND ($2::text IS NULL OR pubkey > $2) \
          ORDER BY pubkey LIMIT $3",
     )
     .bind(community.as_uuid())
@@ -246,6 +258,9 @@ async fn add_relay_member_with_pending(
         observability::WriterOperation::Authorization,
     )
     .await?;
+    if let Ok(key) = hex::decode(pubkey) {
+        super::agent_key_revocation::ensure_available(&mut tx, &key).await?;
+    }
     let result = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by, auto_join_pending) \
          VALUES ($1, $2, $3, $4, $5) ON CONFLICT (community_id, pubkey) DO NOTHING",
@@ -513,7 +528,9 @@ pub async fn update_relay_member_role(
     crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let result = sqlx::query(
         "UPDATE relay_members SET role = $1, updated_at = now() \
-         WHERE community_id = $2 AND pubkey = $3 AND role <> 'owner'",
+         WHERE community_id = $2
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $2 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = $3 AND role <> 'owner'",
     )
     .bind(new_role)
     .bind(community.as_uuid())
@@ -588,7 +605,9 @@ pub async fn set_relay_member_grant(
     crate::relay_invite::lock_admission(tx.conn(), community).await?;
     let rows = sqlx::query(
         "SELECT pubkey, role, grants FROM relay_members \
-         WHERE community_id = $1 AND pubkey = ANY($2) ORDER BY pubkey FOR UPDATE",
+         WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = ANY($2) ORDER BY pubkey FOR UPDATE",
     )
     .bind(community.as_uuid())
     .bind(vec![actor.to_owned(), pubkey.to_owned()])
@@ -713,6 +732,20 @@ async fn lock_owner_mutation_admission(
 ) -> Result<OwnerMutationAdmission> {
     crate::deletion::lock_community_deletion_shared(tx, community).await?;
     crate::relay_invite::lock_admission(tx, community).await?;
+    // Revocation holds this same admission lock. A removed member can be
+    // inserted again by transfer or bootstrap, so check before either path
+    // can return success or change any roles.
+    let revoked: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM agent_key_revocations
+         WHERE community_id=$1 AND agent_pubkey=decode($2,'hex'))",
+    )
+    .bind(community.as_uuid())
+    .bind(proposed_owner)
+    .fetch_one(&mut **tx)
+    .await?;
+    if revoked {
+        return Err(DbError::AccessDenied("blocked: agent key revoked".into()));
+    }
     // `FOR NO KEY UPDATE` still serializes with archive and user-deletion
     // owner removal (`FOR NO KEY UPDATE`), unarchive and deletion admission
     // (`FOR UPDATE`), but not with the
@@ -1194,6 +1227,7 @@ pub async fn backfill_from_allowlist(
         observability::WriterOperation::Bootstrap,
     )
     .await?;
+    crate::relay_invite::lock_admission(tx.conn(), community).await?;
     // Re-check under admission: another pod may have backfilled meanwhile.
     if community_has_members(tx.conn(), community).await? {
         tx.commit().await?;
@@ -1202,8 +1236,10 @@ pub async fn backfill_from_allowlist(
     let result = sqlx::query(
         "INSERT INTO relay_members (community_id, pubkey, role, added_by, created_at) \
          SELECT $1, encode(pubkey, 'hex'), 'member', NULL, added_at \
-         FROM pubkey_allowlist \
-         WHERE community_id = $1 \
+         FROM pubkey_allowlist a \
+         WHERE a.community_id = $1 \
+           AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r \
+                           WHERE r.community_id=$1 AND r.agent_pubkey=a.pubkey) \
          ON CONFLICT (community_id, pubkey) DO NOTHING",
     )
     .bind(community.as_uuid())
@@ -1230,7 +1266,7 @@ async fn community_has_members(
 
 /// A membership mutation's outcome and the NIP-43 snapshot it committed.
 ///
-/// `snapshot` is `Some` exactly when the mutation changed `relay_members`; the
+/// `snapshot` is `Some` when the mutation changed the effective roster; the
 /// kind:13534 list was written in the same transaction, so a committed change
 /// always has a matching list. Callers fan the snapshot out to live
 /// subscribers after commit.
@@ -1336,7 +1372,9 @@ pub(crate) async fn write_nip43_membership_snapshot(
 
     let rows = sqlx::query(
         "SELECT pubkey, role, grants FROM relay_members \
-         WHERE community_id = $1 ORDER BY created_at ASC",
+         WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) ORDER BY created_at ASC",
     )
     .bind(community_id.as_uuid())
     .fetch_all(tx.conn())
@@ -1481,7 +1519,9 @@ async fn pending_default_channel_join_on(
 ) -> Result<Option<PendingDefaultChannelJoin>> {
     Ok(sqlx::query_as(
         "SELECT auto_join_pending AS token, added_by FROM relay_members \
-         WHERE community_id = $1 AND pubkey = $2 AND auto_join_pending IS NOT NULL",
+         WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = $2 AND auto_join_pending IS NOT NULL",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
@@ -1642,7 +1682,9 @@ impl Db {
         )
         .await?;
         Ok(sqlx::query_scalar(
-            "SELECT pubkey FROM relay_members WHERE community_id = $1 AND pubkey = ANY($2)",
+            "SELECT pubkey FROM relay_members WHERE community_id = $1
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) AND pubkey = ANY($2)",
         )
         .bind(community.as_uuid())
         .bind(pubkeys)
@@ -3545,6 +3587,138 @@ mod postgres_tests {
             )
             .await
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn agent_key_revocation_serializes_transfer_and_release() {
+        use crate::scheduled_send::{
+            mark_schedule_sent_in_transaction, MarkSentOutcome, PendingSchedule,
+        };
+        use nostr::{EventBuilder, Keys, Kind, Tag};
+
+        let pool = setup_pool().await;
+        let op = observability::WriterOperation::Authorization;
+        for transfer_first in [true, false] {
+            let community = make_test_community(&pool).await;
+            let relay = Keys::generate();
+            let signer = Keys::generate();
+            let owner = signer.public_key().to_hex();
+            let agent = Keys::generate().public_key();
+            let target = agent.to_hex();
+            let _ = bootstrap_owner(&pool, community, &owner, &relay)
+                .await
+                .unwrap();
+            record_owner(&pool, community, &target, &owner).await;
+            let host = format!(
+                "relay-members-test-{}.example",
+                community.as_uuid().simple()
+            );
+            let event = EventBuilder::new(Kind::Custom(4612), "")
+                .tags([
+                    Tag::parse(["p", &target]).unwrap(),
+                    Tag::parse(["aud", &host]).unwrap(),
+                ])
+                .sign_with_keys(&signer)
+                .unwrap();
+            let mut gate = crate::begin_community_write_transaction(&pool, community, op)
+                .await
+                .unwrap();
+            let pid = gate.backend_pid().await.unwrap();
+            if transfer_first {
+                // Pause the transfer at snapshot publication, after it took admission.
+                lock_membership_list(gate.conn(), community, relay.public_key().as_bytes())
+                    .await
+                    .unwrap();
+                let transfer = spawn_transfer(&pool, community, &target, &owner, &relay);
+                wait_until_blocked_by(&pool, pid).await;
+                let revoke = spawn_blocked(&pool, |db| {
+                    Box::pin(async move {
+                        let mut tx = crate::begin_community_write_transaction(&db, community, op)
+                            .await
+                            .unwrap();
+                        let (_, inserted) = crate::agent_key_revocation::record(
+                            &mut tx,
+                            &event,
+                            agent.as_bytes(),
+                            "retired",
+                            &["one".into()],
+                            &relay,
+                        )
+                        .await
+                        .unwrap();
+                        assert!(inserted);
+                        tx.commit().await.unwrap();
+                    })
+                })
+                .await;
+                gate.commit().await.unwrap();
+                assert!(matches!(
+                    transfer.await.unwrap().unwrap().outcome,
+                    TransferResult::Transferred { .. }
+                ));
+                revoke.await.unwrap();
+                assert!(!is_relay_member(&pool, community, &target).await.unwrap());
+                let role: String = sqlx::query_scalar(
+                    "SELECT role FROM relay_members WHERE community_id=$1 AND pubkey=$2",
+                )
+                .bind(community.as_uuid())
+                .bind(&target)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(role, "owner");
+                continue;
+            }
+
+            // A release can read the previous decision while cancellation holds the pending row.
+            let schedule = Uuid::new_v4().simple().to_string();
+            sqlx::query("INSERT INTO scheduled_sends (community_id,author,schedule_id,generation,state,not_before,instruction_id,instruction_created_at,instruction_stored)
+                         VALUES($1,$2,$3,1,'pending',1,$4,1,false)")
+                .bind(community.as_uuid()).bind(agent.as_bytes().as_slice()).bind(&schedule)
+                .bind(event.id.as_bytes().as_slice()).execute(&pool).await.unwrap();
+            let (_, inserted) = crate::agent_key_revocation::record(
+                &mut gate,
+                &event,
+                agent.as_bytes(),
+                "retired",
+                &["one".into()],
+                &relay,
+            )
+            .await
+            .unwrap();
+            assert!(inserted);
+            let transfer = spawn_transfer(&pool, community, &target, &owner, &relay);
+            wait_until_blocked_by(&pool, pid).await;
+            let release = spawn_blocked(&pool, |db| {
+                Box::pin(async move {
+                    let mut tx = crate::begin_community_write_transaction(&db, community, op)
+                        .await
+                        .unwrap();
+                    let pending = PendingSchedule {
+                        author: agent.as_bytes(),
+                        schedule_id: &schedule,
+                        generation: 1,
+                    };
+                    for expected in [MarkSentOutcome::AlreadyEnded, MarkSentOutcome::Disconnected] {
+                        let result =
+                            mark_schedule_sent_in_transaction(&mut tx, &pending, None, 300, || {
+                                panic!("must not sign")
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(result, expected);
+                    }
+                })
+            })
+            .await;
+            gate.commit().await.unwrap();
+            release.await.unwrap();
+            assert!(
+                matches!(transfer.await.unwrap(), Err(DbError::AccessDenied(reason)) if reason.contains("agent key revoked"))
+            );
+            assert_role(&pool, community, &owner, "owner").await;
+        }
     }
 
     /// A list repair that holds the list lock while a transfer waits on it

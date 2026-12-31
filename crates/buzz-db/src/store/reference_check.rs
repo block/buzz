@@ -100,7 +100,9 @@ pub(crate) async fn require_relay_member(
     pubkey: &str,
 ) -> Result<()> {
     sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2 FOR KEY SHARE",
+        "SELECT 1 FROM relay_members WHERE community_id = $1 AND pubkey = $2
+         AND NOT EXISTS (SELECT 1 FROM agent_key_revocations r
+                         WHERE r.community_id = $1 AND encode(r.agent_pubkey, 'hex') = relay_members.pubkey) FOR KEY SHARE",
     )
     .bind(community_id.as_uuid())
     .bind(pubkey)

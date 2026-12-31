@@ -206,7 +206,8 @@ pub(crate) fn governing_documents(repo: &RepoCoordinate) -> [String; 4] {
 async fn active(tx: &mut CommunityTx, key: &[u8]) -> Result<bool> {
     let community = tx.community();
     Ok(sqlx::query_scalar(
-        "SELECT NOT EXISTS (SELECT 1 FROM community_bans WHERE community_id=$1 AND pubkey=$2 \
+        "SELECT NOT EXISTS (SELECT 1 FROM agent_key_revocations WHERE community_id=$1 AND agent_pubkey=$2)
+         AND NOT EXISTS (SELECT 1 FROM community_bans WHERE community_id=$1 AND pubkey=$2 \
          AND banned AND (ban_expires_at IS NULL OR ban_expires_at>clock_timestamp()))",
     )
     .bind(community.as_uuid())

@@ -637,7 +637,9 @@ pub async fn untimeout_member(
 /// the `restricted:` message.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestrictionState {
-    /// Currently banned (row exists, `banned`, unexpired).
+    /// Permanent denial, independent of a moderator ban.
+    pub agent_key_revoked: bool,
+    /// Effective denial from a current ban or permanent agent revocation.
     pub banned: bool,
     /// Banned by the key's own row, not only its agent owner's.
     pub own_banned: bool,
@@ -685,6 +687,8 @@ pub(crate) async fn restriction_state_on(
     let row = sqlx::query(
         r#"
         SELECT
+            EXISTS (SELECT 1 FROM agent_key_revocations
+                    WHERE community_id = $1 AND agent_pubkey = $2) AS revoked,
             COALESCE(bool_or(banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
                 AS banned,
             COALESCE(bool_or(pubkey = $2 AND banned AND (ban_expires_at IS NULL OR ban_expires_at > now())), false)
@@ -705,9 +709,11 @@ pub(crate) async fn restriction_state_on(
     .fetch_one(connection)
     .await?;
 
+    let agent_key_revoked = row.try_get("revoked")?;
     Ok(RestrictionState {
-        banned: row.try_get("banned")?,
-        own_banned: row.try_get("own_banned")?,
+        agent_key_revoked,
+        banned: agent_key_revoked || row.try_get::<bool, _>("banned")?,
+        own_banned: agent_key_revoked || row.try_get::<bool, _>("own_banned")?,
         muted_until: row.try_get("muted_until")?,
     })
 }

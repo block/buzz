@@ -109,6 +109,8 @@ impl Db {
                 COALESCE((
                     SELECT require_relay_membership FROM communities WHERE id = $1
                 ), true) AS members_only,
+                EXISTS (SELECT 1 FROM agent_key_revocations
+                        WHERE community_id=$1 AND agent_pubkey=decode($2,'hex')) OR
                 EXISTS (
                     SELECT 1 FROM community_bans
                     WHERE community_id = $1 AND pubkey = decode($2, 'hex')

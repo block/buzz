@@ -511,3 +511,84 @@ async fn membership_removal_rechecks_the_signer_under_the_roster_lock() {
     .unwrap();
     assert_eq!(member, 1, "the member stays");
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn agent_key_revocation_survives_account_cleanup() {
+    use nostr::{EventBuilder, Keys, Kind, PublicKey, Tag};
+
+    let f = Fixture::new().await;
+    let id = f.options.community;
+    let community = CommunityId::from_uuid(id);
+    let owner = Keys::generate();
+    let agent = PublicKey::from_hex(TARGET).unwrap();
+    let relay = Keys::parse(&format!("{:064x}", 1)).unwrap();
+    sqlx::query("INSERT INTO relay_members (community_id,pubkey,role) VALUES ($1,$2,'member')")
+        .bind(id)
+        .bind(owner.public_key().to_hex())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET agent_owner_pubkey=$3 WHERE community_id=$1 AND pubkey=$2")
+        .bind(id)
+        .bind(agent.as_bytes().as_slice())
+        .bind(owner.public_key().as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let event = EventBuilder::new(Kind::Custom(4612), "")
+        .tags([
+            Tag::parse(["p", TARGET]).unwrap(),
+            Tag::parse(["aud", &format!("{id}.example.org")]).unwrap(),
+        ])
+        .sign_with_keys(&owner)
+        .unwrap();
+    let mut tx = crate::begin_community_event_write_transaction(
+        &f.pool,
+        crate::WriteScope::Community(community),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await
+    .unwrap();
+    let (write, inserted) = crate::agent_key_revocation::record(
+        &mut tx,
+        &event,
+        agent.as_bytes(),
+        "compromised",
+        &["one".into()],
+        &relay,
+    )
+    .await
+    .unwrap();
+    assert!(inserted && write.snapshot.is_some());
+    tx.commit().await.unwrap();
+
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+    let evidence: (i64, i64, Vec<u8>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM relay_members WHERE community_id=$1 AND pubkey=$2),
+                (SELECT count(*) FROM join_policy_acceptances WHERE community_id=$1 AND pubkey=$2),
+                revocation_event_id FROM agent_key_revocations
+         WHERE community_id=$1 AND agent_pubkey=decode($2,'hex')",
+    )
+    .bind(id)
+    .bind(TARGET)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(evidence, (0, 0, event.id.as_bytes().to_vec()));
+    let db = Db::from_pool(f.pool.clone());
+    assert!(
+        db.moderation_restriction_state(crate::Scope::Home(community), agent.as_bytes())
+            .await
+            .unwrap()
+            .agent_key_revoked
+    );
+    let retained = db
+        .get_event_by_id(crate::Scope::Community(community), event.id.as_bytes())
+        .await
+        .unwrap()
+        .unwrap()
+        .event;
+    retained.verify().unwrap();
+    assert_eq!(retained.as_json(), event.as_json());
+}

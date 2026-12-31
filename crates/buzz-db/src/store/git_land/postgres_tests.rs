@@ -271,6 +271,58 @@ async fn a_held_land_blocks_every_revoking_writer() {
     w.commit().await.expect("commit writer");
 }
 
+/// A stored grant and direct roles cannot override permanent denial.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn agent_key_revocation_overrides_live_git_grant_and_membership() {
+    let f = fixture().await;
+    let owner = pk();
+    let mut tx = f.tx().await;
+    sqlx::query(
+        "INSERT INTO git_grants
+         (community_id,grant_event_id,owner_pubkey,agent_pubkey,level,created_at)
+         VALUES ($1, repeat('1',64), $2, $3, 'push', now())",
+    )
+    .bind(f.community.as_uuid())
+    .bind(owner.as_slice())
+    .bind(f.member.as_slice())
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    assert_eq!(
+        crate::git_grants::live(&mut tx, &f.repo, &f.member, &owner)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(key_facts(&mut tx, f.channel, &f.member)
+        .await
+        .unwrap()
+        .key
+        .admitted(false));
+    sqlx::query(
+        "INSERT INTO agent_key_revocations
+         (community_id,agent_pubkey,owner_pubkey,revocation_event_id,reason,required_replicas,epoch)
+         VALUES ($1,$2,$3,$4,'retired',ARRAY['one'],1)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.member.as_slice())
+    .bind(owner.as_slice())
+    .bind(pk().as_slice())
+    .execute(tx.conn())
+    .await
+    .unwrap();
+    assert!(crate::git_grants::live(&mut tx, &f.repo, &f.member, &owner)
+        .await
+        .unwrap()
+        .is_empty());
+    let facts = key_facts(&mut tx, f.channel, &f.member).await.unwrap();
+    assert!(!facts.key.community_member);
+    assert!(!facts.key.admitted(true));
+    assert!(!facts.key.admitted(false));
+}
+
 /// An agent's land holds its owner's community membership too.
 #[tokio::test]
 #[ignore = "requires Postgres"]

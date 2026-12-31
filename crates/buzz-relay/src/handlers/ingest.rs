@@ -657,6 +657,7 @@ fn required_scope_for_kind(kind: u32, event: &Event) -> Result<Scope, &'static s
         | KIND_EVENT_REMINDER | KIND_PERSONA | KIND_TEAM | KIND_MANAGED_AGENT
         | KIND_PRIVATE_MANAGED_AGENT | KIND_TEAM_CATALOG | super::push_lease::KIND_PUSH_LEASE
         | KIND_AGENT_ROLE_GRANT
+        | buzz_core::kind::KIND_AGENT_KEY_REVOCATION
         | buzz_core::kind::KIND_SCHEDULE_INSTRUCTION => Ok(Scope::UsersWrite),
         // NIP-AM: agent turn metrics are agent-authored global events (encrypted to owner).
         KIND_AGENT_TURN_METRIC => Ok(Scope::MessagesWrite),
@@ -910,6 +911,7 @@ pub(crate) fn is_global_only_kind(kind: u32) -> bool {
             | KIND_TEAM_CATALOG
             // NIP-OA role grants (30181): owner-signed, keyed by (owner, kind, d_tag).
             | KIND_AGENT_ROLE_GRANT
+        | buzz_core::kind::KIND_AGENT_KEY_REVOCATION
             // NIP-34: git events use `a` tags (repo reference), not `h` tags (channel scope).
             // Parameterized replaceable kinds are keyed by (pubkey, kind, d_tag).
             | KIND_GIT_REPO_ANNOUNCEMENT
@@ -3289,6 +3291,10 @@ async fn ingest_event_in_mode(
         || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
     enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
         .await?;
+
+    if kind_u32 == buzz_core::kind::KIND_AGENT_KEY_REVOCATION {
+        return super::agent_key_revocation::ingest(state, tenant, &event, &auth).await;
+    }
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);

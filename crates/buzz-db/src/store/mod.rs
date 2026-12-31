@@ -6,6 +6,7 @@ pub mod activity;
 pub mod admin_moderation;
 /// Agent roles an owner delegates to groups (NIP-OA).
 pub mod agent_grant;
+pub mod agent_key_revocation;
 /// Community-scoped authentication allowlist persistence.
 pub mod allowlist;
 /// API token storage and lookup.

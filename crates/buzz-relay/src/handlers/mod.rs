@@ -8,6 +8,7 @@ pub mod admin_outbox_worker;
 mod agent_grant;
 #[cfg(test)]
 mod agent_grant_postgres_tests;
+pub mod agent_key_revocation;
 /// NIP-AR Sync subscriptions.
 pub mod artifact_sync;
 #[cfg(test)]
