@@ -24,6 +24,7 @@
 
 mod backfills;
 mod backup;
+mod channel_owner;
 mod clean_gin;
 mod communities;
 mod deletions;
@@ -162,6 +163,8 @@ enum Command {
         #[command(subcommand)]
         command: backup::BackupCommand,
     },
+    /// Make a person an owner of a channel (relay operators only).
+    ChannelOwner(channel_owner::Args),
     /// Durable CLI-only whole-community deletion control plane.
     Deletions {
         #[command(subcommand)]
@@ -300,6 +303,9 @@ async fn run(cli: Cli) -> Result<i32> {
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::Backfills(args) => backfills::run(args)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:#}")),
+        Command::ChannelOwner(args) => channel_owner::run(args)
             .await
             .map_err(|e| anyhow::anyhow!("{e:#}")),
         Command::NipFiPolicy(args) => nip_fi_policy::run(args)

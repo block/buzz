@@ -85,6 +85,9 @@ buzz-ws-client = { path = "../buzz-ws-client" }
 # rustls unable to auto-select a provider.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
+# Git carrier: per-invocation loopback proxy (`git_carrier`)
+buzz-git-carrier = { workspace = true }
+
 # Random number generation — full jitter for exponential backoff in with_retry
 rand = { workspace = true }
 

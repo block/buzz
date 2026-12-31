@@ -48,7 +48,7 @@ pub use nip_fi::{
     BreakpointFiTracer, SyntheticFault, MAX_BREAKPOINT_TRACE_STEPS, NIP_FI_BREAKPOINT_EXIT_CODE,
 };
 mod tracers;
-pub use tracers::{JsonlTracer, NoopTracer};
+pub use tracers::{open_git_auth_jsonl_sink, GitAuthSink, JsonlTracer, NoopTracer};
 
 /// Build the [`AbstractState`] for a request from its resolved tenant
 /// context and authenticated public key.

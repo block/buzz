@@ -101,7 +101,8 @@ pub(super) async fn read_state<T>(
     let open = !crate::members_only::in_tx(state, &mut tx)
         .await
         .map_err(|e| unavailable(&e))?;
-    let decided = reads::decide_in(&mut tx, repo, actor.as_bytes(), open, None)
+    let trace = reads::ReadTrace::arm(state, repo, actor.as_bytes(), reads::Door::State);
+    let decided = reads::decide_in(&mut tx, &trace, open, None)
         .await
         .map_err(|e| unavailable(&e))?;
     if decided != reads::Decision::Shown {

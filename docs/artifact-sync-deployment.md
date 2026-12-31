@@ -70,6 +70,13 @@ verifies the index. For an out-of-band deployment with a large channel table,
 run the migration's `CREATE INDEX` statement with `CONCURRENTLY` after adding
 the fields, then apply the index migration to verify it.
 
+Migration `20261230171210_index_channel_deletions_and_access_gains.sql` adds
+the matching indexes for deleted channels and access gains. Prebuild them the
+same way, with the statements in that file. If a build fails, it leaves an invalid
+index under the same name: remove it with `DROP INDEX CONCURRENTLY`, then build
+again. Reads are correct without these indexes, but each incremental read then
+scans every channel.
+
 ## Serving fleet
 
 All instances must use the same configured relay signing key, because that key

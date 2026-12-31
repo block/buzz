@@ -10,6 +10,7 @@ mod agent_tier;
 mod auth;
 mod backfills;
 mod backups;
+mod channel_owner;
 mod direct;
 mod error;
 mod migration;
@@ -91,6 +92,7 @@ pub fn router(state: Arc<crate::state::AppState>) -> Router {
         .route("/members/{pubkey}/ban", delete(unban_member))
         .route("/members/{pubkey}/timeout", delete(untimeout_member))
         .route("/members/{pubkey}/ban", axum::routing::post(direct::ban))
+        .route("/channel-owners", axum::routing::post(channel_owner::grant))
         .route(
             "/members/{pubkey}/timeout",
             axum::routing::post(direct::timeout),
@@ -3964,7 +3966,18 @@ mod postgres_tests {
     // ── Phase 2: mutation routes require a resolved principal ─────────────
 
     /// Build a NIP-98 POST body-bearing Authorization header with `payload` sha256.
-    fn make_nostr_auth_post(keys: &nostr::Keys, path: &str, body: &[u8]) -> String {
+    pub(super) fn make_nostr_auth_post(keys: &nostr::Keys, path: &str, body: &[u8]) -> String {
+        make_nostr_auth_post_at(keys, path, body, nostr::Timestamp::now())
+    }
+
+    /// [`make_nostr_auth_post`] signed at `created_at`, so two credentials
+    /// for one request differ without waiting for the clock.
+    pub(super) fn make_nostr_auth_post_at(
+        keys: &nostr::Keys,
+        path: &str,
+        body: &[u8],
+        created_at: nostr::Timestamp,
+    ) -> String {
         use base64::engine::general_purpose::STANDARD as BASE64;
         use base64::Engine as _;
         use nostr::{EventBuilder, Kind, Tag};
@@ -3979,6 +3992,7 @@ mod postgres_tests {
         ];
         let event = EventBuilder::new(Kind::HttpAuth, "")
             .tags(tags)
+            .custom_created_at(created_at)
             .sign_with_keys(keys)
             .expect("sign");
         let json = serde_json::to_string(&event).expect("serialize");

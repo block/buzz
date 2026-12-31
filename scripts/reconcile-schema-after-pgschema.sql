@@ -149,6 +149,9 @@ BEGIN
                 OR (action = 'delete' AND enforcement_target_event_id IS NOT NULL
                     AND enforcement_target_pubkey IS NOT NULL
                     AND timeout_secs IS NULL AND timeout_until IS NULL)
+                OR (action = 'channel_owner_grant' AND enforcement_target_pubkey IS NOT NULL
+                    AND enforcement_channel_id IS NOT NULL
+                    AND timeout_secs IS NULL AND timeout_until IS NULL)
             );
     END IF;
 END $$;

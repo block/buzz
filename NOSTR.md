@@ -579,21 +579,24 @@ before the event is stored with
 `invalid: g tag must name a mentionable group in this community`, the same
 reason whether the group is missing, private, archived, not mentionable
 or in another community; more than 32 groups is refused
-with `invalid: at most 32 groups may be mentioned in one event`. While
-group mentions are off, and on every other kind, the relay leaves `g` tags
-alone: they mention nobody. Global kinds keep `g` for other uses, such as
+with `invalid: at most 32 groups may be mentioned in one event`. On every
+other kind, `g` tags mention nobody, and the relay leaves them alone. While
+group mentions are off, they mention nobody on any kind (docs/buzz-push.md
+says what a push still queued when they are turned on does). Global kinds keep `g` for other uses, such as
 a NIP-52 geohash.
 
 For opted-in leases (`groups: true`, advertised as `buzz-push-groups`; see
 docs/buzz-push.md, Group mentions), push (NIP-PL) treats each member
-of a mentionable group that an event tags with `g`, except the event's
+of a group that an event tags with `g`, except the event's
 author, as `p`-tagged: `#p` lease filters match them, a group
 member who is not in a listed channel is woken there as a mentioned
 non-member is, and each member the group adds counts once toward
 `p_tags_max`, beside the event's own `p` tags. Only members who were in the
 group when the relay received the event count: someone who joins the group
 later is never woken for earlier messages, and leaving and rejoining moves
-the start to the rejoin. As for `p`, a mentioned non-member's wake is delivered
+the start to the rejoin. Turning `mentionable` off, or archiving the group,
+does not take back a mention the relay already accepted; deleting the group
+does. As for `p`, a mentioned non-member's wake is delivered
 while the channel is still listed.
 
 ### Community maintainers
@@ -621,6 +624,32 @@ lists each grant as `["grant", <pubkey>, <grant>]` after every `member` tag.
 A relay older than this feature that rebuilds the roster leaves the `grant`
 tags out until the next change. The relay records grant changes in its
 membership table and publishes them in the roster.
+
+### Operator owner grants
+
+A relay operator MAY make a person an owner of a stream or forum channel
+without being in it, through the relay's admin API. This is an operator
+power over community content: the new owner can read the channel's history,
+and its members cannot block the grant. Only an explicit relay operator may
+grant; a moderator may not.
+
+The relay MUST refuse a grant to a key that has no user record in the
+community, is an agent (has a NIP-OA owner), is banned, or is relay staff,
+including the acting operator. It MUST refuse a DM, group, workflow, system
+(including config and attention channels), Solo, archived or deleted
+channel, and a channel with a membership authority (NIP-MA). A user record
+does not prove the key belongs to a person; the operator confirms who holds
+it.
+
+A receiver already in the channel MUST keep their seat and become `owner`;
+anyone else MUST be added as `owner`. The grant MUST NOT change any other
+member's role. The relay MUST publish the updated kind:39000, 39001 and
+39002 events and a kind:40099 notice in the channel,
+`{"type":"owner_granted","actor":<operator>,"target":<receiver>,"action_id":<id>}`,
+and send the receiver kind:44100 tagged `["action_id",<id>]`. A retry of the
+same request, by the same channel id or name it gave, MUST return the
+original result, even after the channel or receiver changed, and MUST NOT
+grant again or publish a second notice or kind:44100.
 
 ### Group Discovery
 

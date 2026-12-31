@@ -11,7 +11,7 @@ CREATE TABLE moderation_actions (
                         'delete_message', 'kick', 'ban', 'unban',
                         'timeout', 'untimeout', 'dismiss_report', 'escalate',
                         'resolve:delete', 'resolve:kick', 'resolve:ban',
-                        'resolve:timeout')),
+                        'resolve:timeout', 'channel_owner_grant')),
     target_pubkey   BYTEA CHECK (target_pubkey IS NULL OR length(target_pubkey) = 32),
     target_event_id BYTEA CHECK (target_event_id IS NULL OR length(target_event_id) = 32),
     -- The nil UUID (the home channel id) when the action names no channel.

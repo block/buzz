@@ -1183,34 +1183,9 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(concat!(
-            r#"
-            INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            SELECT $1, $2, t.pubkey, t.role::member_role, $5
-            FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
-                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
-                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
-                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                "#,
-            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
-            r#",
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
-            RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
-            "#,
-        ))
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&write_keys)
-        .bind(&write_roles)
-        .bind(invited_by)
-        .fetch_all(tx.conn())
-        .await?;
-        for row in rows {
-            let member = row_to_member_record(row)?;
+        for member in
+            upsert_member_roles(tx, channel_id, &write_keys, &write_roles, invited_by).await?
+        {
             written.insert(member.pubkey.clone(), member);
         }
     }
@@ -1226,6 +1201,45 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+/// Upsert `keys` into `channel_id` with the matching `roles`, on a
+/// transaction that already holds [`lock_channel_for_member_put`]. A removed
+/// row is restored. The caller has decided every write; this only stores it.
+pub(super) async fn upsert_member_roles(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    keys: &[Vec<u8>],
+    roles: &[&str],
+    invited_by: Option<&[u8]>,
+) -> Result<Vec<MemberRecord>> {
+    let community_id = tx.community();
+    let rows = sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        SELECT $1, $2, t.pubkey, t.role::member_role, $5
+        FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                    AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            member_since = CASE WHEN channel_members.removed_at IS NOT NULL
+                THEN clock_timestamp() ELSE channel_members.member_since END,
+            removed_at = NULL,
+            removed_by = NULL,
+            role = EXCLUDED.role
+        RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(keys)
+    .bind(roles)
+    .bind(invited_by)
+    .fetch_all(tx.conn())
+    .await?;
+    rows.into_iter().map(row_to_member_record).collect()
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].
@@ -1547,6 +1561,7 @@ async fn remove_member_on(
 /// This is the one definition of "is a member" for every read, fan-out and
 /// notification decision, and so are the other membership readers below
 /// ([`get_active_membership_ids_read_at`], [`membership_pairs`],
+/// [`active_members_up_to`],
 /// [`get_member_channels_read_at`], [`get_readable_named_only_channels`],
 /// [`get_accessible_channels`]): a `writer` row is active and counts for write
 /// authority (see [`get_member_role`]) but never for read authority. A writer
@@ -1859,6 +1874,53 @@ pub async fn membership_pairs(
     rows.into_iter()
         .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
         .collect()
+}
+
+/// [`active_members_up_to`]'s statement: `$1` community, `$2` channels, `$3`
+/// the most rows to return. Public so a test can pin its cost.
+///
+/// The role is compared without a cast so the rows come from
+/// `idx_channel_members_active` alone, and the channels are checked once, not
+/// once per member.
+pub const ACTIVE_MEMBERS_UP_TO_SQL: &str = "SELECT cm.channel_id, cm.pubkey \
+     FROM channel_members cm \
+     WHERE cm.community_id = $1 AND cm.channel_id = ANY(ARRAY( \
+         SELECT c.id FROM channels c \
+         WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL)) \
+       AND cm.removed_at IS NULL AND cm.role <> 'writer' \
+     LIMIT $3";
+
+/// Every active (channel, pubkey) membership in `channel_ids`, in one
+/// statement, or `None` when there are more than `max`: never a partial list.
+/// Membership per pair matches [`is_member`].
+pub async fn active_members_up_to(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    max: usize,
+) -> Result<Option<Vec<(Uuid, Vec<u8>)>>> {
+    if channel_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let rows = sqlx::query(ACTIVE_MEMBERS_UP_TO_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        // One more than `max` tells a full list from a cut one.
+        .bind(i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1))
+        .fetch_all(&mut *connection)
+        .await?;
+    if rows.len() > max {
+        return Ok(None);
+    }
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// Returns all active members of the given channel, ordered by `joined_at`.
@@ -2332,37 +2394,34 @@ pub async fn listed_channels_among(
         .await?)
 }
 
-/// The rule for a group a `g` tag may mention, over `channels c`: a group
-/// with `mentionable` on that is neither archived nor deleted. Every read of
-/// mentionable groups below joins it, so eligibility and membership are read
-/// in one statement.
-macro_rules! mentionable_group {
-    () => {
-        "c.channel_type = 'group' AND c.mentionable \
-         AND c.archived_at IS NULL AND c.deleted_at IS NULL"
-    };
-}
+/// The groups a `g` tag may mention: `mentionable` on, neither archived nor
+/// deleted.
+const MENTIONABLE_GROUPS_AMONG_SQL: &str = "SELECT c.id FROM channels c \
+     WHERE c.community_id = $1 AND c.id = ANY($2) \
+       AND c.channel_type = 'group' AND c.mentionable \
+       AND c.archived_at IS NULL AND c.deleted_at IS NULL";
 
-// scope-lint: manual: channels c WHERE c.community_id = $1; mentionable_group!() reads only c
-const MENTIONABLE_GROUPS_AMONG_SQL: &str = concat!(
-    "SELECT c.id FROM channels c WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
-    mentionable_group!()
-);
-
-/// The most members [`mentionable_group_members_capped`] reads per group.
+/// The most members [`mentioned_group_members_capped`] reads per group.
 /// One more than any group lease's limit allows plus the sender, so reading
 /// this many proves the group overflows that limit.
-pub const MENTIONABLE_GROUP_READ_CAP: i64 = 22;
+pub const MENTIONED_GROUP_READ_CAP: i64 = 22;
 
-/// [`mentionable_group_members_capped`]'s statement: `$1` community, `$2`
+/// [`mentioned_group_members_capped`]'s statement: `$1` community, `$2`
 /// groups, `$3` per-group cap, `$4`/`$5` the parallel (group, received-at)
 /// pairs to read the members for. Public so a test can pin its plan.
 ///
 /// A member counts for a pair only if their current membership began at or
 /// before its received-at, and that applies before the cap: members who
 /// joined after the message never take one of the cap's slots.
-// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id; mentionable_group!() reads only c
-pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
+///
+/// As at delivery ([`member_of_any_at`]), a tagged channel counts only if it
+/// is a group that still exists: a relay with the switch off stores any
+/// channel id in a `g` tag, and a stream's members are not mentioned by one.
+/// Whether the group is mentionable now does not matter. Ingest checked that
+/// when it accepted the message, and turning it off, or archiving the group,
+/// does not take back a mention already received.
+// scope-lint: manual: channels c WHERE c.community_id = $1, channel_members cm ON cm.community_id = c.community_id
+pub const MENTIONED_GROUP_MEMBERS_SQL: &str = concat!(
     "SELECT c.id AS channel_id, p.received_at, m.pubkey FROM channels c \
      JOIN UNNEST($4::uuid[], $5::timestamptz[]) AS p(channel_id, received_at) \
        ON p.channel_id = c.id \
@@ -2373,27 +2432,28 @@ pub const MENTIONABLE_GROUP_MEMBERS_SQL: &str = concat!(
     member_start_sql!("cm"),
     " <= p.received_at \
        ORDER BY cm.pubkey LIMIT $3) m \
-     WHERE c.community_id = $1 AND c.id = ANY($2) AND ",
-    mentionable_group!()
+     WHERE c.community_id = $1 AND c.id = ANY($2) \
+       AND c.channel_type = 'group' AND c.deleted_at IS NULL"
 );
 
 /// Up to `per_group` active members (writers excluded) of each group in
-/// `channel_ids` that may be mentioned now, read with that eligibility in
-/// one statement, once for each (group, received-at) pair in `received`: the
-/// members whose current membership began at or before that instant, the
-/// moment the relay received a message that mentions the group. Each group
+/// `channel_ids` that still exists, read in one statement, once for each
+/// (group, received-at) pair in `received`: the members whose current
+/// membership began at or before that instant, the moment the relay received
+/// a message that mentions the group. Each group
 /// is read from `idx_channel_members_active`, which holds only active
 /// non-writers, in key order and stops at the cap, so a group of any size or
 /// history costs at most `per_group` index rows per pair, plus any member
 /// who joined after the instant; a group that returns `per_group` members
-/// may have more. A group that may not be mentioned returns none. It does
-/// not read the relay's switch; the caller does.
+/// may have more. A channel that is not a group, or is deleted, returns
+/// none; whether the group is mentionable now is not read. Nor is the
+/// relay's switch: the caller reads it.
 ///
 /// The whole read, connection checkout included, fits in `budget`: the
 /// statement runs under a transaction-local `statement_timeout` of what is
 /// left, and a read cut off here closes its connection instead of returning
 /// it to the pool, so a slow read never holds a writer connection past it.
-pub async fn mentionable_group_members_capped(
+pub async fn mentioned_group_members_capped(
     pool: &PgPool,
     community_id: CommunityId,
     channel_ids: &[Uuid],
@@ -2422,7 +2482,7 @@ pub async fn mentionable_group_members_capped(
             .bind(format!("{left}ms"))
             .execute(&mut *tx)
             .await?;
-        let rows = sqlx::query(MENTIONABLE_GROUP_MEMBERS_SQL)
+        let rows = sqlx::query(MENTIONED_GROUP_MEMBERS_SQL)
             .bind(community_id.as_uuid())
             .bind(channel_ids)
             .bind(per_group)
@@ -2480,21 +2540,10 @@ pub async fn mentionable_groups_among(
 }
 
 /// [`member_of_any_at`]'s statement: `$1` community, `$2` groups, `$3` the
-/// person, `$4` the instant. One primary-key probe per group. A tagged
-/// channel counts only if it is a group: a relay with the switch off stores
-/// any channel id in a `g` tag, and membership in a stream must not stand in
-/// for the one a reader lost. A deleted group no longer counts. Membership
-/// alone decides otherwise, whether or not the group is mentionable now.
-// scope-lint: manual: channel_members cm WHERE cm.community_id = $1, channels c ON c.community_id = cm.community_id
-const MEMBER_OF_ANY_AT_SQL: &str = concat!(
-    "SELECT EXISTS (SELECT 1 FROM channel_members cm \
-     JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id \
-     WHERE cm.community_id = $1 AND cm.channel_id = ANY($2) AND cm.pubkey = $3 \
-       AND cm.role <> 'writer' AND c.channel_type = 'group' \
-       AND c.deleted_at IS NULL AND ",
-    member_start_sql!("cm"),
-    " <= $4 AND (cm.removed_at IS NULL OR cm.removed_at > $4))"
-);
+/// person, `$4` the instant. See `member_of_any_at_sql!`.
+// scope-lint: manual: channel_members gm WHERE gm.community_id = $1, channels gc ON gc.community_id = gm.community_id
+const MEMBER_OF_ANY_AT_SQL: &str =
+    concat!("SELECT ", member_of_any_at_sql!("$1", "$2", "$3", "$4"));
 
 /// Whether `pubkey` was a member (writers excluded) of any channel in
 /// `channel_ids` at `at`: its current membership began at or before that
@@ -3420,6 +3469,20 @@ impl Db {
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
     }
 
+    /// Every active (channel, pubkey) membership in the given channels, in
+    /// one statement, or `None` when there are more than `max`.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "active_members_up_to", system = "postgresql")]
+    pub async fn active_members_up_to(
+        &self,
+        scope: Scope,
+        max: usize,
+    ) -> Result<Option<Vec<(Uuid, Vec<u8>)>>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        active_members_up_to(&self.pool, community_id, channel_ids, max).await
+    }
+
     /// Returns all active members of a channel.
     ///
     /// Scope: [`Scope::Channel`].
@@ -3602,13 +3665,13 @@ impl Db {
         member_of_any_at(&self.pool, community_id, channel_ids, pubkey, at).await
     }
 
-    /// Up to `per_group` members of each mentionable group for each
-    /// (group, received-at) pair, read with its eligibility. See
-    /// [`mentionable_group_members_capped`].
+    /// Up to `per_group` members of each group that still exists, for each
+    /// (group, received-at) pair. See
+    /// [`mentioned_group_members_capped`].
     ///
     /// Scope: [`Scope::Channels`].
-    #[datastore_span(name = "mentionable_group_members_capped", system = "postgresql")]
-    pub async fn mentionable_group_members_capped(
+    #[datastore_span(name = "mentioned_group_members_capped", system = "postgresql")]
+    pub async fn mentioned_group_members_capped(
         &self,
         scope: Scope,
         received: &[(Uuid, DateTime<Utc>)],
@@ -3616,7 +3679,7 @@ impl Db {
         budget: std::time::Duration,
     ) -> Result<Vec<(Uuid, DateTime<Utc>, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
-        mentionable_group_members_capped(
+        mentioned_group_members_capped(
             &self.pool,
             community_id,
             channel_ids,
@@ -7334,12 +7397,12 @@ mod postgres_tests {
         let at = |received_at: DateTime<Utc>| {
             let pool = pool.clone();
             async move {
-                let mut members: Vec<Vec<u8>> = mentionable_group_members_capped(
+                let mut members: Vec<Vec<u8>> = mentioned_group_members_capped(
                     &pool,
                     community,
                     &[channel_id],
                     &[(channel_id, received_at)],
-                    MENTIONABLE_GROUP_READ_CAP,
+                    MENTIONED_GROUP_READ_CAP,
                     std::time::Duration::from_secs(5),
                 )
                 .await

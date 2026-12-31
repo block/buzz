@@ -43,6 +43,9 @@ mod settings;
 pub mod store;
 pub mod transport;
 
+#[cfg(test)]
+mod nip_fi_policy_postgres_tests;
+
 pub use transport::git_router;
 
 /// Middleware that rejects requests from non-loopback addresses.
