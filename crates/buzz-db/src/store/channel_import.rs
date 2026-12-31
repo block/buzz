@@ -609,8 +609,8 @@ async fn lock_and_authorize_import_channel(
 /// `received_at = created_at` so activity rebuilds never surface historical
 /// posts as newly arrived today, and calls
 /// [`crate::store::event_follow_up::after_admitted_import_insert`] once per
-/// batch to enqueue search indexing while skipping push wakes, live fan-out,
-/// and mention writes.
+/// batch to project media references and enqueue search indexing while skipping
+/// push wakes, live fan-out, and mention writes.
 async fn insert_imported_events_batch_tx(
     tx: &mut CommunityTx,
     job_id: Uuid,
@@ -823,7 +823,7 @@ async fn insert_imported_events_batch_tx(
             $11::int8[]
         ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
         ON CONFLICT DO NOTHING
-        RETURNING id, created_at
+        RETURNING id
         "#,
     )
     .bind(community_id.as_uuid())
@@ -841,16 +841,11 @@ async fn insert_imported_events_batch_tx(
     .await?;
 
     let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(inserted_rows.len());
-    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(inserted_rows.len());
-    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(inserted_rows.len());
     for row in inserted_rows {
         let id_vec: Vec<u8> = row.try_get("id")?;
-        let ts: DateTime<Utc> = row.try_get("created_at")?;
         if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
             inserted_set.insert(arr);
         }
-        inserted_ids.push(id_vec);
-        inserted_created_ats.push(ts);
     }
 
     // Persist immutable channel-scoped source-message mappings in one statement.
@@ -878,14 +873,16 @@ async fn insert_imported_events_batch_tx(
         };
     }
 
-    let newly_inserted = inserted_ids.len();
-    crate::store::event_follow_up::after_admitted_import_insert(
-        tx,
-        &inserted_ids,
-        &inserted_created_ats,
-        Some(channel_id),
-    )
-    .await?;
+    let newly_inserted = inserted_set.len();
+    // An event may repeat in a batch under two source IDs; follow it up once.
+    let mut pending = inserted_set.clone();
+    let inserted_events: Vec<(&Event, DateTime<Utc>)> = items
+        .iter()
+        .zip(&created_ats)
+        .filter(|(item, _)| pending.remove(&item.event.id.to_bytes()))
+        .map(|(item, created_at)| (&item.event, *created_at))
+        .collect();
+    crate::store::event_follow_up::after_admitted_import_insert(tx, &inserted_events).await?;
 
     // Collect thread metadata rows ONLY for newly inserted reply events, and
     // aggregate parent `reply_count`/`last_reply_at` and root `descendant_count`

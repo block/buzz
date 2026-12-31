@@ -196,6 +196,11 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
     let b = message(&db, c, ch, &alice, "erase b", Some((&a, &root, 2))).await;
     let survivor = message(&db, c, ch, &bob, "preserve", Some((&b, &root, 3))).await;
     let leaf = message(&db, c, ch, &alice, "unreferenced", Some((&root, &root, 1))).await;
+    for event in [&a, &b, &leaf, &survivor] {
+        sqlx::query("INSERT INTO media_references (community_id, sha256, url_base, event_created_at, event_id, source_mask) VALUES ($1, repeat('a',64), '', $2, $3, 1)")
+            .bind(c.as_uuid()).bind(timestamp(event)).bind(event.id.as_bytes().as_slice())
+            .execute(db.pool()).await.unwrap();
+    }
     let before = row(&db, c, &survivor).await;
     let store = db.user_deletion_store();
     let opts = options(c, &alice);
@@ -242,6 +247,16 @@ async fn scrub_keeps_multiple_ancestors_and_matches_manual_delete_counters() {
             .unwrap();
     assert!(!exists);
     assert_eq!(row(&db, c, &survivor).await, before);
+    for event in [&a, &b, &leaf] {
+        assert_eq!(
+            crate::test_support::media_reference_count(db.pool(), c, event).await,
+            0
+        );
+    }
+    assert_eq!(
+        crate::test_support::media_reference_count(db.pool(), c, &survivor).await,
+        1
+    );
     let meta = db
         .get_thread_metadata_by_event(Scope::Community(c), root.id.as_bytes())
         .await

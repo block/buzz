@@ -382,14 +382,7 @@ pub async fn accept_lease_event(
         return Err(error.into());
     }
     // The row above is always kind 30350 with no channel.
-    crate::store::event_follow_up::after_admitted_insert(
-        &mut tx,
-        event.id.as_bytes().as_slice(),
-        created_at,
-        30350,
-        None,
-    )
-    .await?;
+    crate::store::event_follow_up::after_admitted_insert(&mut tx, event, created_at, None).await?;
 
     let skip_aware_generation = skip_aware_generation(active.as_ref(), &version);
     let (is_active, endpoint_hash, endpoint_grant, max_class, subscriptions, groups) = active

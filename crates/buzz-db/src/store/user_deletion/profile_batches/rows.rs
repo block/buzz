@@ -189,6 +189,9 @@ pub(super) async fn apply(
     }
     let changed = if op.snapshot.is_some() {
         events::replace_snapshot(tx, scope, op, replacements).await?
+    } else if op.table.name == EVENTS.name {
+        new_children(tx.conn(), scope, op).await?;
+        events::delete_profile_event(tx, scope, op).await?
     } else if op.table.name == "event_mentions" {
         // The mentioned user's index row is another key: queue its cleanup
         // in this transaction instead of deleting it.
@@ -209,9 +212,6 @@ pub(super) async fn apply(
             .await?;
         changed
     } else {
-        if op.table.name == EVENTS.name {
-            new_children(tx.conn(), scope, op).await?;
-        }
         // scope-lint: manual: table names are fixed consts; template has WHERE community_id = $1
         let sql = format!(
             "DELETE FROM {} t WHERE community_id=$1 AND ({}) AND encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex')=$3",

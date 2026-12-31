@@ -172,6 +172,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i seeds/user_mentions_activation.sql
 
 \i tables/public/media_uploaders.sql
+\i tables/public/media_references.sql
 \i tables/public/media_backfill_requests.sql
 \i seeds/media_backfill_requests.sql
 \i tables/public/media_publications.sql

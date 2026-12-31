@@ -521,6 +521,115 @@ async fn activity_rebuild_after_import_preserves_newer_live_head() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
+async fn imported_media_is_projected_into_the_reference_index() {
+    crate::set_media_reference_writer_enabled(true);
+    let f = fixture().await;
+    let auth = auth_for(&f.owner_key);
+    let scope = Scope::Channel(f.community, f.channel_id);
+    let session =
+        f.db.start_or_resume_channel_import_session(
+            scope.clone(),
+            &auth,
+            StartImportSessionParams {
+                channel_id: f.channel_id,
+                resume_job_id: None,
+                source_namespace: "example".into(),
+                source_channel_id: "C-MEDIA".into(),
+                source_channel_name: "media".into(),
+                total_messages: 4,
+                require_private_target: false,
+            },
+        )
+        .await
+        .expect("start");
+    sqlx::query(
+        "UPDATE channel_import_jobs SET warm_until = NOW() - interval '1 second' \
+         WHERE community_id = $1 AND channel_id = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel_id)
+    .bind(session.id)
+    .execute(f.db.pool())
+    .await
+    .expect("warmup");
+
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let old_ts = 1_650_000_000i64;
+    let with_media = |ts: i64, urls: &[String]| {
+        let mut imeta = vec!["imeta".to_owned()];
+        imeta.extend(urls.iter().map(|url| format!("url {url}")));
+        EventBuilder::new(Kind::Custom(9), "imported file")
+            .tags([
+                Tag::parse(["h", &f.channel_id.to_string()]).expect("h tag"),
+                Tag::parse(imeta).expect("imeta tag"),
+            ])
+            .custom_created_at(Timestamp::from(ts as u64))
+            .sign_with_keys(&f.relay_keys)
+            .expect("sign kind 9")
+    };
+    let first = with_media(old_ts, &[format!("/media/{a}.jpg")]);
+    let second = with_media(
+        old_ts + 1,
+        &[
+            format!("/media/{a}.jpg"),
+            format!("https://media.example.org/media/{b}.png"),
+        ],
+    );
+    let plain = signed_msg(&f.relay_keys, f.channel_id, old_ts + 2, "no media");
+    // `first` repeats under a second source ID: it must be projected once.
+    let items = [&first, &second, &plain, &first]
+        .into_iter()
+        .enumerate()
+        .map(|(n, event)| PreparedImportItem {
+            source_message_id: format!("media-{n}"),
+            event: event.clone(),
+            thread_meta: None,
+        })
+        .collect();
+    f.db.commit_channel_import_batch(
+        scope,
+        session.id,
+        &auth,
+        1,
+        [1u8; 32],
+        PreparedImportBatch {
+            items,
+            media_publication_hashes: Vec::new(),
+        },
+    )
+    .await
+    .expect("commit import with media");
+
+    type ReferenceRow = (DateTime<Utc>, Vec<u8>, String, String, i16);
+    let rows: Vec<ReferenceRow> = sqlx::query_as(
+        "SELECT event_created_at, event_id, sha256, url_base, source_mask \
+         FROM media_references WHERE community_id = $1 \
+         ORDER BY event_created_at, sha256",
+    )
+    .bind(f.community.as_uuid())
+    .fetch_all(f.db.pool())
+    .await
+    .expect("media references");
+    let at = |ts| DateTime::from_timestamp(ts, 0).expect("timestamp");
+    let id = |event: &Event| event.id.as_bytes().to_vec();
+    assert_eq!(
+        rows,
+        vec![
+            (at(old_ts), id(&first), a.clone(), String::new(), 1),
+            (at(old_ts + 1), id(&second), a, String::new(), 1),
+            (
+                at(old_ts + 1),
+                id(&second),
+                b,
+                "media.example.org".into(),
+                1
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
 async fn renewal_unanchored_rewarm_and_source_binding() {
     let f = fixture().await;
     let auth = auth_for(&f.owner_key);

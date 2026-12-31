@@ -312,6 +312,24 @@ where
     result.unwrap().expect("sweep task")
 }
 
+/// Count derived media references for the event's full partitioned identity.
+pub(crate) async fn media_reference_count(
+    pool: &sqlx::PgPool,
+    community: buzz_core::CommunityId,
+    event: &nostr::Event,
+) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM media_references
+         WHERE community_id=$1 AND event_id=$2 AND event_created_at=to_timestamp($3)",
+    )
+    .bind(community.as_uuid())
+    .bind(event.id.as_bytes().as_slice())
+    .bind(event.created_at.as_secs() as f64)
+    .fetch_one(pool)
+    .await
+    .expect("count event media references")
+}
+
 /// Seed historical read fixtures through raw SQL on an unarmed test pool.
 /// Supported serving APIs reject these old timestamps; this represents data
 /// already in storage, while retaining admission, mentions and event follow-ups.
@@ -348,15 +366,9 @@ pub(crate) async fn insert_historical_event(
     .expect("insert historical fixture");
     let created_at = chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0)
         .expect("fixture created_at");
-    crate::store::event_follow_up::after_admitted_insert(
-        &mut tx,
-        event.id.as_bytes(),
-        created_at,
-        i32::from(event.kind.as_u16()),
-        Some(channel),
-    )
-    .await
-    .expect("fixture follow-ups");
+    crate::store::event_follow_up::after_admitted_insert(&mut tx, event, created_at, Some(channel))
+        .await
+        .expect("fixture follow-ups");
     crate::insert_mentions_in_transaction(&mut tx, event, Some(channel))
         .await
         .expect("fixture mentions");
