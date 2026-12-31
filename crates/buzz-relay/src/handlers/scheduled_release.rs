@@ -1728,7 +1728,7 @@ async fn refusal(
     }
     let row = match state
         .db
-        .get_channel_for_event_write(buzz_db::Scope::Channel(community, channel))
+        .get_channel_write_meta(buzz_db::Scope::Channel(community, channel), &author)
         .await
     {
         Ok(row) => row,

@@ -111,6 +111,7 @@ pub struct CommunityTx {
     scope: WriteScope,
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
+    search_outbox_enqueued: Vec<[u8; 32]>,
     /// Activity rows [`CommunityTx::commit`] hands off once committed.
     activity: BTreeMap<Uuid, crate::store::activity::Staged>,
     /// Arrival facts of events inserted on this transaction, for the mention
@@ -154,6 +155,7 @@ impl CommunityTx {
             tx,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
+            search_outbox_enqueued: Vec::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
             pool: store.pool().clone(),
@@ -182,6 +184,7 @@ impl CommunityTx {
             tx,
             scope,
             ttl_refresh_channels: BTreeSet::new(),
+            search_outbox_enqueued: Vec::new(),
             activity: BTreeMap::new(),
             arrivals: Vec::new(),
             pool: store.pool().clone(),
@@ -243,6 +246,23 @@ impl CommunityTx {
         Ok(sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *self.tx)
             .await?)
+    }
+
+    pub(crate) fn mark_search_outbox_enqueued(&mut self, event_id: [u8; 32]) {
+        self.search_outbox_enqueued.push(event_id);
+    }
+
+    pub(crate) fn take_search_outbox_enqueued(&mut self, event_id: &[u8]) -> bool {
+        if let Some(pos) = self
+            .search_outbox_enqueued
+            .iter()
+            .position(|id| id.as_slice() == event_id)
+        {
+            self.search_outbox_enqueued.swap_remove(pos);
+            true
+        } else {
+            false
+        }
     }
 
     /// Record that an event committed with this transaction belongs to

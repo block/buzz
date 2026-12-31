@@ -371,7 +371,6 @@ impl MembershipCache {
         );
     }
 
-    #[cfg(test)]
     pub(crate) fn cached_member(&self, key: &(CommunityId, Uuid, Vec<u8>)) -> Option<bool> {
         Self::answer(&self.entries.get(&(key.0, key.2.clone()))?, key.1).flatten()
     }

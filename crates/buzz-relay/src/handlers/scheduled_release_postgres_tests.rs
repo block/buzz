@@ -580,6 +580,40 @@ async fn a_change_and_a_release_cannot_both_win() {
     assert_eq!(outcome(&b, &race_addr).await, sent(&race_msg));
 }
 
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn release_uses_current_role_without_invalidation() {
+    let b = bench().await;
+    let state = &b.f.state;
+    let owner = Keys::generate();
+    let channel = create_channel(state, &b.f.tenant, &owner, &[&["visibility", "private"]]).await;
+    let scope = buzz_db::Scope::Channel(b.f.tenant.community(), channel);
+    let author = b.author.public_key().to_bytes();
+    let inviter = owner.public_key().to_bytes();
+    let set_role = |role| {
+        state
+            .db
+            .put_member(scope.clone(), &author, Some(role), Some(&inviter))
+    };
+    set_role(MemberRole::Member).await.expect("join");
+    let due = b.now + 3600;
+    let first = note(&b, channel, due, "demoted", &[]);
+    let second = note(&b, channel, due + 60, "restored", &[]);
+    let denied = schedule(&b, &first).await;
+    let restored = schedule(&b, &second).await;
+
+    set_role(MemberRole::Guest).await.expect("demote");
+    pass(state, due).await;
+    assert_eq!(
+        outcome(&b, &denied).await.as_deref(),
+        Some("failed:not_permitted")
+    );
+    set_role(MemberRole::Member).await.expect("restore");
+    pass(state, due + 60).await;
+    assert_eq!(outcome(&b, &restored).await, sent(&second));
+    assert_eq!(stored(&b, &[&first, &second]).await, [second.id.to_hex()]);
+}
+
 /// What stops a send at release decides how the schedule ends, and nothing
 /// is sent: an archived channel, a lost membership, a deleted channel, a
 /// timeout and a ban. Deleting a channel by command cancels its schedules

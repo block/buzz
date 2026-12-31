@@ -175,8 +175,11 @@ pub async fn next_index_version(pool: &PgPool) -> Result<i64> {
         .await?)
 }
 
-/// Queue the index change for an event this admitted transaction inserted,
-/// soft-deleted or otherwise changed: the event itself when it is
+pub(crate) fn is_enabled_for_kind(kind: i32) -> bool {
+    ENABLED.load(Ordering::Relaxed) && SEARCHABLE_KINDS.contains(&kind)
+}
+
+/// Queue a `search_outbox` row in `tx` for an event that was just inserted, if
 /// searchable, or the message it edits when it is a message edit.
 ///
 /// Call while the event's row still exists, before any physical delete in the
@@ -187,6 +190,9 @@ pub(crate) async fn enqueue_in_transaction(
     created_at: DateTime<Utc>,
     kind: i32,
 ) -> Result<()> {
+    if tx.take_search_outbox_enqueued(event_id) {
+        return Ok(());
+    }
     if !ENABLED.load(Ordering::Relaxed) {
         return Ok(());
     }

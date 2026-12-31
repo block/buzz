@@ -2939,6 +2939,18 @@ fn file_event_floor_policy_violations(path: &std::path::Path, source: &str) -> V
     violations
 }
 
+fn enforces_event_created_at_floor(function: &str) -> bool {
+    let masked = mask_comments_and_literals(function);
+    if masked.contains("replica_fence::guard_event_created_at_floor(")
+        || masked.contains("replica_fence::guard_event_created_at_floor_for_channel_import(")
+    {
+        return true;
+    }
+    masked.contains("replica_fence::check_event_created_at_floor(")
+        && masked.contains("CREATED_AT_FLOOR_SECS")
+        && function.contains("clock_timestamp() - make_interval(secs =>")
+}
+
 fn event_floor_policy_violations(production: &str) -> Vec<String> {
     function_items(production)
         .into_iter()
@@ -2946,11 +2958,7 @@ fn event_floor_policy_violations(production: &str) -> Vec<String> {
             updates_event_floor_columns(function)
                 || (inserts_events_row(function)
                     && !is_channel_null_event_writer(function)
-                    && !mask_comments_and_literals(function)
-                        .contains("replica_fence::guard_event_created_at_floor(")
-                    && !mask_comments_and_literals(function).contains(
-                        "replica_fence::guard_event_created_at_floor_for_channel_import(",
-                    ))
+                    && !enforces_event_created_at_floor(function))
         })
         .map(|function| function_header(function).to_owned())
         .collect()
@@ -3349,9 +3357,7 @@ fn every_production_channel_event_insert_checks_the_floor_and_never_rewrites_it(
         guarded_writers += function_items(&production)
             .into_iter()
             .filter(|function| {
-                inserts_events_row(function)
-                    && mask_comments_and_literals(function)
-                        .contains("replica_fence::guard_event_created_at_floor(")
+                inserts_events_row(function) && enforces_event_created_at_floor(function)
             })
             .count();
         violations.extend(
