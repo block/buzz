@@ -1,11 +1,7 @@
-//! Redis-backed rate limiter using atomic Lua script (INCR + EXPIRE).
+//! Redis-backed fixed-window counters and a WebSocket token bucket.
 //!
 //! Implements the [`RateLimiter`] trait from `buzz-auth`.
-//! Uses a single Lua script to atomically INCR and conditionally EXPIRE,
-//! eliminating the crash window where a key could exist without a TTL.
-//!
-//! ⚠️ Fixed windows allow up to 2× burst at boundaries. Upgrade to sliding
-//! window or token bucket for strict limiting.
+//! Each check is an atomic Lua script so quota state cannot outlive its TTL.
 
 use std::net::IpAddr;
 
@@ -30,6 +26,31 @@ if count == 1 then
 end
 local ttl = redis.call('PTTL', KEYS[1])
 return {count, ttl}
+"#;
+
+// Keep fractional tokens in thousandths and use Redis time so all relay
+// instances draw from the same bucket and refill clock.
+const WS_TOKEN_BUCKET_SCRIPT: &str = r#"
+local rate = tonumber(ARGV[1])
+local capacity = tonumber(ARGV[2]) * 1000
+local time = redis.call('TIME')
+local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+local spent = 0
+local state = redis.call('GET', KEYS[1])
+if state then
+    local last, balance = string.match(state, '^(%d+):(%d+)$')
+    last = tonumber(last)
+    now = math.max(now, last)
+    spent = math.max(0, tonumber(balance) - (now - last) * rate)
+end
+spent = spent + 1000
+if spent > capacity then
+    return math.ceil((spent - capacity) / rate / 1000)
+end
+local expires_ms = now + math.ceil(spent / rate)
+redis.call('SET', KEYS[1], string.format('%.0f:%.0f', now, spent),
+    'PXAT', string.format('%.0f', expires_ms))
+return 0
 "#;
 
 /// Run the atomic rate-limit Lua script against `key` and return a
@@ -78,7 +99,7 @@ async fn run_rate_limit(
     }
 }
 
-/// Redis-backed rate limiter using fixed-window counters.
+/// Redis-backed rate limiter using fixed-window counters and a WebSocket token bucket.
 ///
 /// Pubkey keys are community-scoped via `&TenantContext`:
 /// `buzz:{community}:ratelimit:{pubkey_hex}:{suffix}`. IP keys remain
@@ -93,6 +114,33 @@ impl RedisRateLimiter {
     /// Create a new `RedisRateLimiter` backed by the given connection pool.
     pub fn new(pool: crate::RedisConnection) -> Self {
         Self { pool }
+    }
+
+    /// Spend one WebSocket token for this community and pubkey, or return
+    /// the number of seconds before the next token is available.
+    pub async fn check_ws_admission(
+        &self,
+        ctx: &TenantContext,
+        pubkey: &PublicKey,
+        refill_per_sec: u64,
+        capacity: u64,
+    ) -> Result<Option<u64>, AuthError> {
+        if refill_per_sec == 0 || capacity == 0 {
+            return Ok(Some(1));
+        }
+
+        // Keep the bucket distinct from the old fixed-window counter during
+        // rolling upgrades: the two versions store different Redis values.
+        let key = buzz_auth::rate_limit::rate_limit_key(ctx, pubkey, &LimitType::WsEvents);
+        let mut conn = self.pool.clone();
+        let retry_in_secs: u64 = Script::new(WS_TOKEN_BUCKET_SCRIPT)
+            .key(format!("{key}:bucket"))
+            .arg(refill_per_sec)
+            .arg(capacity)
+            .invoke_async(&mut conn)
+            .await
+            .map_err(|e| AuthError::Internal(format!("Redis WebSocket token bucket: {e}")))?;
+        Ok((retry_in_secs != 0).then_some(retry_in_secs))
     }
 }
 
