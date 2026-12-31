@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::parse_write_response;
 use super::sidebar_doc::{self, Codec, Edit, Stamp, Tree};
+use super::sidebar_workspaces;
 use crate::client::BuzzClient;
 use crate::error::CliError;
 
@@ -18,6 +19,10 @@ const MAX_CIPHERTEXT_BYTES: usize = 65_535;
 /// after millisecond timestamps, NIP-44 padding, and base64. The relay
 /// accepts the full short-form NIP-44 envelope for these records.
 const FLAG_MAX_CIPHERTEXT_BYTES: usize = 87_472;
+
+/// Desktop signs a sidebar event of at most 192 KiB serialized; 1 KiB of that
+/// is the event envelope and tags.
+const WORKSPACE_MAX_CIPHERTEXT_BYTES: usize = 192 * 1024 - 1024;
 
 /// One synced document: its `d` tag and the name used in messages.
 #[derive(Clone, Copy)]
@@ -148,8 +153,13 @@ pub(crate) async fn publish(
             lane.label
         ))
     };
-    // NIP-44 rejects longer plaintexts outright.
-    if plaintext.len() > u16::MAX as usize {
+    let workspaces = lane.d_tag == "channel-workspaces";
+    let plaintext_limit = if workspaces {
+        sidebar_workspaces::MAX_PLAINTEXT_BYTES
+    } else {
+        u16::MAX as usize
+    };
+    if plaintext.len() > plaintext_limit {
         return Err(too_large());
     }
     let content = client
@@ -158,7 +168,8 @@ pub(crate) async fn publish(
         .await
         .map_err(|e| CliError::Other(format!("failed to encrypt {}: {e}", lane.label)))?;
     let ciphertext_limit = match lane.d_tag {
-        "channel-workspaces" | "channel-stars" | "channel-mutes" => FLAG_MAX_CIPHERTEXT_BYTES,
+        "channel-workspaces" => WORKSPACE_MAX_CIPHERTEXT_BYTES,
+        "channel-stars" | "channel-mutes" => FLAG_MAX_CIPHERTEXT_BYTES,
         _ => MAX_CIPHERTEXT_BYTES,
     };
     if content.len() > ciphertext_limit {
@@ -240,7 +251,6 @@ pub(crate) mod test_support {
     use super::*;
     use crate::credentials::Credentials;
     use axum::{body::Bytes, extract::State, routing::post, Json, Router};
-    use nostr::nips::nip44;
     use nostr::Keys;
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
@@ -324,11 +334,13 @@ pub(crate) mod test_support {
         created_at: u64,
     ) -> Value {
         let keys = client.credentials().test_keys();
-        let content = nip44::encrypt(
-            keys.secret_key(),
-            &keys.public_key(),
+        let (secret, public) =
+            crate::credentials::extended_nip44(&keys, &keys.public_key()).unwrap();
+        let content = nostr_extended::nips::nip44::encrypt(
+            &secret,
+            &public,
             plaintext,
-            nip44::Version::V2,
+            nostr_extended::nips::nip44::Version::V2,
         )
         .unwrap();
         let event = EventBuilder::new(Kind::Custom(KIND_READ_STATE as u16), content)
@@ -346,8 +358,10 @@ pub(crate) mod test_support {
         let raw = relay.lock().unwrap().events.last().cloned().unwrap();
         let event: nostr::Event = serde_json::from_value(raw).unwrap();
         let keys = client.credentials().test_keys();
+        let (secret, public) =
+            crate::credentials::extended_nip44(&keys, &keys.public_key()).unwrap();
         let plaintext =
-            nip44::decrypt(keys.secret_key(), &keys.public_key(), &event.content).unwrap();
+            nostr_extended::nips::nip44::decrypt(&secret, &public, &event.content).unwrap();
         (event, serde_json::from_str(&plaintext).unwrap())
     }
 

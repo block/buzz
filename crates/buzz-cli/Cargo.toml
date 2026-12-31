@@ -44,6 +44,11 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 httpdate = { workspace = true }
 
+# Extended-length NIP-44 (plaintext over 65,535 bytes), as Buzz Desktop's
+# credential broker encrypts workspace sidebar records. `nostr` 0.44 stops at
+# 65,408 bytes.
+nostr-extended = { package = "nostr", version = "=0.45.10", default-features = false, features = ["std", "nip44", "os-rng"] }
+
 # Typed event builders for all write operations
 buzz-sdk = { workspace = true }
 buzz-core = { workspace = true, features = ["http-client"] }

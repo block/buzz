@@ -596,6 +596,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publishes_a_record_past_the_short_nip44_limit() {
+        let (client, relay) = setup().await;
+        let assignments: serde_json::Map<String, Value> = (0..1_000)
+            .map(|i| (format!("{i:064x}"), json!("w")))
+            .collect();
+        seed(
+            &client,
+            &relay,
+            &workspaces_doc(&[("w", "W")], Value::Object(assignments)),
+        );
+        let long = "n".repeat(256);
+        run(
+            SidebarSectionsCmd::Update {
+                section: "w".into(),
+                name: Some(long.clone()),
+                icon: None,
+                clear_icon: false,
+            },
+            &client,
+        )
+        .await
+        .unwrap();
+        let (event, doc) = published(&client, &relay);
+        assert!(event.content.len() > 65_535, "{}", event.content.len());
+        assert_eq!(doc["sections"][0]["name"], json!(long));
+        let list = run(SidebarSectionsCmd::List, &client).await.unwrap();
+        assert_eq!(list["assignments"].as_object().unwrap().len(), 1_000);
+    }
+
+    #[tokio::test]
     async fn a_dominated_write_is_a_conflict() {
         let (client, relay) = setup().await;
         seed_at(
