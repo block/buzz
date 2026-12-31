@@ -992,7 +992,7 @@ async fn a_batch_invite_rechecks_the_agents_grant_after_validation() {
 /// A member of the admin group may remove the agent from a channel they
 /// belong to; a `use` holder and a non-member may not. The removal write
 /// rechecks the grant under its own lock.
-/// Mutation: drop `delegated_channel_removal` from the removal write → RED.
+/// Mutation: skip the delegated grant check in `remove_member_on` → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn the_admin_group_removes_the_agent_and_the_write_rechecks_the_grant() {
