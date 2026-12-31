@@ -1,5 +1,4 @@
 //! Approval evidence bound to the saved inventory fingerprint.
-use super::requests::REQUEST_COLUMNS;
 use super::*;
 
 /// One retained approval of a particular request inventory.
@@ -45,12 +44,12 @@ impl EntityDeletionStore {
         F: FnOnce(&EntityRequest) -> Result<()> + Send,
     {
         validate_operator(approved_by)?;
-        // scope-lint: manual: only entity_deletion_requests, not a tenant table; {} is columns
         let mut tx = self.pool.begin().await?;
-        let request: EntityRequest = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {REQUEST_COLUMNS}
+        let request: EntityRequest = sqlx::query_as(
+            "SELECT id, entity_type, target, status, requested_by, reason, created_at, \
+         updated_at, inventory_manifest, inventory_digest
              FROM entity_deletion_requests WHERE id = $1 FOR UPDATE",
-        )))
+        )
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -103,13 +102,13 @@ impl EntityDeletionStore {
         if request.status != "inventoried" {
             return Err(DbError::DeletionSafety("request is not inventoried".into()));
         }
-        // scope-lint: manual: updates entity_deletion_requests by id, which is not a tenant table; {} is columns
-        let request = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let request = sqlx::query_as(
             "UPDATE entity_deletion_requests
              SET status = 'approved', updated_at = now()
              WHERE id = $1
-             RETURNING {REQUEST_COLUMNS}",
-        )))
+             RETURNING id, entity_type, target, status, requested_by, reason, created_at, \
+         updated_at, inventory_manifest, inventory_digest",
+        )
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
