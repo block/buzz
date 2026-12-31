@@ -947,6 +947,22 @@ fn validate_media_path(sha256_ext: &str) -> Result<(), MediaError> {
 /// additional range requests.
 const MAX_RANGE_CHUNK: u64 = 16 * 1024 * 1024;
 
+/// CSP for a blob response, kept least-privilege while allowing browser-native
+/// viewers to load the response as their generated `<img>` or `<video>` source.
+///
+/// Chromium applies the blob response's CSP when a user navigates directly to
+/// an image or video URL. A bare `default-src 'none'` therefore blocks the
+/// browser-generated media element from loading the very response being viewed.
+fn blob_content_security_policy(content_type: &str) -> &'static str {
+    if content_type.starts_with("image/") {
+        "default-src 'none'; img-src 'self'"
+    } else if content_type.starts_with("video/") {
+        "default-src 'none'; media-src 'self'"
+    } else {
+        "default-src 'none'"
+    }
+}
+
 /// GET /media/{sha256_ext} — Blossom BUD-01 serve blob, with HTTP 206 range support.
 ///
 /// `sha256_ext` is either:
@@ -1084,14 +1100,16 @@ async fn serve_resolved(
     } = resolved;
 
     // Images and video render inline; generic files force download. This is the
-    // primary defence for non-previewable types — combined with `nosniff` and
-    // `CSP: default-src 'none'`, an attachment disposition prevents an uploaded
-    // file from ever executing or rendering as active content in the client.
+    // primary defence for non-previewable types — combined with `nosniff` and a
+    // restrictive CSP, an attachment disposition prevents an uploaded file from
+    // ever executing or rendering as active content in the client. Inline media
+    // gets only its own CSP source directive so direct browser navigation works.
     let disposition = if buzz_media::serve_inline(&content_type) {
         "inline"
     } else {
         "attachment"
     };
+    let content_security_policy = blob_content_security_policy(&content_type);
 
     // Parse optional Range header.
     let range_header = req_headers
@@ -1113,7 +1131,7 @@ async fn serve_resolved(
                 .header(header::CONTENT_LENGTH, total.to_string())
                 .header(header::CONTENT_DISPOSITION, disposition)
                 .header(header::CACHE_CONTROL, cache_control)
-                .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+                .header(header::CONTENT_SECURITY_POLICY, content_security_policy)
                 .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                 .header(header::ACCEPT_RANGES, "bytes")
                 .body(axum::body::Body::from_stream(stream))
@@ -1149,7 +1167,7 @@ async fn serve_resolved(
                         .header(header::CONTENT_DISPOSITION, disposition)
                         .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::CACHE_CONTROL, cache_control)
-                        .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'")
+                        .header(header::CONTENT_SECURITY_POLICY, content_security_policy)
                         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
                         .body(axum::body::Body::from(chunk))
                         .map_err(|_| MediaError::Internal)?)
@@ -1237,6 +1255,13 @@ pub(crate) async fn serve_feedback_attachment(
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
+    );
+    // The CSP from serve_blob_for_tenant was derived from the stored sidecar
+    // MIME; re-derive it from the sniffed type so a forced attachment leaves
+    // with `default-src 'none'` rather than the sidecar's media/img allowance.
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(blob_content_security_policy(content_type)),
     );
     Ok(response)
 }
@@ -2188,6 +2213,30 @@ mod tests {
     }
 
     #[test]
+    fn feedback_attachment_csp_follows_sniffed_type_not_sidecar() {
+        // serve_feedback_attachment rewrites CSP from the sniffed policy's
+        // content type, so a forced attachment (e.g. a valid video/mp4, or a
+        // sidecar mislabelled image/png over non-raster bytes) must leave with
+        // the fully-locked policy, while a verified inline raster keeps only
+        // its img-src allowance.
+        let png = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let (inline_type, _) = feedback_attachment_response_policy(&png);
+        assert_eq!(
+            blob_content_security_policy(inline_type),
+            "default-src 'none'; img-src 'self'"
+        );
+
+        let mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isommp42";
+        let (attachment_type, disposition) = feedback_attachment_response_policy(mp4);
+        assert_eq!(disposition, "attachment");
+        assert_eq!(
+            blob_content_security_policy(attachment_type),
+            "default-src 'none'",
+            "a forced download must never carry a media/img CSP allowance"
+        );
+    }
+
+    #[test]
     fn upload_routes_distinguish_standard_and_legacy_modes() {
         assert_eq!(
             upload_route_mode("/upload").expect("standard upload route"),
@@ -2208,6 +2257,30 @@ mod tests {
         let bytes = b"\x00\x00\x00\x18ftypPRIV\x00\x00\x00\x00isommp42";
         assert!(infer::get(bytes).is_none());
         assert!(should_stream_as_video(bytes));
+    }
+
+    #[test]
+    fn inline_media_csp_allows_only_its_browser_native_viewer() {
+        assert_eq!(
+            blob_content_security_policy("video/mp4"),
+            "default-src 'none'; media-src 'self'"
+        );
+        assert_eq!(
+            blob_content_security_policy("image/png"),
+            "default-src 'none'; img-src 'self'"
+        );
+    }
+
+    #[test]
+    fn attachment_csp_keeps_all_resource_loading_disabled() {
+        assert_eq!(
+            blob_content_security_policy("application/pdf"),
+            "default-src 'none'"
+        );
+        assert_eq!(
+            blob_content_security_policy("application/octet-stream"),
+            "default-src 'none'"
+        );
     }
 
     #[test]
