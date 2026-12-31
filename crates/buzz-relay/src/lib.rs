@@ -49,6 +49,8 @@ pub mod config;
 pub mod conformance;
 /// WebSocket connection lifecycle and state.
 pub mod connection;
+/// Archives ephemeral channels past their TTL, keeping live Huddle rooms.
+pub mod ephemeral_channels;
 /// Relay error types.
 pub mod error;
 /// WebSocket message handlers for NIP-01 client commands.

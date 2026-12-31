@@ -154,7 +154,9 @@ pub(crate) async fn refresh_channel_ttls(
     Ok(())
 }
 
-async fn refresh_channel_ttl(
+/// Moves an ephemeral channel's TTL deadline to a full TTL from now. A
+/// permanent, archived or deleted channel is left alone.
+pub(crate) async fn refresh_channel_ttl(
     conn: &mut PgConnection,
     community: CommunityId,
     channel: Uuid,
