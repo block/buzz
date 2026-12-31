@@ -16,6 +16,7 @@
 //! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`](buzz_core::nip_fi::rollout_bucket) is below it are required as if stored Required. |
 //! | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | No | `true` lets an enforce pod honor disconnects accepted by shadow pods, for the deploy that switches shadow → enforce. Default `false`; rejected unless the mode is `enforce`. |
 //! | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | No | Positive integer ceiling on unexpired retained historical (`is_active = false` and `retain_until_secs > now`) disconnect rows per `(mode, issuer)`. Default `50000`. |
+//! | `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS` | No | Integer in `[5, 86400]`, validated in every mode. Seconds between a restored pod's rereads of the stored disconnects, which recover a disconnect whose publication never arrived. Not set or blank: the pod never rereads. |
 //! | `BUZZ_NIP_FI_PROVISION_BINDING` | No | JSON `{"host_suffix", "authorized_issuers"}` binding communities created one label under the suffix; read in every mode (see [`buzz_auth::ProvisionBindingPolicy`]). |
 //!
 //! Each `BUZZ_NIP_FI_ISSUERS` entry also carries the S4 command-API fields.
@@ -52,6 +53,11 @@ use crate::config::ConfigError;
 
 /// Maximum accepted `max_connection_lifetime` in seconds (30 days).
 const MAX_CONNECTION_LIFETIME_SECS: u64 = 30 * 24 * 3600;
+
+/// Accepted `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS`, in seconds.  Each reread
+/// is one query per configured issuer on every pod, so the floor keeps a
+/// typo from turning it into a hot loop.
+const DENY_REREAD_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 5..=24 * 3600;
 
 // ── Per-issuer JSON config shape ─────────────────────────────────────────────
 
@@ -327,6 +333,11 @@ pub struct NipFiRelayConfig {
     /// ceiling on unexpired retained historical (`is_active = false` and
     /// `retain_until_secs > now`) disconnect rows.
     pub max_retained_disconnect_records_per_issuer: i64,
+    /// `BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS`: seconds between a restored
+    /// pod's rereads of the stored disconnects.  `None` (not set): the pod
+    /// never rereads, and a disconnect whose publication it missed waits for
+    /// its next restore.
+    pub deny_reread_interval_secs: Option<u64>,
 }
 
 impl NipFiRelayConfig {
@@ -356,6 +367,12 @@ impl NipFiRelayConfig {
             buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             |v| v as i64,
         );
+        let deny_reread_interval_secs = parse_u64_bounded(
+            env,
+            "BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS",
+            *DENY_REREAD_INTERVAL_SECS.start(),
+            *DENY_REREAD_INTERVAL_SECS.end(),
+        )?;
         let source = parse_community_source(env)?;
         if source == CommunitySource::Database
             && !env
@@ -390,6 +407,7 @@ impl NipFiRelayConfig {
                 enforce_percent,
                 accept_shadow_disconnects,
                 max_retained_disconnect_records_per_issuer,
+                deny_reread_interval_secs,
             });
         }
 
@@ -625,6 +643,7 @@ impl NipFiRelayConfig {
             enforce_percent,
             accept_shadow_disconnects,
             max_retained_disconnect_records_per_issuer,
+            deny_reread_interval_secs,
         })
     }
 }
@@ -914,6 +933,12 @@ impl NipFiRelayConfig {
         }
     }
 
+    /// Returns the configured interval between rereads of the stored
+    /// disconnects, or `None` when the pod must not reread.
+    pub fn deny_reread_interval(&self) -> Option<Duration> {
+        self.deny_reread_interval_secs.map(Duration::from_secs)
+    }
+
     /// Returns `true` when the relay is in `Enforce` mode.
     pub fn is_enforce(&self) -> bool {
         self.mode.enforces()
@@ -1031,6 +1056,7 @@ mod tests {
         "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
         "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS",
         "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
+        "BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS",
     ];
 
     /// Same-process witness (plain libtest, not nextest): a fixture's
@@ -1090,6 +1116,7 @@ mod tests {
             accept_shadow_disconnects: false,
             max_retained_disconnect_records_per_issuer:
                 buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
+            deny_reread_interval_secs: None,
         }
     }
 
@@ -1235,6 +1262,39 @@ mod tests {
             assert!(
                 NipFiRelayConfig::from_env().is_err(),
                 "must reject invalid retained cap {bad}"
+            );
+        }
+    }
+
+    /// Not set means no rereads; a set value is used as given and bounded.
+    #[test]
+    fn deny_reread_interval_is_off_unless_set_and_validates_bounds() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        const VAR: &str = "BUZZ_NIP_FI_DENY_REREAD_INTERVAL_SECS";
+        std::env::set_var("BUZZ_NIP_FI_MODE", "off");
+        let interval = || {
+            NipFiRelayConfig::from_env()
+                .expect("valid interval")
+                .deny_reread_interval()
+        };
+        assert_eq!(interval(), None, "not set: no rereads");
+        std::env::set_var(VAR, "  ");
+        assert_eq!(interval(), None, "blank: no rereads");
+        for (raw, secs) in [("5", 5), (" 90 ", 90), ("86400", 86_400)] {
+            std::env::set_var(VAR, raw);
+            assert_eq!(interval(), Some(Duration::from_secs(secs)), "{raw:?}");
+        }
+        for bad in ["0", "4", "86401", "-5", "1.5", "abc"] {
+            std::env::set_var(VAR, bad);
+            assert!(
+                matches!(
+                    NipFiRelayConfig::from_env(),
+                    Err(ConfigError::InvalidValue(ref message)) if message.contains(VAR)
+                ),
+                "must reject invalid interval {bad}"
             );
         }
     }
