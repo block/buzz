@@ -62,7 +62,7 @@ pub enum DbError {
     Database(#[source] DriverError),
 
     /// Applying the schema migrations failed.
-    #[error("migration error: {0}")]
+    #[error("migration error: {0}{hint}", hint = .0.recovery_hint())]
     Migrate(#[source] MigrationError),
 
     /// Attempted to store an AUTH event (kind 22242), which is forbidden.
@@ -309,6 +309,26 @@ pub struct DriverError(pub(crate) sqlx::Error);
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct MigrationError(pub(crate) sqlx::migrate::MigrateError);
+
+impl MigrationError {
+    fn recovery_hint(&self) -> &'static str {
+        // This migration only validates the two moderation channel checks.
+        // A timeout during validation does not imply that rows need repair.
+        match &self.0 {
+            sqlx::migrate::MigrateError::ExecuteMigration(
+                sqlx::Error::Database(db),
+                20261210222100,
+            ) if db.code().as_deref() == Some("23514") => {
+                "\nSee the required stop for 20261210222000 in the Buzz repository's \
+                 deploy/charts/buzz/README.md. If no relay is running, start a build \
+                 that includes #10367 with auto-migration off. Complete moderation.home_channel.v1 \
+                 and retry only after scripts/maintenance/check-moderation-home-channel-ready.sql \
+                 exits successfully with completed|0|0."
+            }
+            _ => "",
+        }
+    }
+}
 
 impl From<sqlx::Error> for DbError {
     /// Map a driver error to the variant that names what went wrong. This
@@ -583,6 +603,27 @@ mod tests {
 
     fn server(code: &'static str) -> DbError {
         DbError::from(sqlx::Error::database(ServerError { code }))
+    }
+
+    #[test]
+    fn moderation_hint_only_for_the_validation_check_violation() {
+        let failure = |version, code| {
+            let error = sqlx::Error::database(ServerError { code });
+            DbError::from(sqlx::migrate::MigrateError::ExecuteMigration(
+                error, version,
+            ))
+            .to_string()
+        };
+        let validate = 20261210222100;
+        assert!(failure(validate, "23514").contains("moderation.home_channel.v1"));
+        for (version, code) in [(validate, "55P03"), (validate, "57014"), (42, "23514")] {
+            assert_eq!(
+                failure(version, code),
+                format!(
+                    "migration error: while executing migration {version}: error returned from database: server error {code}"
+                )
+            );
+        }
     }
 
     #[test]

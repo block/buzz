@@ -111,6 +111,14 @@ async fn contract_fails_closed_on_unrepaired_rows() {
         "must name the check that failed: {error}"
     );
 
+    for hint in [
+        "moderation.home_channel.v1",
+        "check-moderation-home-channel-ready.sql",
+        "completed|0|0",
+    ] {
+        assert!(error.to_string().contains(hint), "missing {hint}: {error}");
+    }
+
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&pool)
