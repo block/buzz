@@ -584,7 +584,7 @@ mod tests {
         assert_eq!(signer, seen.relay_pubkey);
         assert!(verify_auth_header(
             auth,
-            &url,
+            &auth_url,
             HttpMethod::POST,
             Timestamp::now(),
             Some(b"tampered")
