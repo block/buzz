@@ -28,6 +28,7 @@ fn route_actions(method: &str, path: &str) -> Option<&'static [Action]> {
         ("POST", "/members/{pubkey}/ban") => &[MemberBan],
         ("POST", "/members/{pubkey}/timeout") => &[MemberTimeout],
         ("POST", "/events/{id}/delete") => &[EventDelete],
+        ("POST", "/channel-owners") => &[ChannelOwnerGrant],
         ("POST", "/commands/{id}/{action}") => &[CommandPropose, CommandApprove, CommandCancel],
         // Operator origin.
         ("POST", "/operator/commands/{id}/{action}") => {
@@ -141,6 +142,7 @@ fn direct_operators_routes_are_the_planned_set() {
         MembershipPolicy,
         CommunityTransfer,
         ProvisionOwnerRotation,
+        ChannelOwnerGrant,
     ] {
         assert_eq!(action.policy(), ActionPolicy::Operators, "{action:?}");
     }
@@ -213,6 +215,7 @@ fn every_operators_handler_calls_the_gate() {
     let sources = [
         admin,
         include_str!("../admin/backfills.rs"),
+        include_str!("../admin/channel_owner.rs"),
         include_str!("../operator.rs"),
         include_str!("../operator/community_policy.rs"),
         include_str!("../operator/membership_policy.rs"),

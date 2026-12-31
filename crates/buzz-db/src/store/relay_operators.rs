@@ -366,25 +366,6 @@ pub(crate) async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
 }
 
 impl crate::ControlPlane {
-    /// The roster role of `pubkey`, read under the per-target lock that
-    /// [`Self::upsert_relay_operator`] takes. `conn` is an open transaction
-    /// on this handle's writer, which holds the lock until it ends: an
-    /// appointment of `pubkey` either committed before this read or waits
-    /// for that transaction to finish.
-    pub(crate) async fn locked_roster_role(
-        &self,
-        conn: &mut PgConnection,
-        pubkey: &[u8],
-    ) -> Result<Option<String>> {
-        acquire_operator_lock(conn, pubkey).await?;
-        Ok(
-            sqlx::query_scalar("SELECT role FROM relay_operators WHERE pubkey = $1")
-                .bind(pubkey)
-                .fetch_optional(conn)
-                .await?,
-        )
-    }
-
     /// Fetch one relay operator/moderator row by pubkey (32-byte binary).
     #[datastore_span(name = "get_relay_operator", system = "postgresql")]
     pub async fn get_relay_operator(&self, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {

@@ -1,6 +1,9 @@
 //! A relay operator makes a person an owner of a channel.
 //!
-//! One transaction takes shared community admission (so a ban serializes with
+//! In two-signer mode a direct grant is refused and the grant runs only as an
+//! approved `channel_owner_grant` command, inside the command's transaction.
+//! Either way the signer-mode and roster locks come first, then shared
+//! community admission (so a ban serializes with
 //! the receiver check), then the channel locks of a membership write. It
 //! checks the receiver, upserts them as owner, and records the finished
 //! action, its audit row and a [`GRANT_NOTICE_KIND`] outbox item together. The
@@ -112,8 +115,11 @@ pub enum OwnerGrantRefusal {
     Banned,
     /// The receiver already owns the channel.
     AlreadyOwner,
-    /// The receiver is the acting operator or on the staff roster.
+    /// The receiver is the acting operator, a signer of the command, or on
+    /// the staff or service operator roster.
     Staff,
+    /// The channel's name is not the one the command was approved for.
+    ChannelNameMismatch,
 }
 
 /// Outcome of [`Db::grant_channel_owner`].
@@ -169,27 +175,59 @@ async fn find_grant(
     }))
 }
 
-async fn grant(
-    pool: &PgPool,
-    control_plane: &crate::ControlPlane,
-    input: &OwnerGrantInput<'_>,
-) -> Result<OwnerGrant> {
-    let request = &input.request;
-    let community = request.community_id;
-    let mut tx = crate::begin_community_write_transaction(
+/// What a grant checks beyond its request: a command's approver, who may
+/// not receive either, and the channel name the command was approved for.
+#[derive(Debug, Clone, Copy, Default)]
+struct CommandChecks<'a> {
+    approver: Option<&'a [u8]>,
+    expected_name: Option<&'a str>,
+}
+
+/// A direct grant: refused in two-signer mode, then [`grant_on`] in its own
+/// transaction. The mode and roster locks come before community admission,
+/// the order a command completion takes them in.
+async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant> {
+    let connection = crate::observability::acquire_writer(
         pool,
-        community,
         crate::observability::WriterOperation::Authorization,
     )
     .await?;
+    let mut tx = sqlx::Transaction::begin(connection, None).await?;
+    crate::runtime::request_deadline::limit(&mut tx).await?;
+    crate::store::operator_commands::require_single_signer(&mut tx).await?;
+    crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
+    let mut tx = crate::CommunityTx::admit(
+        tx,
+        &crate::deletion::DeletionStore::new(pool.clone()),
+        crate::WriteScope::Community(input.request.community_id),
+    )
+    .await?;
+    let outcome = grant_on(&mut tx, input, true, CommandChecks::default()).await?;
+    if matches!(outcome, OwnerGrant::Granted(_)) {
+        tx.commit().await?;
+    }
+    Ok(outcome)
+}
+
+/// The grant itself, on `tx`, which already holds the roster lock and
+/// community admission. A direct grant first returns its stored outcome
+/// (`replay`); a command never does, since the command row already makes it
+/// idempotent. Only [`OwnerGrant::Granted`] leaves writes for the caller to
+/// commit; every other outcome must be rolled back.
+async fn grant_on(
+    tx: &mut crate::CommunityTx,
+    input: &OwnerGrantInput<'_>,
+    replay: bool,
+    checks: CommandChecks<'_>,
+) -> Result<OwnerGrant> {
+    let request = &input.request;
+    let community = request.community_id;
     let refuse = |refusal| Ok(OwnerGrant::Refused(refusal));
 
     crate::store::relay_invite::lock_admission_shared(tx.conn(), community).await?;
     // The archive lock orders the check after any archive or TTL expiry
     // that committed first.
-    match crate::store::channel_members::lock_channel_for_member_put(&mut tx, input.channel_id)
-        .await
-    {
+    match crate::store::channel_members::lock_channel_for_member_put(tx, input.channel_id).await {
         Err(crate::DbError::ChannelNotFound(_)) => {
             return refuse(OwnerGrantRefusal::ChannelNotGrantable)
         }
@@ -197,40 +235,48 @@ async fn grant(
     }
     // A stored request wins over every live check, including a concurrent
     // copy that committed while this one waited for the lock.
-    if let Some(stored) = find_grant(tx.conn(), request).await? {
-        return Ok(stored);
+    if replay {
+        if let Some(stored) = find_grant(tx.conn(), request).await? {
+            return Ok(stored);
+        }
     }
     // scope-lint: manual: binds c.community_id = $1 before the grantable!() predicate
-    let grantable: bool = sqlx::query_scalar(concat!(
-        "SELECT EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = $2 AND ",
-        grantable!(),
-        ")"
+    let name: Option<String> = sqlx::query_scalar(concat!(
+        "SELECT c.name FROM channels c WHERE c.community_id = $1 AND c.id = $2 AND ",
+        grantable!()
     ))
     .bind(community.as_uuid())
     .bind(input.channel_id)
-    .fetch_one(tx.conn())
+    .fetch_optional(tx.conn())
     .await?;
-    if !grantable {
+    let Some(name) = name else {
         return refuse(OwnerGrantRefusal::ChannelNotGrantable);
+    };
+    if checks
+        .expected_name
+        .is_some_and(|expected| expected != name)
+    {
+        return refuse(OwnerGrantRefusal::ChannelNameMismatch);
     }
 
     // The acting operator never receives, even one whose staff row was
     // removed after the request authenticated.
-    if request.receiver == request.actor_pubkey {
+    if request.receiver == request.actor_pubkey || checks.approver == Some(request.receiver) {
         return refuse(OwnerGrantRefusal::Staff);
     }
-    // The roster shares this writer, so the receiver's staff row is read
-    // under the appointment lock in this transaction: an appointment that
-    // committed while the grant waited for the channel refuses it, and a
-    // later one waits for the grant to commit.
-    if control_plane
-        .locked_roster_role(tx.conn(), request.receiver)
-        .await?
-        .is_some()
-    {
+    // Read under the roster lock the caller holds: an appointment or service
+    // grant that committed first refuses the grant, and a later one waits
+    // for it to commit.
+    let staff: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM relay_operators WHERE pubkey = $1) \
+             OR EXISTS (SELECT 1 FROM service_operators WHERE pubkey = $1)",
+    )
+    .bind(request.receiver)
+    .fetch_one(tx.conn())
+    .await?;
+    if staff {
         return refuse(OwnerGrantRefusal::Staff);
     }
-
     let user: Option<Option<Vec<u8>>> = sqlx::query_scalar(
         "SELECT agent_owner_pubkey FROM users WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
     )
@@ -290,14 +336,14 @@ async fn grant(
     .await?
     .rows_affected();
     if inserted == 0 {
-        // Unreachable while the channel lock serializes copies of a request;
-        // a request id reused across channels lands here.
-        tx.rollback().await?;
+        // A direct copy is caught by the lookup under the channel lock; a
+        // request id reused across channels, or a command id that an old
+        // direct grant already used, lands here.
         return Ok(OwnerGrant::RequestIdReused);
     }
 
     crate::store::channel_members::upsert_member_roles(
-        &mut tx,
+        tx,
         input.channel_id,
         &[request.receiver.to_vec()],
         &["owner"],
@@ -326,7 +372,7 @@ async fn grant(
     });
     let dedup_key = action_id.to_string();
     enqueue_in_transaction(
-        &mut tx,
+        tx,
         &NewOutboxItem {
             channel_id: Some(input.channel_id),
             kind: GRANT_NOTICE_KIND,
@@ -338,7 +384,6 @@ async fn grant(
         },
     )
     .await?;
-    tx.commit().await?;
     Ok(OwnerGrant::Granted(OwnerGrantReceipt {
         action_id,
         channel_id: input.channel_id,
@@ -579,7 +624,67 @@ impl Db {
                 "grant scope does not match its input".into(),
             ));
         }
-        grant(&self.pool, &self.control_plane(), input).await
+        grant(&self.pool, input).await
+    }
+
+    /// Run an approved `channel_owner_grant` command's grant inside the
+    /// completion's transaction, so it commits with the command's receipt.
+    /// Its request id is the command id; `approver` may not receive, and the
+    /// channel must still be named `expected_name`. Hands the completion back
+    /// with the outcome; the caller finishes it only on
+    /// [`OwnerGrant::Granted`] and drops it otherwise, rolling back.
+    ///
+    /// Scope: [`Scope::Channel`], for `input.community_id` and `input.channel_id`.
+    #[datastore_span(name = "grant_channel_owner_command", system = "postgresql")]
+    pub async fn grant_channel_owner_command(
+        &self,
+        completion: Box<crate::store::operator_commands::CommandCompletion>,
+        scope: Scope,
+        input: &OwnerGrantInput<'_>,
+        approver: Option<&[u8]>,
+        expected_name: &str,
+    ) -> Result<(
+        Box<crate::store::operator_commands::CommandCompletion>,
+        OwnerGrant,
+    )> {
+        let (community, channel) = scope.channel_key()?;
+        if community != input.request.community_id
+            || channel != input.channel_id
+            || input.request.request_id != completion.command.id
+            || input.request.channel != ChannelSelector::Id(channel)
+        {
+            return Err(crate::DbError::InvalidData(
+                "grant scope does not match its command".into(),
+            ));
+        }
+        let crate::store::operator_commands::CommandCompletion {
+            mut tx,
+            command,
+            signers,
+        } = *completion;
+        // Already held since the signer re-check; taken here too so the
+        // order holds for any caller.
+        crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
+        let mut tx = crate::CommunityTx::admit(
+            tx,
+            &crate::deletion::DeletionStore::new(self.pool.clone()),
+            crate::WriteScope::Community(community),
+        )
+        .await?;
+        let checks = CommandChecks {
+            approver,
+            expected_name: Some(expected_name),
+        };
+        let outcome = grant_on(&mut tx, input, false, checks).await?;
+        let tx = tx.into_transaction().await?;
+        Ok((
+            Box::new(crate::store::operator_commands::CommandCompletion {
+                tx,
+                command,
+                signers,
+            }),
+            outcome,
+        ))
     }
 
     /// Grant `action_id`'s notices if they were stored, so a redelivery

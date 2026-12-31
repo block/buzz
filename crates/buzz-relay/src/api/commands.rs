@@ -19,6 +19,7 @@
 //! delivery is best effort and not persisted: the next fetch is correct.
 
 mod deletion;
+mod owner_grant;
 mod rename;
 
 use std::sync::Arc;
@@ -105,6 +106,8 @@ pub(crate) enum Action {
     UserDeletionApprove,
     /// The operator kind:9002 rename privilege.
     ChannelRename,
+    /// Making a person a channel owner.
+    ChannelOwnerGrant,
 }
 
 impl Action {
@@ -125,7 +128,8 @@ impl Action {
             | SignerMode
             | CommunityDeletionApprove
             | UserDeletionApprove
-            | ChannelRename => ActionPolicy::Operators,
+            | ChannelRename
+            | ChannelOwnerGrant => ActionPolicy::Operators,
             ReportResolve | ReportReopen | ReportCancel | FeedbackStatus | MigrationWriteLimit
             | AgentRateTier | BackfillPause | BackfillResume | BackfillRetry | BackfillValidate
             | MemberBan | MemberUnban | MemberTimeout | MemberUntimeout | EventDelete
@@ -194,10 +198,11 @@ enum Kind {
     CommunityDeletionApprove,
     UserDeletionApprove,
     ChannelRename,
+    ChannelOwnerGrant,
 }
 
 impl Kind {
-    const ALL: [Kind; 13] = [
+    const ALL: [Kind; 14] = [
         Kind::OperatorUpsert,
         Kind::OperatorRemove,
         Kind::ServiceOperatorGrant,
@@ -211,6 +216,7 @@ impl Kind {
         Kind::CommunityDeletionApprove,
         Kind::UserDeletionApprove,
         Kind::ChannelRename,
+        Kind::ChannelOwnerGrant,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -228,6 +234,7 @@ impl Kind {
             Kind::CommunityDeletionApprove => "community_deletion_approve",
             Kind::UserDeletionApprove => "user_deletion_approve",
             Kind::ChannelRename => "channel_rename",
+            Kind::ChannelOwnerGrant => "channel_owner_grant",
         }
     }
 
@@ -251,6 +258,7 @@ impl Kind {
             Kind::CommunityDeletionApprove => Action::CommunityDeletionApprove,
             Kind::UserDeletionApprove => Action::UserDeletionApprove,
             Kind::ChannelRename => Action::ChannelRename,
+            Kind::ChannelOwnerGrant => Action::ChannelOwnerGrant,
         }
     }
 }
@@ -526,10 +534,11 @@ async fn propose(
     }
     let proposer = signer.to_bytes();
     check_eligible(state, &proposer).await?;
-    // A retried rename keeps its stored target: its community may have been
-    // archived since, and the store refuses any other kind, intent or proposer.
+    // A retried rename or grant keeps its stored target: its community may
+    // have been archived since, and the store refuses any other kind, intent
+    // or proposer.
     let stored = match kind {
-        Kind::ChannelRename => state
+        Kind::ChannelRename | Kind::ChannelOwnerGrant => state
             .db
             .control_plane()
             .get_operator_command(id)
@@ -719,20 +728,34 @@ async fn validate_intent(
             }
             Ok(None)
         }
-        Kind::ChannelRename => {
-            let valid = exact_keys(&["community_host", "channel_id", "expected_name", "new_name"])
-                && intent["channel_id"]
-                    .as_str()
-                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
-                && intent["expected_name"].is_string()
-                && intent["new_name"].is_string();
+        Kind::ChannelRename | Kind::ChannelOwnerGrant => {
+            let channel_valid = intent["channel_id"]
+                .as_str()
+                .is_some_and(|id| Uuid::parse_str(id).is_ok());
+            let (valid, keys) = if kind == Kind::ChannelRename {
+                (
+                    channel_valid
+                        && exact_keys(&[
+                            "community_host",
+                            "channel_id",
+                            "expected_name",
+                            "new_name",
+                        ])
+                        && intent["expected_name"].is_string()
+                        && intent["new_name"].is_string(),
+                    "community_host, channel_id, expected_name and new_name",
+                )
+            } else {
+                (
+                    channel_valid && owner_grant::valid_intent(intent),
+                    "community_host, channel_id, channel_name, pubkey and an optional reason",
+                )
+            };
             let Some(host) = intent["community_host"].as_str().filter(|_| valid) else {
-                return Err(invalid(
-                    "intent takes community_host, channel_id, expected_name and new_name",
-                ));
+                return Err(invalid(&format!("intent takes {keys}")));
             };
             // Resolve the host the way execution binds it, and require a
-            // target: an untargeted rename would escape the community purge.
+            // target: an untargeted command would escape the community purge.
             let host = buzz_core::tenant::normalize_host(host);
             let record = state
                 .db
@@ -850,6 +873,11 @@ async fn execute(
             let (done, receipt) = rename::rename(state, completion, &intent, event, signer).await?;
             completion = done;
             effects = Some(json!({ "effect": EFFECT_PUBLISH_DISCOVERY }));
+            receipt
+        }
+        Kind::ChannelOwnerGrant => {
+            let (done, receipt) = owner_grant::grant(state, completion, &intent).await?;
+            completion = done;
             receipt
         }
     };

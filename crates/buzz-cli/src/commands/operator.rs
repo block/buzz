@@ -222,6 +222,23 @@ enum ProposeKind {
         #[arg(long)]
         new_name: String,
     },
+    /// Make a person an owner of a channel. Give both the channel's ID and
+    /// its current name: the relay refuses the grant if the channel no
+    /// longer has that name when the command runs.
+    ChannelOwnerGrant {
+        #[arg(long)]
+        community_host: String,
+        #[arg(long)]
+        channel_id: Uuid,
+        #[arg(long)]
+        channel_name: String,
+        /// The person to make owner.
+        #[arg(long)]
+        pubkey: String,
+        /// Public reason, shown in the channel notice.
+        #[arg(long)]
+        reason: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -526,6 +543,26 @@ fn intent(kind: &ProposeKind) -> Result<(&'static str, Value), CliError> {
                     "new_name": new_name,
                 }),
             )
+        }
+        ProposeKind::ChannelOwnerGrant {
+            community_host,
+            channel_id,
+            channel_name,
+            pubkey,
+            reason,
+        } => {
+            canonical_host(community_host)?;
+            ensure(!channel_id.is_nil(), "--channel-id must not be nil")?;
+            let mut intent = json!({
+                "community_host": community_host,
+                "channel_id": channel_id,
+                "channel_name": channel_name,
+                "pubkey": hex64(pubkey)?,
+            });
+            if let Some(reason) = reason {
+                intent["reason"] = json!(reason);
+            }
+            ("channel_owner_grant", intent)
         }
     })
 }

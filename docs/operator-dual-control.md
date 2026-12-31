@@ -12,6 +12,7 @@ In mode 2 these actions run only through an approved operator command:
 - community and user deletion approval;
 - starting a backfill;
 - an operator channel rename that needs operator authority (an archived channel, or one the operator doesn't administer);
+- making a person a channel owner (`POST /api/admin/v1/channel-owners`);
 - changing the signer mode.
 
 Community owners and admins still edit allowlist keys themselves (kind `9037` and `/api/nip-fi/allowlist`); only the operator's switch needs two. Everything else (moderation, throttles, backfill pause/resume/retry/validate, create-only provisioning, archive, deletion intake, invites, member changes) stays a single-operator action. A direct call to a two-operator route in mode 2 answers `409` with code `dual_control_required`: flat on the operator origin (`{"error":"<message>","code":"dual_control_required"}`) and nested on the admin host (`{"error":{"code":"dual_control_required","message":"<message>","requestId":"…"}}`). In mode 1 every route behaves as before.
@@ -36,6 +37,7 @@ buzz operator --origin https://ops.example cancel <command-id>
 - Executed is not successful. A `backfill_start` whose capture fails or times out executes with `receipt.outcome: "failed"` and the diagnostic in `receipt.detail`, counting the attempt as a direct start does; `buzz operator propose`/`approve` exit nonzero for it.
 - Commands don't expire. Approval re-checks every signer's eligibility and the command's saved preconditions, and fails if they no longer hold. Any eligible operator can cancel a pending command.
 - For a channel rename, the operator who completes the quorum supplies the signed kind:9002; `buzz operator` builds it.
+- A channel owner grant (`propose channel-owner-grant --community-host <host> --channel-id <uuid> --channel-name <name> --pubkey <hex> [--reason <text>]`) needs both the channel's ID and its current name, so the approver sees which channel it is. Execution refuses it with `409 channel_name_mismatch` if the channel no longer has that name, and runs every check of the direct route again. The proposer is recorded as the acting operator; neither signer can be the receiver. The grant, its audit records and its channel notice commit with the receipt, and the command ID is the grant's request ID.
 
 ## Changing the signer mode
 

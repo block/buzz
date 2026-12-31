@@ -370,11 +370,14 @@ required signer it runs now, with two it waits for a second operator's
 `service-operator-grant`, `service-operator-revoke`, `signer-mode`,
 `backfill-start`, `nip-fi-policy enable|disable --request <file>`,
 `membership-policy close|open`, `community-transfer`,
-`community-deletion-approve`, `user-deletion-approve` and `channel-rename`.
+`community-deletion-approve`, `user-deletion-approve`, `channel-rename` and
+`channel-owner-grant`.
 Each propose takes `--id <uuid>` and prints the ID it uses (a new one when
 omitted); after a lost response, re-run it with that `--id` to replay the
 stored command. `channel-rename` sends a kind:9002 signed by whichever
-operator completes it. `cancel <id>`, `show <id>` and `list` (pending
+operator completes it. `channel-owner-grant` needs both `--channel-id` and
+`--channel-name`; the relay refuses it if the channel's name no longer
+matches. `cancel <id>`, `show <id>` and `list` (pending
 commands) complete the set.
 
 `backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`

@@ -9,7 +9,7 @@
 mod agent_tier;
 mod auth;
 mod backfills;
-mod channel_owner;
+pub(crate) mod channel_owner;
 mod commands;
 mod direct;
 pub(crate) mod error;
