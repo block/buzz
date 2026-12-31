@@ -13,7 +13,8 @@ use super::ingest::{ingest_event, IngestError};
 use crate::nip_fi_test_hooks::event_publish_counter;
 
 /// Hold the membership lock until ingest has passed admission, then promote
-/// its target. Refusal must roll back the command and never reach dispatch.
+/// its target or delete the channel. Refusal must roll back the command
+/// and never reach dispatch.
 /// The same command can subsequently remove a member, but its replay cannot
 /// remove someone who rejoined. Restoring the old post-insert path fails here.
 #[tokio::test]
@@ -22,14 +23,23 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
     let state = crate::api::bridge::postgres_tests::bridge_handler_test_state()
         .await
         .expect("local Postgres and Redis");
-    // The second case records the admin as the target agent's owner: its
-    // removal skipped the owner-removal locks, so the late promotion must
-    // refuse it with a retry rather than let an unfenced write through.
-    for owned in [false, true] {
-        let label = if owned {
-            "remove-user-owned-promotion"
-        } else {
-            "remove-user-locked-refusal"
+    enum Change {
+        PromoteMember,
+        PromoteOwnedAgent,
+        DeleteChannel,
+    }
+    // The owned agent's removal skipped the owner-removal locks, so its
+    // late promotion must refuse the removal with a retry.
+    for change in [
+        Change::PromoteMember,
+        Change::PromoteOwnedAgent,
+        Change::DeleteChannel,
+    ] {
+        let owned = matches!(change, Change::PromoteOwnedAgent);
+        let label = match change {
+            Change::PromoteMember => "remove-user-locked-refusal",
+            Change::PromoteOwnedAgent => "remove-user-owned-promotion",
+            Change::DeleteChannel => "remove-user-deleted-channel",
         };
         let tenant = community(&state, label).await;
         let (owner, admin, target) = (Keys::generate(), Keys::generate(), Keys::generate());
@@ -82,7 +92,7 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         let published = event_publish_counter::register(community);
         let lock_key = format!("buzz_channel_membership:{}:{channel}", community.as_uuid());
         let pool = state.db.pool();
-        let mut holder = pool.begin().await.expect("begin promotion");
+        let mut holder = pool.begin().await.expect("begin concurrent change");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&lock_key)
             .execute(&mut *holder)
@@ -118,14 +128,25 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         })
         .await
         .expect("removal reaches membership lock");
-        sqlx::query("UPDATE channel_members SET role = 'owner' WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
-        .bind(community.as_uuid())
-        .bind(channel)
-        .bind(target_key.as_slice())
-        .execute(&mut *holder)
-        .await
-        .expect("promote target after admission");
-        holder.commit().await.expect("commit promotion");
+        if matches!(change, Change::DeleteChannel) {
+            sqlx::query(
+                "UPDATE channels SET deleted_at = NOW() WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(channel)
+            .execute(&mut *holder)
+            .await
+            .expect("delete channel after admission");
+        } else {
+            sqlx::query("UPDATE channel_members SET role = 'owner' WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3")
+                .bind(community.as_uuid())
+                .bind(channel)
+                .bind(target_key.as_slice())
+                .execute(&mut *holder)
+                .await
+                .expect("promote target after admission");
+        }
+        holder.commit().await.expect("commit concurrent change");
         let result = tokio::time::timeout(Duration::from_secs(10), task)
             .await
             .expect("removal returns")
@@ -133,10 +154,11 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
         match result {
             Err(IngestError::Rejected(reason)) => assert_eq!(
                 reason,
-                if owned {
-                    "invalid: the agent's role changed; retry the removal"
-                } else {
-                    "invalid: only owners may remove another owner"
+                match change {
+                    Change::DeleteChannel => "invalid: channel not found",
+                    Change::PromoteOwnedAgent =>
+                        "invalid: the agent's role changed; retry the removal",
+                    Change::PromoteMember => "invalid: only owners may remove another owner",
                 },
                 "{label}"
             ),
@@ -145,6 +167,22 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
                 "locked refusal reported accepted:{} {}",
                 result.accepted, result.message
             ),
+        }
+        assert!(state
+            .db
+            .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            published.load(Ordering::Relaxed),
+            0,
+            "refusal must never reach publication"
+        );
+
+        if matches!(change, Change::DeleteChannel) {
+            event_publish_counter::deregister(community);
+            continue;
         }
         assert_eq!(
             state
@@ -163,17 +201,6 @@ async fn removal_receipt_tracks_the_locked_membership_write() {
                 .unwrap()
                 .as_deref(),
             Some("admin")
-        );
-        assert!(state
-            .db
-            .get_event_by_id(Scope::Community(community), &removal.id.to_bytes())
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            published.load(Ordering::Relaxed),
-            0,
-            "refusal must never reach publication"
         );
 
         // A refused command was not stored: it can succeed once authorized. The
