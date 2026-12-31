@@ -5,6 +5,7 @@ use super::{
 };
 use crate::config::{RelayScheme, SharedSources};
 use crate::http::{error, AppState};
+use crate::providers::{adapter, SecretPolicy};
 use crate::relay_client::NetworkRelayClient;
 use crate::signer::MessageSigner;
 use crate::store::Registration;
@@ -97,6 +98,7 @@ impl UserManagement {
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/v1/providers", get(providers))
         .route("/v1/integrations", get(list).post(create))
         .route("/v1/integrations/{id}", put(configure))
         .route("/v1/integrations/{id}/secret", put(put_secret))
@@ -242,6 +244,25 @@ async fn authorize<'a>(
         Ok(false) => Err(Reject::ProofReused),
         Err(e) => Err(Reject::Store(e)),
     }
+}
+
+async fn providers(
+    State(state): State<AppState>,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, Reject> {
+    if !body.is_empty() || uri.query().is_some() {
+        return Err(Reject::Invalid);
+    }
+    authorize(&state, &uri, &headers, HttpMethod::GET, &body).await?;
+    let providers = Provider::ALL.map(|id| {
+        serde_json::json!({
+            "id": id,
+            "secret_required_on_create": adapter(id).secret_policy() == SecretPolicy::Required,
+        })
+    });
+    Ok(Json(serde_json::json!({ "providers": providers })))
 }
 
 #[derive(Deserialize)]

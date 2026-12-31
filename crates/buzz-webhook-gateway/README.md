@@ -50,6 +50,14 @@ provider (`buildkite`, `github`, `launchdarkly`, `pagerduty`, `rootly`, or `inte
 accept deliveries only on its override; other providers continue to use the
 shared hostname or community host. Route each configured hostname to the gateway.
 
+Sign an empty-body `GET /v1/providers` on the management origin with the same
+NIP-98 authorization as `GET /v1/integrations`. The response lists the gateway's
+supported adapters, independent of their delivery hostnames. For example, each
+entry in `providers` looks like `{"id":"buildkite","secret_required_on_create":false}`.
+Use the ID as `provider` when registering. A false value lets the owner add the
+secret later. All deliveries still require a valid signature. Older gateways
+return `404` for this route.
+
 The client provisions the source-agent directly with its hosted key service. It waits
 for relay acceptance of the signed kind-0 profile carrying
 `["t","buzz:integration-source"]`, then sets the delivery mode in the create request. The gateway ignores any delivery mode tag on older profiles.
@@ -96,11 +104,12 @@ agent from the integration ID and the community selected by the signed URL.
 Send only the operation ID, revision, and desired CEL expressions to
 `PUT /v1/integrations/{id}`.
 
-Buildkite, GitHub, and LaunchDarkly registrations require a secret on creation. For PagerDuty and
-Rootly, create the registration first and give the provider the returned webhook URL.
-Once the provider generates the secret, sign a separate `PUT /v1/integrations/{id}/secret` with
-the next revision. Internal services can supply a secret at registration or add
-it later through the same route. Use this route for immediate rotation.
+GitHub and LaunchDarkly require a secret at registration. For Buildkite,
+PagerDuty, and Rootly, you can register first and give the provider the returned
+webhook URL. Once the provider generates the token, sign a separate
+`PUT /v1/integrations/{id}/secret` with the next revision. Internal services can
+also supply a secret at registration or add it later. Until a secret is saved,
+intake returns `409 pending_secret`. Use the same route for immediate rotation.
 
 ```json
 {
@@ -631,8 +640,10 @@ on the Buildkite notification and limit its pipelines there. The gateway verifie
 `X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
 requests, and deduplicates identical signed bodies. Filters and message expressions
 can use `event.type`, `payload.pipeline`, and `payload.build`.
-Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
-and appear as failed deliveries in Buildkite's log.
+Buildkite's log shows its initial `ping` as a failed delivery, and the response
+tells you which step is pending. Before the token is saved, every delivery returns
+`409 pending_secret`. Once it is saved, a correctly signed `ping` returns
+`400 invalid_delivery`, as does any other event type except `build.finished`.
 
 LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
 signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw

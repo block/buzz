@@ -892,6 +892,52 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn provider_discovery_requires_a_fresh_proof_on_a_management_origin() {
+    let h = Harness::new().await;
+    let path = "/v1/providers";
+    let auth = signed_header(&h.owner, "GET", &format!("{ORIGIN}{path}"), Some(b""));
+    let get = |host: &str, proof: &str| {
+        let request = Request::get(path)
+            .header("host", host)
+            .header(AUTHORIZATION, proof)
+            .body(Body::empty())
+            .unwrap();
+        h.app.clone().oneshot(request)
+    };
+    let host = "gateway.example.org";
+    assert_eq!(
+        get("unknown.example.org", &auth).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(host, "").await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = get(host, &auth).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let providers = body["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 6);
+    for (id, required) in [
+        ("buildkite", false),
+        ("github", true),
+        ("launchdarkly", true),
+        ("pagerduty", false),
+        ("rootly", false),
+        ("internal", false),
+    ] {
+        assert!(providers.contains(&serde_json::json!({
+            "id": id, "secret_required_on_create": required
+        })));
+    }
+    assert_eq!(
+        get(host, &auth).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn delivery_urls_follow_provider_hosts() {
     for (provider, host) in [
         ("internal", "internal-hooks.example.org"),
@@ -931,7 +977,7 @@ async fn delivery_urls_follow_provider_hosts() {
 
 #[tokio::test]
 async fn secret_can_be_added_after_creation_with_the_next_revision() {
-    for provider in ["pagerduty", "rootly", "internal"] {
+    for provider in ["buildkite", "pagerduty", "rootly", "internal"] {
         check_deferred_secret(provider).await;
     }
 }
@@ -1087,7 +1133,7 @@ async fn mentions_and_thread_key_expressions_are_validated_and_echoed() {
 
 #[tokio::test]
 async fn provider_that_needs_its_secret_up_front_refuses_creation_without_one() {
-    for provider in ["github", "buildkite", "launchdarkly"] {
+    for provider in ["github", "launchdarkly"] {
         let h = Harness::new().await;
         let mut config = h.configure(provider, 1);
         let (status, body) = h.save("POST", "/v1/integrations", &config).await;
