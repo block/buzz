@@ -102,6 +102,8 @@ dev = ["buzz-auth/dev"]
 # Conformance-only runtime breakpoint for closed single-pod verification runs.
 # Disabled in default and production builds so the normal relay binary is unchanged.
 nip-fi-conformance-breakpoint = []
+# Enable the opt-in Git admission JSONL sink only in conformance runs.
+git-auth-trace = []
 
 [dev-dependencies]
 buzz-db = { workspace = true, features = ["test-support"] }
