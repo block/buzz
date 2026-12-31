@@ -29,7 +29,9 @@ impl PolicySource for buzz_db::Db {
         async move {
             self.community_auth_policy_lease_for_host(Scope::Fleet, host)
                 .await
-                .map_err(|_| ())
+                .map_err(|error| {
+                    tracing::warn!(error_kind = %error.kind(), "host policy lease fill failed");
+                })
         }
         .boxed()
     }
@@ -122,7 +124,9 @@ pub(crate) async fn cached_lookup(
         }
     })
     .await
-    .map_err(|_| ())?
+    .map_err(|_| {
+        metrics::counter!("buzz_nip_fi_policy_budget_timeouts_total").increment(1);
+    })?
 }
 
 #[allow(clippy::result_large_err)] // Axum responses are the ingress error contract.
