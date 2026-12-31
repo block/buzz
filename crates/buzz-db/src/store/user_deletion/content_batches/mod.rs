@@ -362,6 +362,7 @@ async fn plan(
 #[cfg(test)]
 const REPAIRED_TABLES: &[&str] = &[
     "thread_metadata",
+    "group_mention_reads",
     "channel_heads",
     "thread_heads",
     "search_outbox",

@@ -29,6 +29,7 @@ impl Operation {
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
             "agent_grant_admissions" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
+            "group_mention_reads" => ("event_id", "event_id>decode($3->>'event_id','hex')"),
             // The only remaining operations have a text pubkey primary key.
             _ => ("pubkey", "pubkey>$3->>'pubkey'"),
         }
@@ -135,6 +136,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     delete("personal_read_frontiers", "actor=decode($2,'hex')",
         "jsonb_build_object('actor',encode(actor,'hex'),'channel_id',channel_id,'root_id',encode(root_id,'hex'))",
         "actor=decode($3->>'actor','hex') AND channel_id=($3->>'channel_id')::uuid AND root_id=decode($3->>'root_id','hex')"),
+    // The user's read markers for mentions that reached them through a group.
+    delete("group_mention_reads", "actor=decode($2,'hex')",
+        "jsonb_build_object('event_id',encode(event_id,'hex'))", "event_id=decode($3->>'event_id','hex')"),
     delete("personal_read_accounts", "actor=decode($2,'hex')",
         "jsonb_build_object('actor',encode(actor,'hex'))", "actor=decode($3->>'actor','hex')"),
     clear("api_tokens", "clear_revoked_by", "revoked_by=decode($2,'hex') AND owner_pubkey<>decode($2,'hex')", ID_KEY, ID_MATCH, "UPDATE api_tokens SET revoked_by=NULL"),

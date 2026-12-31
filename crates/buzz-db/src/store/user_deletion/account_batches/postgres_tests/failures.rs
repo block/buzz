@@ -68,7 +68,7 @@ async fn output_failure_before_mutation_rolls_back_but_after_commit_is_durable()
             .await
             .unwrap()
             .items,
-        33
+        36
     );
     f.assert_cleaned(&before, &[f.options.community]).await;
 }
@@ -129,7 +129,7 @@ async fn cancellation_after_commit_preserves_batch_and_can_retry() {
             .await
             .unwrap()
             .items,
-        33
+        36
     );
     f.assert_cleaned(&before, &[f.options.community]).await;
 }

@@ -336,6 +336,7 @@ mod postgres_tests {
             "communities",
             "events",
             "event_mentions",
+            "group_mention_reads",
         ];
         let mut ddl = format!("CREATE SCHEMA {schema};");
         for table in tables {
