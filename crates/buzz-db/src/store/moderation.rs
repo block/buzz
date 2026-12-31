@@ -116,6 +116,7 @@ pub const MODERATION_ACTION_CHECK_VOCAB: &[&str] = &[
     "resolve:kick",
     "resolve:ban",
     "resolve:timeout",
+    "channel_owner_grant",
 ];
 
 /// Insert parameters for a moderation audit row.

@@ -312,16 +312,16 @@ pub(crate) async fn publish_reliably(
     tenant: &buzz_core::TenantContext,
     topic: EventTopic,
     stored: &StoredEvent,
-) {
+) -> bool {
     if publish_once(state, tenant, topic, &stored.event).await {
-        return;
+        return true;
     }
     let kind_u16 = stored.event.kind.as_u16();
     let retry_kind = LIVE_KINDS.contains(&kind_u16)
         || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION
         || u32::from(kind_u16) == buzz_core::kind::KIND_SCHEDULE_STATUS;
     if !retry_kind {
-        return;
+        return false;
     }
     metrics::counter!("buzz_artifact_sync_publish_retry_total").increment(1);
     let state = Arc::clone(state);
@@ -337,6 +337,7 @@ pub(crate) async fn publish_reliably(
             delay = (delay * 2).min(Duration::from_secs(5));
         }
     });
+    false
 }
 
 /// One publish attempt. The local-echo mark is set first, so this node does
