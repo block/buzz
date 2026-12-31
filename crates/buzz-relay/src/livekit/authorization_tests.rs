@@ -1611,3 +1611,152 @@ async fn http_join_rechecks_channel_ttl_under_lock() {
         "join minted self-parented grant after permanent channel became ephemeral: {response}"
     );
 }
+
+/// An agent bind that commits before the join's owner lock refuses the join and
+/// rolls back its new member; one that arrives after waits for the join. Both
+/// hold with and without an existing `users` row.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_join_serializes_with_concurrent_agent_bind_and_leaves_no_member() {
+    for seeded_user_row in [true, false] {
+        // Interleaving 1: bind commits after the unlocked authority read and
+        // virtual grant lock, before the `FOR SHARE` lock on `users`.
+        {
+            let mut f = Fixture::new().await;
+            let owner = Keys::generate();
+            let scope = buzz_db::Scope::Home(f.community);
+            f.role(f.parent, &f.actor, Some("member")).await;
+            f.role(f.parent, &owner, Some("member")).await;
+            f.role(f.child, &owner, Some("member")).await;
+            f.allowlist().await;
+            f.list(&f.actor, true).await;
+            f.state
+                .db
+                .ensure_user_for_authorization(scope.clone(), &owner.public_key().to_bytes())
+                .await
+                .unwrap();
+            if seeded_user_row {
+                f.state
+                    .db
+                    .ensure_user_for_authorization(scope.clone(), &f.actor.public_key().to_bytes())
+                    .await
+                    .unwrap();
+            }
+
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::huddle_owner_lock_hook::arm(f.community);
+            let joining = tokio::spawn(f.allowlisted_join(None));
+            tokio::time::timeout(Duration::from_secs(10), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let before = f.mock.control.trace_steps.lock().unwrap().len();
+            f.state
+                .db
+                .ensure_user_for_authorization(scope.clone(), &f.actor.public_key().to_bytes())
+                .await
+                .unwrap();
+            assert!(f
+                .state
+                .db
+                .set_agent_owner_for_authorization(
+                    scope,
+                    &f.actor.public_key().to_bytes(),
+                    &owner.public_key().to_bytes(),
+                )
+                .await
+                .unwrap());
+
+            release.notify_one();
+            let (status, response) = tokio::time::timeout(Duration::from_secs(10), joining)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "seeded={seeded_user_row}: bind committed before lock must refuse join: {response}"
+            );
+            assert_eq!(
+                f.mock.control.trace_steps.lock().unwrap().len(),
+                before,
+                "seeded={seeded_user_row}: refused join must mint nothing"
+            );
+            assert!(
+                !f.member().await,
+                "seeded={seeded_user_row}: refused join must roll back auto-added membership"
+            );
+        }
+
+        // Interleaving 2: join acquires `FOR SHARE` on `users` first; a
+        // concurrent `set_agent_owner` (`FOR NO KEY UPDATE`) must block until
+        // the join transaction commits.
+        {
+            let mut f = Fixture::new().await;
+            let owner = Keys::generate();
+            let scope = buzz_db::Scope::Home(f.community);
+            f.role(f.parent, &f.actor, Some("member")).await;
+            f.role(f.parent, &owner, Some("member")).await;
+            f.role(f.child, &owner, Some("member")).await;
+            f.allowlist().await;
+            f.list(&f.actor, true).await;
+            f.state
+                .db
+                .ensure_user_for_authorization(scope.clone(), &owner.public_key().to_bytes())
+                .await
+                .unwrap();
+            if seeded_user_row {
+                f.state
+                    .db
+                    .ensure_user_for_authorization(scope.clone(), &f.actor.public_key().to_bytes())
+                    .await
+                    .unwrap();
+            }
+
+            let (arrived, release) =
+                crate::nip_fi_test_hooks::huddle_participant_commit_hook::arm(f.community);
+            let joining = tokio::spawn(f.allowlisted_join(None));
+            tokio::time::timeout(Duration::from_secs(10), arrived)
+                .await
+                .unwrap()
+                .unwrap();
+
+            let db = f.state.db.clone();
+            let actor_bytes = f.actor.public_key().to_bytes();
+            let owner_bytes = owner.public_key().to_bytes();
+            let mut bind = tokio::spawn(async move {
+                db.ensure_user_for_authorization(scope.clone(), &actor_bytes)
+                    .await
+                    .unwrap();
+                db.set_agent_owner_for_authorization(scope, &actor_bytes, &owner_bytes)
+                    .await
+                    .unwrap()
+            });
+
+            assert!(
+                tokio::time::timeout(Duration::from_millis(250), &mut bind)
+                    .await
+                    .is_err(),
+                "seeded={seeded_user_row}: set_agent_owner must block on FOR SHARE until join commits"
+            );
+            release.notify_one();
+            let (status, response) = tokio::time::timeout(Duration::from_secs(10), joining)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "seeded={seeded_user_row}: join holding FOR SHARE commits cleanly first: {response}"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_secs(10), bind)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "seeded={seeded_user_row}: blocked bind must complete once join releases FOR SHARE"
+            );
+        }
+    }
+}

@@ -414,6 +414,31 @@ async fn set_agent_owner_with_operation(
     Ok(linked)
 }
 
+/// Return `pubkey`'s stored agent owner, holding its row `FOR SHARE` until `tx`
+/// ends so [`set_agent_owner`] cannot bind it meanwhile. A missing row is
+/// created first: there would be nothing to lock.
+///
+/// Take it after any channel and virtual grant locks, as `set_agent_owner` does.
+pub async fn lock_agent_owner_in_transaction(
+    tx: &mut CommunityTx,
+    pubkey: &[u8],
+) -> Result<Option<Vec<u8>>> {
+    let community_id = *tx.community().as_uuid();
+    sqlx::query("INSERT INTO users (community_id, pubkey) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(community_id)
+        .bind(pubkey)
+        .execute(tx.conn())
+        .await?;
+    Ok(sqlx::query_scalar(
+        "SELECT agent_owner_pubkey FROM users \
+         WHERE community_id = $1 AND pubkey = $2 FOR SHARE",
+    )
+    .bind(community_id)
+    .bind(pubkey)
+    .fetch_one(tx.conn())
+    .await?)
+}
+
 /// Record an agent's first owner and its side effects under the admission lock.
 /// Callers validate the claim and ensure both users exist before writing.
 pub(super) async fn write_agent_owner_in_transaction(

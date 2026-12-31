@@ -266,6 +266,19 @@ pub(crate) async fn handle(
             return Err(fi_denied());
         }
     }
+    if renewal.is_none() {
+        #[cfg(test)]
+        crate::nip_fi_test_hooks::before_huddle_owner_lock(principal.tenant.community()).await;
+        // The actor may have been bound as an agent since the read above. Hold
+        // off a bind until commit, so none lands on a new member or mint. A
+        // renewal adds neither, and the bind's own sweep judges its seat.
+        let stored = buzz_db::user::lock_agent_owner_in_transaction(&mut tx, &actor)
+            .await
+            .map_err(|_| Error::unavailable())?;
+        if stored.is_some_and(|stored| owner_bytes.is_none_or(|owner| stored != owner)) {
+            return Err(denied());
+        }
+    }
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_participant_commit(principal.tenant.community()).await;
     if renewal.is_none() {
