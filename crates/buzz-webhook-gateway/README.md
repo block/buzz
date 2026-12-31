@@ -640,8 +640,10 @@ on the Buildkite notification and limit its pipelines there. The gateway verifie
 `X-Buildkite-Signature` over the dispatch timestamp and raw body, rejects stale
 requests, and deduplicates identical signed bodies. Filters and message expressions
 can use `event.type`, `payload.pipeline`, and `payload.build`.
-Buildkite's initial `ping` and any other event types return `400 invalid_delivery`
-and appear as failed deliveries in Buildkite's log.
+Buildkite's log shows its initial `ping` as a failed delivery, and the response
+tells you which step is pending. Before the token is saved, every delivery returns
+`409 pending_secret`. Once it is saved, a correctly signed `ping` returns
+`400 invalid_delivery`, as does any other event type except `build.finished`.
 
 LaunchDarkly integrations use `"provider":"launchdarkly"` with the webhook's
 signing secret. Enable signing in LaunchDarkly: the gateway verifies the raw
