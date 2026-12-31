@@ -18,6 +18,8 @@ pub mod audit_log;
 pub mod backfill;
 /// Deployment-wide backup lock and backup reads.
 pub mod backup;
+#[cfg(test)]
+mod backup_postgres_tests;
 /// Channel lifecycle and metadata persistence.
 pub mod channel;
 /// Opt-in per-channel historical import jobs and batched event writes.

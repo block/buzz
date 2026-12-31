@@ -1,7 +1,10 @@
 # Opt-in (BUZZ_COMPOSE_BACKUPS=true): lets the relay list and verify the
-# backups `./run.sh backup` writes. The relay only reads them.
+# backups `./run.sh backup` writes. The relay only reads them, through the
+# group of the host user who made them (`run.sh` sets BUZZ_BACKUP_GID).
 services:
   relay:
+    group_add:
+      - "${BUZZ_BACKUP_GID:-1000}"
     environment:
       BUZZ_BACKUP_DIR: /backups
     volumes:

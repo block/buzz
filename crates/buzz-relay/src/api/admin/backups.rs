@@ -5,7 +5,7 @@
 //! on the relay. Backups are read from that folder; verify results come from
 //! PostgreSQL, so a restore rolls them back with everything else.
 
-use std::path::Path as FsPath;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
@@ -77,32 +77,44 @@ fn db_unavailable(error: buzz_db::DbError) -> ApiError {
     )
 }
 
+/// Run a read of the backup folder off the async workers, since slow or
+/// stuck network storage would otherwise hold up live traffic.
+async fn on_disk<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(|_| storage_unavailable())?
+}
+
 /// The configured backup folder, which must be a readable directory.
-fn root(state: &AppState) -> Result<&FsPath, ApiError> {
-    let root = state.config.backup_dir.as_deref().ok_or_else(|| {
+async fn root(state: &AppState) -> Result<PathBuf, ApiError> {
+    let root = state.config.backup_dir.clone().ok_or_else(|| {
         error(
             StatusCode::CONFLICT,
             "backups_not_configured",
             "BUZZ_BACKUP_DIR is not set on this relay",
         )
     })?;
-    match std::fs::metadata(root) {
+    on_disk(move || match std::fs::metadata(&root) {
         Ok(meta) if meta.is_dir() => Ok(root),
         _ => Err(storage_unavailable()),
-    }
+    })
+    .await
 }
 
 /// The finished backup `id` under `root`, or `None` when there is none. A
 /// manifest that exists but can't be read is storage trouble, not absence.
-fn find(root: &FsPath, id: &str) -> Result<Option<Manifest>, ApiError> {
-    let Ok(dir) = buzz_backup::backup_dir(root, id) else {
+async fn find(root: PathBuf, id: &str) -> Result<Option<Manifest>, ApiError> {
+    let Ok(dir) = buzz_backup::backup_dir(&root, id) else {
         return Ok(None);
     };
-    match buzz_backup::read_manifest(&dir) {
+    on_disk(move || match buzz_backup::read_manifest(&dir) {
         Ok(manifest) => Ok(Some(manifest)),
         Err(error) if buzz_backup::is_unreadable(&error) => Err(storage_unavailable()),
         Err(_) => Ok(None),
-    }
+    })
+    .await
 }
 
 fn verify_view(verification: Option<&BackupVerification>, findings: bool) -> Value {
@@ -177,13 +189,17 @@ pub(super) async fn list(
     {
         return Err(invalid());
     }
-    let root = root(&state)?;
-    let all = buzz_backup::list(root).map_err(|_| storage_unavailable())?;
-    let mut page: Vec<Manifest> = all
-        .into_iter()
-        .filter(|m| query.cursor.as_deref().is_none_or(|c| m.id.as_str() < c))
-        .take(PAGE + 1)
-        .collect();
+    let root = root(&state).await?;
+    let cursor = query.cursor;
+    let mut page: Vec<Manifest> = on_disk(move || {
+        let all = buzz_backup::list(&root).map_err(|_| storage_unavailable())?;
+        Ok(all
+            .into_iter()
+            .filter(|m| cursor.as_deref().is_none_or(|c| m.id.as_str() < c))
+            .take(PAGE + 1)
+            .collect())
+    })
+    .await?;
     let more = page.len() > PAGE;
     page.truncate(PAGE);
     let ids: Vec<String> = page.iter().map(|m| m.id.clone()).collect();
@@ -221,7 +237,9 @@ pub(super) async fn detail(
     if !buzz_backup::is_backup_id(&id) {
         return Err(not_found());
     }
-    let manifest = find(root(&state)?, &id)?.ok_or_else(not_found)?;
+    let manifest = find(root(&state).await?, &id)
+        .await?
+        .ok_or_else(not_found)?;
     let verification = verification(&state, &id).await?;
     Ok(Json(view(&manifest, verification.as_ref(), true)))
 }
@@ -248,12 +266,12 @@ pub(super) async fn verify(
         .map(|body| body.request_id)
         .filter(|request_id| !request_id.is_nil())
         .ok_or_else(invalid)?;
-    let root = root(&state)?;
+    let root = root(&state).await?;
     // Only an exact id is ever recorded, which bounds what a caller can store.
     if !buzz_backup::is_backup_id(&id) {
         return Err(not_found());
     }
-    let manifest = find(root, &id)?;
+    let manifest = find(root, &id).await?;
     let answer = state
         .db
         .request_backup_verify(request_id, &operator.pubkey, &id, manifest.is_some())

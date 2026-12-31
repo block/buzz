@@ -46,6 +46,12 @@ supplies an empty database and bucket.
 
 ## Folder format
 
+A backup is not encrypted. It holds the whole database, including private
+messages and the webhook secrets in workflow definitions. `create` makes each
+backup folder `0700` before it writes anything into it, so a finished backup
+and the folder a killed run leaves are both readable only by the user that
+ran it. Keep copies somewhere just as closed.
+
 | File | Contents |
 |---|---|
 | `manifest.json` | Format version, id, creation time, Buzz build, schema version, `migrationSet` (SHA-256 of the applied migration versions), PostgreSQL and `pg_dump` versions, object count, size, and `keepSeparately`. Its `id` must equal the folder name. |
@@ -88,8 +94,9 @@ refuses rather than waits. A connected deletion is itself a session that
 create refuses, and create and restore recheck the sessions when they finish
 and fail if anything connected meanwhile.
 
-`create` and `restore` use the PostgreSQL client matching the server's major
-(the image installs 16 and 17), and restore refuses a dump made by a newer
+Supported PostgreSQL servers are 16, 17 and 18. `create` and `restore` use
+the client matching the server's major (the image installs all three), and
+restore refuses a dump made by a newer
 `pg_dump` major than the target server.
 
 ## Relay admin API

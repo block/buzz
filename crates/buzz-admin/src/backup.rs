@@ -93,13 +93,12 @@ pub async fn run(command: BackupCommand) -> Result<i32> {
     .await;
     match result {
         Ok(()) => Ok(0),
-        Err(error) => match error.downcast_ref::<Refused>() {
-            Some(refused) => {
-                eprintln!("refused: {refused}");
-                Ok(2)
-            }
-            None => Err(error),
-        },
+        // The whole chain: its context says what already happened.
+        Err(error) if error.is::<Refused>() => {
+            eprintln!("refused: {error:#}");
+            Ok(2)
+        }
+        Err(error) => Err(anyhow!("{error:#}")),
     }
 }
 
@@ -152,7 +151,12 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
     let server_version = lock.server_version_num().await?;
     let pg_dump_version = pg_tool_version("pg_dump", server_version).await?;
 
-    std::fs::create_dir_all(partial.join(OBJECTS))?;
+    // Closed before anything is written: the dump holds private messages and
+    // webhook secrets, and the rename keeps the mode, so one folder protects
+    // a finished backup and whatever a killed run leaves behind.
+    std::fs::create_dir_all(root)?;
+    private_dir(&partial)?;
+    std::fs::create_dir(partial.join(OBJECTS))?;
     let result: Result<_> = async {
         pg_tool(
             "pg_dump",
@@ -229,6 +233,14 @@ async fn create(root: &Path, wait: &Wait) -> Result<()> {
         })
     );
     Ok(())
+}
+
+/// Create `dir` readable only by its owner, with no window in which it isn't.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
 }
 
 /// Refuse unless nothing else can write: the operator stops every relay and
@@ -429,9 +441,17 @@ async fn restore(dir: &Path, wait: &Wait) -> Result<()> {
         .try_collect::<()>()
         .await
         .context("restore stored objects (empty the database and bucket before retrying)")?;
+    // Not a refusal: everything is written, so running restore again would
+    // only refuse a database that isn't empty.
     ensure_writers_stopped(&mut lock, &Wait { seconds: 0 })
         .await
-        .context("recheck the database sessions after restoring")?;
+        .map_err(|error| {
+            anyhow!(
+                "the database and bucket are fully restored, but the recheck of the database \
+                 sessions failed: {error:#}. Find and stop whatever connected during the \
+                 restore, then start the relay; don't run restore again"
+            )
+        })?;
     drop(lock);
     println!(
         "{}",
@@ -594,6 +614,17 @@ async fn run_tool(command: &mut tokio::process::Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_folders_are_private_whatever_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let parent = tempfile::tempdir().unwrap();
+        let dir = parent.path().join(".20261229T224500Z.partial");
+        private_dir(&dir).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     #[test]
     fn passwords_leave_the_url_decoded() {

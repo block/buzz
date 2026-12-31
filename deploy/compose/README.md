@@ -116,6 +116,13 @@ from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
 writes there. Backups are written as your host user, so run both commands as
 the same user.
 
+A backup is unencrypted and holds private messages and workflow webhook
+secrets, so each one is readable only by the user who made it. With
+`BUZZ_COMPOSE_BACKUPS=true`, `run.sh` opens `backups/` and each finished backup
+to your user's primary group, which the relay joins, and it does this for older
+backups too. If your host gives several users one primary group, such as
+`users`, they can read the backups as well. Other users never can.
+
 Bundled object storage uses [Silo](https://silo.pgsty.com/download/), a maintained
 MinIO fork, with matching `pgsty/silo` and `pgsty/mc` release images pinned by
 multi-platform digest. Both images allow anonymous pulls and support Linux

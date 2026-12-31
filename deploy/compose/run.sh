@@ -19,7 +19,31 @@ if [[ "${BUZZ_COMPOSE_BACKUPS:-false}" == "true" ]]; then
 fi
 
 compose() {
-  docker compose --env-file .env "${COMPOSE_FILES[@]}" "$@"
+  BUZZ_BACKUP_GID="${BUZZ_BACKUP_GID:-$(id -g)}" \
+    docker compose --env-file .env "${COMPOSE_FILES[@]}" "$@"
+}
+
+# Backups are unencrypted and hold private messages and webhook secrets, so
+# buzz-admin makes each one 0700. With BUZZ_COMPOSE_BACKUPS=true the relay
+# reads them through the host user's group, so open ./backups and every
+# finished backup to that group, including ones made before the option was
+# on. Never to other users, and never a run's .partial folder. Does nothing
+# with the option off; fails (status 1) if a folder can't be opened.
+open_backups() {
+  [[ "${BUZZ_COMPOSE_BACKUPS:-false}" == "true" ]] || return 0
+  mkdir -p backups && chmod 0750 backups || return 1
+  local dir status=0
+  for dir in backups/*; do
+    if [[ "${dir#backups/}" =~ ^[0-9]{8}T[0-9]{6}Z$ && -d "${dir}" && ! -L "${dir}" ]]; then
+      chmod 0750 "${dir}" || status=1
+    fi
+  done
+  return "${status}"
+}
+
+# Before a relay start: a folder it can't open must not keep it down.
+open_backups_or_warn() {
+  open_backups || echo "warning: couldn't open ./backups to the relay; it may not list them" >&2
 }
 
 # Runs buzz-admin in a one-off relay container with the relay stopped. It runs
@@ -36,11 +60,21 @@ backup_admin() {
 }
 
 backup_create() {
+  # ./backups is closed (or opened to the relay's group) before the relay
+  # stops, refusing here if it can't be. An older backup folder that can't
+  # be opened only warns.
   mkdir -p backups
+  if [[ "${BUZZ_COMPOSE_BACKUPS:-false}" == "true" ]]; then
+    chmod 0750 backups
+    open_backups_or_warn
+  else
+    chmod 0700 backups
+  fi
   compose up -d --wait postgres minio
   compose stop relay
-  # Start the relay again whether or not the backup succeeded.
-  trap 'compose up -d --wait relay' EXIT
+  # Start the relay again whether or not the backup succeeded, able to read
+  # the new backup.
+  trap 'open_backups_or_warn; compose up -d --wait relay' EXIT
   backup_admin "" create
 }
 
@@ -54,6 +88,30 @@ state_volumes() {
       --filter "label=com.docker.compose.project=${project}" \
       --filter "label=com.docker.compose.volume=${volume}"
   done
+}
+
+# What would otherwise fail only after the volumes are deleted: an image that
+# isn't here and can't be pulled, or a Postgres older than the dump's pg_dump.
+restore_preflight() {
+  local id="$1" images image dump_major server_major
+  images="$(compose config --images)"
+  for image in ${images}; do
+    if ! docker image inspect "${image}" >/dev/null 2>&1 && ! docker pull --quiet "${image}" >/dev/null; then
+      echo "Image ${image} isn't available; nothing changed." >&2
+      exit 1
+    fi
+  done
+  dump_major="$(sed -n 's/.*"pgDumpVersion": *"[^"]*PostgreSQL) \([0-9]*\).*/\1/p' "backups/${id}/manifest.json")"
+  # A plain container: `compose run` would create the project's data volume.
+  server_major="$(docker run --rm --entrypoint postgres "$(compose config --images postgres)" --version | sed -n 's/.*PostgreSQL) \([0-9]*\).*/\1/p')"
+  if [[ -z "${dump_major}" || -z "${server_major}" ]]; then
+    echo "Can't compare the backup's pg_dump version with the configured Postgres; nothing changed." >&2
+    exit 1
+  fi
+  if (( dump_major > server_major )); then
+    echo "Backup ${id} was dumped by pg_dump ${dump_major}; the configured Postgres is ${server_major}. Use PostgreSQL ${dump_major} or newer; nothing changed." >&2
+    exit 1
+  fi
 }
 
 backup_restore() {
@@ -85,8 +143,16 @@ backup_restore() {
     exit 1
   fi
   # Check first, while everything still runs: a damaged backup, or one from
-  # another schema version, is refused before anything is deleted.
-  backup_admin ":ro" restore "${id}" --check
+  # another schema version, is refused before anything is deleted. Plain
+  # containers: `compose run` would create the project's volumes.
+  local relay_image
+  relay_image="$(compose config | awk '/^  relay:$/ { relay = 1; next } /^  [a-z]/ { relay = 0 } relay && /^    image:/ { print $2 }')"
+  docker run --rm --user "$(id -u):$(id -g)" \
+    --volume "${SCRIPT_DIR}/backups:/backups:ro" \
+    --env BUZZ_BACKUP_DIR=/backups \
+    --entrypoint /usr/local/bin/buzz-admin "${relay_image}" \
+    backup restore "${id}" --check
+  restore_preflight "${id}"
 
   local volumes
   volumes="$(state_volumes)"
@@ -122,6 +188,7 @@ MSG
   backup_admin ":ro" restore "${id}"
   # Reached only when every step above succeeded (set -e). A failed run leaves
   # the relay stopped; running restore again recreates the volumes.
+  open_backups_or_warn
   compose up -d --wait relay
 }
 
@@ -160,6 +227,7 @@ MSG
 case "${1:-help}" in
   start|up)
     require_env
+    open_backups_or_warn
     compose up -d --wait
     ;;
   stop|down)
@@ -167,6 +235,7 @@ case "${1:-help}" in
     ;;
   restart)
     require_env
+    open_backups_or_warn
     compose up -d --wait --force-recreate relay
     ;;
   pull)
@@ -176,6 +245,7 @@ case "${1:-help}" in
   upgrade)
     require_env
     compose pull
+    open_backups_or_warn
     compose up -d --wait
     backup_hint
     ;;
