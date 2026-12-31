@@ -66,16 +66,21 @@ impl std::fmt::Display for DeliveryError {
 }
 
 /// Rebuild the `nostr::Event` of a reminder row, for Redis pub/sub.
-fn reminder_to_event(reminder: &DueReminder) -> Result<nostr::Event, serde_json::Error> {
-    serde_json::from_value(serde_json::json!({
-        "id": hex::encode(&reminder.id),
-        "pubkey": hex::encode(&reminder.pubkey),
-        "created_at": reminder.created_at.timestamp(),
-        "kind": reminder.kind as u16,
-        "tags": reminder.tags,
-        "content": reminder.content,
-        "sig": hex::encode(&reminder.sig),
-    }))
+fn reminder_to_event(reminder: &DueReminder) -> Result<nostr::Event, String> {
+    let kind_u16 = u16::try_from(reminder.kind)
+        .map_err(|_| format!("kind out of u16 range: {}", reminder.kind))?;
+    let tags: Vec<nostr::Tag> =
+        serde_json::from_value(reminder.tags.clone()).map_err(|e| format!("invalid tags: {e}"))?;
+    buzz_db::event::reconstruct_event(
+        &reminder.id,
+        &reminder.pubkey,
+        reminder.created_at.timestamp(),
+        kind_u16,
+        tags,
+        reminder.content.clone(),
+        &reminder.sig,
+    )
+    .ok_or_else(|| "invalid reminder event fields".to_string())
 }
 
 /// Claim `reminder` with `token` and publish it to its community's global
