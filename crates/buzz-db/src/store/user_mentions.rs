@@ -264,7 +264,7 @@ tokio::task_local! {
 pub const RECIPIENTS_PER_ITEM: usize = 100;
 
 /// User transactions one indexer runs at once, across all its items.
-const USER_WRITE_CONCURRENCY: usize = 8;
+pub(crate) const USER_WRITE_CONCURRENCY: usize = 8;
 
 /// What an item asks for: reconcile one event for some recipients.
 #[derive(Debug, Serialize, Deserialize)]
@@ -372,7 +372,7 @@ async fn enqueue(
     Ok(())
 }
 
-fn distinct(recipients: impl IntoIterator<Item = String>) -> Vec<String> {
+pub(crate) fn distinct(recipients: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut seen = BTreeSet::new();
     recipients
         .into_iter()
@@ -546,7 +546,7 @@ fn require_user_scope(tx: &CommunityTx, pubkey_hex: &str) -> Result<()> {
     }
 }
 
-fn user_scope(community: CommunityId, pubkey_hex: &str) -> Result<WriteScope> {
+pub(crate) fn user_scope(community: CommunityId, pubkey_hex: &str) -> Result<WriteScope> {
     let key = nostr::PublicKey::from_hex(pubkey_hex)
         .map_err(|error| DbError::InvalidData(format!("mentioned pubkey: {error}")))?;
     Ok(WriteScope::User(community, key))
@@ -755,27 +755,43 @@ impl UserMentionIndexer {
         F: Fn(CommunityTx, String) -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        stream::iter(distinct(pubkeys).into_iter().map(Ok))
-            .try_for_each_concurrent(Some(USER_WRITE_CONCURRENCY), |pubkey| {
-                let work = &work;
-                async move {
-                    let _permit = self
-                        .permits
-                        .acquire()
-                        .await
-                        .map_err(|_| DbError::InvalidData("indexer stopped".into()))?;
-                    let scope = user_scope(community, &pubkey)?;
-                    let tx = crate::begin_community_event_write_transaction(
-                        &self.pool,
-                        scope,
-                        WriterOperation::Maintenance,
-                    )
-                    .await?;
-                    work(tx, pubkey).await
-                }
-            })
-            .await
+        for_each_user(&self.pool, &self.permits, community, pubkeys, work).await
     }
+}
+
+/// Run `work` in one transaction of its own for each user, at most
+/// [`USER_WRITE_CONCURRENCY`] at a time across everything that shares
+/// `permits`. Each transaction is opened as that user's.
+pub(crate) async fn for_each_user<F, Fut>(
+    pool: &PgPool,
+    permits: &Semaphore,
+    community: CommunityId,
+    pubkeys: Vec<String>,
+    work: F,
+) -> Result<()>
+where
+    F: Fn(CommunityTx, String) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    stream::iter(distinct(pubkeys).into_iter().map(Ok))
+        .try_for_each_concurrent(Some(USER_WRITE_CONCURRENCY), |pubkey| {
+            let work = &work;
+            async move {
+                let _permit = permits
+                    .acquire()
+                    .await
+                    .map_err(|_| DbError::InvalidData("indexer stopped".into()))?;
+                let scope = user_scope(community, &pubkey)?;
+                let tx = crate::begin_community_event_write_transaction(
+                    pool,
+                    scope,
+                    WriterOperation::Maintenance,
+                )
+                .await?;
+                work(tx, pubkey).await
+            }
+        })
+        .await
 }
 
 fn decode_id(id: &str) -> Result<Vec<u8>> {

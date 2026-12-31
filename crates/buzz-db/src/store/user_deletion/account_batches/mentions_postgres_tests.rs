@@ -124,3 +124,47 @@ async fn the_ownership_check_holds_until_the_chunk_commits() {
     );
     assert_eq!(rows(&f).await, 0);
 }
+
+/// The same account step deletes the target's `user_channels` rows, in bounded
+/// chunks, and keeps a bystander's.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_deletes_the_targets_channel_index_rows_only() {
+    let f = Fixture::new().await;
+    own_agent(&f, Some(TARGET)).await;
+    let bystander = "3333333333333333333333333333333333333333333333333333333333333333";
+    for who in [TARGET, bystander] {
+        sqlx::query(
+            "INSERT INTO user_channels (community_id, pubkey_hex, channel_id, role, joined_at) \
+             SELECT $1, $2, gen_random_uuid(), 'member', now() FROM generate_series(1, 3)",
+        )
+        .bind(f.options.community)
+        .bind(who)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let options = preflight(&f).await;
+    let mut summary = summary();
+    f.store()
+        .delete_user_index(
+            mentions::UserIndex::Channels,
+            &options,
+            &mut Vec::new(),
+            None,
+            &mut summary,
+        )
+        .await
+        .unwrap();
+    let count = |who: &'static str| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM user_channels WHERE community_id=$1 AND pubkey_hex=$2",
+        )
+        .bind(f.options.community)
+        .bind(who)
+        .fetch_one(&f.pool)
+    };
+    assert_eq!(count(TARGET).await.unwrap(), 0);
+    assert_eq!(count(bystander).await.unwrap(), 3);
+    assert_eq!(summary.items, 3);
+}

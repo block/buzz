@@ -19,7 +19,7 @@ const BOUND: Duration = Duration::from_secs(20);
 async fn queued(f: &Fixture) -> i64 {
     count(
         &f.db.pool,
-        "SELECT count(*) FROM outbox WHERE community_id = $1",
+        "SELECT count(*) FROM outbox WHERE community_id = $1 AND kind = 'user_mentions'",
         f.community,
     )
     .await
