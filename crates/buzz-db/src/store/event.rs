@@ -638,14 +638,13 @@ pub(crate) async fn query_events_on(
             let mut qb = build_thread_reply_sql(q, root);
             fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
         }
-        (None, None) => {
-            let mut qb = build_query_events_sql(q, Range::All, limit);
-            fetch_with_read_deadline(conn, qb.build().persistent(persistent), deadline).await?
-        }
-        (None, Some(split)) => {
+        (None, split) => {
             let mut read = ReadTransaction::begin(conn, deadline).await?;
+            if unnested_channel_scope(q).is_some() {
+                read.disable_jit().await?;
+            }
             let mut rows = Vec::new();
-            let mut pass = Some((Range::Recent(split), limit));
+            let mut pass = Some((split.map_or(Range::All, Range::Recent), limit));
             while let Some((range, pass_limit)) = pass {
                 let mut qb = build_query_events_sql(q, range, pass_limit);
                 rows.extend(read.fetch(qb.build().persistent(persistent)).await?);
@@ -1320,6 +1319,15 @@ impl<'c> ReadTransaction<'c> {
         })
     }
 
+    /// Run the read without JIT, for a plan whose estimated cost can turn JIT
+    /// on when the read itself is short.
+    async fn disable_jit(&mut self) -> Result<()> {
+        sqlx::raw_sql("SET LOCAL jit = off")
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
     /// Run one statement of the read.
     pub(crate) async fn fetch(
         &mut self,
@@ -1548,10 +1556,12 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
 /// can get slower: up to about 25 ms for a page that reads every partition.
 ///
 /// The gain grows with the set. From this size up, every eligible page shape
-/// timed was faster when planned with its values, with JIT on and off, but for
-/// one: with JIT on, a Git visibility read compiles for seconds in either form,
-/// and the hashes make that about 12% longer. Smaller sets take less time to
-/// plan and keep the array test.
+/// timed was faster when planned with its values. Smaller sets take less time
+/// to plan and keep the array test.
+///
+/// The hashes also raise the plan's estimated cost, which can turn on JIT and
+/// add seconds to a short page, so these reads run without it
+/// ([`ReadTransaction::disable_jit`]).
 ///
 /// The hash must fit in `work_mem * hash_mem_multiplier`, or Postgres scans the
 /// whole set for each row. The Postgres 16 defaults (4 MB, 2) hold about
@@ -1567,7 +1577,7 @@ const UNNESTED_CHANNEL_SCOPE_MIN: usize = 6_000;
 /// took 13 ms took 1.9 s.
 ///
 /// A `#p` page keeps the array test: the hashes raise its estimated cost, which
-/// can turn on JIT or replace its nested loops with a scan of every partition.
+/// can replace its nested loops with a scan of every partition.
 /// So does [`count_events_sql`], which reads every match, so the row estimate
 /// decides its plan. A COUNT that falls back to a page read is a page here.
 fn unnested_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
@@ -4812,6 +4822,73 @@ mod postgres_tests {
             assert!(plan.contains("hashed SubPlan"), "{shape}: {plan}");
             assert!(!plan.contains("Semi Join"), "{shape}: {plan}");
         }
+    }
+
+    /// A page that unnests its access scope runs without JIT, in one pass or
+    /// two, and leaves the connection's own setting alone. The `unnest` here
+    /// shadows the built-in one and yields the event's channel only while JIT
+    /// is off, so the event is on the page only then.
+    /// Mutation: drop `disable_jit` or its call in `query_events_on` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn unnested_access_scope_reads_without_jit() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let db = crate::Db::from_pool(pool.clone());
+        let channel = make_test_channel(&pool, community_uuid, None).await;
+        let root = "cd".repeat(32);
+        let event = EventBuilder::new(Kind::Custom(9), "read without JIT")
+            .tags([Tag::parse(["e", root.as_str()]).expect("e tag")])
+            .sign_with_keys(&Keys::generate())
+            .expect("sign");
+        db.insert_event(Scope::Channel(community, channel), &event)
+            .await
+            .expect("insert");
+
+        let mut conn = pool.acquire().await.expect("acquire").detach();
+        let probe = format!("jit_probe_{}", Uuid::new_v4().simple());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA {probe};
+             CREATE FUNCTION {probe}.unnest(uuid[]) RETURNS SETOF uuid LANGUAGE sql STABLE AS
+             $$ SELECT '{channel}'::uuid WHERE current_setting('jit') = 'off' $$;
+             SET search_path = {probe}, public, pg_catalog;
+             SET jit = on;"
+        )))
+        .execute(&mut conn)
+        .await
+        .expect("shadow unnest");
+
+        for shape in ["plain", "#e"] {
+            let q = EventQuery {
+                kinds: Some(vec![9]),
+                e_tags: (shape == "#e").then(|| vec![root.clone()]),
+                channel_ids: Some(
+                    std::iter::repeat_with(Uuid::new_v4)
+                        .take(UNNESTED_CHANNEL_SCOPE_MIN)
+                        .collect(),
+                ),
+                ..EventQuery::for_community(community)
+            };
+            let split = recent_pass_split(&q, Utc::now()).is_some();
+            assert_eq!(split, shape == "plain", "{shape}");
+            let page: Vec<_> = query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("page")
+                .into_iter()
+                .map(|stored| stored.event.id)
+                .collect();
+            assert_eq!(page, [event.id], "{shape}");
+            let jit: String = sqlx::query_scalar("SHOW jit")
+                .fetch_one(&mut conn)
+                .await
+                .expect("show jit");
+            assert_eq!(jit, "on", "{shape}: the connection keeps its setting");
+        }
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DROP SCHEMA {probe} CASCADE")))
+            .execute(&mut conn)
+            .await
+            .expect("drop probe");
     }
 
     /// An explicit channel set is read one channel at a time and returns the
