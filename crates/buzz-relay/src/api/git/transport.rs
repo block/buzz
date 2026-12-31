@@ -1285,7 +1285,7 @@ async fn info_refs_inner(
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
     let Some((digest, manifest, record)) = read_picked(
-        &state,
+        state,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
@@ -1607,7 +1607,7 @@ async fn upload_pack_inner(
 
     let repo = super::land::coordinate(&params.owner, repo_name);
     let committed = read_picked(
-        &state,
+        state,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
