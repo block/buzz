@@ -247,9 +247,6 @@ impl<'a> CheckReplay<'a> {
         version: u64,
         statement: &'a CheckStatement,
     ) -> Result<(), TransitionError> {
-        if statement.run == CheckRun::Legacy {
-            return Err(illegal(step, "legacy check admitted".into()));
-        }
         self.observe(step, statement)?;
         let subject = &statement.subject;
         if !self.admitted.insert((&subject.community, statement.seq)) {

@@ -333,6 +333,7 @@ gcheck late-run-counts           LandsUnderCurrentAuthority    check-runs   late
 gcheck terminal-undone           CheckRunsAdmitted             check-runs   terminal-undone
 gcheck rerun-supersedes-other-check ReceiptsMatchDecisions      check-runs   rerun-supersedes-other-check
 gcheck arrival-picks-run         LandsUnderCurrentAuthority    check-runs   arrival-picks-run
+gcheck legacy-outranks-signed    LandsUnderCurrentAuthority    check-signed-legacy arrival-picks-run
 gcheck check-any-target          LandsUnderCurrentAuthority    check-target check-any-target
 gcheck merge-oid-ignored         LandsUnderCurrentAuthority    check-merge  merge-oid-ignored
 gcheck other-producer-satisfies-pin LandsUnderCurrentAuthority  check-pin    other-producer-satisfies-pin

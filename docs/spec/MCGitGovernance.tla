@@ -43,8 +43,8 @@
 (* "named" has c's approvals name their base, as the relay's do, under a  *)
 (* fresh-target floor: one for c1 on c0, and two for c2, on c1 and on c0. *)
 (*                                                                         *)
-(* The check scenarios vary one part of the contract at a time. Stored    *)
-(* legacy rows, reruns, target movement, merge provenance, and two keys   *)
+(* The check scenarios vary one part of the contract at a time. Version 1  *)
+(* results, reruns, target movement, merge provenance, and two keys        *)
 (* under pinned and unpinned policy have separate bounded instances.       *)
 (*                                                                         *)
 (* The history:   c0 ── c1 ── c2        c0 ── s1 ── s2   (s1 has a secret) *)
@@ -108,8 +108,7 @@ CheckEvent(k, name, ctx, f, head, base, merge, run, status) ==
 CommitCheck(k, name, run, status) ==
     CheckEvent(k, name, "commit", main, c1, c0, NoCommit, run, status)
 
-Legacy(status, seq) ==
-    PostRow([CommitCheck(ci, "ci", 0, status) EXCEPT !.signed = FALSE], seq)
+V1(id, status) == [CommitCheck(ci, "ci", id, status) EXCEPT !.signed = FALSE]
 
 MCAttested == S = "unattested"
 
@@ -154,10 +153,7 @@ MCInit ==
                        [] OTHER -> c0]],
      visible  |-> [r \in Repos |-> IF r = r2 \/ S \in {"repush", "alias", "attest", "unattested"}
                                    THEN {c0, c1} ELSE {c0}],
-     pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {},
-     posts    |-> CASE S = "check-legacy" -> {Legacy("passed", 0), Legacy("failed", 1)}
-                     [] S = "check-signed-legacy" -> {Legacy("failed", 0), Legacy("passed", 1)}
-                     [] OTHER -> {}]
+     pushed   |-> IF S \in {"repush", "alias"} THEN {<<a, r1, c1>>} ELSE {}]
 
 Push(k, cmds) == <<k, r1, cmds>>
 One(f, x) == {<<f, x>>}
@@ -220,7 +216,9 @@ MCPosts ==
          CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 1, "failed"),
          CheckEvent(ci, "ci", "merge", main, c2, c0, c1, 2, "pending"),
          CheckEvent(ci, "ci", "merge", main, x1, c0, c2, 1, "passed")}
-      [] S = "check-signed-legacy" -> {CommitCheck(ci, "ci", 1, "failed")}
+      [] S = "check-legacy" -> {V1(1, "passed"), V1(2, "failed"), V1(3, "passed")}
+      [] S = "check-signed-legacy" ->
+        {V1(1, "failed"), V1(2, "passed"), CommitCheck(ci, "ci", 1, "failed")}
       [] S \in {"check-pin", "check-rotate"} ->
         {CommitCheck(ci, "ci", 1, "passed"), CommitCheck(t2, "ci", 1, "passed"),
          CommitCheck(t2, "ci", 2, "failed")}

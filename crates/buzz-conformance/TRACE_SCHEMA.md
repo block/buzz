@@ -266,8 +266,9 @@ Version 3 adds check admissions and check inputs on `decide`.
   destination ref, head, base, context, and `merge_oid`. The latter is
   required on the wire and is null outside merge context. A run encodes as
   `{"type":"signed","run":17}` or `{"type":"legacy"}`. Signed runs range from
-  1 to 2^53−1. Status is pending, passed, or failed. Legacy rows are
-  available to snapshot reads and cannot be newly admitted.
+  1 to 2^53−1. Status is pending, passed, or failed. Legacy admissions
+  are commit-context passes or failures. Each has its own audit sequence
+  and ranks below every signed run for that producer, check and subject.
 - `decide.checks` is required. Its `state` is `read` or `unavailable`.
   The read variant carries the community, observed base, effective
   `requirements`, and `statements` read under the decision fence. Each

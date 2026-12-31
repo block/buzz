@@ -302,25 +302,25 @@ fn target_and_merge_bind_all_subject_fields() {
 }
 
 #[test]
-fn legacy_checks_are_read_from_stored_history_only() {
+fn legacy_checks_follow_audit_order_until_a_signed_run() {
     let rule = requirement("integration", CheckContext::Commit);
     let mut pass = statement(24, 1, CheckStatus::Passed, &rule);
     let mut fail = statement(25, 1, CheckStatus::Failed, &rule);
     pass.run = CheckRun::Legacy;
     fail.run = CheckRun::Legacy;
-    let kinds = &["decide", "receipt"];
-    let mut trace = decision(
+    let mut trace = vec![admitted(6, &pass), admitted(7, &fail)];
+    trace.extend(decision(
         7,
         LandVerdict::Deny,
         std::slice::from_ref(&rule),
         &[fail],
         &[],
-    );
-    fixture("legacy_control", &trace, kinds).unwrap();
+    ));
+    fixture("legacy_control", &trace, REQUIRED).unwrap();
 
     set_counted(&mut trace, &["24"]);
     assert!(matches!(
-        fixture("bad_first_pass_wins", &trace, kinds),
+        fixture("bad_first_pass_wins", &trace, REQUIRED),
         Err(TransitionError::IllegalTransition { detail, .. })
             if detail.contains("counted checks differ from current passing runs")
     ));
@@ -329,8 +329,13 @@ fn legacy_checks_are_read_from_stored_history_only() {
     let mut trace = vec![admitted(8, &signed)];
     trace.extend(decision(8, LandVerdict::Allow, &[rule], &[signed], &["26"]));
     fixture("signed_over_legacy_control", &trace, REQUIRED).unwrap();
+    pass.status = CheckStatus::Pending;
     trace.push(admitted(9, &pass));
-    rejects("bad_legacy_admitted", &trace, "legacy check admitted");
+    rejects(
+        "bad_legacy_pending",
+        &trace,
+        "invalid legacy check statement",
+    );
 }
 
 #[test]
@@ -620,9 +625,9 @@ fn snapshot_shape_and_admission_bounds_are_checked() {
     let failed = statement(26, 1, CheckStatus::Failed, &rule);
     let mut legacy = statement(30, 1, CheckStatus::Passed, &rule);
     legacy.run = CheckRun::Legacy;
-    let mut trace = vec![admitted(8, &failed)];
+    let mut trace = vec![admitted(8, &failed), admitted(9, &legacy)];
     trace.extend(decision(
-        8,
+        9,
         LandVerdict::Deny,
         std::slice::from_ref(&rule),
         std::slice::from_ref(&failed),
