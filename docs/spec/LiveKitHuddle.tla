@@ -60,16 +60,16 @@
 (*     be presented any number of times: bearer tokens leak.  A seat (an   *)
 (*     identity in a room) holds its best token: fresh, stale or none.     *)
 (*   - LiveKit's join is two steps, as in the server (pkg/service/         *)
-(*     auth.go:114-125 then rtcservice.go:402-410): the revocation check,  *)
+(*     auth.go:114-125 then rtcservice.go:413-421): the revocation check,  *)
 (*     then registration.  Anything may happen in between.                 *)
 (*   - No clock.  RemoveParticipant with revoke_token_ts = now + 30 s      *)
 (*     rejects every token of that identity and room issued before then    *)
-(*     (roomservice.go:256-262 adds the leeway that auth.go:154 takes      *)
+(*     (roomservice.go:266-272 adds the leeway that auth.go:154 takes      *)
 (*     away), so a removal makes the seat's tokens stale.  A token LiveKit *)
 (*     refreshes later is fresh, which is the worst case for the 30 s.     *)
 (*   - Timing.  LiveKit refreshes a participant's token on join and every *)
-(*     5 min (roommanager.go:63, 779-790), and whenever its attributes     *)
-(*     change (participant.go:859-890, roommanager.go:627-632), which is   *)
+(*     5 min (roommanager.go:64, 799-810), and whenever its attributes     *)
+(*     change (participant.go:881-921, roommanager.go:652-657), which is   *)
 (*     what renew does.  Renewal is modeled on its own below; this         *)
 (*     paragraph is about the other two.  A refreshed token beats a        *)
 (*     removal only if issued 30 s or more after it.  So a removed seat   *)
@@ -77,7 +77,7 @@
 (*       T1  the relay removes an invalid participant within its sweep     *)
 (*           period, which is well under 5 min, and                        *)
 (*       T2  a join registers within 30 s of passing LiveKit's check (the  *)
-(*           server gives up after 3 attempts of 3-5 s, rtcservice.go:408).*)
+(*           server gives up after 3 attempts of 3-5 s, rtcservice.go:419).*)
 (*     Under T1 and T2 the only refresh that is not stale is one for a     *)
 (*     participant the sweep would keep.                                   *)
 (*   - Webhooks and the periodic tick both just run the sweep for one      *)
@@ -96,7 +96,7 @@
 (*     write cannot extend an admission past its last renew decision plus  *)
 (*     one lease.                                                          *)
 (*   - RemoveParticipant removes, then writes the tombstone, and the write *)
-(*     can fail (roomservice.go:265-273).  The participant is gone either  *)
+(*     can fail (roomservice.go:275-283).  The participant is gone either  *)
 (*     way, so presence is no retry ledger; the next use of a surviving    *)
 (*     token is.  Strong fairness: the revocation store is not down for    *)
 (*     ever.                                                               *)
@@ -210,7 +210,7 @@ Valid(p) == ValidIn(p, gone)
 -----------------------------------------------------------------------------
 \* LiveKit's revocation check (pkg/service/auth.go:114-125, 144-155).  A
 \* token with no room skips it.  Under the empty-room fault it then joins
-\* any room, the worst case: today the server refuses it later (utils.go:387),
+\* any room, the worst case: today the server refuses it later (utils.go:402),
 \* which is the only fence, so the relay never mints one.
 Holds(s) == s.adm \in roomless \/ tok[s] = "fresh" \/ (tok[s] = "stale" /\ s \notin tomb)
 
@@ -262,15 +262,15 @@ Pass(s) ==
     /\ pending' = pending \cup {s}
     /\ UNCHANGED <<auth, adms, tok, roomless, present, tomb, restarts, gone, renewing, removed, unauth>>
 
-\* LiveKit step 2: the join registers (rtcservice.go:402-410).  Anything may
+\* LiveKit step 2: the join registers (rtcservice.go:413-421).  Anything may
 \* happen between the two steps.
 Register(p) ==
     /\ pending' = pending \ {p}
     /\ present' = present \cup {p}
     /\ UNCHANGED <<auth, adms, tok, roomless, tomb, restarts, gone, renewing, removed, unauth>>
 
-\* LiveKit refreshes a participant's token, issued now (roommanager.go:779,
-\* 789, 1175; protocol auth/accesstoken.go:221-222 sets nbf to now).  Only
+\* LiveKit refreshes a participant's token, issued now (roommanager.go:799,
+\* 809, 1196; protocol auth/accesstoken.go:226-227 sets nbf to now).  Only
 \* a valid participant gets a fresh one, by timing assumptions T1 and T2
 \* (see MODELING DECISIONS): every other refresh lands inside the window
 \* revoke_token_ts covers and is stale, which changes nothing here.
@@ -280,7 +280,7 @@ Refresh(p) ==
     /\ tok' = [tok EXCEPT ![p] = "fresh"]
     /\ UNCHANGED <<auth, adms, roomless, pending, present, tomb, restarts, gone, renewing, removed, unauth>>
 
-\* RemoveParticipant with revoke_token_ts (roomservice.go:238-277): the
+\* RemoveParticipant with revoke_token_ts (roomservice.go:248-287): the
 \* participant goes, and if the tombstone is stored every token the seat
 \* holds is stale.
 Remove(p, stored) ==
@@ -325,7 +325,7 @@ DecideRenew(i) ==
 \* and LiveKit refreshes each one's token on the change.  This may land
 \* after the old deadline and bring it back (for example, deadline
 \* 120, renew decided at 119, applied at 121).  UpdateParticipant fails for
-\* an absent participant (roomservice.go:335-341), so only present seats
+\* an absent participant (roomservice.go:345-351), so only present seats
 \* refresh.  livekit::renew skips a dependent that fails main_seat or
 \* side_decision at decision; one that turns invalid before the update gets a
 \* stale token by T1 and T2, as in Refresh.  So only seats valid once the

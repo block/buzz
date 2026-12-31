@@ -235,11 +235,9 @@ services:
       start_period: 30s
     restart: unless-stopped
 
-  # Opt-in local huddles. The commit includes token revocation; v1.13.11 does not.
+  # Opt-in local huddles. Token revocation needs v1.14.0 or later.
   livekit:
-    build:
-      context: https://github.com/livekit/livekit.git#6fd3a33e0c4844f49e5c8ff748c0ac756e880799
-    image: buzz-livekit:6fd3a33e
+    image: livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c
     profiles: ["huddles"]
     command: ["--config", "/etc/livekit.yaml"]
     ports:

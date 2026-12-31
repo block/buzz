@@ -47,7 +47,7 @@ use uuid::Uuid;
 /// Schema version of [`HuddleStep`].
 pub const HUDDLE_SCHEMA_VERSION: u32 = 3;
 
-/// LiveKit's tolerance for `revoke_token_ts` (`roomservice.go:256-262`).
+/// LiveKit's tolerance for `revoke_token_ts` (`roomservice.go:266-272`).
 pub const REVOKE_SKEW_S: u64 = 60;
 
 /// What the relay knew about one admission when it decided.
@@ -108,7 +108,7 @@ pub struct Wire {
     /// May send data packets.
     pub can_publish_data: bool,
     /// Raw `TrackSource` values. Empty with `can_publish` means ANY source
-    /// (`GetCanPublishSource`, livekit/protocol `auth/grants.go:342`).
+    /// (`GetCanPublishSource`, livekit/protocol `auth/grants.go:355`).
     pub can_publish_sources: Vec<i32>,
     /// Hidden from others.
     pub hidden: bool,

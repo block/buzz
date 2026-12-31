@@ -16,7 +16,7 @@
 //! comes from the request host and path, or, for the sweep, from the room
 //! name alone; never from the client. There is no empty room: every `Room`
 //! names its community and huddle, which is what keeps a token from joining
-//! a room of the holder's choosing (`pkg/service/utils.go:383-389`) and from
+//! a room of the holder's choosing (`pkg/service/utils.go:398-404`) and from
 //! skipping revocation (`pkg/service/auth.go:114`).
 
 // Test code may use the production bans in clippy.toml.

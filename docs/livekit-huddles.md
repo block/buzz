@@ -47,8 +47,8 @@ Room names never come from the client. Community is the request host's
 community (row zero of [multi-tenant-conformance.md](multi-tenant-conformance.md));
 the huddle is the path's channel id. Every token names exactly one nonempty
 room: LiveKit skips its revocation check for a token without one
-(`pkg/service/auth.go:114`). At the pinned commit the join is then refused
-(`no room name`, `utils.go:387`, gate G6), but that is the only thing
+(`pkg/service/auth.go:114`). At the pinned version the join is then refused
+(`no room name`, `utils.go:402`, gate G6), but that is the only thing
 standing between a roomless token and any room, so we never mint one.
 
 ## Grants
@@ -166,7 +166,7 @@ room, without a global room listing. A successful empty participant listing
 has no seats to update; a failed listing makes the decision unavailable.
 
 An attribute change makes LiveKit refresh the token at once
-(`participant.go:859-890`, `roommanager.go:627-632`), and that update can
+(`participant.go:881-921`, `roommanager.go:652-657`), and that update can
 land arbitrarily late, after a loss of authority, a removal, or the deadline
 it extends. LiveKit has no compare-and-set on attributes, so nothing fences
 the write: a renew decided at 119 s for a deadline of 120 s may land at 121 s
@@ -190,7 +190,7 @@ flight, the admission eventually holds no seat.
 Side-room hint: when an agent is seated, the relay sends RoomService
 `SendData`, reliable, topic `buzz.huddle.side-room`, empty payload, with
 `destination_identities` = exactly the owner's main-room identities (never
-empty: empty broadcasts, `pkg/rtc/room.go:2146-2177`). It carries no
+empty: empty broadcasts, `pkg/rtc/room.go:2343-2364`). It carries no
 authority. On a hint, and on every main-room reconnect, the owner's client
 calls `side_rooms`.
 
@@ -253,8 +253,8 @@ with 60 seconds of clock leeway ([permission update][lk-timeout-update],
 [token validation][lk-timeout-validation]).
 A reconnecting participant may briefly retain an earlier publishing permission.
 
-[lk-timeout-update]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/roomservice.go#L345-L348
-[lk-timeout-validation]: https://github.com/livekit/livekit/blob/6fd3a33e0c4844f49e5c8ff748c0ac756e880799/pkg/service/auth.go#L140-L155
+[lk-timeout-update]: https://github.com/livekit/livekit/blob/v1.14.1/pkg/service/roomservice.go#L355-L358
+[lk-timeout-validation]: https://github.com/livekit/livekit/blob/v1.14.1/pkg/service/auth.go#L140-L155
 
 A removal may act on any fresh read; a raise requires one snapshot of
 everything that authorizes it. If a delayed restore takes effect after a
@@ -265,16 +265,16 @@ timeout and disables the microphone again.
 
 Removing a participant is `RemoveParticipant(room, identity, revoke_token_ts =
 now_secs + 30)`. LiveKit then rejects every token for that identity in that
-room issued before the cutoff (`roomservice.go:238-277`). Two traps:
+room issued before the cutoff (`roomservice.go:248-287`). Two traps:
 
 - `revoke_token_ts` is Unix **seconds** within ±60 s of LiveKit's clock
-  (`roomservice.go:256-262`), although the Rust `livekit-api` 0.11 doc comment
+  (`roomservice.go:266-272`), although the Rust `livekit-api` 0.11 doc comment
   says milliseconds. A unit test pins seconds.
 - Without `revoke_token_ts`, a tombstone write failure is swallowed
-  (`roomservice.go:268-271`), and the cutoff is now with no leeway, so a
+  (`roomservice.go:278-281`), and the cutoff is now with no leeway, so a
   token issued in the last 60 s still joins (gate G2), and for an absent
   participant LiveKit writes the tombstone yet returns `not_found`
-  (`roomservice.go:268-270`). Always pass it.
+  (`roomservice.go:278-280`). Always pass it.
 - The cutoff also refuses the relay's own new mints for that identity in that
   room for 30 s (gate G8). A main `join` is unaffected: it is a new admission,
   so a new identity. A side grant is not: it reuses its holder's main
@@ -287,24 +287,21 @@ room issued before the cutoff (`roomservice.go:238-277`). Two traps:
   tombstone write that can fail. Presence is therefore not the retry ledger.
   A token that survives can only rejoin, which the sweep sees and removes
   again. Token expiry is not the bound: LiveKit's refresh issues at least
-  10 min (`roommanager.go:1183-1199`), so a present participant's token
+  10 min (`roommanager.go:1204-1220`), so a present participant's token
   outlives our `exp`. The deadline is a sweep condition, never a token
   property. The model has a removal whose tombstone fails, with strong
   fairness per seat only for removals whose tombstone is stored.
 
 LiveKit must run with `token_revocation.enabled: true` and a TTL above the
 longest token (default `11m10s`, against 10 min for ours and LiveKit's
-refreshed ones). This needs a
-livekit-server build that includes livekit/livekit#4344 (merged after
-v1.13.11); the deployment pins livekit/livekit
-`6fd3a33e0c4844f49e5c8ff748c0ac756e880799`, the commit the e2e gates run
-against. No tagged release carries #4344 yet: v1.13.11 is the latest and
-predates it. The upgrade target is the first tagged release containing #4344; rerun
-the revocation gates against it before moving the pin. Revocation is load-bearing (with it off, a removed token rejoins,
+refreshed ones). This needs livekit-server v1.14.0 or later; the deployment
+pins v1.14.1, the version the e2e gates run against. Rerun the gates before
+moving the pin: line references to LiveKit here and in the code are to that
+version. Revocation is load-bearing (with it off, a removed token rejoins,
 gate G1), so the relay refuses to enable huddles until a startup probe shows
 LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
 revoke_token_ts = now_secs + 30)` on an absent participant returns Ok only when
-revocation is on, and `not_found` when it is off (`roomservice.go:265-273`).
+revocation is on, and `not_found` when it is off (`roomservice.go:275-283`).
 It sends the cutoff removals send, so clock skew that rejects removals fails it.
 It creates no room. Each scheduled sweep pass repeats the probe on every
 replica, and mint answers 503 while the latest probe fails. Joins refused
@@ -314,16 +311,16 @@ each change of state once.
 **What this does not guarantee.** A join that passed LiveKit's revocation
 check before the tombstone was written can register afterwards, and LiveKit
 then refreshes its token with `nbf` = now, which is after the cutoff
-(`roommanager.go:779`; protocol `auth/accesstoken.go:221-222`). No number of
+(`roommanager.go:799`; protocol `auth/accesstoken.go:226-227`). No number of
 removals prevents that. The model's `NeverRejoinAfterRemove` check is violated
 on purpose to show this race. What holds instead is **eviction**: the sweep
 removes such a participant again on its join webhook, or on the next tick.
 That eviction is the guarantee, with these bounds:
 
 - **T1:** the sweep removes an invalid participant within one tick, 30 s,
-  well under LiveKit's 5 min refresh interval (`roommanager.go:63`);
+  well under LiveKit's 5 min refresh interval (`roommanager.go:64`);
 - **T2:** a join registers within 30 s of passing the check (LiveKit gives up
-  after three attempts of 3-5 s, `rtcservice.go:408`).
+  after three attempts of 3-5 s, `rtcservice.go:419`).
 
 Under T1 and T2 a refreshed token can only be fresh for a participant the
 sweep would keep. Established media keeps flowing until removal succeeds.
@@ -412,17 +409,17 @@ docker compose --profile huddles up -d --build relay
 ```
 
 Naming `relay` starts only it and its dependencies. Without it, Compose also
-starts Adminer, Keycloak and Prometheus. The first build compiles the relay and
-the pinned LiveKit revision with token revocation. Behind a TLS-intercepting
-proxy, pass its CA with the `EXTRA_CA_CERTS` build argument, as for the root
-`Dockerfile`. If something else already holds these ports, remap them in an
-override file and set the relay's `BUZZ_LIVEKIT_URL` and LiveKit's `rtc` ports
-to match. Follow startup with `docker compose logs -f relay livekit`. The
-relay migrates the development database and keeps its generated signing key in
-the relay data volume. Clients on this machine connect to `ws://localhost:3000`
-and receive grants for `ws://localhost:7880`. RoomService and webhooks use
-Compose service DNS. Signaling and media ports bind to loopback. Stop the stack
-with `docker compose --profile huddles down`; named volumes retain the data.
+starts Adminer, Keycloak and Prometheus. The first build compiles the relay.
+Behind a TLS-intercepting proxy, pass its CA with the `EXTRA_CA_CERTS` build
+argument, as for the root `Dockerfile`. If something else already holds these
+ports, remap them in an override file and set the relay's `BUZZ_LIVEKIT_URL`
+and LiveKit's `rtc` ports to match. Follow startup with `docker compose logs -f
+relay livekit`. The relay migrates the development database and keeps its
+generated signing key in the relay data volume. Clients on this machine connect
+to `ws://localhost:3000` and receive grants for `ws://localhost:7880`.
+RoomService and webhooks use Compose service DNS. Signaling and media ports
+bind to loopback. Stop the stack with `docker compose --profile huddles down`;
+named volumes retain the data.
 
 That stack suits the live gates and other test clients. The desktop and mobile
 apps accept only `wss://` relays and media servers. To test them, put a TLS

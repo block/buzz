@@ -530,7 +530,7 @@ jobs:
         # Reuse the huddles profile's server pin and revocation config. The
         # relay webhook hostname maps to the runner-side relay.
         run: |
-          docker compose -f docker-compose.yml -f - --profile huddles up -d --build livekit <<'COMPOSE'
+          docker compose -f docker-compose.yml -f - --profile huddles up -d livekit <<'COMPOSE'
           services:
             livekit:
               extra_hosts:

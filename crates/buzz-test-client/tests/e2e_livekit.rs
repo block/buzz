@@ -7,7 +7,7 @@
 //! design rests on: tombstones, the seconds unit, the strict cutoff, empty
 //! rooms. Gates through the relay's mint live beside them.
 //!
-//! Requires livekit-server built from the pinned commit (with livekit/livekit#4344)
+//! Requires the livekit-server version pinned in `docker-compose.yml`
 //! and `token_revocation: {enabled: true}`:
 //!
 //! ```text
@@ -191,7 +191,7 @@ async fn revoke_token_ts_is_seconds_and_zero_is_not_a_cutoff() {
     let z = room("zero");
     let tz = join_token(&z, "pk:adm", now() - 5);
     // Without ts, an absent participant reports not_found even though the
-    // tombstone was written (roomservice.go:268-270); with ts it reports Ok.
+    // tombstone was written (roomservice.go:278-280); with ts it reports Ok.
     let r0 = remove(&z, "pk:adm", 0).await;
     assert!(matches!(&r0, Err(e) if e.contains("not_found")), "{r0:?}");
     validate(&tz)
@@ -262,7 +262,7 @@ async fn foreign_signature_is_refused() {
 
 /// The relay's startup check (docs/livekit-huddles.md, Revocation): removing
 /// an absent probe identity with a cutoff is Ok only when revocation is on.
-/// Off, LiveKit reports `not_found` (roomservice.go:265-273). Run against
+/// Off, LiveKit reports `not_found` (roomservice.go:275-283). Run against
 /// stock `--dev` this gate fails with `not_found`, which is its control.
 #[tokio::test]
 #[ignore = "requires pinned livekit-server with token_revocation.enabled"]
@@ -1101,7 +1101,7 @@ async fn owner_agent_side() -> SideHuddle {
 }
 
 /// The seat rig's own control. LiveKit removes a participant that never goes
-/// ACTIVE (ICE) one minute after joining, pinging or not (room.go:502-506,
+/// ACTIVE (ICE) one minute after joining, pinging or not (room.go:522-526,
 /// `Verify`), so a signal-only seat lives exactly [join, join + 60 s). Every
 /// relay gate here ends well inside that window (lease 20 s), and this test
 /// proves both sides: still listed past lease + tick, gone by LiveKit itself at
@@ -1614,7 +1614,7 @@ async fn staggered_renewal_carries_the_side_seat_on_the_earlier_deadline() {
 
 /// Leave race. `leave` tombstones the admission with a cutoff 30 s ahead, so
 /// a token presented after it is refused; but a join already past LiveKit's
-/// revocation check (rtcservice.go:387) registers (:410) whenever it gets
+/// revocation check (rtcservice.go:394) registers (:421) whenever it gets
 /// there, and if that is after the leave's RemoveParticipant nothing removes
 /// it but its deadline. Race many joins against their leave: each seat is
 /// refused, removed by the leave, or registers past it and is then gone
