@@ -49,9 +49,7 @@ const LIST_PAGE_SIZE: usize = 1000;
 const SEARCH_PURGE_PAGE_SIZE: usize = 500;
 /// Settle window before accepting a zero count during community purge
 /// verification: covers a timed-out or lost-lease indexer bulk write still in
-/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin (and Serverless
-/// write-to-searchable visibility lag, measured 0.7-19s, where `_refresh` is
-/// unavailable).
+/// flight on OpenSearch (`BULK_TIMEOUT` = 60s) plus margin.
 const VERIFICATION_SETTLE_DELAY: Duration = Duration::from_secs(90);
 const RETRY_DELAY: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -1970,25 +1968,22 @@ async fn require_search_index_if_maintained(services: &Services) -> Result<Optio
 }
 
 /// Every index that may hold the community's documents. The recorded
-/// generations not yet retired (or the configured index while none is
-/// recorded) come first: a generation is marked retired only once the
-/// cluster answered that its index is gone. Every other index named like a
-/// message index is added, such as one a relay from before generations
-/// created again. A cluster that cannot list its indexes fails the step, so
+/// generations not yet retired come first: a generation is marked retired
+/// only once the cluster answered that its index is gone. Every other index
+/// named like a message index is added, such as one whose generation was
+/// never recorded. A cluster that cannot list its indexes fails the step, so
 /// it retries rather than verifying absence over a partial list.
 async fn search_index_targets(
     services: &Services,
     search: &SearchIndex,
 ) -> Result<Vec<SearchIndex>> {
-    let generations = services.store.search_index_generations().await?;
-    let mut targets: Vec<SearchIndex> = if generations.is_empty() {
-        vec![search.clone()]
-    } else {
-        generations
-            .iter()
-            .map(|generation| search.at(generation))
-            .collect()
-    };
+    let mut targets: Vec<SearchIndex> = services
+        .store
+        .search_index_generations()
+        .await?
+        .iter()
+        .map(|generation| search.at(generation))
+        .collect();
     let found = search
         .message_indexes()
         .await
@@ -2001,9 +1996,7 @@ async fn search_index_targets(
     Ok(targets)
 }
 
-/// Check that the cluster answers for every index the purge will reach. The
-/// configured index is one of them once a generation is recorded only if it
-/// exists: its alias `{prefix}messages` then points at the recorded indexes.
+/// Check that the cluster answers for every index the purge will reach.
 async fn preflight_search_indexes(services: &Services, search: &SearchIndex) -> Result<()> {
     for index in search_index_targets(services, search).await? {
         index.preflight().await?;
@@ -2030,12 +2023,10 @@ async fn purge_search_index(
         search.prepare_purge().await.map_err(anyhow::Error::from)
     })
     .await?;
-    if !search.is_serverless() {
-        run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
-            search.refresh().await.map_err(anyhow::Error::from)
-        })
-        .await?;
-    }
+    run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
+        search.refresh().await.map_err(anyhow::Error::from)
+    })
+    .await?;
     let community = token.community_id;
     let mut after: Option<[u8; 32]> = None;
     let mut deleted: u64 = 0;
@@ -2093,7 +2084,7 @@ async fn purge_search_index(
         }
         after = next_cursor;
     }
-    if deleted > 0 && !search.is_serverless() {
+    if deleted > 0 {
         run_guarded_external_step(services, token, expected_stage, heartbeat_lost, || async {
             search.refresh().await.map_err(anyhow::Error::from)
         })
@@ -2137,21 +2128,18 @@ async fn verify_search_index_absence(
     let community = token.community_id;
 
     // Wait out any timed-out or lost-lease indexer bulk write still in flight
-    // on OpenSearch (plus Serverless write-to-searchable lag where `_refresh`
-    // is unavailable), then refresh if supported and re-purge. If any
-    // stragglers appear, retry so a zero count is only accepted after a full
-    // quiet settle window.
+    // on OpenSearch, then refresh and re-purge. If any stragglers appear,
+    // retry so a zero count is only accepted after a full quiet settle
+    // window.
     sleep_while_leased(services.settle_delay, heartbeat_lost).await?;
-    if !search.is_serverless() {
-        run_guarded_external_step(
-            services,
-            token,
-            DeletionStage::CachePurged,
-            heartbeat_lost,
-            || async { search.refresh().await.map_err(anyhow::Error::from) },
-        )
-        .await?;
-    }
+    run_guarded_external_step(
+        services,
+        token,
+        DeletionStage::CachePurged,
+        heartbeat_lost,
+        || async { search.refresh().await.map_err(anyhow::Error::from) },
+    )
+    .await?;
     let stragglers = purge_search_index(
         services,
         search,
@@ -2379,6 +2367,42 @@ mod postgres_tests {
                 })
                 .collect(),
         }
+    }
+
+    /// The test OpenSearch cluster: `BUZZ_TEST_OPENSEARCH_URL`, or the local one.
+    pub(crate) fn test_opensearch_url() -> String {
+        std::env::var("BUZZ_TEST_OPENSEARCH_URL")
+            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string())
+    }
+
+    /// A client for the unauthenticated cluster at `url` that names its
+    /// indexes with `prefix`.
+    pub(crate) fn opensearch_client(url: &str, prefix: &str) -> SearchIndex {
+        SearchIndex::new(&OpenSearchConfig {
+            url: url.into(),
+            basic_auth: None,
+            aws_sigv4: None,
+            index_prefix: prefix.into(),
+            index_settings: Default::default(),
+        })
+        .expect("OpenSearch test client")
+    }
+
+    /// A client for the cluster at `url` aimed at an index named like a
+    /// message index under `prefix` that no generation records, as another
+    /// relay or an operator may have created. Nothing is created here.
+    pub(crate) fn unrecorded_index(url: &str, prefix: &str) -> SearchIndex {
+        let version = buzz_search::opensearch::MAPPING_VERSION as i32;
+        let index_name = format!("{prefix}messages-v{version}");
+        opensearch_client(url, prefix).at(&buzz_db::search_index::IndexGeneration {
+            generation: 1,
+            write_alias: format!("{index_name}-write"),
+            index_name,
+            mapping_version: version,
+            state: buzz_db::search_index::IndexState::Active,
+            created_age: None,
+            promoted_age: None,
+        })
     }
 
     fn test_database_url() -> String {
@@ -3923,8 +3947,7 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
     async fn community_purge_deletes_and_verifies_opensearch_documents() {
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let (db, mut services, claim) = claimed_test_deletion("deletion-search-purge").await;
         db.enable_search_outbox()
             .await
@@ -3943,14 +3966,7 @@ mod postgres_tests {
         );
 
         let prefix = format!("buzz-test-{}-", Uuid::new_v4().simple());
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix,
-            index_settings: Default::default(),
-        })
-        .expect("create OpenSearch test client");
+        let index = unrecorded_index(&opensearch_url, &prefix);
         index.ensure().await.expect("ensure test index");
 
         let target = claim.request.community_id;
@@ -4131,8 +4147,7 @@ mod postgres_tests {
     async fn execute_stage_wires_opensearch_preflight_purge_and_verification() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let redis_url = std::env::var("BUZZ_TEST_REDIS_URL")
             .or_else(|_| std::env::var("REDIS_URL"))
             .unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
@@ -4216,27 +4231,18 @@ mod postgres_tests {
         );
 
         // Wire real OpenSearch index with 2 target docs and 1 bystander doc.
-        // The documents live in a recorded generation, as after a rebuild:
-        // the alias `{prefix}messages` points at it, not at the configured
-        // index, and preflight, purge and verification must all follow it.
-        // One more target doc sits in an index nothing recorded, created
-        // under the configured name as a relay from before generations
-        // would: the sweep of indexes named like message indexes purges it.
+        // The documents live in a recorded generation, and preflight, purge
+        // and verification must all follow it. One more target doc sits in
+        // an index nothing recorded, named like a message index: the sweep
+        // of indexes named like message indexes purges it.
         let prefix = format!("buzz-deletion-wiring-{}-", Uuid::new_v4().simple());
         let gate = ListingGate::start(opensearch_url).await;
-        let configured = SearchIndex::new(&OpenSearchConfig {
-            url: gate.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix,
-            index_settings: Default::default(),
-        })
-        .expect("construct SearchIndex");
+        let configured = opensearch_client(&gate.url, &prefix);
+        let unrecorded = unrecorded_index(&gate.url, &prefix);
         let generation = buzz_db::search_index::register_first(
             db.pool(),
             configured.generation_names(1),
             buzz_search::opensearch::MAPPING_VERSION as i32,
-            false,
         )
         .await
         .expect("record an index generation");
@@ -4258,7 +4264,7 @@ mod postgres_tests {
             content: text.to_string(),
         };
         let target_docs = [make_doc(1, "target one"), make_doc(2, "target two")];
-        configured
+        unrecorded
             .ensure()
             .await
             .expect("create the unrecorded index");
@@ -4267,13 +4273,13 @@ mod postgres_tests {
             .next_search_index_version()
             .await
             .expect("unrecorded version");
-        assert!(configured
+        assert!(unrecorded
             .write(target, &[make_doc(4, "target unrecorded")], &[], v0)
             .await
             .expect("write the unrecorded target doc")
             .failed
             .is_empty());
-        configured.refresh().await.expect("refresh unrecorded doc");
+        unrecorded.refresh().await.expect("refresh unrecorded doc");
         index.ensure().await.expect("ensure OpenSearch index");
         let v1 = services
             .store
@@ -4334,7 +4340,7 @@ mod postgres_tests {
                 assert_eq!(reloaded.stage, stage);
                 assert_eq!(
                     configured
-                        .at_index(configured.index_name())
+                        .at_index(unrecorded.index_name())
                         .count_community_documents(target)
                         .await
                         .expect("unrecorded target count while listing is refused"),
@@ -4360,7 +4366,7 @@ mod postgres_tests {
         // W2 & W3: verify target purged, bystander intact, and checkpoints record search details.
         assert_eq!(
             configured
-                .at_index(configured.index_name())
+                .at_index(unrecorded.index_name())
                 .count_community_documents(target)
                 .await
                 .expect("unrecorded target count after execute_stage"),
@@ -4406,7 +4412,7 @@ mod postgres_tests {
 
         s3_server.abort();
         index.delete().await.expect("cleanup test index");
-        configured.delete().await.expect("cleanup unrecorded index");
+        unrecorded.delete().await.expect("cleanup unrecorded index");
         drop_scratch_test_db(db, &scratch_name).await;
     }
 
@@ -4419,21 +4425,13 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres and OpenSearch"]
     async fn bluegreen_community_purge_deletes_from_every_live_generation() {
-        let opensearch_url = std::env::var("BUZZ_TEST_OPENSEARCH_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:9200".to_string());
+        let opensearch_url = test_opensearch_url();
         let (scratch, scratch_name) = scratch_test_db("deletion_bluegreen_purge").await;
         let (db, mut services, claim) =
             claimed_test_deletion_in(scratch, "deletion-bluegreen-purge").await;
 
         let prefix = format!("buzz-deletion-bg-{}-", Uuid::new_v4().simple());
-        let configured = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url,
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.clone(),
-            index_settings: Default::default(),
-        })
-        .expect("construct SearchIndex");
+        let configured = opensearch_client(&opensearch_url, &prefix);
 
         // Record gen 1 (`active`, version 4) with complete backfill and start
         // gen 2 (`building`, the newest version).
@@ -4446,7 +4444,6 @@ mod postgres_tests {
                 index_name: gen1_index,
             },
             4,
-            true,
         )
         .await
         .expect("register gen 1");

@@ -984,7 +984,7 @@ const READ_PICKS: usize = 3;
 /// `None`: there is nothing to show, and nothing was decided.
 #[allow(clippy::too_many_arguments)] // the caller's identity, authority and what it is shown
 pub(super) async fn read_picked<T, F>(
-    db: &buzz_db::Db,
+    state: &AppState,
     community: buzz_core::CommunityId,
     repo: &buzz_core::governance::RepoCoordinate,
     caller: &nostr::PublicKey,
@@ -1001,7 +1001,7 @@ where
             return Ok(None);
         };
         let decided = super::reads::decide(
-            db,
+            state,
             community,
             repo,
             &caller.to_bytes(),
@@ -1285,7 +1285,7 @@ async fn info_refs_inner(
     // `Ok(None)` = pointer absent = repo never existed → 404.
     let repo = super::land::coordinate(&params.owner, repo_name);
     let Some((digest, manifest, record)) = read_picked(
-        &state.db,
+        &state,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
@@ -1607,7 +1607,7 @@ async fn upload_pack_inner(
 
     let repo = super::land::coordinate(&params.owner, repo_name);
     let committed = read_picked(
-        &state.db,
+        &state,
         auth.tenant.community(),
         &repo,
         &auth.pubkey,
@@ -2653,6 +2653,8 @@ async fn finalize_push_inner(
 
     // Step 7: the land. The decision that binds is taken here, in the
     // transaction that commits the change, under the authority in force now.
+    #[cfg(test)]
+    crate::nip_fi_test_hooks::before_git_land(ctx.tenant.community()).await;
     let pusher = ctx.pusher.to_bytes();
     let verdict = super::land::land(
         state,

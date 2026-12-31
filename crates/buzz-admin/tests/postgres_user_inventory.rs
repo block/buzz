@@ -147,7 +147,7 @@ async fn cluster_global_inventory_cli_uses_select_only_source_tables_without_wor
     assert_eq!(inventories[0], inventories[1]);
     assert_eq!(missing_key.status.code(), Some(2));
     let inventory = &inventories[0];
-    assert_eq!(inventory["workflow_version"], 2);
+    assert_eq!(inventory["workflow_version"], 4);
     let communities = inventory["communities"].as_array().unwrap();
     assert_eq!(communities.len(), 2);
     let explicit_member = communities

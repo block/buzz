@@ -6,8 +6,8 @@ use cel_validator::{invalid_expression, refuse_expressions};
 
 use crate::http::{error, AppState};
 use crate::store::{
-    ApplyOutcome, IntegrationExpressions, IntegrationView, Mutation, Operation, OwnerEdit,
-    Provider, StoreError,
+    ApplyOutcome, ExpressionsEdit, IntegrationView, Mutation, Operation, OwnerEdit, Provider,
+    StoreError,
 };
 use axum::{
     http::StatusCode,
@@ -66,7 +66,7 @@ struct ReplaceExpressionsBody {
     operation_id: Uuid,
     revision: i64,
     #[serde(flatten)]
-    expressions: IntegrationExpressions,
+    expressions: ExpressionsEdit,
 }
 
 #[derive(Deserialize)]
@@ -111,12 +111,12 @@ async fn apply(state: &AppState, operation: Operation) -> Response {
         return invalid();
     }
     let expressions = match &operation.mutation {
-        Mutation::CreateIntegration { config, .. } => Some(&config.expressions),
-        Mutation::ReplaceExpressions { expressions, .. } => Some(expressions),
+        Mutation::CreateIntegration { config, .. } => Some(config.expressions.clone()),
+        Mutation::ReplaceExpressions { expressions, .. } => Some(expressions.supplied()),
         _ => None,
     };
     if let Some(expressions) = expressions {
-        if let Some(refusal) = refuse_expressions(expressions).await {
+        if let Some(refusal) = refuse_expressions(&expressions).await {
             return refusal;
         }
     }
