@@ -90,6 +90,10 @@ async fn own(state: Arc<AppState>, config: super::LiveKitConfig, shutdown: Cance
 const RENEW_LEASE: &str = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('EXPIRE',KEYS[1],ARGV[2]) else return 0 end";
 const RELEASE_LEASE: &str = "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end";
 
+/// Least time between a triggered pass and the next. A pass reads authority for
+/// every seat, and a busy deployment requests one several times a second.
+const TRIGGER_GAP: Duration = Duration::from_secs(2);
+
 impl Control {
     /// Run until shutdown, with bounded work and a fresh authority read each tick.
     /// Errors remain visible and are retried by the next independent sweep.
@@ -99,11 +103,16 @@ impl Control {
         let jitter = tick.mul_f64(rand::random::<f64>() * 0.1);
         let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + jitter, tick);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut next_trigger = tokio::time::Instant::now();
         loop {
             let triggered = tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = interval.tick() => false,
-                _ = self.wake.notified() => true,
+                // Wait first: a tick during the gap must not consume the request.
+                _ = async {
+                    tokio::time::sleep_until(next_trigger).await;
+                    self.wake.notified().await;
+                } => true,
             };
             let started = tokio::time::Instant::now();
             let result = if triggered {
@@ -115,6 +124,10 @@ impl Control {
             };
             if let Err(error) = result {
                 tracing::warn!(%error, triggered, "LiveKit sweep failed; next tick will retry");
+            }
+            // Ticks don't move this: a short tick could postpone a request forever.
+            if triggered {
+                next_trigger = tokio::time::Instant::now() + TRIGGER_GAP;
             }
             if started.elapsed() >= tick {
                 tracing::warn!(
@@ -468,7 +481,7 @@ mod postgres_tests {
                 }
                 _ => unreachable!(),
             }
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     if mock
                         .removed
@@ -485,6 +498,69 @@ mod postgres_tests {
             .await
             .expect("authority hook must request fresh eviction work");
         }
+        shutdown.cancel();
+        worker.await.unwrap();
+        assert_eq!(
+            lease_action(&state.redis_pool, RELEASE_LEASE, &key, "other-pod", 30).await,
+            Ok(true)
+        );
+        mock.server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_burst_of_requests_gets_one_more_pass_and_ticks_do_not_consume_it() {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let mock = crate::livekit::test_support::Mock::configured(
+            crate::livekit::test_support::TestConfig {
+                // Several ticks per gap: `Notify` can hold a second request,
+                // so one tick alone could not lose them all.
+                tick: Duration::from_millis(200),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut state = (*fixture).clone();
+        state.livekit = Arc::new(mock.control.clone().into());
+        let state = Arc::new(state);
+        // Another pod holds the tick, so every pass here was requested.
+        let key = mock.control.lease_key();
+        assert_eq!(
+            acquire(&state.redis_pool, &key, "other-pod", 30).await,
+            Ok(true)
+        );
+        // The mock keeps this seat listed, so each pass removes it once.
+        mock.rooms.lock().unwrap().insert(
+            "buzz-http-test:malformed".into(),
+            vec![livekit_protocol::ParticipantInfo {
+                identity: "invalid".into(),
+                ..Default::default()
+            }],
+        );
+        let passes = || mock.removed.lock().unwrap().len();
+        let reaches = |want: usize| async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while passes() < want {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("a request must get its pass");
+        };
+        let shutdown = CancellationToken::new();
+        let worker = tokio::spawn(mock.control.clone().run(state.clone(), shutdown.clone()));
+        mock.control.request_sweep();
+        reaches(1).await;
+        for _ in 0..25 {
+            mock.control.request_sweep();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(passes(), 1, "a burst must wait out the gap");
+        reaches(2).await;
+        tokio::time::sleep(TRIGGER_GAP + Duration::from_millis(500)).await;
+        assert_eq!(passes(), 2, "a burst must share one pass");
         shutdown.cancel();
         worker.await.unwrap();
         assert_eq!(

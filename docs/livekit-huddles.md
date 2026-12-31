@@ -347,6 +347,9 @@ Every trigger runs a full pass over every `<prefix>:` room (`ListRooms`,
 `ListParticipants`), with eight concurrent operations. Total work scales with
 all rooms on the deployment. With Redis configured, one pod at a time holds
 the periodic tick through a short `SET NX EX` lease; each pass is idempotent.
+Each pod leaves at least 2 s between the end of a triggered pass and the start
+of its next one. Triggers during that gap share the next pass, so a busy
+deployment does not run full passes back to back.
 
 The webhook endpoint is `POST /livekit/webhook`, authenticated by LiveKit’s
 body-hash JWT in `Authorization`, using the configured API key and secret.
