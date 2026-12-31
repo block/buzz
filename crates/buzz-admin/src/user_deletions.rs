@@ -2,7 +2,8 @@
 
 pub use buzz_deletion::user::Command as UserDeletionsCommand;
 
-/// Delegate request intake to the shared deletion crate.
+/// Delegate to the shared deletion crate, which holds the backup lock shared
+/// while it deletes stored objects.
 pub async fn run(command: UserDeletionsCommand) -> anyhow::Result<i32> {
     buzz_deletion::user::run(command).await
 }

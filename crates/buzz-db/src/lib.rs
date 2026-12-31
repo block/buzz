@@ -172,7 +172,7 @@ pub(crate) use runtime::{
 };
 pub use store::{
     activity, admin_moderation, agent_grant, allowlist, api_token, archived_identities, artifact,
-    artifact_sync, audit, audit_log, backfill, channel, channel_import, channel_members,
+    artifact_sync, audit, audit_log, backfill, backup, channel, channel_import, channel_members,
     channel_owner_grant, community, community_auth, deletion, dm, entity_deletion, event, feed,
     git_evidence, git_grants, git_land, git_receipts, git_repo, git_visibility, governance,
     group_discovery, leader_lock, media, media_backfill, membership_snapshot, moderation,

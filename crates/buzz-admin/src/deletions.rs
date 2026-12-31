@@ -2,7 +2,8 @@
 
 pub use buzz_deletion::Command as DeletionsCommand;
 
-/// Delegate to the shared durable deletion engine.
+/// Delegate to the shared durable deletion engine, which holds the backup
+/// lock shared while it deletes stored objects.
 pub async fn run(command: DeletionsCommand) -> anyhow::Result<i32> {
     buzz_deletion::run(command).await
 }

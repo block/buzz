@@ -12,7 +12,7 @@ This chart has two operating profiles selected by values:
 ## Quickstart (eval only)
 
 ```sh
-helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.15 \
+helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.16 \
   --create-namespace --namespace buzz \
   --set quickstart=true \
   --set postgresql.enabled=true \
@@ -852,9 +852,14 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 
 1. `BUZZ_RELAY_PRIVATE_KEY` — relay identity. Rotating it = new identity (federation peers will not recognize the relay).
 2. PostgreSQL database — the canonical event store.
-3. S3 bucket — media blobs (chart default bucket: `buzz-media`).
-4. Git PVC — repo on-disk state served by the relay's git endpoint.
-5. Owner private key — held by the operator, not by this chart. Restore by re-installing with the same `ownerPubkey`.
+3. S3 bucket — media blobs and git objects (chart default bucket: `buzz-media`). The git PVC is only a working copy.
+4. Owner private key — held by the operator, not by this chart. Restore by re-installing with the same `ownerPubkey`.
+
+Backups need a relay image newer than 0.5.0: set `image.tag` or `image.digest` to a build with backups. The chart refuses `backup.create.run`, `backup.restore.id` and `backup.relayAccess` on its default image, whose `buzz-admin` has no `backup` command. With `backup.enabled=true`, `buzz-admin backup` copies 2 and 3 to a dedicated volume claim (`<release>-buzz-backups`) that `helm uninstall` keeps. It leaves out 1 and 4; keep those separately. The pods run as UID/GID 65532 and `fsGroup` makes the claim writable for them; the image's own user (1000) never touches it.
+
+- **Create:** `helm upgrade <release> <chart> --reuse-values --set backup.create.run=<suffix> --wait --wait-for-jobs --timeout 6h10m`. While it is set, the relay renders with `replicas: 0`, the autoscaler and every CronJob are left out, and a one-off `backup-<suffix>` Job writes the backup. The command returns once the Job finishes (the timeout covers `backup.activeDeadlineSeconds`). Then run `helm upgrade <release> <chart> --reuse-values --set backup.create.run=` to start the relay. If the Job fails, nothing was changed: read `kubectl logs job/<release>-buzz-backup-<suffix>`, start the relay the same way, and try again with a new suffix. Scheduling is up to the operator. Setting `backup.create.run` and `backup.restore.id` together fails the render.
+- **List and verify from the app:** set `backup.relayAccess=true` to mount the claim read-only on the relay and set `BUZZ_BACKUP_DIR`. With relay pods on more than one node, use `backup.persistence.accessMode=ReadWriteMany`.
+- **Restore** into an empty database and bucket. If the relay uses a read replica, remove `READ_DATABASE_URL` (a key in the relay's Secret) before you restore, because a replica of the old database can serve messages that aren't in the backup. Set it again only when it points to a replica of the restored database that has caught up. Search must be on Postgres first (`BUZZ_SEARCH_BACKEND=postgres`, and the same in any live flag provider that overrides it), because the relay starts before its search index is rebuilt: `helm upgrade <release> <chart> --reuse-values --set backup.restore.id=<id> --wait --wait-for-jobs --timeout 6h10m`. While the id is set, the relay renders with `replicas: 0`, the autoscaler and every CronJob are left out, and a one-off restore Job checks the backup and restores it; the command returns once the Job finishes. When it succeeded, run `helm upgrade <release> <chart> --reuse-values --set backup.restore.id=` to start the relay. A git repository that was already broken when the backup was taken only produces a warning in the Job's log and comes back as broken as it was; damage to the backup itself refuses. If the Job fails, **don't** clear the id, so the relay stays stopped, and read the Job's log first: `kubectl logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=restore`. If it refused because the database or bucket isn't empty, nothing was changed: don't clear them, point the restore at new, empty ones instead. Only if the log shows this restore had started writing, empty the database and bucket. Then `kubectl delete job -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=restore` and run the same upgrade again.
 
 ## Honest limitations (v1)
 

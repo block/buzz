@@ -1,0 +1,21 @@
+{{- include "buzz.validate" . -}}
+{{- if .Values.backup.restore.id }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "buzz.cronJobName" (dict "root" . "suffix" (printf "restore-%s" (lower .Values.backup.restore.id))) }}
+  labels:
+    {{- include "buzz.labels" . | nindent 4 }}
+    app.kubernetes.io/component: restore
+spec:
+  activeDeadlineSeconds: {{ .Values.backup.activeDeadlineSeconds }}
+  # A retry would run against a partly restored database.
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        {{- include "buzz.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: restore
+    spec:
+      {{- include "buzz.backupPodSpec" (dict "root" . "name" "restore" "args" (list "backup" "restore" .Values.backup.restore.id) "readOnly" true) | nindent 6 }}
+{{- end }}

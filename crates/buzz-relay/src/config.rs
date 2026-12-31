@@ -443,6 +443,9 @@ pub struct Config {
     pub git_repo_path: std::path::PathBuf,
     /// Parent directory for process-isolated immutable pack cache sessions.
     pub git_pack_cache_path: std::path::PathBuf,
+    /// Folder of `buzz-admin backup` backups the admin routes list and
+    /// verify; `None` turns those routes off.
+    pub backup_dir: Option<std::path::PathBuf>,
     /// Maximum pack file size for git push (bytes). Default: 500 MB.
     pub git_max_pack_bytes: u64,
     /// Maximum total bytes materialized for one git repo request. Default: 1 GB.
@@ -983,6 +986,10 @@ impl Config {
                     |path| std::path::PathBuf::from(path.into_owned()),
                 ),
         )?;
+        let backup_dir = env
+            .get(&settings::BACKUP_DIR)
+            .map_err(get)?
+            .map(|path| std::path::PathBuf::from(path.into_owned()));
         let git_max_pack_bytes = env.get(&settings::GIT_MAX_PACK_BYTES).map_err(get)?;
         let git_max_repo_bytes = env
             .get(&settings::GIT_MAX_REPO_BYTES)
@@ -1210,6 +1217,7 @@ impl Config {
                 .map_err(get)?,
             ephemeral_ttl_override,
             git_repo_path,
+            backup_dir,
             git_pack_cache_path,
             git_max_pack_bytes,
             git_max_repo_bytes,

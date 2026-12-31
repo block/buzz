@@ -1,4 +1,4 @@
-{{- if .Values.storageAccounting.enabled }}
+{{- if and .Values.storageAccounting.enabled (not (include "buzz.relayStopped" .)) }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:

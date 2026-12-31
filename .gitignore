@@ -71,3 +71,6 @@ identity.key
 
 # Helm dependency tarballs — regenerable from Chart.lock via `helm dependency build`
 deploy/charts/*/charts/*.tgz
+
+# Compose backups hold the relay's data; keep them out of git and images.
+deploy/compose/backups/

@@ -1367,6 +1367,7 @@ dependencies = [
  "base64 0.22.1",
  "buzz-audit",
  "buzz-auth",
+ "buzz-backup",
  "buzz-core",
  "buzz-db",
  "buzz-deletion",
@@ -1381,6 +1382,7 @@ dependencies = [
  "hex",
  "libc",
  "nostr 0.44.7",
+ "percent-encoding",
  "reqwest 0.13.4",
  "rustls",
  "serde",
@@ -1388,6 +1390,7 @@ dependencies = [
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
+ "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1450,6 +1453,21 @@ dependencies = [
  "unicode-normalization",
  "unicode-properties",
  "url",
+ "uuid",
+]
+
+[[package]]
+name = "buzz-backup"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
  "uuid",
 ]
 
@@ -1831,6 +1849,7 @@ dependencies = [
  "base64 0.22.1",
  "buzz-audit",
  "buzz-auth",
+ "buzz-backup",
  "buzz-cli",
  "buzz-conformance",
  "buzz-core",

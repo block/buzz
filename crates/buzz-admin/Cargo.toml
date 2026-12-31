@@ -12,6 +12,7 @@ name = "buzz-admin"
 path = "src/main.rs"
 
 [dependencies]
+buzz-backup = { workspace = true }
 buzz-db = { workspace = true }
 buzz-deletion = { workspace = true }
 buzz-core = { workspace = true, features = ["http-client"] }
@@ -26,6 +27,7 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 reqwest = { workspace = true }
@@ -37,6 +39,7 @@ sha2 = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+percent-encoding = "2.3"
 url = { workspace = true }
 uuid = { workspace = true }
 chrono = { workspace = true }

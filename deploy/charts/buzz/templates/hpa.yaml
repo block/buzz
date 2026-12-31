@@ -1,5 +1,5 @@
 {{- include "buzz.validate" . -}}
-{{- if .Values.autoscaling.enabled }}
+{{- if and .Values.autoscaling.enabled (not (include "buzz.relayStopped" .)) }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:

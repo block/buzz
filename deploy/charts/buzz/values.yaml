@@ -494,6 +494,45 @@ operatorJobs:
         cpu: "1"
         memory: 1Gi
 
+# Whole-relay backups with `buzz-admin backup` (see README "Backups"). A
+# backup holds the database and bucket on a dedicated volume claim that
+# `helm uninstall` keeps. It leaves out the relay key and other secrets: keep
+# those separately.
+backup:
+  enabled: false
+  # Mount the claim read-only on the relay and set BUZZ_BACKUP_DIR so operators
+  # can list and verify backups from the app. With more than one relay replica
+  # (or relay pods on other nodes than the backup Job), use ReadWriteMany.
+  relayAccess: false
+  mountPath: /var/lib/buzz/backups
+  # Set to a short name (lowercase letters, digits, dashes) to take a backup:
+  # the relay renders with replicas 0, the CronJobs and autoscaler are left
+  # out, and a one-off backup-<name> Job runs. Clear it with
+  # `--set backup.create.run=` once the Job finishes to start the relay.
+  create:
+    run: ""
+  # Bounds one backup or restore run. backoffLimit is 0 for both.
+  activeDeadlineSeconds: 21600
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  persistence:
+    storageClass: ""
+    accessMode: ReadWriteOnce
+    size: 50Gi
+    annotations: {}
+    existingClaim: ""
+  # Set to a backup id (such as 20261229T140000Z) to restore it into an empty
+  # database and bucket: the relay renders with replicas 0, the CronJobs and
+  # autoscaler are left out, and a one-off restore Job runs. Clear it with
+  # `--set backup.restore.id=` once the Job succeeds to start the relay.
+  restore:
+    id: ""
+
 # In-cluster Silo (MinIO fork) for the quickstart profile only. Production deploys leave
 # this disabled and use s3.* (or secrets.existingSecret) against managed S3.
 minio:

@@ -23,6 +23,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod backfills;
+mod backup;
 mod channel_owner;
 mod clean_gin;
 mod communities;
@@ -157,6 +158,11 @@ enum Command {
     MembershipPolicy(membership_policy::Args),
     /// Inspect and control operator-managed data backfills.
     Backfills(backfills::Args),
+    /// Back up, verify or restore the whole relay: database and stored objects.
+    Backup {
+        #[command(subcommand)]
+        command: backup::BackupCommand,
+    },
     /// Make a person an owner of a channel (relay operators only).
     ChannelOwner(channel_owner::Args),
     /// Durable CLI-only whole-community deletion control plane.
@@ -283,6 +289,7 @@ async fn run(cli: Cli) -> Result<i32> {
             command: ProductFeedbackCommand::List { limit },
         } => cmd_list_product_feedback(limit).await,
         Command::Communities { command } => communities::run(command).await,
+        Command::Backup { command } => backup::run(command).await,
         Command::Deletions { command } => deletions::run(command).await,
         Command::MediaBackfill { command } => media_backfill::run(command)
             .await
@@ -432,10 +439,12 @@ where
     Ok((snapshot, duration_ms))
 }
 
+fn required_env(name: &str) -> Result<String> {
+    std::env::var(name).map_err(|_| anyhow::anyhow!("{name} must be set"))
+}
+
 fn storage_config_from_env() -> Result<MediaConfig> {
-    let required = |name: &str| {
-        std::env::var(name).map_err(|_| anyhow::anyhow!("{name} must be set for storage-snapshot"))
-    };
+    let required = required_env;
     let addressing_style = std::env::var("BUZZ_S3_ADDRESSING_STYLE")
         .unwrap_or_else(|_| "path".to_string())
         .parse::<S3AddressingStyle>()

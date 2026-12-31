@@ -210,6 +210,15 @@ other tag.
   belong in a long-lived cache. Large and the original are opened on demand
   and belong in a short-lived one.
 
+## Backups
+
+`buzz-admin backup create` copies every object in the bucket, including every
+variant and git pack, into the backup's `objects/` folder at its key; only the
+`probe/` and `pointers/` prefixes are skipped. Restore puts them back at the
+same keys into an empty bucket, so no media row needs rewriting. Purges that
+delete objects hold the backup lock shared and refuse while a backup runs, and
+a backup refuses while a purge is half done. See [backups.md](backups.md).
+
 ## Why these sizes
 
 | Use | Drawn at (layout px) | On a 2× screen |

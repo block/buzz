@@ -78,6 +78,51 @@ for what else changes.
 
 Run `./run.sh backup-hint` for the backup checklist.
 
+### Backups
+
+Backups need a relay image newer than 0.5.0, whose `buzz-admin` has no `backup` command: set `BUZZ_IMAGE` in `.env` to a build with backups.
+
+`./run.sh backup` stops the relay, writes the database and bucket to
+`deploy/compose/backups/<id>` from a one-off container, then starts the relay
+again, even when the backup fails. The backup does not include the secrets in
+`.env`; keep those separately.
+
+`./run.sh restore <id>` first checks `backups/<id>` while everything still
+runs; a damaged backup, or one from another schema version, stops it with
+nothing changed. It then lists the
+Postgres, object storage and Redis volumes of this Compose project it will
+delete and asks you to type `yes` (`--yes` skips the question; without a
+terminal it refuses unless given). It stops the relay, recreates those volumes,
+restores the backup and starts the relay only when every step succeeded. Redis
+is cleared because its caches describe the replaced data. If a step fails, the
+relay stays stopped; run the same command again.
+
+A git repository that was already broken when the backup was taken (a missing
+or damaged pack or manifest) doesn't block a restore: the check prints a
+warning for each one before the confirmation, and with `--yes` prints them and
+continues. Those repositories come back as broken as they were. Damage to the
+backup itself still refuses.
+
+Search must be on Postgres before a restore starts: set
+`BUZZ_SEARCH_BACKEND=postgres` in `.env`, and the same in any live flag
+provider that overrides it. Restore refuses while the relay's environment
+selects OpenSearch, because the restored relay starts before its search index
+is rebuilt.
+
+If the relay uses a read replica, remove `READ_DATABASE_URL` from `.env` before you restore, because a replica of the old database can serve messages that aren't in the backup. Set it again only when it points to a replica of the restored database that has caught up.
+
+Set `BUZZ_COMPOSE_BACKUPS=true` to let the relay list and verify these backups
+from the app. The relay mounts `backups/` read-only; only `./run.sh backup`
+writes there. Backups are written as your host user, so run both commands as
+the same user.
+
+A backup is unencrypted and holds private messages and workflow webhook
+secrets, so each one is readable only by the user who made it. With
+`BUZZ_COMPOSE_BACKUPS=true`, `run.sh` opens `backups/` and each finished backup
+to your user's primary group, which the relay joins, and it does this for older
+backups too. If your host gives several users one primary group, such as
+`users`, they can read the backups as well. Other users never can.
+
 Bundled object storage uses [Silo](https://silo.pgsty.com/download/), a maintained
 MinIO fork, with matching `pgsty/silo` and `pgsty/mc` release images pinned by
 multi-platform digest. Both images allow anonymous pulls and support Linux

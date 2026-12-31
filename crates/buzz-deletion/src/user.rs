@@ -157,6 +157,10 @@ pub async fn run(command: Command) -> Result<i32> {
     } else {
         crate::connect_database().await?
     };
+    let _backup_lock = match command {
+        Command::Run { delete: true, .. } => Some(crate::hold_backup_lock(&db).await?),
+        _ => None,
+    };
     let store = db.entity_deletion_store();
     match command {
         Command::WaitForDraining(_)
