@@ -1,0 +1,23 @@
+name: Verify actions.lock
+
+on:
+  # Runs on every PR, not only workflow or action changes: an upstream tag move
+  # or deletion can make a locked pin unreachable with no change in this repo,
+  # and a path-filtered check can't be made required.
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6.0.3
+        with:
+          persist-credentials: false
+      - name: Verify actions.lock
+        uses: github/gh-actions-lock@verify/v0.5.1

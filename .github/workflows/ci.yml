@@ -52,7 +52,7 @@ jobs:
             fi
             echo "runner-$size=$spec" >> "$GITHUB_OUTPUT"
           done
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v6.0.3
         with:
           fetch-depth: 2
       - uses: $/.github/actions/setup
@@ -64,7 +64,7 @@ jobs:
         run: scripts/ci-hermit-retry.sh sh -c './bin/node --version && ./bin/just --version'
       # The merge queue runs every suite; ci-runtime-selection.mjs selects
       # them all without filter outputs.
-      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
         if: github.event_name != 'merge_group'
         with:
@@ -156,7 +156,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v6.0.3
         with:
           fetch-depth: 2
       - uses: $/.github/actions/setup
@@ -196,7 +196,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@v6.0.3
       - name: Check for dead API token references in client code
         run: |
           # Fail if dead API token patterns reappear in docs or config.
