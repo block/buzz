@@ -197,7 +197,7 @@ async fn connect_and_subscribe(
                     }
                 };
 
-                let (event, channel_id) =
+                let (event, channel_id, received_at) =
                     match crate::addressed::decode_payload(topic_key.topic, &payload) {
                         Ok(decoded) => decoded,
                         Err(e) => {
@@ -212,6 +212,7 @@ async fn connect_and_subscribe(
                     topic: topic_key.topic,
                     channel_id,
                     event,
+                    received_at,
                 };
 
                 if let Err(_e) = broadcast_tx.send(channel_event) {

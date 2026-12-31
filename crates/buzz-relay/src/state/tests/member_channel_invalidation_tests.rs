@@ -98,6 +98,7 @@ async fn check_routes(replacement: Replacement) {
             let channels = ChannelSet {
                 implicit: vec![stream],
                 named_only: vec![(Uuid::new_v4(), "system".to_owned())],
+                ..Default::default()
             };
             let empty = ChannelSet::default();
             let (stale, fresh) = if joined {

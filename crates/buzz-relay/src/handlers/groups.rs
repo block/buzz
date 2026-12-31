@@ -263,6 +263,19 @@ fn canonical_group_id(value: &str) -> Option<uuid::Uuid> {
 /// failing, since an event stored by an older relay or with mentions off
 /// was never checked.
 pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    groups_named(event, MAX_GROUP_MENTIONS)
+}
+
+/// Every group a channel event of a kind that [`mentions_groups`] names, with
+/// no cap on the `g` tags read. A stored read matches any `g` tag, as `#g`
+/// does in SQL, so its final match must agree with the statement that read the
+/// row: a row the SQL kept must not be dropped after `LIMIT` for naming its
+/// group late in a long tag list.
+pub(crate) fn mentioned_groups_uncapped(event: &buzz_core::StoredEvent) -> Vec<uuid::Uuid> {
+    groups_named(event, usize::MAX)
+}
+
+fn groups_named(event: &buzz_core::StoredEvent, cap: usize) -> Vec<uuid::Uuid> {
     if event.channel_id.is_none() || !mentions_groups(u32::from(event.event.kind.as_u16())) {
         return Vec::new();
     }
@@ -276,7 +289,7 @@ pub(crate) fn mentioned_groups_lenient(event: &buzz_core::StoredEvent) -> Vec<uu
         };
         if !ids.contains(&id) {
             ids.push(id);
-            if ids.len() == MAX_GROUP_MENTIONS {
+            if ids.len() == cap {
                 break;
             }
         }

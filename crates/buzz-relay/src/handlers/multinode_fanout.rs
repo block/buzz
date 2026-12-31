@@ -128,9 +128,11 @@ impl Dispatcher {
 
     /// Queue one event on its worker, or drop it when that worker is full. A
     /// local echo was already delivered, so it is dropped before queueing.
+    /// Its group mentions go to their own queue from here, whether or not it
+    /// then finds room on an ordinary worker.
     /// An addressed event reaches every node that reads mentions in its
-    /// community, so one that no local subscription selects is skipped here,
-    /// before it can take a queue slot or a worker's time.
+    /// community, so one that no local subscription selects by `#p` is skipped
+    /// here, before it can take a queue slot or a worker's time.
     fn dispatch(&self, state: &AppState, channel_event: ChannelEvent) {
         if take_local_echo(state, &channel_event) {
             return;
@@ -139,11 +141,13 @@ impl Dispatcher {
         let queue = &self.queues[self.worker_for(&channel_event)];
         let community_id = channel_event.community_id;
         let stored = pubsub_stored_event(channel_event);
+        super::group_fanout::enqueue(state, community_id, &stored, route);
         if route == FanoutRoute::Addressed
             && !state
                 .sub_registry
                 .has_addressed_interest(community_id, &stored)
         {
+            // Counts an event read only through groups too: the group queue has it.
             metrics::counter!("buzz_multinode_fanout_addressed_skipped_total").increment(1);
             return;
         }
@@ -250,6 +254,7 @@ mod tests {
             event: EventBuilder::new(Kind::Custom(kind), n.to_string())
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event"),
+            received_at: None,
         }
     }
 
@@ -497,6 +502,7 @@ mod tests {
                 .tags([nostr::Tag::parse(["p", recipient]).expect("p tag")])
                 .sign_with_keys(&Keys::generate())
                 .expect("sign event"),
+            received_at: None,
         }
     }
 
@@ -593,6 +599,65 @@ mod tests {
         assert_eq!(stored.event.id, id);
         assert_eq!(stored.channel_id, Some(channel), "the envelope's channel");
         assert_eq!(route, FanoutRoute::Addressed, "the route survives queueing");
+    }
+
+    /// An addressed event read here only through groups goes to the group queue
+    /// and never takes an ordinary slot, so it cannot delay or displace the
+    /// direct mentions queued there. One that also names a direct reader goes to
+    /// both. The channel copy keeps its ordinary slot and queues no group work,
+    /// and a local echo goes nowhere.
+    ///
+    /// Mutation: count group interest in `has_addressed_interest`, or queue the
+    /// group work in `deliver_pubsub_event` instead of `dispatch` → RED.
+    #[tokio::test]
+    async fn a_group_only_addressed_event_takes_no_ordinary_slot() {
+        let state = crate::state::tests::test_state().await;
+        let me = Keys::generate().public_key().to_hex();
+        register_addressed(&state, Uuid::new_v4(), &me);
+        state.sub_registry.register_filters_scoped(
+            community(),
+            Uuid::new_v4(),
+            "groups".to_string(),
+            vec![(
+                Filter::new().kind(Kind::Custom(9)),
+                crate::subscription::SubscriptionScope::default()
+                    .with_reader_groups(crate::subscription::AddressedAccess::default()),
+            )],
+        );
+        let (dispatcher, mut queues) = Dispatcher::new(1, 8);
+        let channel = Uuid::new_v4();
+        let someone_else = Keys::generate().public_key().to_hex();
+        let to_group = |recipient: &str| {
+            let group = Uuid::new_v4().to_string();
+            ChannelEvent {
+                event: EventBuilder::new(Kind::Custom(9), "hi")
+                    .tags([
+                        nostr::Tag::parse(["p", recipient]).expect("p tag"),
+                        nostr::Tag::parse(["g", &group]).expect("g tag"),
+                    ])
+                    .sign_with_keys(&Keys::generate())
+                    .expect("sign event"),
+                ..addressed_event(recipient, channel)
+            }
+        };
+        let mut landed = |event: ChannelEvent| {
+            let before = state.group_fanout.queued();
+            dispatcher.dispatch(&state, event);
+            let ordinary = queues[0].try_recv().is_ok();
+            (ordinary, state.group_fanout.queued() - before)
+        };
+
+        assert_eq!(landed(to_group(&someone_else)), (false, 1), "group only");
+        assert_eq!(landed(to_group(&me)), (true, 1), "both ways");
+        assert_eq!(landed(addressed_event(&me, channel)), (true, 0), "direct");
+        let on_channel = ChannelEvent {
+            topic: EventTopic::Channel(channel),
+            ..to_group(&someone_else)
+        };
+        assert_eq!(landed(on_channel), (true, 0), "the channel copy");
+        let echo = to_group(&me);
+        state.mark_local_addressed_event(community(), &echo.event.id);
+        assert_eq!(landed(echo), (false, 0), "a local echo");
     }
 
     /// An event published to its channel topic and to an addressed topic
