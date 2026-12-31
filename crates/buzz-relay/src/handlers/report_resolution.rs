@@ -847,7 +847,11 @@ async fn run_atomic_mutation(
                 .ok_or_else(|| anyhow::anyhow!("delete requires target_event_id"))?;
             let meta = state
                 .db
-                .get_thread_metadata_by_event(Scope::Community(ctx.community_id), target)
+                .get_thread_metadata_by_event(
+                    // The action records the target's channel when it is accepted.
+                    Scope::channel_or_home(ctx.community_id, ctx.channel_id),
+                    target,
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("thread metadata lookup failed: {e}"))?;
             let parent_id = meta.as_ref().and_then(|m| m.parent_event_id.clone());
@@ -859,6 +863,9 @@ async fn run_atomic_mutation(
                     action_id,
                     lease_token,
                     target,
+                    // A target stored in another channel is refused before it
+                    // is deleted: the counters above were read in this one.
+                    ctx.channel_id,
                     parent_id.as_deref(),
                     root_id.as_deref(),
                     &state.relay_keypair,

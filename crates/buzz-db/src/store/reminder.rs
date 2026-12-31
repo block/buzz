@@ -301,6 +301,7 @@ pub async fn enqueue_pending_reminder(pool: &PgPool, reminder: &DueReminderKey) 
 pub async fn pending_reminder(
     pool: &PgPool,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     created_at: DateTime<Utc>,
 ) -> Result<Option<PendingReminder>> {
@@ -315,6 +316,7 @@ pub async fn pending_reminder(
           AND e.created_at = $2
           AND e.id = $3
           AND e.kind = $4
+          AND COALESCE(e.channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = $5
           AND e.not_before IS NOT NULL
           AND e.deleted_at IS NULL
         "#,
@@ -323,6 +325,7 @@ pub async fn pending_reminder(
     .bind(created_at)
     .bind(event_id)
     .bind(KIND_EVENT_REMINDER as i32)
+    .bind(crate::channel_to_db(channel_id))
     .fetch_optional(pool)
     .await?;
 
@@ -359,7 +362,8 @@ pub async fn pending_reminder(
 /// succeeds, or to [`release_due_reminder`] if it fails, so each can
 /// compare-and-set only this claim.
 ///
-/// Scoped by `community_id`: `events` is keyed `(community_id, created_at, id)`,
+/// Scoped by `community_id` and `channel_id` (`None` for a channel-less
+/// reminder): the reminder is found only in its own channel. `events` is keyed `(community_id, created_at, id)`,
 /// and the same Nostr event id (hence the same `id`/`created_at` pair) is
 /// allowed across communities. Without the community predicate a claim for
 /// `A/X` would also mark `B/X` delivered. The caller already holds the owning
@@ -367,13 +371,14 @@ pub async fn pending_reminder(
 pub async fn claim_due_reminder_with_stamp(
     pool: &PgPool,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     delivery_stamp: i64,
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::WriteScope::Community(community_id),
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -382,6 +387,7 @@ pub async fn claim_due_reminder_with_stamp(
         UPDATE events
         SET delivered_at = $1
         WHERE community_id = $2 AND created_at = $3 AND id = $4
+          AND COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = $5
           AND deleted_at IS NULL
           AND (delivered_at IS NULL OR (delivered_at = $1 AND $1 < 0))
           AND NOT EXISTS (
@@ -394,6 +400,7 @@ pub async fn claim_due_reminder_with_stamp(
     .bind(community_id.as_uuid())
     .bind(event_created_at)
     .bind(event_id)
+    .bind(crate::channel_to_db(channel_id))
     .execute(tx.conn())
     .await?;
 
@@ -410,13 +417,14 @@ pub async fn claim_due_reminder_with_stamp(
 pub async fn confirm_due_reminder(
     pool: &PgPool,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     delivery_stamp: i64,
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::WriteScope::Community(community_id),
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -427,6 +435,7 @@ pub async fn confirm_due_reminder(
         WHERE community_id = $1
           AND created_at = $2
           AND id = $3
+          AND COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = $6
           AND delivered_at = $4
         "#,
     )
@@ -435,6 +444,7 @@ pub async fn confirm_due_reminder(
     .bind(event_id)
     .bind(delivery_stamp)
     .bind(Utc::now().timestamp())
+    .bind(crate::channel_to_db(channel_id))
     .execute(tx.conn())
     .await?;
 
@@ -454,13 +464,14 @@ pub async fn confirm_due_reminder(
 pub async fn release_due_reminder(
     pool: &PgPool,
     community_id: CommunityId,
+    channel_id: Option<Uuid>,
     event_id: &[u8],
     event_created_at: DateTime<Utc>,
     delivery_stamp: i64,
 ) -> Result<bool> {
     let mut tx = crate::begin_community_event_write_transaction(
         pool,
-        crate::WriteScope::Community(community_id),
+        crate::WriteScope::channel_or_home(community_id, channel_id),
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
@@ -471,6 +482,7 @@ pub async fn release_due_reminder(
         WHERE community_id = $1
           AND created_at = $2
           AND id = $3
+          AND COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = $5
           AND delivered_at = $4
         "#,
     )
@@ -478,6 +490,7 @@ pub async fn release_due_reminder(
     .bind(event_created_at)
     .bind(event_id)
     .bind(delivery_stamp)
+    .bind(crate::channel_to_db(channel_id))
     .execute(tx.conn())
     .await?;
 
@@ -520,8 +533,8 @@ impl Db {
     /// The reminder event a due item names, if it can still be delivered. See
     /// [`pending_reminder`].
     ///
-    /// Scope: any community scope (lookup by event id). The caller passes the
-    /// item's scope.
+    /// Scope: the item's scope, [`Scope::Channel`] or [`Scope::Home`]. A
+    /// reminder in another channel is not found.
     #[datastore_span(name = "pending_reminder", system = "postgresql")]
     pub async fn pending_reminder(
         &self,
@@ -529,16 +542,21 @@ impl Db {
         event_id: &[u8],
         event_created_at: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<PendingReminder>> {
-        let community_id = scope.community_key()?;
-        crate::reminder::pending_reminder(&self.pool, community_id, event_id, event_created_at)
-            .await
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
+        crate::reminder::pending_reminder(
+            &self.pool,
+            community_id,
+            channel_id,
+            event_id,
+            event_created_at,
+        )
+        .await
     }
 
     /// Atomically claim a due reminder using a caller-supplied delivery stamp.
     ///
-    /// Scope: any community scope (cross-scope lookup by event id). The
-    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
-    /// one, else [`Scope::Home`].
+    /// Scope: [`Scope::Channel`] when the reminder has a channel, else
+    /// [`Scope::Home`]. A reminder in another channel is not found.
     #[datastore_span(name = "claim_due_reminder_with_stamp", system = "postgresql")]
     pub async fn claim_due_reminder_with_stamp(
         &self,
@@ -547,10 +565,11 @@ impl Db {
         event_created_at: chrono::DateTime<chrono::Utc>,
         delivery_stamp: i64,
     ) -> Result<bool> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::reminder::claim_due_reminder_with_stamp(
             &self.pool,
             community_id,
+            channel_id,
             event_id,
             event_created_at,
             delivery_stamp,
@@ -561,9 +580,8 @@ impl Db {
     /// Confirm a claimed due reminder after its publish succeeded. See
     /// [`confirm_due_reminder`].
     ///
-    /// Scope: any community scope (cross-scope lookup by event id). The
-    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
-    /// one, else [`Scope::Home`].
+    /// Scope: [`Scope::Channel`] when the reminder has a channel, else
+    /// [`Scope::Home`]. A reminder in another channel is not found.
     #[datastore_span(name = "confirm_due_reminder", system = "postgresql")]
     pub async fn confirm_due_reminder(
         &self,
@@ -572,10 +590,11 @@ impl Db {
         event_created_at: chrono::DateTime<chrono::Utc>,
         delivery_stamp: i64,
     ) -> Result<bool> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::reminder::confirm_due_reminder(
             &self.pool,
             community_id,
+            channel_id,
             event_id,
             event_created_at,
             delivery_stamp,
@@ -585,9 +604,8 @@ impl Db {
 
     /// Release a claimed due reminder after a publish failure.
     ///
-    /// Scope: any community scope (cross-scope lookup by event id). The
-    /// caller passes the reminder's channel as [`Scope::Channel`] when it has
-    /// one, else [`Scope::Home`].
+    /// Scope: [`Scope::Channel`] when the reminder has a channel, else
+    /// [`Scope::Home`]. A reminder in another channel is not found.
     #[datastore_span(name = "release_due_reminder", system = "postgresql")]
     pub async fn release_due_reminder(
         &self,
@@ -596,10 +614,11 @@ impl Db {
         event_created_at: chrono::DateTime<chrono::Utc>,
         delivery_stamp: i64,
     ) -> Result<bool> {
-        let community_id = scope.community_key()?;
+        let (community_id, channel_id) = scope.channel_or_home_key()?;
         crate::reminder::release_due_reminder(
             &self.pool,
             community_id,
+            channel_id,
             event_id,
             event_created_at,
             delivery_stamp,
@@ -728,12 +747,14 @@ mod postgres_tests {
         // Two pods, two distinct per-attempt stamps, same reminder.
         let stamp_p1: i64 = 0x1111_1111_1111_1111;
         let stamp_p2: i64 = 0x2222_2222_2222_2222;
-        let won_p1 = claim_due_reminder_with_stamp(&pool, community, &id, created_at, stamp_p1)
-            .await
-            .expect("p1 claim");
-        let won_p2 = claim_due_reminder_with_stamp(&pool, community, &id, created_at, stamp_p2)
-            .await
-            .expect("p2 claim");
+        let won_p1 =
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created_at, stamp_p1)
+                .await
+                .expect("p1 claim");
+        let won_p2 =
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created_at, stamp_p2)
+                .await
+                .expect("p2 claim");
 
         assert!(
             won_p1 ^ won_p2,
@@ -769,7 +790,7 @@ mod postgres_tests {
         let stamp: i64 = 0x3333_3333_3333_3333;
 
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created_at, stamp)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created_at, stamp)
                 .await
                 .expect("claim"),
             "first claim wins"
@@ -778,13 +799,13 @@ mod postgres_tests {
         // A release with the *wrong* stamp must be a no-op (does not clear
         // another pod's claim).
         assert!(
-            !release_due_reminder(&pool, community, &id, created_at, stamp ^ 0xFFFF)
+            !release_due_reminder(&pool, community, None, &id, created_at, stamp ^ 0xFFFF)
                 .await
                 .expect("wrong-stamp release"),
             "release with a non-matching stamp must not clear the claim"
         );
         assert!(
-            !claim_due_reminder_with_stamp(&pool, community, &id, created_at, stamp ^ 0xF0F0)
+            !claim_due_reminder_with_stamp(&pool, community, None, &id, created_at, stamp ^ 0xF0F0)
                 .await
                 .expect("re-claim after no-op release"),
             "reminder must still be claimed after a no-op release"
@@ -793,13 +814,13 @@ mod postgres_tests {
         // The matching-stamp release rolls the claim back; the reminder is
         // redeliverable and a subsequent claim wins again.
         assert!(
-            release_due_reminder(&pool, community, &id, created_at, stamp)
+            release_due_reminder(&pool, community, None, &id, created_at, stamp)
                 .await
                 .expect("matching-stamp release"),
             "release with the claiming stamp must clear the claim"
         );
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created_at, stamp)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created_at, stamp)
                 .await
                 .expect("re-claim after release"),
             "released reminder must be reclaimable for retry"
@@ -845,13 +866,13 @@ mod postgres_tests {
 
         // Claim A/X. B/X must remain claimable — A's claim did not mark B.
         assert!(
-            claim_due_reminder_with_stamp(&pool, community_a, &id, created_at, stamp)
+            claim_due_reminder_with_stamp(&pool, community_a, None, &id, created_at, stamp)
                 .await
                 .expect("claim A"),
             "A/X claim wins"
         );
         assert!(
-            claim_due_reminder_with_stamp(&pool, community_b, &id, created_at, stamp)
+            claim_due_reminder_with_stamp(&pool, community_b, None, &id, created_at, stamp)
                 .await
                 .expect("claim B"),
             "B/X must still be claimable after A/X is claimed — \
@@ -861,21 +882,28 @@ mod postgres_tests {
         // Both are now claimed under the same stamp. A matching-stamp release
         // for A/X must clear only A/X; B/X must stay claimed.
         assert!(
-            release_due_reminder(&pool, community_a, &id, created_at, stamp)
+            release_due_reminder(&pool, community_a, None, &id, created_at, stamp)
                 .await
                 .expect("release A"),
             "A/X release with the claiming stamp clears A/X"
         );
         assert!(
-            !claim_due_reminder_with_stamp(&pool, community_b, &id, created_at, stamp ^ 0xF0F0)
-                .await
-                .expect("re-claim B after A release"),
+            !claim_due_reminder_with_stamp(
+                &pool,
+                community_b,
+                None,
+                &id,
+                created_at,
+                stamp ^ 0xF0F0
+            )
+            .await
+            .expect("re-claim B after A release"),
             "B/X must remain claimed after A/X is released — \
          a release for A must not clear B"
         );
         // And A/X is genuinely redeliverable (the release was real, not a no-op).
         assert!(
-            claim_due_reminder_with_stamp(&pool, community_a, &id, created_at, stamp)
+            claim_due_reminder_with_stamp(&pool, community_a, None, &id, created_at, stamp)
                 .await
                 .expect("re-claim A after release"),
             "A/X must be reclaimable after its own release"
@@ -1081,7 +1109,7 @@ mod postgres_tests {
         let id = event.id.as_bytes().to_vec();
         let created = DateTime::from_timestamp(now, 0).unwrap();
 
-        let found = pending_reminder(&pool, community, &id, created)
+        let found = pending_reminder(&pool, community, None, &id, created)
             .await
             .unwrap()
             .expect("live reminder resolves");
@@ -1091,18 +1119,19 @@ mod postgres_tests {
         assert!(!found.community_archived);
 
         // The same id in another community is not this reminder.
-        assert!(pending_reminder(&pool, other, &id, created)
+        assert!(pending_reminder(&pool, other, None, &id, created)
             .await
             .unwrap()
             .is_none());
         // An unknown id and a wrong created_at resolve to nothing.
-        assert!(pending_reminder(&pool, community, &[7; 32], created)
+        assert!(pending_reminder(&pool, community, None, &[7; 32], created)
             .await
             .unwrap()
             .is_none());
         assert!(pending_reminder(
             &pool,
             community,
+            None,
             &id,
             created + chrono::Duration::seconds(1)
         )
@@ -1117,7 +1146,7 @@ mod postgres_tests {
             .await
             .unwrap();
         assert!(
-            pending_reminder(&pool, community, &id, created)
+            pending_reminder(&pool, community, None, &id, created)
                 .await
                 .unwrap()
                 .expect("archived community resolves")
@@ -1131,7 +1160,7 @@ mod postgres_tests {
 
         // `delivered_at` follows the claim: held, released, confirmed.
         let delivered_at = || async {
-            pending_reminder(&pool, community, &id, created)
+            pending_reminder(&pool, community, None, &id, created)
                 .await
                 .unwrap()
                 .expect("live reminder resolves")
@@ -1140,23 +1169,27 @@ mod postgres_tests {
         assert_eq!(delivered_at().await, None);
         let token = claim_token(Uuid::now_v7());
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created, token)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created, token)
                 .await
                 .unwrap()
         );
         assert_eq!(delivered_at().await, Some(token));
-        assert!(release_due_reminder(&pool, community, &id, created, token)
-            .await
-            .unwrap());
-        assert_eq!(delivered_at().await, None);
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created, token)
+            release_due_reminder(&pool, community, None, &id, created, token)
                 .await
                 .unwrap()
         );
-        assert!(confirm_due_reminder(&pool, community, &id, created, token)
-            .await
-            .unwrap());
+        assert_eq!(delivered_at().await, None);
+        assert!(
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created, token)
+                .await
+                .unwrap()
+        );
+        assert!(
+            confirm_due_reminder(&pool, community, None, &id, created, token)
+                .await
+                .unwrap()
+        );
         assert!(delivered_at().await.is_some_and(|at| at > 0));
 
         // Soft-deleted (NIP-09 and the other retirement paths): gone.
@@ -1166,7 +1199,7 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(pending_reminder(&pool, community, &id, created)
+        assert!(pending_reminder(&pool, community, None, &id, created)
             .await
             .unwrap()
             .is_none());
@@ -1195,6 +1228,172 @@ mod postgres_tests {
             .unwrap()
     }
 
+    /// A reminder is claimed, confirmed and released only in its own channel: the
+    /// same id with another channel (or none) is not found, and nothing changes.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_reminder_is_not_found_in_another_channel() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let (channel, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let now = Utc::now().timestamp();
+        let event = reminder_event(&Keys::generate(), "wrong-channel", Some(now), now);
+        insert_event(&pool, community, &event, Some(channel))
+            .await
+            .unwrap();
+        let id = event.id.as_bytes().to_vec();
+        let created = DateTime::from_timestamp(now, 0).unwrap();
+        let stamp = claim_token(Uuid::now_v7());
+
+        for wrong in [None, Some(other)] {
+            assert!(
+                !claim_due_reminder_with_stamp(&pool, community, wrong, &id, created, stamp)
+                    .await
+                    .unwrap(),
+                "claim in {wrong:?}"
+            );
+        }
+        assert_eq!(delivered_at(&pool, community, &id).await, None);
+        assert!(claim_due_reminder_with_stamp(
+            &pool,
+            community,
+            Some(channel),
+            &id,
+            created,
+            stamp
+        )
+        .await
+        .unwrap());
+        for wrong in [None, Some(other)] {
+            assert!(
+                !confirm_due_reminder(&pool, community, wrong, &id, created, stamp)
+                    .await
+                    .unwrap(),
+                "confirm in {wrong:?}"
+            );
+            assert!(
+                !release_due_reminder(&pool, community, wrong, &id, created, stamp)
+                    .await
+                    .unwrap(),
+                "release in {wrong:?}"
+            );
+        }
+        assert_eq!(delivered_at(&pool, community, &id).await, Some(stamp));
+        assert!(
+            release_due_reminder(&pool, community, Some(channel), &id, created, stamp)
+                .await
+                .unwrap()
+        );
+
+        let db = Db::new(&crate::DbConfig {
+            database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+                .or_else(|_| std::env::var("DATABASE_URL"))
+                .unwrap_or_else(|_| TEST_DB_URL.to_owned()),
+            ..crate::DbConfig::default()
+        })
+        .await
+        .expect("connect");
+        for (scope, found) in [
+            (Scope::Channel(community, channel), true),
+            (Scope::Channel(community, other), false),
+            (Scope::Home(community), false),
+        ] {
+            let pending = db
+                .pending_reminder(scope.clone(), &id, created)
+                .await
+                .unwrap();
+            assert_eq!(pending.is_some(), found, "{scope:?}");
+        }
+    }
+
+    /// The nil channel is the home channel: a home reminder stored with either
+    /// home form (NULL or the nil id) is found, claimed, released and confirmed
+    /// the same way through [`Scope::Home`] and through `Scope::Channel(nil)`,
+    /// and no other channel reaches it.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn a_home_reminder_is_reached_through_home_and_the_nil_channel() {
+        let pool = setup_pool().await;
+        let community = CommunityId::from_uuid(make_test_community(&pool).await);
+        let db = Db::new(&crate::DbConfig {
+            database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
+                .or_else(|_| std::env::var("DATABASE_URL"))
+                .unwrap_or_else(|_| TEST_DB_URL.to_owned()),
+            ..crate::DbConfig::default()
+        })
+        .await
+        .expect("connect");
+        let channel_less = [
+            ("home-null", "NULL::uuid"),
+            ("home-nil", "'00000000-0000-0000-0000-000000000000'::uuid"),
+        ];
+        for (form, stored) in channel_less {
+            for (name, scope) in [
+                ("home", Scope::Home(community)),
+                ("nil", Scope::Channel(community, crate::HOME_CHANNEL_ID)),
+            ] {
+                let d = format!("{form}-{name}");
+                let (id, created) = stored_reminder(&pool, community, &d).await;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "UPDATE events SET channel_id = {stored} WHERE community_id = $1 AND id = $2"
+                )))
+                .bind(community.as_uuid())
+                .bind(&id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                let at = format!("{d} ({scope:?})");
+                let stamp = claim_token(Uuid::now_v7());
+
+                assert!(
+                    db.pending_reminder(scope.clone(), &id, created)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "pending {at}"
+                );
+                assert!(
+                    db.claim_due_reminder_with_stamp(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "claim {at}"
+                );
+                assert_eq!(delivered_at(&pool, community, &id).await, Some(stamp));
+                assert!(
+                    db.release_due_reminder(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "release {at}"
+                );
+                assert_eq!(delivered_at(&pool, community, &id).await, None);
+                assert!(
+                    db.claim_due_reminder_with_stamp(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "claim again {at}"
+                );
+                assert!(
+                    db.confirm_due_reminder(scope.clone(), &id, created, stamp)
+                        .await
+                        .unwrap(),
+                    "confirm {at}"
+                );
+
+                // A real channel reaches neither home form.
+                let other = Scope::Channel(community, Uuid::new_v4());
+                assert!(db
+                    .pending_reminder(other.clone(), &id, created)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(!db
+                    .claim_due_reminder_with_stamp(other, &id, created, stamp)
+                    .await
+                    .unwrap());
+            }
+        }
+    }
+
     /// A reminder read as due and then deleted or replaced is not claimed: the
     /// claim itself checks the row is live.
     #[tokio::test]
@@ -1212,6 +1411,7 @@ mod postgres_tests {
         assert!(!claim_due_reminder_with_stamp(
             &pool,
             community,
+            None,
             &id,
             created,
             claim_token(Uuid::now_v7())
@@ -1237,6 +1437,7 @@ mod postgres_tests {
         assert!(!claim_due_reminder_with_stamp(
             &pool,
             community,
+            None,
             &id,
             created,
             claim_token(Uuid::now_v7())
@@ -1251,6 +1452,7 @@ mod postgres_tests {
         assert!(claim_due_reminder_with_stamp(
             &pool,
             community,
+            None,
             &id,
             created,
             claim_token(Uuid::now_v7())
@@ -1270,30 +1472,34 @@ mod postgres_tests {
         let mine = claim_token(Uuid::now_v7());
         let other = claim_token(Uuid::now_v7());
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created, mine)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created, mine)
                 .await
                 .unwrap()
         );
         assert!(
-            !claim_due_reminder_with_stamp(&pool, community, &id, created, other)
+            !claim_due_reminder_with_stamp(&pool, community, None, &id, created, other)
                 .await
                 .unwrap(),
             "another item's token does not take the claim"
         );
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created, mine)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created, mine)
                 .await
                 .unwrap(),
             "the item's own retry takes it again"
         );
-        assert!(!confirm_due_reminder(&pool, community, &id, created, other)
-            .await
-            .unwrap());
-        assert!(confirm_due_reminder(&pool, community, &id, created, mine)
-            .await
-            .unwrap());
         assert!(
-            !claim_due_reminder_with_stamp(&pool, community, &id, created, mine)
+            !confirm_due_reminder(&pool, community, None, &id, created, other)
+                .await
+                .unwrap()
+        );
+        assert!(
+            confirm_due_reminder(&pool, community, None, &id, created, mine)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !claim_due_reminder_with_stamp(&pool, community, None, &id, created, mine)
                 .await
                 .unwrap(),
             "a confirmed delivery is final, even for the same token"
@@ -1311,12 +1517,12 @@ mod postgres_tests {
         let (id, created) = stored_reminder(&pool, community, "claim-positive").await;
         let stamp = Utc::now().timestamp();
         assert!(
-            claim_due_reminder_with_stamp(&pool, community, &id, created, stamp)
+            claim_due_reminder_with_stamp(&pool, community, None, &id, created, stamp)
                 .await
                 .unwrap()
         );
         assert!(
-            !claim_due_reminder_with_stamp(&pool, community, &id, created, stamp)
+            !claim_due_reminder_with_stamp(&pool, community, None, &id, created, stamp)
                 .await
                 .unwrap(),
             "the second caller with the same positive stamp loses"
@@ -1341,6 +1547,7 @@ mod postgres_tests {
         assert!(!claim_due_reminder_with_stamp(
             &pool,
             community,
+            None,
             &id,
             created,
             claim_token(Uuid::now_v7())
@@ -1428,7 +1635,7 @@ mod postgres_tests {
         insert_event(&pool, community, &event, None).await.unwrap();
         let created = DateTime::from_timestamp(now, 0).unwrap();
         assert!(
-            pending_reminder(&pool, community, event.id.as_bytes(), created)
+            pending_reminder(&pool, community, None, event.id.as_bytes(), created)
                 .await
                 .unwrap()
                 .is_none()

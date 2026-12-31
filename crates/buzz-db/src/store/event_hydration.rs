@@ -30,14 +30,24 @@ fn validate(hits: &[([u8; 32], i64)]) -> Result<Vec<Lookup>> {
     Ok(keys)
 }
 
-fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Postgres> {
+fn lookup_sql(
+    community: CommunityId,
+    channels: &crate::ChannelFilter,
+    keys: &[Lookup],
+) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: events WHERE community_id = bound first; other predicates only AND
     let mut query = QueryBuilder::new(
         "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
          FROM events WHERE community_id = ",
     );
     query.push_bind(community.as_uuid());
+    // The channel test is in the SQL, so a hit in another channel is never
+    // decoded: a row there with an unreadable stored kind cannot fail the batch.
     query.push(" AND deleted_at IS NULL AND (");
+    query.push_bind(channels.all);
+    query.push(" OR COALESCE(channel_id, '00000000-0000-0000-0000-000000000000'::uuid) = ANY(");
+    query.push_bind(channels.channels.clone());
+    query.push(")) AND (");
     for (index, (id, timestamp)) in keys.iter().enumerate() {
         if index != 0 {
             query.push(" OR ");
@@ -55,6 +65,7 @@ fn lookup_sql(community: CommunityId, keys: &[Lookup]) -> QueryBuilder<sqlx::Pos
 async fn lookup_on(
     conn: &mut PgConnection,
     community: CommunityId,
+    channels: &crate::ChannelFilter,
     keys: &[Lookup],
     reader: Option<crate::git_visibility::Reader>,
 ) -> Result<Vec<StoredEvent>> {
@@ -62,7 +73,7 @@ async fn lookup_on(
     // to a generic plan, which on PG16 prunes only at executor startup, after
     // every `events` partition and index is already locked. The SQL text also
     // varies with the batch size, which would fill the statement cache.
-    let mut query = lookup_sql(community, keys);
+    let mut query = lookup_sql(community, channels, keys);
     if let Some(reader) = reader {
         crate::git_visibility::push_filter(&mut query, "events", &reader);
     }
@@ -91,8 +102,10 @@ impl Db {
     /// search hit downstream. The caller must use a classified search-hydration
     /// path (see [`Db::query_events_routed`] for the classification contract).
     ///
-    /// Scope: any community scope (hydration by event id). The caller passes
-    /// the most specific scope it knows; this is a remaining cross-scope query.
+    /// Scope: any community scope (hydration by event id). A [`Scope::Home`],
+    /// [`Scope::Channel`] or [`Scope::Channels`] omits hits in other channels.
+    /// A search that spans channels passes [`Scope::Community`], which is a
+    /// remaining cross-scope query.
     #[datastore_span(name = "get_events_by_ids_at_routed", system = "postgresql")]
     pub async fn get_events_by_ids_at_routed(
         &self,
@@ -101,6 +114,7 @@ impl Db {
         hits: &[([u8; 32], i64)],
     ) -> Result<Vec<StoredEvent>> {
         let community = scope.community_key()?;
+        let channels = scope.channel_filter();
         let keys = validate(hits)?;
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -114,7 +128,7 @@ impl Db {
             .await?
         {
             RouteDecision::Replica(mut tx, _entry, reason) => {
-                match lookup_on(&mut tx, community, &keys, None).await {
+                match lookup_on(&mut tx, community, &channels, &keys, None).await {
                     Ok(events) => {
                         Self::record_route(path, "replica", reason);
                         return Ok(events);
@@ -139,7 +153,7 @@ impl Db {
             crate::observability::WriterOperation::SubscriptionHistory,
         )
         .await?;
-        lookup_on(&mut conn, community, &keys, None).await
+        lookup_on(&mut conn, community, &channels, &keys, None).await
     }
 }
 
@@ -168,7 +182,9 @@ pub(crate) async fn hydrate_git_visible(
     )
     .record(start.elapsed().as_secs_f64());
     let mut conn = connection?;
-    lookup_on(&mut conn, community, &keys, Some(reader)).await
+    // Git-visibility hydration has no channel: it filters by reader instead.
+    let everything = crate::ChannelFilter::all();
+    lookup_on(&mut conn, community, &everything, &keys, Some(reader)).await
 }
 
 #[cfg(test)]

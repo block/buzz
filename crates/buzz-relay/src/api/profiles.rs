@@ -122,7 +122,8 @@ async fn search_inner(
     let stored = state
         .db
         .get_events_by_ids_at_routed(
-            Scope::Community(tenant.community()),
+            // Profiles (kind 0) are channel-less.
+            Scope::Home(tenant.community()),
             "profile_search_hydrate",
             &hit_keys,
         )
