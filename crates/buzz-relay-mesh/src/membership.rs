@@ -322,7 +322,7 @@ impl MeshMembership {
         self.prune_expired_at(crate::gossip::now_millis())
     }
 
-    fn prune_expired_at(&self, now_millis: u64) -> usize {
+    pub(crate) fn prune_expired_at(&self, now_millis: u64) -> usize {
         let mut peers = self.peers.write().expect("membership lock poisoned");
         let before = peers.len();
         peers.retain(|_, peer| self.is_live(peer, now_millis));
@@ -498,6 +498,23 @@ impl MeshMembership {
     }
 }
 
+impl MeshMembership {
+    /// Whether the live record for exactly `runtime_id` advertises
+    /// `capability`, or `None` without a live record: the peer may have it.
+    pub(crate) fn live_peer_capability(
+        &self,
+        runtime_id: RuntimeId,
+        capability: &str,
+    ) -> Option<bool> {
+        self.peers
+            .read()
+            .expect("membership lock poisoned")
+            .get(&runtime_id)
+            .filter(|peer| self.is_live(peer, crate::gossip::now_millis()))
+            .map(|peer| peer.record.capabilities.iter().any(|c| c == capability))
+    }
+}
+
 impl RelayMeshMembership for MeshMembership {
     fn peers(&self) -> Vec<PeerInfo> {
         let now = SystemTime::now();
@@ -532,12 +549,7 @@ impl RelayMeshMembership for MeshMembership {
     }
 
     fn peer_has_capability(&self, runtime_id: RuntimeId, capability: &str) -> bool {
-        self.peers
-            .read()
-            .expect("membership lock poisoned")
-            .get(&runtime_id)
-            .filter(|peer| self.is_live(peer, crate::gossip::now_millis()))
-            .is_some_and(|peer| peer.record.capabilities.iter().any(|c| c == capability))
+        self.live_peer_capability(runtime_id, capability) == Some(true)
     }
 }
 

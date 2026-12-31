@@ -22,7 +22,8 @@
 //! - **Datagrams** (realtime-media): one [`MeshDatagram`] per QUIC datagram,
 //!   postcard-encoded, no length prefix (the datagram boundary is the frame
 //!   boundary). Senders MUST check the encoded size against the connection's
-//!   `max_datagram_size()` and fail loud, never truncate.
+//!   `max_datagram_size()` and fail loud, never truncate. Two layouts exist,
+//!   told apart by the version byte: see [`encode_datagram`].
 //! - **Bi-streams** (reliable-stream + gossip control): length-delimited
 //!   postcard. Each frame is a u32-LE length followed by that many bytes of
 //!   postcard-encoded [`MeshStreamFrame`]. Max frame size: [`MAX_STREAM_FRAME`].
@@ -40,6 +41,15 @@ pub const ALPN: &[u8] = b"buzz/mesh/1";
 /// stream frame). Receivers MUST reject unknown versions loudly (count it,
 /// log it) rather than guessing.
 pub const WIRE_VERSION: u8 = 1;
+
+/// Version byte of a datagram that names its community. Only datagrams use it;
+/// stream frames stay on [`WIRE_VERSION`].
+pub const COMMUNITY_DATAGRAM_VERSION: u8 = 2;
+
+/// Capability advertised by runtimes that decode
+/// [`COMMUNITY_DATAGRAM_VERSION`]. A runtime without it drops the whole peer
+/// connection on an unknown version byte, so senders MUST check first.
+pub const COMMUNITY_DATAGRAM_CAPABILITY: &str = "community-datagram";
 
 /// Hard cap on a single length-delimited stream frame (16 MiB). Anything
 /// larger is a protocol error, not a bigger buffer.
@@ -106,9 +116,15 @@ pub enum Profile {
     HuddleControl,
 }
 
-/// One QUIC datagram: realtime media only.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One QUIC datagram: realtime media only. Not `Serialize`: the layout depends
+/// on the receiver, so [`encode_datagram`] is the only way to encode it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshDatagram {
+    /// The community the session belongs to. Session ids are unique only inside
+    /// a community, so this is part of the session's address. Senders always
+    /// set it; a received datagram has `None` only when the sending runtime
+    /// used the older layout.
+    pub community_id: Option<Uuid>,
     pub fenced: FencedHeader,
     /// Sender-scoped monotonic sequence for loss/reorder observability.
     /// Receivers tolerate gaps and reordering; they never wait.
@@ -187,9 +203,67 @@ pub fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, crate::MeshE
     }
 }
 
+/// Encode a datagram for one receiver.
+///
+/// `peer_reads_community` says whether that receiver advertises
+/// [`COMMUNITY_DATAGRAM_CAPABILITY`]. If it does, the layout is
+/// [`COMMUNITY_DATAGRAM_VERSION`] + `(community_id, body)`; otherwise it is
+/// [`WIRE_VERSION`] + `body`, which every released runtime decodes. The body is
+/// `(fenced, seq, payload)` in both.
+pub fn encode_datagram(
+    dgram: &MeshDatagram,
+    peer_reads_community: bool,
+) -> Result<Vec<u8>, crate::MeshError> {
+    let body = (&dgram.fenced, dgram.seq, &dgram.payload);
+    match dgram.community_id.filter(|_| peer_reads_community) {
+        Some(community_id) => {
+            postcard::to_extend(&(community_id, body), vec![COMMUNITY_DATAGRAM_VERSION])
+                .map_err(crate::MeshError::Encode)
+        }
+        None => encode(&body),
+    }
+}
+
+/// Decode either datagram layout; see [`encode_datagram`].
+pub fn decode_datagram(bytes: &[u8]) -> Result<MeshDatagram, crate::MeshError> {
+    let (community_id, (fenced, seq, payload)) = match bytes.split_first() {
+        Some((&COMMUNITY_DATAGRAM_VERSION, rest)) => {
+            let (community_id, body) =
+                postcard::from_bytes::<(Uuid, _)>(rest).map_err(crate::MeshError::Decode)?;
+            (Some(community_id), body)
+        }
+        _ => (None, decode(bytes)?),
+    };
+    Ok(MeshDatagram {
+        community_id,
+        fenced,
+        seq,
+        payload,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Verbatim copy of the datagram released before the community field, so
+    /// compatibility tests can play an old runtime. Never edit to match
+    /// [`MeshDatagram`]: a diff between the two is the point.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct ReleasedDatagram {
+        fenced: FencedHeader,
+        seq: u64,
+        payload: Vec<u8>,
+    }
+
+    fn datagram(seq: u64, payload: Vec<u8>) -> MeshDatagram {
+        MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
+            fenced: fenced(),
+            seq,
+            payload,
+        }
+    }
 
     fn fenced() -> FencedHeader {
         FencedHeader {
@@ -201,15 +275,45 @@ mod tests {
 
     #[test]
     fn datagram_roundtrip() {
-        let d = MeshDatagram {
-            fenced: fenced(),
-            seq: 9001,
-            payload: vec![1, 2, 3],
+        let d = datagram(9001, vec![1, 2, 3]);
+        let bytes = encode_datagram(&d, true).unwrap();
+        assert_eq!(bytes[0], COMMUNITY_DATAGRAM_VERSION);
+        assert_eq!(decode_datagram(&bytes).unwrap(), d);
+    }
+
+    /// A runtime without the capability must get exactly the bytes it was
+    /// released with: it closes the peer connection on anything else.
+    #[test]
+    fn datagram_for_older_peer_uses_the_released_layout() {
+        let d = datagram(9001, vec![1, 2, 3]);
+        let released = ReleasedDatagram {
+            fenced: d.fenced,
+            seq: d.seq,
+            payload: d.payload.clone(),
         };
-        let bytes = encode(&d).unwrap();
-        assert_eq!(bytes[0], WIRE_VERSION);
-        let back: MeshDatagram = decode(&bytes).unwrap();
-        assert_eq!(back, d);
+
+        let bytes = encode_datagram(&d, false).unwrap();
+        assert_eq!(bytes, encode(&released).unwrap());
+        assert_eq!(decode::<ReleasedDatagram>(&bytes).unwrap(), released);
+
+        // The other direction: an older sender's datagram still decodes here,
+        // and says that it named no community.
+        let expected = MeshDatagram {
+            community_id: None,
+            ..d
+        };
+        assert_eq!(decode_datagram(&bytes).unwrap(), expected);
+    }
+
+    #[test]
+    fn released_decoder_rejects_the_community_layout() {
+        let bytes = encode_datagram(&datagram(1, vec![]), true).unwrap();
+        assert!(matches!(
+            decode::<ReleasedDatagram>(&bytes),
+            Err(crate::MeshError::UnknownWireVersion(
+                COMMUNITY_DATAGRAM_VERSION
+            ))
+        ));
     }
 
     #[test]
@@ -241,15 +345,10 @@ mod tests {
 
     #[test]
     fn unknown_version_rejected() {
-        let d = MeshDatagram {
-            fenced: fenced(),
-            seq: 1,
-            payload: vec![],
-        };
-        let mut bytes = encode(&d).unwrap();
+        let mut bytes = encode_datagram(&datagram(1, vec![]), true).unwrap();
         bytes[0] = 99;
         assert!(matches!(
-            decode::<MeshDatagram>(&bytes),
+            decode_datagram(&bytes),
             Err(crate::MeshError::UnknownWireVersion(99))
         ));
     }
@@ -259,16 +358,16 @@ mod tests {
     /// the header overhead so it can't silently grow past the budget.
     #[test]
     fn datagram_header_overhead_within_budget() {
-        let payload = vec![0u8; 160];
-        let d = MeshDatagram {
-            fenced: fenced(),
-            seq: u64::MAX,
-            payload: payload.clone(),
-        };
-        let overhead = encode(&d).unwrap().len() - payload.len();
-        assert!(
-            overhead <= 64,
-            "datagram header overhead {overhead}B exceeds 64B budget"
-        );
+        let payload_len = 160;
+        let d = datagram(u64::MAX, vec![0u8; payload_len]);
+        // The community adds a length byte plus the 16 UUID bytes.
+        for (peer_reads_community, budget) in [(false, 64), (true, 64 + 17)] {
+            let encoded = encode_datagram(&d, peer_reads_community).unwrap();
+            let overhead = encoded.len() - payload_len;
+            assert!(
+                overhead <= budget,
+                "datagram header overhead {overhead}B exceeds {budget}B budget"
+            );
+        }
     }
 }

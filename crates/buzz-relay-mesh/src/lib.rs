@@ -83,6 +83,10 @@ pub enum MeshError {
     DatagramTooLarge { size: usize, max: usize },
     #[error("peer {0} not connected")]
     PeerNotConnected(RuntimeId),
+    /// The connection is up, but membership has no live record to say which
+    /// datagram layout the peer reads.
+    #[error("no live membership record for peer {0}")]
+    PeerRecordMissing(RuntimeId),
     #[error("peer {0} is draining")]
     PeerDraining(RuntimeId),
     #[error("stale generation for session {session_id}: frame {frame_generation} < known {known_generation}")]
@@ -163,12 +167,14 @@ pub trait RelayMeshMembership: Send + Sync + 'static {
 
 /// Seam 2: transport. Moves fenced bytes to a specific runtime.
 ///
-/// Implementations perform the datagram-size and wire-version checks; they do
+/// Implementations perform the datagram-size and wire-version checks, and pick
+/// the datagram layout the receiving runtime can decode; they do
 /// NOT perform generation fencing — that belongs to the session layer on both
 /// ends (fencing at every hop means every consumer checks, not the pipe).
 pub trait RelayPeerTransport: Send + Sync + 'static {
     /// Fire-and-forget realtime datagram (drop-on-full, never blocks on old
-    /// audio). Errors only for disconnected peer / oversize frame.
+    /// audio). Errors only for disconnected peer / missing peer record /
+    /// oversize frame.
     fn send_datagram(&self, to: RuntimeId, dgram: MeshDatagram) -> Result<(), MeshError>;
 
     /// Open a reliable bi-stream to a peer for a session (`ReliableStream`
@@ -220,12 +226,14 @@ impl MeshStream {
     }
 }
 
-/// Raw bytes helper used by transport internals.
+/// Raw bytes helper used by transport internals. `peer_reads_community` picks
+/// the layout; see [`wire::encode_datagram`].
 pub fn encode_datagram_checked(
     dgram: &MeshDatagram,
+    peer_reads_community: bool,
     max_datagram_size: usize,
 ) -> Result<Bytes, MeshError> {
-    let bytes = wire::encode(dgram)?;
+    let bytes = wire::encode_datagram(dgram, peer_reads_community)?;
     if bytes.len() > max_datagram_size {
         return Err(MeshError::DatagramTooLarge {
             size: bytes.len(),

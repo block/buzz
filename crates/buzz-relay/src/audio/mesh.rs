@@ -55,6 +55,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use buzz_core::CommunityId;
 use buzz_relay_mesh::{FencedHeader, MeshDatagram, RelayPeerTransport, RuntimeId};
 
 use super::room::AudioRoomManager;
@@ -83,12 +84,14 @@ pub struct Ownership {
 }
 
 /// Tracks the highest generation this pod has observed per session, so stale
-/// frames are rejected at every hop (fencing law). Monotonic-only: a frame is
+/// frames are rejected at every hop (fencing law). A session is a channel in a
+/// community: channel UUIDs repeat across communities, and each community has
+/// its own generation counter. Monotonic-only: a frame is
 /// accepted iff its generation is `>=` the highest seen; observing a higher
 /// generation advances the floor (and signals a takeover the caller may act on).
 #[derive(Default)]
 pub struct GenerationFloor {
-    seen: dashmap::DashMap<Uuid, u64>,
+    seen: dashmap::DashMap<(CommunityId, Uuid), u64>,
 }
 
 impl GenerationFloor {
@@ -105,9 +108,14 @@ impl GenerationFloor {
     ///   floor`, a takeover we now pin).
     /// - `RejectStale { known }` — generation is below the floor; drop the
     ///   frame. This is the fence.
-    pub fn check(&self, session_id: Uuid, generation: u64) -> FenceVerdict {
+    pub fn check(
+        &self,
+        community_id: CommunityId,
+        session_id: Uuid,
+        generation: u64,
+    ) -> FenceVerdict {
         use dashmap::mapref::entry::Entry;
-        match self.seen.entry(session_id) {
+        match self.seen.entry((community_id, session_id)) {
             Entry::Occupied(mut e) => {
                 let known = *e.get();
                 if generation < known {
@@ -129,8 +137,8 @@ impl GenerationFloor {
     }
 
     /// Drop all state for a session (room ended / owner teardown).
-    pub fn forget(&self, session_id: Uuid) {
-        self.seen.remove(&session_id);
+    pub fn forget(&self, community_id: CommunityId, session_id: Uuid) {
+        self.seen.remove(&(community_id, session_id));
     }
 }
 
@@ -209,13 +217,17 @@ impl MeshAudioRouter {
     /// mirroring `broadcast_frame`'s "everyone but the sender" rule so a speaker
     /// never hears themselves.
     ///
-    /// Returns the fence verdict for observability/tests. Does not itself
+    /// Returns the fence verdict for observability/tests, or `None` when the
+    /// datagram could not be tied to one community. Does not itself
     /// re-fan across the mesh: if we are the owner, cross-pod fan-out happens
     /// through the remote peers' mesh sinks during `broadcast_frame`, so an
     /// owner-side inbound datagram only needs local delivery here.
-    pub fn on_media_datagram(&self, dgram: &MeshDatagram) -> FenceVerdict {
+    pub fn on_media_datagram(&self, dgram: &MeshDatagram) -> Option<FenceVerdict> {
         let session_id = dgram.fenced.session_id;
-        let verdict = self.fence.check(session_id, dgram.fenced.generation);
+        let community_id = self.community_of(dgram)?;
+        let verdict = self
+            .fence
+            .check(community_id, session_id, dgram.fenced.generation);
         if let FenceVerdict::RejectStale { known } = verdict {
             debug!(
                 %session_id,
@@ -223,20 +235,18 @@ impl MeshAudioRouter {
                 known_generation = known,
                 "dropping stale-generation media datagram (fence)"
             );
-            return verdict;
+            return Some(verdict);
         }
 
-        let Some(room) = self.rooms.get_unambiguous_by_channel(session_id) else {
+        let Some(room) = self.rooms.get(community_id, session_id) else {
             // No local room for this session: nothing to deliver to. Not an
-            // error — membership can race a datagram in flight. An ambiguous
-            // same-UUID room collision is also dropped because the current
-            // media envelope has no community label.
-            return verdict;
+            // error — membership can race a datagram in flight.
+            return Some(verdict);
         };
 
         let Some((&author_index, rest)) = dgram.payload.split_first() else {
             warn!(%session_id, "empty media datagram payload — dropping");
-            return verdict;
+            return Some(verdict);
         };
         // Reconstruct the exact versioned on-wire frame the local fan-out uses.
         // `rest` is the opaque client frame for v1/v2, or `[epoch][client frame]`
@@ -249,7 +259,74 @@ impl MeshAudioRouter {
         let prefixed = prefixed.freeze();
 
         room.deliver_prefixed(author_index, prefixed);
-        verdict
+        Some(verdict)
+    }
+
+    /// The community a datagram belongs to.
+    ///
+    /// Mesh peers are attested relays, so the id they name is server-to-server
+    /// data, not client input. A pod running the release before the community
+    /// field names none. It is then accepted only for the one local room of the
+    /// channel, and only from the owner and generation that room admitted.
+    /// Anything else is dropped before it can move a fence.
+    fn community_of(&self, dgram: &MeshDatagram) -> Option<CommunityId> {
+        match dgram.community_id {
+            Some(community_id) => Some(CommunityId::from_uuid(community_id)),
+            None => self
+                .rooms
+                .get_unambiguous_by_channel(dgram.fenced.session_id)
+                .filter(|room| room.is_admitted_fence(&dgram.fenced))
+                .map(|room| room.community_id),
+        }
+    }
+}
+
+/// Sends one huddle's media to one pod. Every datagram gets the huddle's
+/// community and fence, and the next sequence number.
+pub struct HuddleMediaSender {
+    transport: Arc<dyn RelayPeerTransport>,
+    to: RuntimeId,
+    community_id: CommunityId,
+    fenced: FencedHeader,
+    /// Per-datagram monotonic sequence for loss/reorder observability.
+    seq: u64,
+}
+
+impl HuddleMediaSender {
+    /// Build a sender whose sequence starts at zero.
+    pub fn new(
+        transport: Arc<dyn RelayPeerTransport>,
+        to: RuntimeId,
+        community_id: CommunityId,
+        fenced: FencedHeader,
+    ) -> Self {
+        Self {
+            transport,
+            to,
+            community_id,
+            fenced,
+            seq: 0,
+        }
+    }
+
+    /// The session fence stamped on every datagram.
+    pub fn fenced(&self) -> FencedHeader {
+        self.fenced
+    }
+
+    /// Send one already-prefixed payload. A disconnected peer or an oversize
+    /// frame drops it: realtime audio never blocks on one bad link.
+    pub fn send(&mut self, payload: Vec<u8>) {
+        let dgram = MeshDatagram {
+            community_id: Some(*self.community_id.as_uuid()),
+            fenced: self.fenced,
+            seq: self.seq,
+            payload,
+        };
+        self.seq = self.seq.wrapping_add(1);
+        if let Err(e) = self.transport.send_datagram(self.to, dgram) {
+            debug!(to = %self.to, "huddle media datagram send failed: {e}");
+        }
     }
 }
 
@@ -257,32 +334,14 @@ impl MeshAudioRouter {
 ///
 /// Constructed on the owner pod for each *remote* participant: the owner's
 /// `Room` sees the remote peer as an ordinary [`AudioPeer`] whose `audio_tx`
-/// feeds this task, which wraps each frame as a [`MeshDatagram`] and sends it to
-/// the pod that hosts that participant. Drops on a disconnected/oversize peer —
-/// realtime audio never blocks fan-out on one slow remote link.
-pub fn spawn_remote_peer_sink(
-    transport: Arc<dyn RelayPeerTransport>,
-    to: RuntimeId,
-    fenced: FencedHeader,
-    mut frames: mpsc::Receiver<Bytes>,
-) {
+/// feeds this task, which sends each frame to the pod that hosts that
+/// participant.
+pub fn spawn_remote_peer_sink(mut sender: HuddleMediaSender, mut frames: mpsc::Receiver<Bytes>) {
     tokio::spawn(async move {
-        let mut seq: u64 = 0;
         while let Some(frame) = frames.recv().await {
-            let dgram = MeshDatagram {
-                fenced,
-                seq,
-                payload: frame.to_vec(),
-            };
-            seq = seq.wrapping_add(1);
-            if let Err(e) = transport.send_datagram(to, dgram) {
-                // Disconnected peer or oversize frame: drop and keep going.
-                // The MTU case is the ship-gate's job to prevent; here we just
-                // never let one bad link stall the room.
-                debug!(%to, "remote peer datagram send failed: {e}");
-            }
+            sender.send(frame.to_vec());
         }
-        debug!(%to, "remote peer sink closed");
+        debug!(to = %sender.to, "remote peer sink closed");
     });
 }
 
@@ -294,6 +353,10 @@ mod tests {
         RuntimeId([b; 32])
     }
 
+    fn community(id: u128) -> CommunityId {
+        CommunityId::from_uuid(Uuid::from_u128(id))
+    }
+
     fn fenced(session: Uuid, generation: u64) -> FencedHeader {
         FencedHeader {
             session_id: session,
@@ -302,24 +365,101 @@ mod tests {
         }
     }
 
+    fn media(
+        community_id: Option<CommunityId>,
+        session: Uuid,
+        generation: u64,
+        payload: Vec<u8>,
+    ) -> MeshDatagram {
+        MeshDatagram {
+            community_id: community_id.map(|id| *id.as_uuid()),
+            fenced: fenced(session, generation),
+            seq: 0,
+            payload,
+        }
+    }
+
+    /// One community's room for `channel`, with one local listener. The frames
+    /// under test are authored by index 9, so the listener must hear them.
+    struct Listener {
+        community_id: CommunityId,
+        peer_id: Uuid,
+        audio_rx: mpsc::Receiver<Bytes>,
+    }
+
+    impl Listener {
+        fn join(rooms: &AudioRoomManager, community_id: CommunityId, channel: Uuid) -> Self {
+            let (peer_id, _, _, audio_rx, _, _) = rooms
+                .get_or_create(community_id, channel)
+                .add_peer("listener".into(), 1)
+                .expect("room admits the listener");
+            Self {
+                community_id,
+                peer_id,
+                audio_rx,
+            }
+        }
+
+        fn room(&self, rooms: &AudioRoomManager, channel: Uuid) -> Arc<super::super::room::Room> {
+            rooms.get(self.community_id, channel).expect("room exists")
+        }
+
+        fn leave(&self, rooms: &AudioRoomManager, channel: Uuid) {
+            let room = self.room(rooms, channel);
+            room.remove_peer(self.peer_id);
+            assert!(rooms.cleanup_if_empty(self.community_id, channel));
+        }
+
+        fn heard(&mut self) -> Option<Bytes> {
+            self.audio_rx.try_recv().ok()
+        }
+    }
+
+    /// Two communities whose channels share one UUID, both with a live room.
+    fn colliding_rooms() -> (Arc<AudioRoomManager>, MeshAudioRouter, Uuid, [Listener; 2]) {
+        let rooms = Arc::new(AudioRoomManager::new());
+        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
+        let channel = Uuid::new_v4();
+        let listeners = [1, 2].map(|id| Listener::join(&rooms, community(id), channel));
+        (rooms, router, channel, listeners)
+    }
+
     #[test]
     fn fence_accepts_first_and_equal_and_higher() {
         let f = GenerationFloor::new();
         let s = Uuid::new_v4();
-        assert_eq!(f.check(s, 5), FenceVerdict::Accept { advanced: false });
-        assert_eq!(f.check(s, 5), FenceVerdict::Accept { advanced: false });
-        assert_eq!(f.check(s, 6), FenceVerdict::Accept { advanced: true });
+        assert_eq!(
+            f.check(community(1), s, 5),
+            FenceVerdict::Accept { advanced: false }
+        );
+        assert_eq!(
+            f.check(community(1), s, 5),
+            FenceVerdict::Accept { advanced: false }
+        );
+        assert_eq!(
+            f.check(community(1), s, 6),
+            FenceVerdict::Accept { advanced: true }
+        );
     }
 
     #[test]
     fn fence_rejects_stale_after_advance() {
         let f = GenerationFloor::new();
         let s = Uuid::new_v4();
-        assert_eq!(f.check(s, 10), FenceVerdict::Accept { advanced: false });
+        assert_eq!(
+            f.check(community(1), s, 10),
+            FenceVerdict::Accept { advanced: false }
+        );
         // A late frame from the superseded generation is rejected.
-        assert_eq!(f.check(s, 9), FenceVerdict::RejectStale { known: 10 });
+        assert_eq!(
+            f.check(community(1), s, 9),
+            FenceVerdict::RejectStale { known: 10 }
+        );
         // The floor is unchanged by a rejected frame.
-        assert_eq!(f.check(s, 10), FenceVerdict::Accept { advanced: false });
+        assert_eq!(
+            f.check(community(1), s, 10),
+            FenceVerdict::Accept { advanced: false }
+        );
     }
 
     #[test]
@@ -327,71 +467,177 @@ mod tests {
         let f = GenerationFloor::new();
         let a = Uuid::new_v4();
         let b = Uuid::new_v4();
-        assert_eq!(f.check(a, 7), FenceVerdict::Accept { advanced: false });
+        assert_eq!(
+            f.check(community(1), a, 7),
+            FenceVerdict::Accept { advanced: false }
+        );
         // A different session starts its own floor.
-        assert_eq!(f.check(b, 1), FenceVerdict::Accept { advanced: false });
-        assert_eq!(f.check(a, 6), FenceVerdict::RejectStale { known: 7 });
+        assert_eq!(
+            f.check(community(1), b, 1),
+            FenceVerdict::Accept { advanced: false }
+        );
+        assert_eq!(
+            f.check(community(1), a, 6),
+            FenceVerdict::RejectStale { known: 7 }
+        );
+    }
+
+    /// Each community has its own generation counter, so a high generation in
+    /// one must not fence the same channel UUID in another, and closing one
+    /// must not reopen the other to stale frames.
+    #[test]
+    fn fence_is_per_community() {
+        let f = GenerationFloor::new();
+        let s = Uuid::new_v4();
+        let fresh = FenceVerdict::Accept { advanced: false };
+        assert_eq!(f.check(community(1), s, 50), fresh);
+        assert_eq!(f.check(community(2), s, 1), fresh);
+
+        f.forget(community(2), s);
+        assert_eq!(
+            f.check(community(1), s, 49),
+            FenceVerdict::RejectStale { known: 50 }
+        );
     }
 
     #[test]
     fn fence_forget_resets_floor() {
         let f = GenerationFloor::new();
         let s = Uuid::new_v4();
-        f.check(s, 20);
-        f.forget(s);
+        f.check(community(1), s, 20);
+        f.forget(community(1), s);
         // After forget, a lower generation is accepted as a fresh floor —
         // used on room-end/teardown so a rejoin isn't fenced by a dead session.
-        assert_eq!(f.check(s, 3), FenceVerdict::Accept { advanced: false });
-    }
-
-    #[test]
-    fn router_drops_stale_datagram_without_delivering() {
-        let rooms = Arc::new(AudioRoomManager::new());
-        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
-        let s = Uuid::new_v4();
-        // Establish a floor at generation 5.
-        assert!(matches!(
-            router.on_media_datagram(&MeshDatagram {
-                fenced: fenced(s, 5),
-                seq: 0,
-                payload: vec![0, 1, 2],
-            }),
-            FenceVerdict::Accept { .. }
-        ));
-        // A stale frame is rejected.
         assert_eq!(
-            router.on_media_datagram(&MeshDatagram {
-                fenced: fenced(s, 4),
-                seq: 1,
-                payload: vec![0, 1, 2],
-            }),
-            FenceVerdict::RejectStale { known: 5 }
+            f.check(community(1), s, 3),
+            FenceVerdict::Accept { advanced: false }
         );
     }
 
     #[test]
+    fn router_drops_stale_datagram_without_delivering() {
+        let (_rooms, router, channel, [mut listener, _]) = colliding_rooms();
+        let a = Some(listener.community_id);
+        let live = media(a, channel, 5, vec![9, 1]);
+        assert!(matches!(
+            router.on_media_datagram(&live),
+            Some(FenceVerdict::Accept { .. })
+        ));
+        assert_eq!(listener.heard(), Some(Bytes::from_static(&[9, 1])));
+
+        let stale = media(a, channel, 4, vec![9, 2]);
+        assert_eq!(
+            router.on_media_datagram(&stale),
+            Some(FenceVerdict::RejectStale { known: 5 })
+        );
+        assert_eq!(listener.heard(), None);
+    }
+
+    #[test]
     fn router_tolerates_missing_room_and_empty_payload() {
-        let rooms = Arc::new(AudioRoomManager::new());
-        let router = MeshAudioRouter::new(Arc::clone(&rooms), rt(1));
-        let s = Uuid::new_v4();
-        // No local room for this session: accepted by fence, no panic.
-        assert!(matches!(
-            router.on_media_datagram(&MeshDatagram {
-                fenced: fenced(s, 1),
-                seq: 0,
-                payload: vec![7, 8],
-            }),
-            FenceVerdict::Accept { .. }
-        ));
-        // Empty payload after a valid fence: dropped, no panic.
-        let s2 = Uuid::new_v4();
-        assert!(matches!(
-            router.on_media_datagram(&MeshDatagram {
-                fenced: fenced(s2, 1),
-                seq: 0,
-                payload: vec![],
-            }),
-            FenceVerdict::Accept { .. }
-        ));
+        let (_rooms, router, channel, [listener, _]) = colliding_rooms();
+        let a = Some(listener.community_id);
+        for datagram in [
+            media(a, Uuid::new_v4(), 1, vec![7, 8]),
+            media(a, channel, 1, vec![]),
+        ] {
+            assert!(matches!(
+                router.on_media_datagram(&datagram),
+                Some(FenceVerdict::Accept { .. })
+            ));
+        }
+    }
+
+    /// Both rooms are live: each community hears its own frame and no other,
+    /// although their generations are far apart.
+    #[test]
+    fn router_delivers_only_to_the_named_community() {
+        let (_rooms, router, channel, [mut a, mut b]) = colliding_rooms();
+        router.on_media_datagram(&media(Some(a.community_id), channel, 50, vec![9, 0xA]));
+        router.on_media_datagram(&media(Some(b.community_id), channel, 1, vec![9, 0xB]));
+
+        assert_eq!(a.heard(), Some(Bytes::from_static(&[9, 0xA])));
+        assert_eq!(b.heard(), Some(Bytes::from_static(&[9, 0xB])));
+        assert_eq!((a.heard(), b.heard()), (None, None));
+    }
+
+    /// One community's room has closed here, so the channel UUID now names a
+    /// single room. A frame still in flight for the closed one must not reach
+    /// it.
+    #[test]
+    fn router_drops_late_datagram_after_its_community_left() {
+        let (rooms, router, channel, [a, mut b]) = colliding_rooms();
+        a.leave(&rooms, channel);
+
+        router.on_media_datagram(&media(Some(a.community_id), channel, 3, vec![9, 0xA]));
+        assert_eq!(b.heard(), None);
+    }
+
+    /// A pod on the previous release names no community. Its frames keep
+    /// working while the channel UUID names one room, and drop when it names
+    /// two.
+    #[test]
+    fn router_accepts_unnamed_community_only_when_unambiguous() {
+        let (rooms, router, channel, [a, mut b]) = colliding_rooms();
+        b.room(&rooms, channel).admit_fence(fenced(channel, 3));
+        let unnamed = media(None, channel, 3, vec![9, 0xB]);
+        assert_eq!(router.on_media_datagram(&unnamed), None);
+        assert_eq!(b.heard(), None);
+
+        a.leave(&rooms, channel);
+        assert!(router.on_media_datagram(&unnamed).is_some());
+        assert_eq!(b.heard(), Some(Bytes::from_static(&[9, 0xB])));
+    }
+
+    /// Community A's huddle has closed here, but its unnamed frames are still
+    /// in flight and B is the only room left. They must not reach B or raise
+    /// B's floor, or B would stay silent, even after its owner drains and it
+    /// rejoins. Holds with B's owner on another pod and on this one.
+    #[test]
+    fn late_unnamed_datagram_cannot_fence_out_another_community() {
+        for owner in [rt(0xAA), rt(1)] {
+            let (rooms, router, channel, [a, mut b]) = colliding_rooms();
+            let community_b = b.community_id;
+            let epoch = |generation, owner_runtime_id| FencedHeader {
+                owner_runtime_id,
+                ..fenced(channel, generation)
+            };
+            let unnamed = |fenced| MeshDatagram {
+                fenced,
+                ..media(None, channel, 0, vec![9, 0xF])
+            };
+            a.leave(&rooms, channel);
+
+            // Nothing was admitted across pods yet, so nothing can match.
+            assert_eq!(router.on_media_datagram(&unnamed(epoch(1, owner))), None);
+
+            for generation in [1, 2] {
+                b.room(&rooms, channel)
+                    .admit_fence(epoch(generation, owner));
+                // A registration that finishes late changes nothing.
+                b.room(&rooms, channel)
+                    .admit_fence(epoch(generation - 1, owner));
+                for late in [epoch(7, rt(7)), epoch(generation, rt(7)), epoch(7, owner)] {
+                    assert_eq!(router.on_media_datagram(&unnamed(late)), None);
+                    assert_eq!(b.heard(), None);
+                }
+                let own = epoch(generation, owner);
+                for datagram in [
+                    unnamed(own),
+                    media(Some(community_b), channel, generation, vec![9, 0xF]),
+                ] {
+                    assert!(matches!(
+                        router.on_media_datagram(&datagram),
+                        Some(FenceVerdict::Accept { .. })
+                    ));
+                    assert_eq!(b.heard(), Some(Bytes::from_static(&[9, 0xF])));
+                }
+
+                // B's owner drains: teardown, then the client rejoins.
+                router.fence().forget(community_b, channel);
+                b.leave(&rooms, channel);
+                b = Listener::join(&rooms, community_b, channel);
+            }
+        }
     }
 }

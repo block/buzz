@@ -11,6 +11,7 @@
 //! tolerates drops, never queues.
 
 use buzz_core::CommunityId;
+use buzz_relay_mesh::FencedHeader;
 use bytes::Bytes;
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
@@ -268,6 +269,9 @@ pub struct Room {
     /// [`Self::roster_snapshot`], so the owner never blocks admission.
     roster_tx: broadcast::Sender<RosterDelta>,
     pub(crate) end_handler: std::sync::OnceLock<Arc<dyn RoomEndHandler>>,
+    /// Owner and generation of the newest cross-pod registration that passed
+    /// validation. See [`Self::is_admitted_fence`].
+    admitted_fence: std::sync::Mutex<Option<FencedHeader>>,
 }
 
 impl Room {
@@ -281,7 +285,28 @@ impl Room {
             guard: std::sync::Mutex::new(AdmissionGuard::new()),
             roster_tx,
             end_handler: std::sync::OnceLock::new(),
+            admitted_fence: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Record the fence of a validated cross-pod registration: on the owner pod
+    /// when it admits a remote peer, on the other pod when the owner accepts
+    /// its client. A late registration cannot replace a newer generation.
+    pub(crate) fn admit_fence(&self, fenced: FencedHeader) {
+        if let Ok(mut admitted) = self.admitted_fence.lock() {
+            if admitted.is_none_or(|current| current.generation <= fenced.generation) {
+                *admitted = Some(fenced);
+            }
+        }
+    }
+
+    /// Whether `fenced` is this room's admitted owner and generation. A
+    /// datagram that names no community must match it, or a late packet from
+    /// another community's huddle on the same channel UUID would pass.
+    pub(crate) fn is_admitted_fence(&self, fenced: &FencedHeader) -> bool {
+        self.admitted_fence
+            .lock()
+            .is_ok_and(|admitted| admitted.as_ref() == Some(fenced))
     }
 
     /// Mark the room as ended. After this returns, no new `add_peer` can
@@ -912,10 +937,10 @@ impl AudioRoomManager {
 
     /// Look up a room for a mesh datagram that carries only a channel UUID.
     ///
-    /// The current mesh media envelope does not carry a community identifier.
-    /// If two active communities use the same channel UUID, routing would be
-    /// ambiguous, so fail closed instead of delivering one community's audio
-    /// to the other. Control-path lookups always use [`Self::get`].
+    /// Only for datagrams from a pod on the release before the media envelope
+    /// named its community; remove it with that layout. If two active
+    /// communities use the same channel UUID, routing would be ambiguous, so
+    /// fail closed. Every other lookup uses [`Self::get`].
     pub fn get_unambiguous_by_channel(&self, channel_id: Uuid) -> Option<Arc<Room>> {
         let mut matches = self
             .rooms

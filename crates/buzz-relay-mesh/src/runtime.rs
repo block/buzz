@@ -36,7 +36,7 @@ use crate::peer::MeshPeer;
 use crate::registry::{ReadyRecord, ReadyRegistry};
 use crate::status::ConnectionState;
 use crate::telemetry;
-use crate::wire::{MeshStreamFrame, StreamHello, StreamRole};
+use crate::wire::{MeshStreamFrame, StreamHello, StreamRole, COMMUNITY_DATAGRAM_CAPABILITY};
 use crate::{InboundHandler, MeshDatagram, MeshError, MeshStream, RelayPeerTransport, RuntimeId};
 
 /// How often the reconcile loop rescans the registry and dials missing peers.
@@ -178,9 +178,19 @@ impl MeshRuntime {
 
 impl RelayPeerTransport for MeshRuntime {
     fn send_datagram(&self, to: RuntimeId, dgram: MeshDatagram) -> Result<(), MeshError> {
+        // Read per datagram, not once per connection: a record that is missing
+        // now may be there for the next frame.
+        let peer_reads_community = self
+            .inner
+            .membership
+            .live_peer_capability(to, COMMUNITY_DATAGRAM_CAPABILITY);
         let peers = self.inner.peers.read().expect("peer lock poisoned");
         let entry = peers.get(&to).ok_or(MeshError::PeerNotConnected(to))?;
-        entry.peer.send_datagram(&dgram)?;
+        // Leave the community out only for a peer known to be on the older
+        // release. Without a record, drop the frame: a peer that reads the
+        // community must never get a datagram without one.
+        let peer_reads_community = peer_reads_community.ok_or(MeshError::PeerRecordMissing(to))?;
+        entry.peer.send_datagram(&dgram, peer_reads_community)?;
         drop(peers);
         self.inner.membership.record_datagram_sent(to);
         Ok(())
@@ -737,6 +747,7 @@ mod tests {
     use super::*;
     use crate::gossip::GossipRecord;
     use crate::wire::{FencedHeader, Profile};
+    use crate::RelayMeshMembership;
 
     fn loopback_any() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
@@ -921,6 +932,19 @@ mod tests {
                 streams: StdMutex::new(Vec::new()),
             })
         }
+
+        async fn next_datagram(&self) -> (RuntimeId, MeshDatagram) {
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(got) = self.datagrams.lock().unwrap().pop() {
+                        return got;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("datagram should arrive")
+        }
     }
 
     impl InboundHandler for Arc<RecordingHandler> {
@@ -965,33 +989,81 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_datagram_reaches_inbound_handler() {
+    async fn transport_datagram_names_its_community_once_the_peer_can_read_it() {
         let (a, b) = connected_pair().await;
         let handler = RecordingHandler::new();
         b.set_inbound(Box::new(Arc::clone(&handler)));
 
         let dgram = MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
             fenced: fenced(b.local_runtime_id()),
             seq: 7,
             payload: vec![1, 2, 3],
         };
-        a.send_datagram(b.local_runtime_id(), dgram.clone())
-            .unwrap();
-
-        timeout(Duration::from_secs(5), async {
-            loop {
-                if !handler.datagrams.lock().unwrap().is_empty() {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let older_layout = MeshDatagram {
+            community_id: None,
+            ..dgram.clone()
+        };
+        for (advertised, expected) in [(false, older_layout), (true, dgram.clone())] {
+            if advertised {
+                b.membership().update_local(|record| {
+                    record
+                        .capabilities
+                        .push(COMMUNITY_DATAGRAM_CAPABILITY.to_string());
+                });
+                timeout(Duration::from_secs(5), async {
+                    while !a
+                        .membership()
+                        .peer_has_capability(b.local_runtime_id(), COMMUNITY_DATAGRAM_CAPABILITY)
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("gossip should carry the capability to a");
             }
-        })
-        .await
-        .expect("datagram should arrive");
-        let got = handler.datagrams.lock().unwrap();
-        assert_eq!(got[0].0, a.local_runtime_id());
-        assert_eq!(got[0].1, dgram);
-        drop(got);
+            a.send_datagram(b.local_runtime_id(), dgram.clone())
+                .unwrap();
+            let got = handler.next_datagram().await;
+            assert_eq!(got, (a.local_runtime_id(), expected));
+        }
+        a.shutdown();
+        b.shutdown();
+    }
+
+    /// A connection can outlive its membership record. The peer may read the
+    /// community, so it must not get a datagram without one: drop the frame. Once
+    /// the record is back, the next frame goes out and names its community.
+    #[tokio::test]
+    async fn transport_datagram_is_dropped_while_the_peer_record_is_missing() {
+        let (a, b) = connected_pair().await;
+        let handler = RecordingHandler::new();
+        b.set_inbound(Box::new(Arc::clone(&handler)));
+        let to = b.local_runtime_id();
+        let dgram = MeshDatagram {
+            community_id: Some(Uuid::from_u128(0xC0FFEE)),
+            fenced: fenced(to),
+            seq: 7,
+            payload: vec![1, 2, 3],
+        };
+        // No await from here to the send, so gossip cannot restore the record.
+        a.membership()
+            .mark_connection_state(to, ConnectionState::Disconnected);
+        assert_eq!(a.membership().prune_expired_at(u64::MAX), 1);
+        assert!(a.connected_peers().contains(&to));
+
+        let err = a.send_datagram(to, dgram.clone()).unwrap_err();
+        assert!(matches!(err, MeshError::PeerRecordMissing(id) if id == to));
+
+        let record = b.membership().update_local(|record| {
+            record
+                .capabilities
+                .push(COMMUNITY_DATAGRAM_CAPABILITY.to_string());
+        });
+        assert!(a.membership().apply_gossip_record(record));
+        a.send_datagram(to, dgram.clone()).unwrap();
+        let got = handler.next_datagram().await;
+        assert_eq!(got, (a.local_runtime_id(), dgram));
         a.shutdown();
         b.shutdown();
     }
@@ -1047,6 +1119,7 @@ mod tests {
             .send_datagram(
                 ghost,
                 MeshDatagram {
+                    community_id: Some(Uuid::from_u128(0xC0FFEE)),
                     fenced: fenced(ghost),
                     seq: 0,
                     payload: vec![],
@@ -1085,6 +1158,7 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             loop {
                 let dgram = MeshDatagram {
+                    community_id: Some(Uuid::from_u128(0xC0FFEE)),
                     fenced: fenced(b.local_runtime_id()),
                     seq: 1,
                     payload: vec![9],
