@@ -14,8 +14,9 @@ CREATE TABLE moderation_reports (
     target_event_id     BYTEA CHECK (target_event_id IS NULL OR length(target_event_id) = 32),
     target_pubkey       BYTEA CHECK (target_pubkey IS NULL OR length(target_pubkey) = 32),
     target_blob_sha256  BYTEA CHECK (target_blob_sha256 IS NULL OR length(target_blob_sha256) = 32),
-    -- Channel inferred from an in-tenant target event row, when resolvable.
-    channel_id          UUID,
+    -- Channel inferred from an in-tenant target event row, when resolvable;
+    -- the nil UUID (the home channel id) when there is none.
+    channel_id          UUID NOT NULL,
     -- NIP-56 report type: illegal|nudity|malware|spam|impersonation|profanity|other.
     report_type         TEXT NOT NULL,
     -- Reporter's optional free-text context (mod-queue-only; never public).

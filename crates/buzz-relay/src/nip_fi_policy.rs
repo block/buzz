@@ -161,28 +161,37 @@ pub(crate) async fn resolve(
         .policy_required(policy.community_id, policy.requires_nip_fi);
     Ok(Policy {
         community_id: policy.community_id,
-        mode: state
-            .config
-            .nip_fi
-            .effective_mode(policy.community_id, policy.requires_nip_fi),
+        mode: with_virtual_evidence(
+            state
+                .config
+                .nip_fi
+                .effective_mode(policy.community_id, policy.requires_nip_fi),
+            headers,
+        ),
         required: !global.is_off() && (policy_required || global.enforces()),
         policy_required,
         mapped: true,
     })
 }
 
+/// The mode for this request's evidence. See [`NipFiMode::with_virtual_evidence`].
+pub(crate) fn with_virtual_evidence(mode: NipFiMode, headers: &HeaderMap) -> NipFiMode {
+    mode.with_virtual_evidence(crate::nip_fi_core::presents_virtual_evidence(headers))
+}
+
 /// Preserve route-specific rejection ordering for an authoritative host miss.
 /// This is not admission: the full gate below still requires a mapped policy.
 pub(crate) async fn mode(state: &crate::state::AppState, headers: &HeaderMap) -> NipFiMode {
-    if state.config.nip_fi.mode.is_off() {
-        return state.config.nip_fi.mode;
+    let global = with_virtual_evidence(state.config.nip_fi.mode, headers);
+    if global.is_off() {
+        return global;
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
         return NipFiMode::unavailable();
     }
     match resolve(state, headers).await {
         Ok(policy) => configured_mode(state, policy),
-        Err(response) if response.status() == StatusCode::NOT_FOUND => state.config.nip_fi.mode,
+        Err(response) if response.status() == StatusCode::NOT_FOUND => global,
         Err(_) => NipFiMode::unavailable(),
     }
 }
@@ -245,8 +254,9 @@ pub(crate) async fn admission_mode(
     state: &crate::state::AppState,
     headers: &HeaderMap,
 ) -> Result<NipFiMode, Response<Body>> {
-    if state.config.nip_fi.mode.is_off() {
-        return Ok(state.config.nip_fi.mode);
+    let global = with_virtual_evidence(state.config.nip_fi.mode, headers);
+    if global.is_off() {
+        return Ok(global);
     }
     if state.config.nip_fi.mode.denies_unconditionally() {
         return Ok(NipFiMode::unavailable());
@@ -263,6 +273,9 @@ pub(crate) async fn admission_mode(
 }
 
 pub(crate) fn required_dependencies_ready(state: &crate::state::AppState) -> bool {
+    if state.config.nip_fi.is_virtual_only() {
+        return state.config.nip_fi.max_connection_lifetime().is_some();
+    }
     state.nip_fi_verifier.is_some()
         && state.nip_fi_deny_map.is_some()
         && state.config.nip_fi.max_connection_lifetime().is_some()
@@ -298,6 +311,29 @@ impl PolicySource for OptionalPolicy {
         async {
             Ok(Some(CommunityAuthPolicy {
                 community_id: uuid::Uuid::nil(),
+                requires_nip_fi: false,
+                policy_generation: 0,
+                require_relay_membership: false,
+            }))
+        }
+        .boxed()
+    }
+}
+
+/// An open, NIP-FI-optional policy for one community, so admission skips
+/// the members-only database read.
+#[cfg(test)]
+pub(crate) struct OpenPolicy(pub uuid::Uuid);
+#[cfg(test)]
+impl PolicySource for OpenPolicy {
+    fn lookup<'a>(
+        &'a self,
+        _host: &'a str,
+    ) -> BoxFuture<'a, Result<Option<CommunityAuthPolicy>, ()>> {
+        let community_id = self.0;
+        async move {
+            Ok(Some(CommunityAuthPolicy {
+                community_id,
                 requires_nip_fi: false,
                 policy_generation: 0,
                 require_relay_membership: false,

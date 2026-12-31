@@ -4,7 +4,7 @@ use super::{
     ClaimedMessage, DeliveryPage, DeliveryState, DeliverySummary, FanoutCommit, FanoutOutcome,
     FollowUp, ForwardOutcome, InsertOutcome, Integration, IntegrationSecret, IntegrationView,
     MessageCounts, MessageGroup, MessageKey, NewDelivery, Operation, OutboxStore, OwnedIntegration,
-    Store, StoreError,
+    Store, StoreError, VerifiedOwner, NO_THREAD_GROUP,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
@@ -45,6 +45,8 @@ pub struct StoredMessage {
     pub signed_event: Option<nostr::Event>,
     required_author: Option<nostr::PublicKey>,
     group: Option<MessageGroup>,
+    thread_group: Option<String>,
+    pub mentions: Vec<nostr::PublicKey>,
     position: i64,
     pub channel_id: Uuid,
     pub content: String,
@@ -77,6 +79,7 @@ struct MemoryState {
     secrets: HashMap<Uuid, Vec<IntegrationSecret>>,
     operations: HashMap<Uuid, AppliedOperation>,
     deliveries: HashMap<(Uuid, String), StoredDelivery>,
+    quotas: HashMap<Uuid, (i64, u32)>,
     messages: HashMap<MessageKey, StoredMessage>,
 }
 
@@ -85,6 +88,18 @@ impl MemoryState {
         self.bindings
             .iter()
             .find_map(|(agent, id)| (*id == integration_id).then_some(*agent))
+    }
+
+    /// Whether a thread reply to `id` can still get a root: the group has one,
+    /// or a queued message may yet become it.
+    fn thread_group_can_start(&self, id: &str) -> bool {
+        self.groups.get(id).is_some_and(|group| {
+            group.root_event_id.is_some()
+                || self.messages.values().any(|other| {
+                    other.state == DeliveryState::Queued
+                        && other.group.as_ref().is_some_and(|g| g.id == id)
+                })
+        })
     }
 
     fn message_counts(&self, integration_id: Uuid, delivery_id: &str) -> MessageCounts {
@@ -150,23 +165,25 @@ impl Store for MemoryStore {
         Ok(s.integrations.get(&id).cloned())
     }
 
-    async fn individual_source_agent(
+    async fn individual_binding(
         &self,
         id: Uuid,
         community: &str,
-    ) -> Result<Option<nostr::PublicKey>, StoreError> {
+    ) -> Result<Option<VerifiedOwner>, StoreError> {
         let s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
-        if s.integrations
-            .get(&id)
-            .is_some_and(|i| i.community_host == community)
-            && s.owners.contains_key(&id)
-        {
-            return Ok(s
-                .bindings
-                .iter()
-                .find_map(|(agent, bound)| (*bound == id).then_some(*agent)));
-        }
-        Ok(None)
+        let Some(&owner) = s.owners.get(&id).filter(|_| {
+            s.integrations
+                .get(&id)
+                .is_some_and(|i| i.community_host == community)
+        }) else {
+            return Ok(None);
+        };
+        Ok(s.bindings.iter().find_map(|(agent, bound)| {
+            (*bound == id).then_some(VerifiedOwner {
+                agent: *agent,
+                owner,
+            })
+        }))
     }
 
     async fn owned_integrations(
@@ -216,6 +233,7 @@ impl Store for MemoryStore {
             return Ok(false);
         }
         s.integrations.remove(&id);
+        s.quotas.remove(&id);
         s.secrets.remove(&id);
         s.owners.remove(&id);
         s.bindings.retain(|_, bound| *bound != id);
@@ -299,6 +317,9 @@ impl Store for MemoryStore {
             if s.bindings
                 .get(&r.agent)
                 .map_or(integration.is_some(), |id| *id != operation.integration_id)
+                || operation.recorded_owner().is_some_and(|recorded| {
+                    s.owners.get(&operation.integration_id) != Some(&recorded)
+                })
             {
                 return Ok(ApplyOutcome::BindingConflict);
             }
@@ -331,7 +352,11 @@ impl Store for MemoryStore {
         Ok(ApplyOutcome::Applied(applied))
     }
 
-    async fn insert_delivery(&self, delivery: NewDelivery) -> Result<InsertOutcome, StoreError> {
+    async fn admit_delivery(
+        &self,
+        delivery: NewDelivery,
+        per_minute: u32,
+    ) -> Result<InsertOutcome, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         if !s.integrations.contains_key(&delivery.integration_id) {
             return Ok(InsertOutcome::MissingIntegration);
@@ -348,6 +373,18 @@ impl Store for MemoryStore {
         if !valid_secret {
             return Ok(InsertOutcome::InvalidSecret);
         }
+        let minute = now.timestamp().div_euclid(60);
+        let quota = s
+            .quotas
+            .entry(delivery.integration_id)
+            .or_insert((minute, 0));
+        if quota.0 != minute {
+            *quota = (minute, 0);
+        }
+        if quota.1 >= per_minute {
+            return Ok(InsertOutcome::RateLimited);
+        }
+        quota.1 += 1;
         let key = (delivery.integration_id, delivery.delivery_id.clone());
         if s.deliveries.contains_key(&key) {
             return Ok(InsertOutcome::Duplicate);
@@ -412,15 +449,15 @@ impl Store for MemoryStore {
             .filter(|(_, d)| d.state == DeliveryState::Queued)
             .filter(|(_, d)| d.next_attempt_at.is_some_and(|at| at <= now))
             .filter(|((id, delivery_id), d)| {
-                s.integrations
-                    .get(id)
-                    .is_none_or(|i| i.config.expressions.group_key_expr.is_none())
-                    || !s.deliveries.iter().any(|((other, other_id), older)| {
-                        other == id
-                            && older.state == DeliveryState::Queued
-                            && (older.delivery.received_at, other_id)
-                                < (d.delivery.received_at, delivery_id)
-                    })
+                s.integrations.get(id).is_none_or(|i| {
+                    i.config.expressions.group_key_expr.is_none()
+                        && i.config.expressions.thread_key_expr.is_none()
+                }) || !s.deliveries.iter().any(|((other, other_id), older)| {
+                    other == id
+                        && older.state == DeliveryState::Queued
+                        && (older.delivery.received_at, other_id)
+                            < (d.delivery.received_at, delivery_id)
+                })
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -498,7 +535,18 @@ impl OutboxStore for MemoryStore {
                 delivery_id: delivery_id.to_owned(),
                 subscription_id: message.subscription_id,
             };
-            let (state, content, error) = initial_message_state(&message);
+            let (mut state, mut content, mut error) = initial_message_state(&message);
+            if state == DeliveryState::Queued
+                && message
+                    .thread_group
+                    .as_ref()
+                    .is_some_and(|id| !s.thread_group_can_start(id))
+            {
+                (state, content, error) =
+                    (DeliveryState::Failed, "", Some(NO_THREAD_GROUP.to_owned()));
+            }
+            let content = content.to_owned();
+            let queued = state == DeliveryState::Queued;
             let group = message
                 .group
                 .clone()
@@ -512,9 +560,11 @@ impl OutboxStore for MemoryStore {
                 signed_event: None,
                 required_author,
                 group,
+                thread_group: message.thread_group.filter(|_| queued),
+                mentions: if queued { message.mentions } else { Vec::new() },
                 position,
                 channel_id: message.channel_id,
-                content: content.to_owned(),
+                content,
                 data: message
                     .data
                     .as_deref()
@@ -542,11 +592,36 @@ impl OutboxStore for MemoryStore {
         limit: usize,
     ) -> Result<Vec<ClaimedMessage>, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
+        let stuck: Vec<MessageKey> = s
+            .messages
+            .iter()
+            .filter(|(_, m)| m.state == DeliveryState::Queued)
+            .filter(|(_, m)| m.next_attempt_at.is_some_and(|at| at <= now))
+            .filter(|(_, m)| {
+                m.thread_group
+                    .as_ref()
+                    .is_some_and(|id| !s.thread_group_can_start(id))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in stuck {
+            if let Some(row) = s.messages.get_mut(&key) {
+                row.state = DeliveryState::Failed;
+                row.completed_at = Some(now);
+                row.next_attempt_at = None;
+                row.last_error = Some(NO_THREAD_GROUP.to_owned());
+            }
+        }
         let mut due: Vec<(Option<DateTime<Utc>>, MessageKey)> = s
             .messages
             .iter()
             .filter(|(_, m)| m.state == DeliveryState::Queued)
             .filter(|(_, m)| m.next_attempt_at.is_some_and(|at| at <= now))
+            .filter(|(_, m)| {
+                m.thread_group
+                    .as_ref()
+                    .is_none_or(|id| s.groups.get(id).is_some_and(|g| g.root_event_id.is_some()))
+            })
             .filter(|(_, m)| {
                 m.group.as_ref().is_none_or(|MessageGroup { id, action }| {
                     let blocked = s.messages.values().any(|other| {
@@ -574,13 +649,26 @@ impl OutboxStore for MemoryStore {
             else {
                 continue;
             };
-            let follow_up = s.messages[&key].group.as_ref().and_then(|group| {
-                let root_event_id = s.groups[&group.id].root_event_id.clone()?;
-                Some(FollowUp {
-                    action: group.action,
-                    root_event_id,
-                })
-            });
+            let stored = &s.messages[&key];
+            let follow_up = match (&stored.thread_group, &stored.group) {
+                (Some(id), _) => match s.groups[id].root_event_id.clone() {
+                    Some(root_event_id) => Some(FollowUp {
+                        action: super::GroupKeyAction::ReplyInThread,
+                        root_event_id,
+                    }),
+                    None => continue,
+                },
+                (None, Some(group)) => {
+                    s.groups[&group.id]
+                        .root_event_id
+                        .clone()
+                        .map(|root_event_id| FollowUp {
+                            action: group.action,
+                            root_event_id,
+                        })
+                }
+                (None, None) => None,
+            };
             let source_agent = s.source_agent(key.integration_id);
             let Some(row) = s.messages.get_mut(&key) else {
                 continue;
@@ -593,6 +681,7 @@ impl OutboxStore for MemoryStore {
                 signed_event: row.signed_event.clone(),
                 required_author: row.required_author.or(source_agent),
                 follow_up,
+                mentions: row.mentions.clone(),
                 community_host: host,
                 channel_id: row.channel_id,
                 content: row.content.clone(),
@@ -631,14 +720,14 @@ impl OutboxStore for MemoryStore {
         message: &ClaimedMessage,
         outcome: ForwardOutcome,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let mut s = self.0.lock().map_err(|_| StoreError::Unavailable(None))?;
         let Some(row) = s.messages.get_mut(&message.key).filter(|row| {
             row.state == DeliveryState::Queued
                 && row.attempts == message.attempts
                 && row.signed_at.is_some()
         }) else {
-            return Ok(());
+            return Ok(false);
         };
         match outcome {
             ForwardOutcome::Accepted { event_id } => {
@@ -685,7 +774,7 @@ impl OutboxStore for MemoryStore {
                 row.last_error = Some(storable(&error));
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -693,6 +782,14 @@ impl MemoryStore {
     /// Test seam: the stored message row.
     pub fn message(&self, key: &MessageKey) -> Option<StoredMessage> {
         self.0.lock().ok()?.messages.get(key).cloned()
+    }
+
+    /// Test seam: forget every message group, as retention does once a group
+    /// is old and has nothing queued.
+    pub fn expire_groups(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.groups.clear();
+        }
     }
 
     /// Test seam: the stored delivery row, payload included.

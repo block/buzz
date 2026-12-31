@@ -71,7 +71,7 @@ Clients show which agents are in a channel and where they can post, and may have
 
 ## Status
 
-Guests are read-only today, and the relay won't make a private channel open unless only the sender and their own agents were ever in it. Everything else is still to build. Channels stay unclassified until rule 1 covers every read path: events, audio, media, search and Git. Agents stay uncleared until rule 2 and profile approval cover every write path: events, audio, Git and the actions workflows take. Every rule only refuses, and if enforcement is turned off, classified channels fail closed: nobody reads them, and cleared agents can't write. Wire formats belong in the NIPs that own agent identity.
+Guests are read-only today, and writers (a write-only role for integrations that post into a private channel) are the opposite: they post chat, replies and reactions but read nothing, so a leaked integration key cannot read what the channel holds. The relay won't make a private channel open unless only the sender and their own agents were ever in it. Everything else is still to build. Channels stay unclassified until rule 1 covers every read path: events, audio, media, search and Git. Agents stay uncleared until rule 2 and profile approval cover every write path: events, audio, Git and the actions workflows take. Every rule only refuses, and if enforcement is turned off, classified channels fail closed: nobody reads them, and cleared agents can't write. Wire formats belong in the NIPs that own agent identity.
 
 ---
 

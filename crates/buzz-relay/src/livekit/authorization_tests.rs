@@ -134,6 +134,10 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
         (Some("member"), None, true),
         (Some("member"), Some("member"), true),
         (Some("member"), Some("guest"), false),
+        // A writer may post chat only, never speak.
+        (Some("member"), Some("writer"), false),
+        (Some("writer"), None, false),
+        (Some("writer"), Some("member"), false),
         (Some("guest"), None, false),
         (Some("guest"), Some("member"), false),
         (None, Some("member"), false),
@@ -193,6 +197,8 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
         (f.child, "recreate"),
         (f.parent, "guest"),
         (f.child, "guest"),
+        // The auto-add must not promote a writer added since the pre-check.
+        (f.child, "writer"),
         (f.parent, "archive"),
         (f.child, "archive"),
         (f.child, "admin_adds"),
@@ -223,7 +229,7 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
             .unwrap()
             .unwrap();
         match change {
-            "guest" => f.role(scope, &f.actor, Some("guest")).await,
+            "guest" | "writer" => f.role(scope, &f.actor, Some(change)).await,
             "archive" => {
                 sqlx::query(
                     "UPDATE channels SET archived_at=NOW() WHERE community_id=$1 AND id=$2",
@@ -278,7 +284,7 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
         );
         assert_eq!(
             f.member().await,
-            scope == f.child && change == "guest",
+            scope == f.child && matches!(change, "guest" | "writer"),
             "failed auto-add must roll back, preserving an external writer"
         );
     }
@@ -349,6 +355,17 @@ impl Fixture {
         body: Value,
         tag: Option<&str>,
     ) -> (StatusCode, Value) {
+        Self::evidence_request(state, host, channel, key, body, tag, "Bearer a.b.c").await
+    }
+    async fn evidence_request(
+        state: Arc<crate::state::AppState>,
+        host: String,
+        channel: Uuid,
+        key: Keys,
+        body: Value,
+        tag: Option<&str>,
+        evidence: &str,
+    ) -> (StatusCode, Value) {
         use axum::{
             body::{to_bytes, Body},
             http::Request,
@@ -360,7 +377,7 @@ impl Fixture {
         let mut request = Request::post(path)
             .header("host", host)
             .header("authorization", signed)
-            .header(buzz_auth::CLIENT_ATTACHED_HEADER, "Bearer a.b.c");
+            .header(buzz_auth::CLIENT_ATTACHED_HEADER, evidence);
         if let Some(tag) = tag {
             request = request.header("x-auth-tag", tag);
         }
@@ -375,6 +392,84 @@ impl Fixture {
             serde_json::from_slice(&body)
                 .unwrap_or_else(|_| json!({"body": String::from_utf8_lossy(&body)})),
         )
+    }
+    /// Enforce NIP-FI with this community's allowlist as its only issuer.
+    async fn allowlist(&mut self) {
+        let config = Arc::make_mut(&mut Arc::make_mut(&mut self.state).config);
+        config.nip_fi.mode = buzz_auth::NipFiMode::Enforce;
+        config.nip_fi.source = crate::nip_fi_config::CommunitySource::Database;
+        assert!(config.nip_fi.is_virtual_only());
+        let scope = buzz_db::Scope::Home(self.community);
+        let _ = self
+            .state
+            .db
+            .add_relay_member(
+                scope,
+                &self.creator.public_key().to_hex(),
+                "admin",
+                None,
+                &self.creator,
+            )
+            .await
+            .unwrap();
+        self.state
+            .db
+            .set_nip_fi_allowlist_enabled(scope, &self.host, true)
+            .await
+            .unwrap()
+            .expect("community host");
+    }
+    /// Add `key` to the allowlist, or remove it.
+    async fn list(&self, key: &Keys, add: bool) {
+        let (_, outcome) = self
+            .state
+            .db
+            .mutate_nip_fi_allowlist(
+                buzz_db::Scope::Home(self.community),
+                &self.creator.public_key().to_bytes(),
+                &key.public_key().to_bytes(),
+                &Keys::generate().public_key().to_bytes(),
+                chrono::Utc::now().timestamp() as u64,
+                add,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
+            ),
+            "{outcome:?}"
+        );
+    }
+    /// Join as the actor on its own allowlist grant, or on `owner`'s.
+    fn allowlisted_join(
+        &self,
+        owner: Option<&Keys>,
+    ) -> impl std::future::Future<Output = (StatusCode, Value)> + Send + 'static {
+        let audience = format!("https://{}", self.host);
+        let now = chrono::Utc::now().timestamp() as u64;
+        let event = match owner {
+            None => {
+                buzz_auth::build_self_virtual_assertion_event(&self.actor, &audience, now, now + 60)
+            }
+            Some(owner) => buzz_auth::build_delegated_virtual_assertion_event(
+                &self.actor,
+                owner,
+                &audience,
+                now,
+                now + 60,
+                &buzz_auth::default_delegation_conditions(now + 3600),
+            ),
+        }
+        .unwrap();
+        let evidence = buzz_auth::encode_virtual_assertion_header(&event).unwrap();
+        let (state, host, key) = (self.state.clone(), self.host.clone(), self.actor.clone());
+        let (parent, child) = (self.parent, self.child);
+        async move {
+            let body = json!({"op":"join","parent_channel_id":parent});
+            Self::evidence_request(state, host, child, key, body, None, &evidence).await
+        }
     }
     async fn with_fi(&self) -> (StatusCode, Value) {
         Self::fi_join(
@@ -770,6 +865,113 @@ async fn http_agent_requires_its_token_owner_and_never_falls_back_to_human() {
                 .await
                 .unwrap());
         }
+    }
+}
+
+/// A seat admitted by the community allowlist stands on that exact grant: the
+/// signer's own, or the delegating owner's for an agent.
+/// Mutations: dropping `lock_current` from the mint admits the raced removal;
+/// dropping the sweep's grant read keeps the removed and regranted seats.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_allowlist_removal_refuses_the_mint_and_evicts_the_seat() {
+    for delegated in [false, true] {
+        let mut f = Fixture::new().await;
+        let owner = Keys::generate();
+        let listed = if delegated { &owner } else { &f.actor }.clone();
+        let delegator = delegated.then_some(&owner);
+        for channel in [f.parent, f.child] {
+            f.role(channel, &f.actor, Some("member")).await;
+            f.role(channel, &owner, Some("member")).await;
+        }
+        f.allowlist().await;
+        assert_eq!(
+            f.allowlisted_join(delegator).await.0,
+            StatusCode::FORBIDDEN,
+            "delegated={delegated}: unlisted"
+        );
+        f.list(&listed, true).await;
+        let (status, response) = f.allowlisted_join(delegator).await;
+        assert_eq!(status, StatusCode::OK, "delegated={delegated}: {response}");
+        let claims = jsonwebtoken::decode::<Value>(
+            response["grant"]["token"].as_str().unwrap(),
+            &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+            &jsonwebtoken::Validation::default(),
+        )
+        .unwrap()
+        .claims;
+        let room = response["grant"]["room"].as_str().unwrap().to_owned();
+        let seat = livekit_protocol::ParticipantInfo {
+            identity: response["grant"]["identity"].as_str().unwrap().into(),
+            attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+            permission: Some(livekit_protocol::ParticipantPermission::default()),
+            ..Default::default()
+        };
+        let evicted = async |fi: &str| {
+            let mut seat = seat.clone();
+            seat.attributes.insert("buzz.fi".into(), fi.into());
+            f.mock
+                .rooms
+                .lock()
+                .unwrap()
+                .insert(room.clone(), vec![seat]);
+            f.mock.control.sweep(&f.state).await.unwrap();
+            !std::mem::take(&mut *f.mock.removed.lock().unwrap()).is_empty()
+        };
+        let fi = seat.attributes["buzz.fi"].clone();
+        let (ungranted, generation) = fi.rsplit_once(" grant:").expect("grant field");
+        assert_eq!(
+            ungranted.split(' ').count(),
+            2 + usize::from(delegated),
+            "{fi}"
+        );
+        assert!(!evicted(&fi).await, "delegated={delegated}: current grant");
+        for bad in [
+            ungranted.to_owned(),
+            format!("{ungranted} grant:"),
+            format!("{ungranted} grant:0{generation}"),
+            format!("{ungranted} {generation}"),
+            format!("{fi} extra"),
+            format!("{fi} grant:{generation}"),
+            // A grant never vouches for a JWT issuer's seat.
+            fi.replacen(fi.split(' ').next().unwrap(), "test-issuer", 1),
+        ] {
+            assert!(evicted(&bad).await, "delegated={delegated}: {bad}");
+        }
+
+        // The list drops the key after admission, before the mint commits.
+        let (arrived, release) =
+            crate::nip_fi_test_hooks::huddle_membership_lock_hook::arm(f.community);
+        let joining = tokio::spawn(f.allowlisted_join(delegator));
+        tokio::time::timeout(Duration::from_secs(10), arrived)
+            .await
+            .unwrap()
+            .unwrap();
+        let before = f.mock.control.trace_steps.lock().unwrap().len();
+        f.list(&listed, false).await;
+        release.notify_one();
+        let (status, response) = tokio::time::timeout(Duration::from_secs(10), joining)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "delegated={delegated}: {response}"
+        );
+        assert_eq!(
+            f.mock.control.trace_steps.lock().unwrap().len(),
+            before,
+            "refusal must mint nothing"
+        );
+
+        assert!(evicted(&fi).await, "delegated={delegated}: removed grant");
+        f.list(&listed, true).await;
+        assert!(
+            evicted(&fi).await,
+            "delegated={delegated}: a regrant never revives the old seat"
+        );
+        assert_eq!(f.allowlisted_join(delegator).await.0, StatusCode::OK);
     }
 }
 

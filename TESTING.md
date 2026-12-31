@@ -131,7 +131,7 @@ you need to lock it down.
 > buzz-relay
 > ```
 >
-> **In your working / CLI terminal** (for steps 4+ and the ACP harness):
+> **In your working / CLI terminal** (for steps 4+):
 > ```bash
 > export BUZZ_RELAY_URL=http://localhost:3030    # CLI target
 > # verify the relay on the overridden ports:
@@ -199,13 +199,22 @@ all serving pods and retain it on compatible rollbacks; rolling back to a versio
 without this setting's enforcement restores legacy acceptance until natural expiry.
 This change does not choose or deploy a cutoff.
 
-The historical maintenance companion must be separately reviewed and approved
+The historical invitation repair script must be reviewed and approved
 **before deploying this core change**. Both steps belong to the same controlled
 rollout: leaving unrepaired rows serving indefinitely would extend historical
 restriction rejection until their repair. Migration 0075 is schema-only: it adds
 `revoked_at` and `legacy_admission` without rewriting existing invite rows.
 Reconcile any previously applied invitation migration version with the schema
-and migration history before applying it.
+and migration history before applying it. Migration 0075 is the repair's
+minimum schema prerequisite, not a complete current-relay upgrade. Before
+deploying the current relay, apply through the latest migration, following
+all applicable index-prebuild procedures in [docs/database.md](docs/database.md),
+including [artifact sync](docs/artifact-sync-deployment.md) and
+[profile search](docs/profile-search.md#deployment).
+Before migration `20261210222000`, complete the `moderation.home_channel.v1`
+backfill and verify that `check-moderation-home-channel-ready.sql` exits
+successfully with `completed|0|0`. See the stop procedure in the
+[Helm upgrade guide](deploy/charts/buzz/README.md#upgrades).
 
 There is no invitation-maintenance feature switch. Operators must prevent
 invitation mint/claim, ban lifts, and **new timeout/mute restrictions** throughout
@@ -228,11 +237,59 @@ invitation admission paused, using the same traffic/writer controls if needed.
 It also requires `BUZZ_AUTO_MIGRATE` off: with auto-migration on (the Helm
 default), the old binary fails at startup with SQLx `VersionMissing(75)`. See
 [docs/database.md](docs/database.md) Rule 5.
+Before running the repair, capture an operator-approved snapshot of candidate
+invitation IDs, community IDs, `revoked_at` and `legacy_admission`. Revocation is
+permanent; retain the snapshot for audit and any separately reviewed recovery.
+The repair does not provide an automatic rollback.
+If relay instances stay up, invitation retention can remove invites that
+expired or were revoked more than 30 days ago between snapshots. Use the
+maintenance window above if verification requires every snapshotted ID to
+remain present.
+
+Run the approved historical invitation repair script with the operator command:
+
+```bash
+psql -X -v ON_ERROR_STOP=1 -f scripts/maintenance/backfill_invite_revocations.sql
+```
+
+Run it as a top-level script, outside any caller transaction. The operator role
+needs database `TEMP` privilege for the session-local restriction-policy view. The final query
+must report `0` unrepaired invites in active communities. Run it twice; the
+second run must keep zero and leave revocation timestamps and markers unchanged.
+The default two-minute statement timeout covers the entire repair invocation,
+not each batch. A timeout preserves committed batches, rolls back the current
+batch and skips the final query; it is not a successful zero check. Keep the
+same writer controls in place and rerun. A `lock_timeout` stop likewise keeps
+committed batches; resolve lock contention and rerun under the same controls.
+Each run walks forward within each community; a restart begins a new walk.
+If the invocation exhausts its budget, pass a larger finite budget, for example
+`psql -X -v ON_ERROR_STOP=1 -v invite_repair_timeout=10min -f scripts/maintenance/backfill_invite_revocations.sql`.
+Review fenced communities separately and keep their admission closed until they
+can be repaired under the same controls.
+
+Use a **fresh disposable database through migration 0074**, the complete
+pre-change schema including channel join roles, for upgrade testing. Do not reuse
+an older database that applied an invitation migration under an earlier number
+or a different 0075 checksum; reconcile it separately without resetting a user's
+database. Seed legacy links for a restricted issuer and an unrelated issuer;
+lift the first restriction before upgrade. Apply schema-only 0075 and confirm it rewrites no invite rows. Before
+repair, signed claims reject historical legacy candidates lazily. Run the actual
+repair script twice, checking selective revocation, cleared markers, zero
+remaining active-community legacy rows and idempotence. The populated automated
+fixtures also exercise real `bin/pgschema apply --file schema/schema.sql`, then
+`scripts/reconcile-schema-after-pgschema.sql` twice, for outcome parity.
+
+After repair, a newly applied timeout/mute must temporarily block claims without
+durable revocation; after expiry the same link works. Ban via the authorized
+owner path and verify permanent rejection, even after unban and relay restart.
+A fresh replacement minted by an unrestricted issuer must work. Include current
+owner restrictions, noncanonical issuers, community/deletion fences, and the
+marker-clearing lock-serialization tests in the full PostgreSQL lane.
+
 Legacy owner attribution uses the agent's currently recorded
-`agent_owner_pubkey`; deleting an owner user row out of band clears that link
-through its foreign key, so a later repair cannot recover the former
-relationship. Reconcile before any external user-row cleanup that could erase
-this provenance.
+`agent_owner_pubkey`; a later repair cannot recover a former relationship
+once cleanup clears that link. Reconcile before any external user-row or
+owner-link cleanup that could erase this provenance.
 
 ### 4. Smoke test the CLI against the relay
 
@@ -341,6 +398,7 @@ out of the box with `just setup` or `just relay`. Common overrides:
 | `BUZZ_DRAIN_JITTER_MS`          | `0` (off)                   | Per-connection upper bound, in ms, for the random delay before each live WebSocket gets its `1012 Service Restart` close on graceful shutdown. `0` closes every socket at once (the previous behavior). A positive value spreads closes uniformly over `[1, value]` ms to avoid a reconnect thundering herd on rolling deploys. Values above `20000` are capped to `20000` (`MAX_DRAIN_JITTER_MS`) to leave close-frame delivery headroom under the relay's 30s hard-drain timeout. Empty or whitespace-only is treated as unset (off); a non-integer fails startup loudly. |
 | `BUZZ_AUDIT_ENABLED`            | `true`                      | Tamper-evident event/media audit log. Set `false`/`0`/`off` to skip its DB pool and writes. Does not disable the separate moderation audit trail. |
 | `BUZZ_GROUPS_ENABLED`           | `true`                      | Group creation (`channel_type = group`, NOSTR.md Groups). Set `false` to refuse group creates and leave `buzz-groups` out of NIP-11; existing groups keep every group rule. |
+| `BUZZ_MENTIONABLE_GROUPS`       | `false`                     | Mentionable groups (NOSTR.md Groups). Set `true` to let owners and admins turn a group's `mentionable` on. |
 | `BUZZ_WORKFLOW_AGENT_MENTIONS`  | `any`                       | `owner` turns on owner-only agent mentions: only runs the owner or a timer started can direct agents. Any value other than `any` or `owner` fails startup. See [docs/operator-workflow-agent-mentions.md](docs/operator-workflow-agent-mentions.md). |
 | `BUZZ_AUTO_MIGRATE`             | `false`                     | Opt in with `true`/`1`/`yes`/`on` to run embedded SQLx migrations on relay startup |
 | `RELAY_OWNER_PUBKEY`              | unset                       | Bootstrapped as `owner` in `relay_members` at first start |
@@ -368,7 +426,4 @@ CLI-side, only two matter for testing:
 | `auth_error: BUZZ_AUTH_TAG verification failed … signature verification failed` | A stale `BUZZ_AUTH_TAG` inherited from a parent shell. The local dev relay rejects it. | `unset BUZZ_AUTH_TAG` (see the scrub block in step 1) |
 | `auth-required: verification failed` on a closed relay | NIP-OA attestation needed | Set `BUZZ_AUTH_TAG` to the owner-issued JSON, or relax `BUZZ_REQUIRE_RELAY_MEMBERSHIP` |
 | `channels list` empty after `channels create` | The CLI doesn't echo the channel UUID; use the filter shown in step 4 | Or `POST /query` with `{"kinds":[39002]}` |
-| ACP agent ignores all events | `BUZZ_ACP_RESPOND_TO=owner-only` (default) with no owner configured | Set `BUZZ_ACP_RESPOND_TO=anyone` for testing |
-| ACP logs `discovered 0 channel(s)` / `no channel subscriptions resolved` | Agent identity isn't a member of any channel | `buzz channels add-member --channel "$CHANNEL" --pubkey "$AGENT_PUBKEY" --role member` from another identity |
-| `GOOSE_MODE` warning, agent hangs | Not set | `export GOOSE_MODE=auto` |
 | Tests pass locally but CI fails | Forgot to run `just ci` | `just ci` runs the gate (fmt, clippy, unit tests, web build) |

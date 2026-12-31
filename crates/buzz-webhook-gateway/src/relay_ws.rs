@@ -61,6 +61,14 @@ impl RelaySession {
         })
     }
 
+    /// Keep one shared route available for membership checks and delivery recovery.
+    pub(crate) fn live_subscription_limit(&self) -> usize {
+        match self.transport {
+            Transport::Local(_) => 1_024,
+            Transport::Remote(_) => shared::CAPACITY - 1,
+        }
+    }
+
     /// Send a subscription with raw Nostr filter objects.
     pub async fn request(&mut self, id: &str, filters: Vec<Value>) -> Result<(), WsClientError> {
         match &mut self.transport {

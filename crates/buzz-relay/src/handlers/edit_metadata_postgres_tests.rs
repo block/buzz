@@ -726,7 +726,7 @@ async fn resend_validated_after_the_first_commit_is_a_duplicate() {
             .await
             .unwrap_or_else(|e| panic!("archived={value}: resend refused in validation: {e}"));
         let (_, inserted) =
-            crate::handlers::side_effects::persist_edit_metadata(&tenant, &event, &state)
+            crate::handlers::side_effects::persist_edit_metadata(&tenant, &event, &state, false)
                 .await
                 .expect("resend write");
         assert!(

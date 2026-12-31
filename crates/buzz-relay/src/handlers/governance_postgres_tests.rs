@@ -346,35 +346,46 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
     let alternate = "0".repeat(40);
     let mut evidence = subject.clone();
     let mut statements = Vec::new();
-    for (seq, signer, base, issuer) in [
-        (1, &keys, &subject.base, "person"),
-        (2, &keys, &subject.base, "agent"),
-        (3, &keys, &alternate, "person"),
-        (4, &outsider, &subject.base, "person"),
+    for (signer, base, issuer) in [
+        (&keys, &subject.base, "person"),
+        (&keys, &subject.base, "agent"),
+        (&keys, &alternate, "person"),
+        (&outsider, &subject.base, "person"),
     ] {
         evidence.base.clone_from(base);
-        statements.push((seq, signer, evidence.clone(), issuer));
+        statements.push((signer, evidence.clone(), issuer));
     }
-    for (seq, signer, passed) in [(5, &keys, false), (6, &outsider, true)] {
+    for (signer, passed) in [(&keys, false), (&outsider, true)] {
         evidence.body = EvidenceBody::Check {
             name: "ci".into(),
             passed,
         };
         evidence.git_ref = "refs/heads/other".into();
-        statements.push((seq, signer, evidence.clone(), "client"));
+        statements.push((signer, evidence.clone(), "client"));
     }
-    for (seq, signer, evidence, issuer) in statements {
-        sqlx::query(
-            "INSERT INTO audit_log (community_id,seq,hash,action,actor_pubkey,detail)
-                    VALUES ($1,100000+$2,decode(md5($2::int::text),'hex'),'git_evidence',$3,$4)",
+    // Write through the production audit path: the relay's own audit worker
+    // appends to this community's chain while the fixture runs.
+    let mut seqs = Vec::new();
+    for (signer, evidence, issuer) in statements {
+        let mut tx = state
+            .db
+            .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+            .await
+            .unwrap();
+        let entry = buzz_audit::AuditService::log_in_transaction(
+            &mut tx,
+            buzz_audit::NewAuditEntry {
+                community_id: tenant.community(),
+                action: buzz_audit::AuditAction::GitEvidence,
+                actor_pubkey: Some(signer.public_key().to_bytes().to_vec()),
+                object_id: None,
+                detail: serde_json::json!({"evidence":evidence,"issuer":issuer}),
+            },
         )
-        .bind(tenant.community().as_uuid())
-        .bind(seq)
-        .bind(signer.public_key().to_bytes().to_vec())
-        .bind(serde_json::json!({"evidence":evidence,"issuer":issuer}))
-        .execute(state.db.pool())
         .await
         .unwrap();
+        tx.commit().await.unwrap();
+        seqs.push(entry.seq);
     }
     let mut tx = state
         .db
@@ -398,7 +409,7 @@ async fn decision_evidence_ignores_untrusted_checks_and_superseded_issuer_facts(
         .unwrap();
     assert_eq!(
         rows.iter().map(|r| r.seq).collect::<Vec<_>>(),
-        [100003, 100005]
+        [seqs[2], seqs[4]]
     );
 }
 

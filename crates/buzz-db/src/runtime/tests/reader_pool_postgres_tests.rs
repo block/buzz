@@ -261,6 +261,65 @@ async fn routed_read_proof_times_out_to_writer_on_unresponsive_reader() {
     locker.close().await.ok();
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres"]
+async fn preview_membership_releases_reader_while_heartbeat_is_locked() {
+    let (db, scratch) = same_db_reader("preview_proof", 1).await;
+    let reader = db.read_pool.as_ref().unwrap();
+    db.read_pool_boot_ping_for_tests().await;
+    const SESSION: &str = "SELECT pg_backend_pid(), current_setting('statement_timeout')";
+    let before: (i32, String) = sqlx::query_as(SESSION).fetch_one(reader).await.unwrap();
+    let mut locker = sqlx::PgConnection::connect(scratch.url()).await.unwrap();
+    let mut lock = locker.begin().await.unwrap();
+    sqlx::query("LOCK TABLE replica_heartbeat IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+
+    let actor = "ab".repeat(32);
+    let scope = Scope::Home(CommunityId::from_uuid(Uuid::new_v4()));
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    let membership = crate::with_request_deadline(deadline, db.is_relay_member(scope, &actor));
+    let blocked = async {
+        loop {
+            if sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+                .bind(before.0)
+                .fetch_one(&mut *lock)
+                .await
+                .unwrap()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let (result, observed) = tokio::join!(membership, tokio::time::timeout_at(deadline, blocked));
+    observed.expect("membership must attempt the locked replica proof");
+    // The request timer may win the race with writer fallback.
+    if let Ok(result) = result {
+        assert!(!result.unwrap());
+    }
+    // SQLx may retire the cancelled connection. Allow the release check
+    // to finish before the pool's short checkout timeout starts.
+    let after: (i32, String) = tokio::time::timeout(Duration::from_millis(750), async {
+        while reader.size() != 0 && reader.num_idle() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        sqlx::query_as(SESSION).fetch_one(reader).await.unwrap()
+    })
+    .await
+    .expect("the sole reader must answer before the heartbeat is unlocked");
+    assert_eq!(after.1, before.1);
+    assert!(
+        !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(before.0)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap()
+    );
+    lock.rollback().await.unwrap();
+}
+
 /// Route decisions keyed by `(decision, reason)`, zero counts dropped.
 type Routes = std::collections::HashMap<(String, String), u64>;
 
@@ -451,6 +510,27 @@ async fn an_unresponsive_replica_is_not_replaced_by_the_writer() {
     locker.close().await.ok();
 }
 
+/// Stop polling the live read as soon as it yields without its permit.
+/// The fixture has already recorded the required beat, so the live read
+/// takes the permit before its first reader proof.
+async fn wait_for_live_history_backoff(
+    db: &Db,
+    mut read: std::pin::Pin<&mut impl std::future::Future>,
+) {
+    std::future::poll_fn(|cx| {
+        assert!(
+            read.as_mut().poll(cx).is_pending(),
+            "live history finished without yielding its permit during backoff"
+        );
+        if db.history_reads.available() == 0 {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+}
+
 /// A reader session that has not replayed the beat the fence recorded is
 /// retried, releasing its history permit between attempts, and is served
 /// once it catches up; one that never does is refused. Meanwhile an ordinary
@@ -482,25 +562,22 @@ async fn a_lagging_reader_is_retried_without_holding_its_permit() {
 
     // It never catches up: refused, and an ordinary history read during the
     // retries is still admitted.
-    let ordinary = async {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    let live = live_history_read(&db, confirmed);
+    tokio::pin!(live);
+    wait_for_live_history_backoff(&db, live.as_mut()).await;
+    // Keep the live read parked in backoff while the ordinary read uses its
+    // permit. A separate task keeps the ordinary read out of live's recorder.
+    let ordinary_db = db.clone();
+    tokio::spawn(async move {
         let query = EventQuery::for_community(CommunityId::from_uuid(Uuid::new_v4()));
-        let mut admitted = 0;
-        for _ in 0..5 {
-            let start = Instant::now();
-            db.query_events_routed(query.scope(), "ordinary_probe", &query)
-                .await
-                .expect("ordinary read admitted");
-            assert!(
-                start.elapsed() < Duration::from_millis(100),
-                "the ordinary read did not wait out the live read's retries"
-            );
-            admitted += 1;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        admitted
-    };
-    let ((result, routes), admitted) = tokio::join!(live_history_read(&db, confirmed), ordinary);
+        ordinary_db
+            .query_events_routed(query.scope(), "ordinary_probe", &query)
+            .await
+    })
+    .await
+    .expect("ordinary read task")
+    .expect("ordinary read admitted");
+    let (result, routes) = live.await;
     let err = result.expect_err("refused");
     assert!(err.is_live_history_unavailable(), "{err:?}");
     assert_eq!(
@@ -511,24 +588,19 @@ async fn a_lagging_reader_is_retried_without_holding_its_permit() {
         routes.keys().all(|(decision, _)| decision != "writer"),
         "nothing on the writer: {routes:?}"
     );
-    assert_eq!(admitted, 5);
-
     // It catches up during the retries: served by the replica.
     let confirmed = Instant::now();
     let caught_up = token + lead + 1;
     db.fence().record(caught_up, epoch, Instant::now(), wall);
-    let replay = {
-        let pool = db.pool.clone();
-        async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            sqlx::query("UPDATE replica_heartbeat SET token = $1 WHERE id = 1")
-                .bind(caught_up)
-                .execute(&pool)
-                .await
-                .expect("replay the beat");
-        }
-    };
-    let ((result, routes), ()) = tokio::join!(live_history_read(&db, confirmed), replay);
+    let live = live_history_read(&db, confirmed);
+    tokio::pin!(live);
+    wait_for_live_history_backoff(&db, live.as_mut()).await;
+    sqlx::query("UPDATE replica_heartbeat SET token = $1 WHERE id = 1")
+        .bind(caught_up)
+        .execute(&db.pool)
+        .await
+        .expect("replay the beat");
+    let (result, routes) = live.await;
     result.expect("served once the reader caught up");
     assert_eq!(routes, only("replica", "sent_since"));
 }

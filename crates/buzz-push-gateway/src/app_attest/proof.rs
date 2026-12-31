@@ -11,10 +11,14 @@ use aws_lc_rs::{
     signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rustls_pki_types::UnixTime;
+use std::time::Duration;
 
 pub(super) struct Enrollment {
     pub key_id: Vec<u8>,
     pub public_key: [u8; 65],
+    /// The leaf's notAfter, when it had passed at verification time.
+    pub expired_at: Option<i64>,
     pub flags: u8,
     pub properties: ClientProperties,
 }
@@ -40,6 +44,7 @@ pub(super) fn enroll(
     key_id: &str,
     root_pem: &[u8],
     development: bool,
+    now: i64,
 ) -> Result<Enrollment, Error> {
     let envelope = cbor::complete(bytes)?;
     envelope.text_keys()?;
@@ -68,7 +73,15 @@ pub(super) fn enroll(
     if root.label != "CERTIFICATE" || !rest.iter().all(u8::is_ascii_whitespace) {
         return Err(Error::InvalidCertificate(CertificateCheck::Root));
     }
-    certificate::verify_chain(&certificates, &root.contents)?;
+    // Apple's leaf expires about two days after attestation, but a client may
+    // replay a committed enrollment later. Check the path as of the leaf's
+    // expiry and report it, so the caller can limit an expired proof to
+    // recovering what it already committed. An unparsable leaf, or a time
+    // before 1970 (clamped to it), is left to the path check to reject.
+    let not_after = certificate::not_after(leaf).ok();
+    let at = not_after.map_or(now, |not_after| now.min(not_after));
+    let at = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(at).unwrap_or(0)));
+    certificate::verify_chain(&certificates, &root.contents, at)?;
     let public_key = certificate::public_key(leaf)?;
     if key_id.len() > 44 {
         return Err(Error::InvalidPublicKey);
@@ -84,6 +97,7 @@ pub(super) fn enroll(
     Ok(Enrollment {
         key_id,
         public_key,
+        expired_at: not_after.filter(|&not_after| now > not_after),
         flags: auth.flags,
         properties: auth.properties,
     })

@@ -23,18 +23,14 @@ pub(super) async fn handle(
             && row.metadata_json["inputs"] == inventory.inputs(&request.target, None)?,
         "finalization differs from approved request"
     );
-    // A prior process may have sent a destructive request before losing its
-    // response or lease. The service does not deduplicate by request ID.
     if let Some(waiting) = row.metadata_json.get("waiting") {
+        // Older workers left an inspection marker before sending the POST.
         ensure!(
-            waiting["reason"] == "awaiting_verified_buzz_cleanup",
-            "inspect the previous external deletion outcome before proceeding: {}",
-            waiting["reason"]
-        );
-    } else {
-        ensure!(
-            row.status == "pending",
-            "inspect the previous account deletion attempt before proceeding"
+            matches!(
+                waiting["reason"].as_str(),
+                Some("awaiting_verified_buzz_cleanup" | "inspect_account_deletion_outcome")
+            ),
+            "unknown saved final account deletion state"
         );
     }
     let gate = inspection
@@ -67,10 +63,10 @@ pub(super) async fn handle(
     }
     if !inventory.skip_account && !options.cleanup_verified {
         store
-            .start_stage_with_waiting(
+            .save_stage_waiting(
                 lease,
                 row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
+                json!({"reason":"awaiting_verified_buzz_cleanup"}),
             )
             .await?;
         return Ok(HandlerProgress::Waiting);
@@ -78,13 +74,6 @@ pub(super) async fn handle(
     let result = if let Some(identity) = identity {
         let body = json!({"request_id":request.id,"pubkey":request.target});
         let outbound = identity.prepare_delete_account(&body)?;
-        store
-            .start_stage_with_waiting(
-                lease,
-                row.id,
-                Some(json!({"reason":"inspect_account_deletion_outcome"})),
-            )
-            .await?;
         match identity.send(outbound, request.id, &request.target).await? {
             None => super::gate::account_absent(),
             Some(receipt) => {
@@ -96,13 +85,6 @@ pub(super) async fn handle(
             }
         }
     } else {
-        store
-            .start_stage_with_waiting(
-                lease,
-                row.id,
-                Some(json!({"reason":"awaiting_verified_buzz_cleanup"})),
-            )
-            .await?;
         gate_result.clone()
     };
     store.save_stage_success(lease, row.id, result).await?;
@@ -117,6 +99,48 @@ fn matches_receipt(receipt: &Value, id: uuid::Uuid, target: &str) -> bool {
     receipt["request_id"] == json!(id)
         && receipt["pubkey"] == target
         && receipt["account_deleted"] == true
+}
+
+/// Print a stage's saved operator warning: the tables automated cleanup does
+/// not fully cover. It never blocks deletion.
+pub(super) fn print_warning(warning: &Value) {
+    let tables: Vec<&str> = warning["tables"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|gap| gap["table"].as_str())
+        .collect();
+    eprintln!(
+        "Warning: {} {}",
+        warning["message"].as_str().unwrap_or_default(),
+        tables.join(", ")
+    );
+    for gap in warning["tables"].as_array().into_iter().flatten() {
+        if gap["status"] == "not_in_plan" {
+            eprintln!(
+                "Warning: {}: {}",
+                gap["table"].as_str().unwrap_or_default(),
+                gap["note"].as_str().unwrap_or_default()
+            );
+        }
+    }
+}
+
+/// Account deletion, and only account deletion, carries the coverage warning,
+/// and it outlives the stage's temporary waiting data.
+#[cfg(test)]
+pub(super) fn assert_saved_warning(history: &[buzz_db::entity_deletion::EntityStage]) {
+    for stage in history {
+        let expected = (stage.stage == "delete_account")
+            .then(buzz_db::user_deletion::table_registry::coverage_gaps);
+        assert_eq!(
+            stage.metadata_json.get("warning"),
+            expected.as_ref(),
+            "{}",
+            stage.stage
+        );
+    }
+    assert!(history.iter().any(|stage| stage.stage == "delete_account"));
 }
 
 #[cfg(test)]

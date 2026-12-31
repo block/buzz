@@ -13,7 +13,7 @@
 //! | `BUZZ_NIP_FI_ISSUERS` | If enforce | JSON array of issuer configs (see [`IssuerEnvConfig`]). |
 //! | `BUZZ_NIP_FI_COMMUNITIES` | If enforce | JSON array mapping each community's canonical URI to its authorized issuers (see [`CommunityEnvConfig`]). |
 //! | `BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS` | If enforce | Per-partition limit on session lifetime. |
-//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`] is below it are required as if stored Required. |
+//! | `BUZZ_NIP_FI_ENFORCE_PERCENT` | No | Integer 0-100 (default 0), validated in every mode. In `shadow`, communities whose stable [`rollout_bucket`](buzz_core::nip_fi::rollout_bucket) is below it are required as if stored Required. |
 //! | `BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS` | No | `true` lets an enforce pod honor disconnects accepted by shadow pods, for the deploy that switches shadow → enforce. Default `false`; rejected unless the mode is `enforce`. |
 //! | `BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER` | No | Positive integer ceiling on unexpired retained historical (`is_active = false` and `retain_until_secs > now`) disconnect rows per `(mode, issuer)`. Default `50000`. |
 //! | `BUZZ_NIP_FI_PROVISION_BINDING` | No | JSON `{"host_suffix", "authorized_issuers"}` binding communities created one label under the suffix; read in every mode (see [`buzz_auth::ProvisionBindingPolicy`]). |
@@ -34,15 +34,16 @@
 //! Absent or empty `BUZZ_NIP_FI_MODE` defaults to `off`, keeping the relay
 //! backward-compatible until an operator explicitly enables enforcement.
 
+use crate::settings::registry::EnvSnapshot;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use buzz_auth::nip_fi::provision::canonical_authority;
 use buzz_auth::{
-    validate_nip_fi_config, CommunityBinding, FreshnessClass, IssuerJwksConfig, IssuerPolicy,
-    IssuerPolicyError, IssuerRegistry, JwksSourceContract, NipFiMode, NipFiStartupError,
-    TokenClass,
+    validate_nip_fi_config, validate_nip_fi_config_allow_empty_registry, CommunityBinding,
+    FreshnessClass, IssuerJwksConfig, IssuerPolicy, IssuerPolicyError, IssuerRegistry,
+    JwksSourceContract, NipFiMode, NipFiStartupError, TokenClass,
 };
 use buzz_core::tenant::normalize_host;
 use jsonwebtoken::Algorithm;
@@ -187,10 +188,13 @@ pub(super) struct CommunityEnvConfig {
 }
 
 /// The deployment's Host → community map (NIP-FI.md:193-197), resolved with
-/// no database access. Empty unless the mode is `enforce`.
+/// no database access. Only evaluating modes load usable JWT bindings.
 #[derive(Debug, Clone, Default)]
 pub struct NipFiCommunities {
     by_host: BTreeMap<String, Arc<CommunityBinding>>,
+    /// Off and repair retain host presence only. None means unreadable
+    /// in those modes, so no host can be proven safe to bootstrap.
+    inactive_hosts: Option<BTreeSet<String>>,
     /// Test-only: one community served at every Host, for fixtures that
     /// exercise enforce-mode handlers on per-test unique Hosts.
     #[cfg(test)]
@@ -206,6 +210,21 @@ impl NipFiCommunities {
             return Some(binding);
         }
         self.by_host.get(&normalize_host(raw_host))
+    }
+
+    fn inactive_hosts(env: &EnvSnapshot) -> Option<BTreeSet<String>> {
+        let raw = match env.var("BUZZ_NIP_FI_COMMUNITIES") {
+            Err(std::env::VarError::NotPresent) => return Some(BTreeSet::new()),
+            other => other.ok()?,
+        };
+        if raw.trim().is_empty() {
+            return Some(BTreeSet::new());
+        }
+        serde_json::from_str::<Vec<CommunityEnvConfig>>(&raw)
+            .ok()?
+            .into_iter()
+            .map(|entry| canonical_authority(&entry.canonical_uri).map(str::to_owned))
+            .collect()
     }
 
     /// Validate the community entries against the configured issuers. Errors
@@ -251,8 +270,7 @@ impl NipFiCommunities {
         }
         Ok(Self {
             by_host,
-            #[cfg(test)]
-            any_host: None,
+            ..Self::default()
         })
     }
 
@@ -265,8 +283,10 @@ impl NipFiCommunities {
 /// Parse `BUZZ_NIP_FI_PROVISION_BINDING`, independent of `BUZZ_NIP_FI_MODE`.
 /// [`buzz_auth::ProvisionBindingPolicy::from_env`] also refuses a suffix that
 /// covers a `BUZZ_NIP_FI_COMMUNITIES` host, for `buzz-admin` too.
-pub fn parse_provision_binding() -> Result<Option<buzz_auth::ProvisionBindingPolicy>, ConfigError> {
-    buzz_auth::ProvisionBindingPolicy::from_env()
+pub fn parse_provision_binding(
+    env: &EnvSnapshot,
+) -> Result<Option<buzz_auth::ProvisionBindingPolicy>, ConfigError> {
+    buzz_auth::ProvisionBindingPolicy::from_vars(|name| env.var(name).unwrap_or_default())
         .map_err(|e| ConfigError::InvalidValue(e.to_string()))
 }
 
@@ -314,11 +334,12 @@ impl NipFiRelayConfig {
     ///
     /// Returns `Err` when `BUZZ_NIP_FI_MODE=enforce` but required config is
     /// missing or invalid (fail-closed: no token is accepted until this passes).
-    pub fn from_env() -> Result<Self, ConfigError> {
-        let mode = parse_mode()?;
-        let enforce_percent = parse_enforce_percent()?;
-        let accept_shadow_disconnects =
-            crate::config::parse_bool("BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS", false)?;
+    pub fn from_snapshot(env: &EnvSnapshot) -> Result<Self, ConfigError> {
+        let mode = parse_mode(env)?;
+        let enforce_percent = parse_enforce_percent(env)?;
+        let accept_shadow_disconnects = env
+            .get(&crate::settings::NIP_FI_ACCEPT_SHADOW_DISCONNECTS)
+            .map_err(ConfigError::InvalidValue)?;
         if accept_shadow_disconnects && mode != NipFiMode::Enforce {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ACCEPT_SHADOW_DISCONNECTS requires BUZZ_NIP_FI_MODE=enforce"
@@ -326,6 +347,7 @@ impl NipFiRelayConfig {
             ));
         }
         let max_retained_disconnect_records_per_issuer = parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER",
             1,
             10_000_000,
@@ -334,9 +356,10 @@ impl NipFiRelayConfig {
             buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
             |v| v as i64,
         );
-        let source = parse_community_source()?;
+        let source = parse_community_source(env)?;
         if source == CommunitySource::Database
-            && !std::env::var("BUZZ_NIP_FI_COMMUNITIES")
+            && !env
+                .var("BUZZ_NIP_FI_COMMUNITIES")
                 .unwrap_or_default()
                 .trim()
                 .is_empty()
@@ -356,7 +379,10 @@ impl NipFiRelayConfig {
                 mode,
                 source,
                 registry: IssuerRegistry::new(),
-                communities: NipFiCommunities::default(),
+                communities: NipFiCommunities {
+                    inactive_hosts: NipFiCommunities::inactive_hosts(env),
+                    ..Default::default()
+                },
                 jwks_configs: Vec::new(),
                 max_connection_lifetime_secs: 0,
                 command_configs: Vec::new(),
@@ -368,7 +394,7 @@ impl NipFiRelayConfig {
         }
 
         // Enforce and Shadow: all fields required.
-        let issuers_json = std::env::var("BUZZ_NIP_FI_ISSUERS").map_err(|_| {
+        let issuers_json = env.var("BUZZ_NIP_FI_ISSUERS").map_err(|_| {
             mode_requires(
                 mode,
                 "BUZZ_NIP_FI_ISSUERS is not set; set it to a JSON array of issuer configs",
@@ -393,7 +419,11 @@ impl NipFiRelayConfig {
                 ))
             })?;
 
-        if issuer_entries.is_empty() {
+        // Database-sourced deployments may explicitly opt into virtual-only
+        // enforcement via `BUZZ_NIP_FI_ISSUERS=[]`; an empty registry grants
+        // no external JWT access. Static env-sourced deployments still require
+        // at least one configured JWT issuer.
+        if issuer_entries.is_empty() && source != CommunitySource::Database {
             return Err(ConfigError::InvalidValue(
                 "BUZZ_NIP_FI_ISSUERS must contain at least one issuer in enforce mode".to_string(),
             ));
@@ -406,6 +436,7 @@ impl NipFiRelayConfig {
         // trap — removed in this PR.
 
         let max_connection_lifetime_secs = match parse_u64_bounded(
+            env,
             "BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS",
             1,
             MAX_CONNECTION_LIFETIME_SECS,
@@ -541,7 +572,7 @@ impl NipFiRelayConfig {
             CommunitySource::Env => {
                 let configured: BTreeSet<&str> =
                     policies.iter().map(IssuerPolicy::issuer).collect();
-                let communities = parse_communities(mode, &configured)?;
+                let communities = parse_communities(env, mode, &configured)?;
                 // Reject an issuer no community authorizes (NIP-FI.md:183).
                 for (issuer_idx, policy) in policies.iter().enumerate() {
                     if !communities.authorizes_anywhere(policy.issuer()) {
@@ -568,9 +599,19 @@ impl NipFiRelayConfig {
             CommunitySource::Database if !mode.evaluates() => NipFiMode::Enforce,
             _ => mode,
         };
-        validate_nip_fi_config(validation_mode, &registry, &jwks_configs).map_err(
-            |e: NipFiStartupError| ConfigError::InvalidValue(format!("NIP-FI config invalid: {e}")),
-        )?;
+        let validation = match source {
+            CommunitySource::Database => validate_nip_fi_config_allow_empty_registry(
+                validation_mode,
+                &registry,
+                &jwks_configs,
+            ),
+            CommunitySource::Env => {
+                validate_nip_fi_config(validation_mode, &registry, &jwks_configs)
+            }
+        };
+        validation.map_err(|e: NipFiStartupError| {
+            ConfigError::InvalidValue(format!("NIP-FI config invalid: {e}"))
+        })?;
 
         Ok(Self {
             mode,
@@ -590,10 +631,11 @@ impl NipFiRelayConfig {
 
 /// Parse and validate `BUZZ_NIP_FI_COMMUNITIES` against `registry`.
 fn parse_communities(
+    env: &EnvSnapshot,
     mode: NipFiMode,
     configured: &BTreeSet<&str>,
 ) -> Result<NipFiCommunities, ConfigError> {
-    let raw = std::env::var("BUZZ_NIP_FI_COMMUNITIES").unwrap_or_default();
+    let raw = env.var("BUZZ_NIP_FI_COMMUNITIES").unwrap_or_default();
     if raw.trim().is_empty() {
         return Err(mode_requires(
             mode,
@@ -625,8 +667,9 @@ pub enum CommunitySource {
     Database,
 }
 
-fn parse_community_source() -> Result<CommunitySource, ConfigError> {
-    match std::env::var("BUZZ_NIP_FI_COMMUNITY_SOURCE")
+fn parse_community_source(env: &EnvSnapshot) -> Result<CommunitySource, ConfigError> {
+    match env
+        .var("BUZZ_NIP_FI_COMMUNITY_SOURCE")
         .ok()
         .as_deref()
         .map(str::trim)
@@ -639,12 +682,8 @@ fn parse_community_source() -> Result<CommunitySource, ConfigError> {
     }
 }
 
-fn parse_mode() -> Result<NipFiMode, ConfigError> {
-    match std::env::var("BUZZ_NIP_FI_MODE")
-        .ok()
-        .as_deref()
-        .map(str::trim)
-    {
+fn parse_mode(env: &EnvSnapshot) -> Result<NipFiMode, ConfigError> {
+    match env.var("BUZZ_NIP_FI_MODE").ok().as_deref().map(str::trim) {
         None | Some("") | Some("off") => Ok(NipFiMode::Off),
         Some("enforce") => Ok(NipFiMode::Enforce),
         Some("deny_protected") => Ok(NipFiMode::DenyProtected),
@@ -656,8 +695,8 @@ fn parse_mode() -> Result<NipFiMode, ConfigError> {
     }
 }
 
-fn parse_enforce_percent() -> Result<u8, ConfigError> {
-    let raw = match std::env::var("BUZZ_NIP_FI_ENFORCE_PERCENT") {
+fn parse_enforce_percent(env: &EnvSnapshot) -> Result<u8, ConfigError> {
+    let raw = match env.var("BUZZ_NIP_FI_ENFORCE_PERCENT") {
         Ok(raw) => raw,
         Err(std::env::VarError::NotPresent) => String::new(),
         Err(std::env::VarError::NotUnicode(_)) => {
@@ -677,30 +716,28 @@ fn parse_enforce_percent() -> Result<u8, ConfigError> {
     }
 }
 
-/// Stable rollout bucket in `0..100`: SHA-256 of the UUID's RFC 4122 bytes,
-/// first 8 bytes as a big-endian `u64`, mod 100. Raising the percentage only
-/// adds communities.
-pub(crate) fn rollout_bucket(community_id: uuid::Uuid) -> u8 {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(community_id.as_bytes());
-    let mut prefix = [0u8; 8];
-    prefix.copy_from_slice(&digest[..8]);
-    let head = u64::from_be_bytes(prefix);
-    (head % 100) as u8
-}
+#[cfg(test)]
+pub(crate) use buzz_core::nip_fi::rollout_bucket;
 
 impl NipFiRelayConfig {
+    /// Process-wide inputs for deciding NIP-FI policy from a community row.
+    pub fn community_policy(&self) -> buzz_core::nip_fi::CommunityPolicy {
+        buzz_core::nip_fi::CommunityPolicy {
+            mode: self.mode,
+            enforce_percent: self.enforce_percent,
+        }
+    }
+
     /// A community's requirement: stored Required, or, in shadow only, inside
     /// the `BUZZ_NIP_FI_ENFORCE_PERCENT` cohort. Stored policy stays raw.
     pub(crate) fn policy_required(&self, community_id: uuid::Uuid, stored: bool) -> bool {
-        stored || (self.mode.observes_only() && rollout_bucket(community_id) < self.enforce_percent)
+        self.community_policy().required(community_id, stored)
     }
 
     /// The mode a community runs under: the relay mode narrowed by
     /// [`Self::policy_required`].
     pub(crate) fn effective_mode(&self, community_id: uuid::Uuid, stored: bool) -> NipFiMode {
-        self.mode
-            .with_requirement(self.policy_required(community_id, stored))
+        self.community_policy().effective_mode(community_id, stored)
     }
 }
 
@@ -723,11 +760,12 @@ fn mode_requires(mode: NipFiMode, missing: &str) -> ConfigError {
 /// Parse an optional positive `u64` env var bounded to `[min_val, max_val]`.
 /// Returns `None` when the variable is absent or empty.
 pub(crate) fn parse_u64_bounded(
+    env: &EnvSnapshot,
     name: &str,
     min_val: u64,
     max_val: u64,
 ) -> Result<Option<u64>, ConfigError> {
-    match std::env::var(name) {
+    match env.var(name) {
         Err(_) => Ok(None),
         Ok(raw) if raw.trim().is_empty() => Ok(None),
         Ok(raw) => {
@@ -839,10 +877,31 @@ fn build_issuer(entry: &IssuerEnvConfig) -> Result<(IssuerPolicy, IssuerJwksConf
 // ── Duration helpers ──────────────────────────────────────────────────────────
 
 impl NipFiRelayConfig {
-    /// Only evaluating modes load FI bindings. Off starts without an FI
-    /// snapshot and cannot establish required-admission readiness.
+    /// Env management may bootstrap only on a confirmed host miss.
+    /// Off and repair cannot verify a JWT for a configured host.
+    pub(crate) fn env_management_bound(&self, host: &str) -> Result<bool, buzz_auth::DenialClass> {
+        if self.mode.evaluates() {
+            return Ok(self.communities.resolve(host).is_some());
+        }
+        match &self.communities.inactive_hosts {
+            Some(hosts) if !hosts.contains(&normalize_host(host)) => Ok(false),
+            _ => Err(buzz_auth::DenialClass::AuthorizationUnavailable),
+        }
+    }
+
+    /// Returns `true` when this deployment explicitly opted into a virtual-only
+    /// database-sourced NIP-FI configuration (`BUZZ_NIP_FI_COMMUNITY_SOURCE=database`
+    /// with explicit `BUZZ_NIP_FI_ISSUERS=[]`). An empty JWT issuer registry
+    /// grants no external JWT access.
+    pub fn is_virtual_only(&self) -> bool {
+        self.source == CommunitySource::Database && self.registry.is_empty()
+    }
+
+    /// Only evaluating modes with configured external JWT issuers load database
+    /// JWT bindings. Off and virtual-only deployments start without a JWT
+    /// binding snapshot.
     pub fn builds_resolver(&self) -> bool {
-        self.source == CommunitySource::Database && self.mode.evaluates()
+        self.source == CommunitySource::Database && self.mode.evaluates() && !self.is_virtual_only()
     }
 
     /// Returns the configured `max_connection_lifetime` as a `Duration`.
@@ -904,6 +963,14 @@ impl NipFiCommunities {
 /// env-var window without racing this module's own tests.
 /// [Fix 5: FI-TRACE-ENV-RACE]
 #[cfg(test)]
+impl NipFiRelayConfig {
+    /// [`Self::from_snapshot`] over the process environment.
+    pub fn from_env() -> Result<Self, ConfigError> {
+        Self::from_snapshot(&*crate::config::load_env()?)
+    }
+}
+
+#[cfg(test)]
 pub(crate) static NIP_FI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Threads that reached `Config::for_test()`'s `NIP_FI_ENV_LOCK` acquisition;
@@ -957,6 +1024,7 @@ mod tests {
 
     const NIP_FI_VARS: &[&str] = &[
         "BUZZ_NIP_FI_MODE",
+        "BUZZ_NIP_FI_COMMUNITY_SOURCE",
         "BUZZ_NIP_FI_ISSUERS",
         "BUZZ_NIP_FI_COMMUNITIES",
         "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
@@ -1022,19 +1090,6 @@ mod tests {
             accept_shadow_disconnects: false,
             max_retained_disconnect_records_per_issuer:
                 buzz_db::DEFAULT_MAX_RETAINED_DISCONNECT_RECORDS_PER_ISSUER,
-        }
-    }
-
-    // Frozen: changing the hash reshuffles every rollout cohort.
-    #[test]
-    fn rollout_bucket_golden_vectors() {
-        for (id, bucket) in [
-            ("00000000-0000-0000-0000-000000000000", 69),
-            ("ffffffff-ffff-ffff-ffff-ffffffffffff", 77),
-            ("6ba7b810-9dad-11d1-80b4-00c04fd430c8", 11),
-            ("123e4567-e89b-12d3-a456-426614174000", 22),
-        ] {
-            assert_eq!(rollout_bucket(id.parse().unwrap()), bucket, "{id}");
         }
     }
 
@@ -2172,6 +2227,35 @@ mod tests {
     }
 
     #[test]
+    fn inactive_env_management_bootstraps_only_confirmed_unbound_hosts() {
+        let communities = serde_json::json!([community_entry(
+            "https://a.relay.test",
+            &["https://issuer.test"]
+        )])
+        .to_string();
+        for mode in ["off", "deny_protected"] {
+            let load = |raw: &str| {
+                let env = EnvSnapshot::from_pairs(
+                    &crate::settings::RELAY_SETTINGS,
+                    [("BUZZ_NIP_FI_MODE", mode), ("BUZZ_NIP_FI_COMMUNITIES", raw)],
+                )
+                .unwrap();
+                NipFiRelayConfig::from_snapshot(&env).expect("boot without issuer configuration")
+            };
+            let cfg = load(&communities);
+            assert!(cfg.communities.resolve("a.relay.test").is_none());
+            let unavailable = Err(buzz_auth::DenialClass::AuthorizationUnavailable);
+            assert_eq!(cfg.env_management_bound("A.relay.test.:443"), unavailable);
+            assert_eq!(cfg.env_management_bound("b.relay.test"), Ok(false));
+            assert_eq!(load("").env_management_bound("a.relay.test"), Ok(false));
+            assert_eq!(
+                load("not json").env_management_bound("a.relay.test"),
+                unavailable
+            );
+        }
+    }
+
+    #[test]
     fn deny_protected_ignores_invalid_communities() {
         let _guard = super::NIP_FI_ENV_LOCK
             .lock()
@@ -2279,7 +2363,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _env = EnvGuard::new(NIP_FI_VARS);
-            NipFiRelayConfig::from_env().expect("off config")
+            std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+            std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+            std::env::set_var(
+                "BUZZ_NIP_FI_ISSUERS",
+                serde_json::json!([valid_enforce_issuer()]).to_string(),
+            );
+            std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+            NipFiRelayConfig::from_env().expect("database enforce config with issuer")
         };
         for (mode, source, expected) in [
             (NipFiMode::Off, CommunitySource::Database, false),
@@ -2295,5 +2386,103 @@ mod tests {
             };
             assert_eq!(config.builds_resolver(), expected, "{mode:?} {source:?}");
         }
+
+        // Virtual-only database source (empty JWT issuer registry) needs no JWT binding resolver.
+        let virtual_only = NipFiRelayConfig {
+            mode: NipFiMode::Enforce,
+            source: CommunitySource::Database,
+            registry: IssuerRegistry::new(),
+            jwks_configs: Vec::new(),
+            command_configs: Vec::new(),
+            ..base
+        };
+        assert!(virtual_only.is_virtual_only());
+        assert!(!virtual_only.builds_resolver());
+    }
+
+    #[test]
+    fn database_source_accepts_explicit_empty_issuers_with_finite_lifetime() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+        std::env::set_var("BUZZ_NIP_FI_ISSUERS", "[]");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+
+        let cfg = NipFiRelayConfig::from_env().expect("virtual-only enforce config");
+        assert_eq!(cfg.mode, NipFiMode::Enforce);
+        assert_eq!(cfg.source, CommunitySource::Database);
+        assert!(cfg.is_virtual_only());
+        assert!(cfg.registry.is_empty());
+        assert!(cfg.jwks_configs.is_empty());
+        assert!(cfg.command_configs.is_empty());
+        assert_eq!(
+            cfg.max_connection_lifetime(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        assert!(!cfg.builds_resolver());
+    }
+
+    #[test]
+    fn database_source_empty_issuers_still_requires_finite_lifetime() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+        std::env::set_var("BUZZ_NIP_FI_ISSUERS", "[]");
+        std::env::remove_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS");
+
+        let err = NipFiRelayConfig::from_env()
+            .expect_err("missing lifetime must still reject")
+            .to_string();
+        assert!(
+            err.contains("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn database_source_still_rejects_missing_blank_and_malformed_issuers() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "database");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+
+        // Missing
+        std::env::remove_var("BUZZ_NIP_FI_ISSUERS");
+        assert!(NipFiRelayConfig::from_env().is_err());
+
+        // Blank / whitespace / malformed JSON
+        for bad in ["", "   ", "{}", "[not-json]"] {
+            std::env::set_var("BUZZ_NIP_FI_ISSUERS", bad);
+            assert!(
+                NipFiRelayConfig::from_env().is_err(),
+                "BUZZ_NIP_FI_ISSUERS={bad:?} must still fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn env_source_still_rejects_empty_issuers() {
+        let _guard = super::NIP_FI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _env = EnvGuard::new(NIP_FI_VARS);
+        std::env::set_var("BUZZ_NIP_FI_MODE", "enforce");
+        std::env::set_var("BUZZ_NIP_FI_COMMUNITY_SOURCE", "env");
+        std::env::set_var("BUZZ_NIP_FI_ISSUERS", "[]");
+        std::env::set_var("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "3600");
+
+        let err = NipFiRelayConfig::from_env()
+            .expect_err("env source with empty issuers must still reject")
+            .to_string();
+        assert!(err.contains("must contain at least one issuer"), "{err}");
     }
 }

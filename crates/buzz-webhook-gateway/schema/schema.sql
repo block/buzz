@@ -10,7 +10,9 @@
 \i tables/public/webhook_gateway_integration_secrets.sql
 \i tables/public/webhook_gateway_applied_operations.sql
 \i tables/public/webhook_gateway_deliveries.sql
+\i tables/public/webhook_gateway_delivery_quotas.sql
 \i tables/public/webhook_gateway_messages.sql
 \i tables/public/webhook_gateway_message_groups.sql
 \i tables/public/webhook_gateway_user_proofs.sql
 \i tables/public/webhook_gateway_agent_bindings.sql
+\i tables/public/webhook_gateway_channel_name_bindings.sql

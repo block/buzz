@@ -208,7 +208,7 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
     // first" outcome documented on [`soft_delete_by_coordinate`]). COALESCE
     // keeps a NULL predicate (e.g. NULL `d_tag`) on the ordinary soft-delete
     // path.
-    let soft_deleted: i64 = match removal {
+    let soft_deleted: u64 = match removal {
         CoordinateRemoval::Deletion => sqlx::query(concat!(
             "UPDATE events SET deleted_at = NOW() \
              WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
@@ -223,29 +223,40 @@ pub(crate) async fn remove_coordinate_versions_in_tx(
         .bind(created_at_or_before)
         .execute(tx.conn())
         .await?
-        .rows_affected() as i64,
+        .rows_affected(),
         CoordinateRemoval::Supersede => {
             // scope-lint: manual: the UPDATE and the mention DELETE both bind community_id = $1; the macro tests the row only
-            sqlx::query_scalar(concat!(
+            let superseded: Vec<RetiredRow> = sqlx::query_as(concat!(
                 "WITH superseded AS ( \
                      UPDATE events SET deleted_at = NOW() \
                      WHERE community_id = $1 AND kind = $2 AND pubkey = $3 AND d_tag = $4 AND deleted_at IS NULL \
                      AND created_at <= $5 AND NOT COALESCE(",
                 retention_free_event_predicate!(),
-                ", false) RETURNING id \
+                ", false) RETURNING id, created_at, channel_id \
                  ), superseded_mentions AS ( \
                      DELETE FROM event_mentions mention USING superseded \
                      WHERE mention.community_id = $1 AND mention.event_id = superseded.id \
+                     RETURNING mention.event_id, mention.pubkey_hex \
                  ) \
-                 SELECT count(*) FROM superseded"
+                 SELECT superseded.id, superseded.created_at, superseded.channel_id, \
+                        superseded_mentions.pubkey_hex \
+                 FROM superseded LEFT JOIN superseded_mentions \
+                      ON superseded_mentions.event_id = superseded.id"
             ))
             .bind(community_id.as_uuid())
             .bind(kind)
             .bind(pubkey)
             .bind(d_tag)
             .bind(created_at_or_before)
-            .fetch_one(tx.conn())
-            .await?
+            .fetch_all(tx.conn())
+            .await?;
+            let (count, mentions) = split_retired(superseded);
+            crate::user_mentions::stage_removed(
+                tx,
+                &crate::user_mentions::removed_from_rows(mentions),
+            )
+            .await?;
+            count
         }
     };
 
@@ -264,12 +275,14 @@ macro_rules! purge_retention_free_sql {
             $target,
             " AND deleted_at IS NULL AND ",
             retention_free_event_predicate!(),
-            " RETURNING id \
+            " RETURNING id, created_at, channel_id \
              ), purged_mentions AS ( \
                  DELETE FROM event_mentions mention USING purged \
                  WHERE mention.community_id = $1 AND mention.event_id = purged.id \
+                 RETURNING mention.event_id, mention.pubkey_hex \
              ) \
-             SELECT count(*) FROM purged"
+             SELECT purged.id, purged.created_at, purged.channel_id, purged_mentions.pubkey_hex \
+             FROM purged LEFT JOIN purged_mentions ON purged_mentions.event_id = purged.id"
         )
     };
 }
@@ -292,6 +305,23 @@ const SOFT_DELETE_KNOWN_EVENT_SQL: &str = concat!(
     ", false)"
 );
 const PURGE_KNOWN_EVENT_SQL: &str = purge_retention_free_sql!("id = $2 AND created_at = $3");
+
+/// One retired event with one of the recipients whose mention row went with
+/// it, if any: `(id, created_at, channel_id, recipient)`.
+type RetiredRow = (Vec<u8>, DateTime<Utc>, Option<Uuid>, Option<String>);
+
+/// How many events `rows` retired, and the mention rows that went with them.
+fn split_retired(rows: Vec<RetiredRow>) -> (u64, Vec<crate::user_mentions::MentionRow>) {
+    let mut events = std::collections::BTreeSet::new();
+    let mut mentions = Vec::new();
+    for (id, created_at, channel_id, recipient) in rows {
+        events.insert(id.clone());
+        if let Some(recipient) = recipient {
+            mentions.push((id, created_at, channel_id, recipient));
+        }
+    }
+    (events.len() as u64, mentions)
+}
 
 /// Which live rows a deletion targets.
 enum RetentionFreeTarget<'a> {
@@ -317,18 +347,18 @@ async fn purge_retention_free_events(
     target: RetentionFreeTarget<'_>,
 ) -> Result<u64> {
     let community_id = tx.community();
-    let purged: i64 = match target {
+    let purged: Vec<RetiredRow> = match target {
         RetentionFreeTarget::Event {
             event_id,
             created_at,
         } => {
             // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
-            sqlx::query_scalar(PURGE_KNOWN_EVENT_SQL)
+            sqlx::query_as(PURGE_KNOWN_EVENT_SQL)
                 .persistent(false)
                 .bind(community_id.as_uuid())
                 .bind(event_id)
                 .bind(created_at)
-                .fetch_one(tx.conn())
+                .fetch_all(tx.conn())
                 .await?
         }
         RetentionFreeTarget::Coordinate {
@@ -338,7 +368,7 @@ async fn purge_retention_free_events(
             created_at_or_before,
         } => {
             // scope-lint: manual: purge_retention_free_sql! deletes events and event_mentions WHERE community_id = $1
-            sqlx::query_scalar(purge_retention_free_sql!(
+            sqlx::query_as(purge_retention_free_sql!(
                 "kind = $2 AND pubkey = $3 AND d_tag = $4 AND created_at <= $5"
             ))
             .bind(community_id.as_uuid())
@@ -346,12 +376,14 @@ async fn purge_retention_free_events(
             .bind(pubkey)
             .bind(d_tag)
             .bind(created_at_or_before)
-            .fetch_one(tx.conn())
+            .fetch_all(tx.conn())
             .await?
         }
     };
-
-    Ok(purged as u64)
+    let (count, mentions) = split_retired(purged);
+    crate::user_mentions::stage_removed(tx, &crate::user_mentions::removed_from_rows(mentions))
+        .await?;
+    Ok(count)
 }
 
 /// An event a NIP-09 (kind 5) or NIP-29 (kind 9005) deletion soft-deletes in

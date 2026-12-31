@@ -241,9 +241,11 @@ pub(crate) fn pairing_denial(
     WouldDeny::new(Stage::Pairing, DenialClass::AuthorizationDenied, reason).by(Some(pubkey))
 }
 
-/// Where an enforced socket's single NIP-FI verdict stands.
+/// Where an enforced socket's single NIP-FI verdict stands. A pending
+/// virtual-issuer socket holds its replay trace, which records the allow at
+/// admission and the denial on every other end.
 enum EnforcePhase {
-    Pending,
+    Pending(Option<crate::conformance::nip_fi::AdmitTrace>),
     Admitted(PublicKey),
     Ended,
 }
@@ -269,7 +271,15 @@ impl EnforceSession {
             route,
             community,
             asserted,
-            phase: std::sync::Mutex::new(EnforcePhase::Pending),
+            phase: std::sync::Mutex::new(EnforcePhase::Pending(None)),
+        }
+    }
+
+    /// The session, carrying the replay trace its upgrade verified.
+    pub(crate) fn traced(self, trace: Option<crate::conformance::nip_fi::AdmitTrace>) -> Self {
+        Self {
+            phase: std::sync::Mutex::new(EnforcePhase::Pending(trace)),
+            ..self
         }
     }
 
@@ -283,7 +293,10 @@ impl EnforceSession {
     /// The admission: counted once, if no verdict was reached first.
     pub(crate) fn admit(&self, pubkey: PublicKey) {
         self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
+            if let EnforcePhase::Pending(trace) = phase {
+                if let Some(trace) = trace.take() {
+                    trace.admit();
+                }
                 *phase = EnforcePhase::Admitted(pubkey);
                 record_admit(self.route, &self.community);
             }
@@ -293,7 +306,10 @@ impl EnforceSession {
     /// A NIP-FI refusal of the pending session.
     pub(crate) fn deny(&self, deny: WouldDeny) {
         self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
+            if let EnforcePhase::Pending(trace) = phase {
+                if let (Some(trace), Stage::Pairing) = (trace.as_mut(), deny.stage) {
+                    trace.mispaired();
+                }
                 *phase = EnforcePhase::Ended;
                 record_denial(self.route, self.community.clone(), deny);
             }
@@ -304,7 +320,7 @@ impl EnforceSession {
     /// shadow retires it.
     pub(crate) fn retire(&self) {
         self.step(|phase| {
-            if let EnforcePhase::Pending = phase {
+            if let EnforcePhase::Pending(_) = phase {
                 *phase = EnforcePhase::Ended;
             }
         });
@@ -583,15 +599,28 @@ pub(crate) async fn bind_tenant(
     state: &crate::state::AppState,
     headers: &HeaderMap,
 ) -> Option<buzz_core::TenantContext> {
+    bind_tenant_result(state, headers).await.ok().flatten()
+}
+
+/// Preserve transient lookup failures for callers with a request deadline.
+/// An authoritative miss still binds no tenant.
+pub(crate) async fn bind_tenant_result(
+    state: &crate::state::AppState,
+    headers: &HeaderMap,
+) -> buzz_db::Result<Option<buzz_core::TenantContext>> {
     let raw_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let tenant = match crate::nip_fi_policy::request_tenant(raw_host) {
-        Some(tenant) => tenant,
-        None => crate::tenant::bind_community(state, raw_host).await.ok(),
+        Some(tenant) => Ok(tenant),
+        None => match crate::tenant::bind_community(state, raw_host).await {
+            Ok(tenant) => Ok(Some(tenant)),
+            Err(crate::tenant::BindError::UnmappedHost) => Ok(None),
+            Err(crate::tenant::BindError::Lookup(error)) => Err(error),
+        },
     };
-    if tenant.is_none() {
+    if !matches!(tenant, Ok(Some(_))) {
         observe_unbound(state, headers).await;
     }
     tenant

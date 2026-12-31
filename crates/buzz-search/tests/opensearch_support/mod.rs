@@ -10,12 +10,12 @@ use std::time::Duration;
 
 use buzz_core::CommunityId;
 use buzz_db::channel::{ChannelType, ChannelVisibility};
+use buzz_db::search_index::GenerationNames;
 use buzz_db::search_outbox::SearchDocument;
 use buzz_db::{search_outbox, Db, DbConfig, DeletionTarget, Scope};
-use buzz_search::opensearch::{
-    supports_mapping_version, OpenSearchConfig, SearchIndex, MAPPING_VERSION,
-};
-use buzz_search::{ChannelScope, SearchMode, SearchQuery, SearchService, SearchSort};
+use buzz_search::opensearch::{supports_mapping_version, SearchIndex, MAPPING_VERSION};
+use buzz_search::{SearchQuery, SearchService, SearchSort};
+use metrics_exporter_prometheus::PrometheusHandle;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use opensearch::http::transport::Transport;
 use opensearch::indices::IndicesExistsParts;
@@ -23,12 +23,9 @@ use opensearch::OpenSearch;
 use uuid::Uuid;
 
 use crate::search_suite;
-
-pub const TEST_OPENSEARCH_URL: &str = "http://localhost:9200";
-
-pub fn opensearch_url() -> String {
-    std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| TEST_OPENSEARCH_URL.into())
-}
+pub use crate::search_suite::{
+    new_prefix, opensearch_client, opensearch_client_at, opensearch_url,
+};
 
 /// A database layer with the search outbox on, as the relay runs it when
 /// OpenSearch is configured.
@@ -41,7 +38,7 @@ pub async fn sync_db() -> Db {
 /// A database layer as a relay without OpenSearch runs it: admission queues
 /// nothing.
 pub async fn unsynced_db() -> Db {
-    let (pool, _) = search_suite::setup().await;
+    let pool = search_suite::setup().await;
     pool.close().await;
     Db::new(&DbConfig {
         database_url: std::env::var("BUZZ_TEST_DATABASE_URL")
@@ -52,26 +49,66 @@ pub async fn unsynced_db() -> Db {
     .expect("connect database layer")
 }
 
-/// A new index of the test's own, and its index-name prefix.
-pub async fn sync_index() -> (SearchIndex, String) {
-    let url = opensearch_url();
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: url.clone(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
-    index.ensure().await.unwrap_or_else(|err| {
-        panic!(
-            "create index on OpenSearch at {url}: {err}. \
-             Is OpenSearch running? Run `just test-search` or \
-             `docker compose --profile search up -d opensearch`."
-        )
-    });
+/// A new index of the test's own, recorded in `db` as the active generation
+/// 1 and created (see [`search_suite::recorded_index`]), and its index-name
+/// prefix.
+pub async fn sync_index(db: &Db) -> (SearchIndex, String) {
+    let prefix = new_prefix();
+    let index = search_suite::recorded_index(db, &opensearch_client(&prefix)).await;
     (index, prefix)
+}
+
+/// Generation 1 at mapping `version`, named for it, recorded in `db` as
+/// active and created with `mappings` and its write alias alone, as an index
+/// of another shape would be. Returns `base` aimed at it.
+pub async fn recorded_raw_index(
+    db: &Db,
+    base: &SearchIndex,
+    version: i32,
+    mappings: serde_json::Value,
+) -> SearchIndex {
+    let index_name = base.generation_names(1).index_name.replacen(
+        &format!("messages-v{MAPPING_VERSION}-"),
+        &format!("messages-v{version}-"),
+        1,
+    );
+    let names = GenerationNames {
+        write_alias: format!("{index_name}-write"),
+        index_name,
+    };
+    let response = raw_client()
+        .indices()
+        .create(opensearch::indices::IndicesCreateParts::Index(
+            &names.index_name,
+        ))
+        .body(serde_json::json!({
+            "mappings": mappings,
+            "aliases": { names.write_alias.clone(): {} }
+        }))
+        .send()
+        .await
+        .expect("create index");
+    assert!(response.status_code().is_success());
+    let store = db.search_index_store();
+    let generation = store
+        .register_first(names, version)
+        .await
+        .expect("record generation 1");
+    store
+        .mark_created(generation.generation)
+        .await
+        .expect("mark generation 1 created");
+    base.at(&generation)
+}
+
+/// A search service over `db` that searches `index` as it is aimed, whatever
+/// generation is recorded. Chain `with_index_registry` to follow the recorded
+/// active generation instead.
+pub fn service(db: &Db, index: &SearchIndex) -> SearchService {
+    SearchService::with_opensearch(
+        buzz_db::SearchStore::from_pool(db.pool().clone()),
+        index.clone(),
+    )
 }
 
 /// A message signed `offset` seconds from now.
@@ -107,19 +144,10 @@ pub async fn search(
 ) -> Result<buzz_search::SearchResult, buzz_search::SearchError> {
     service
         .search(&SearchQuery {
-            community,
-            q: q.into(),
-            channel_scope: ChannelScope::Any,
             // A search of every kind stays on Postgres.
             kinds: Some(search_outbox::SEARCHABLE_KINDS.to_vec()),
-            authors: None,
-            since: None,
-            until: None,
-            page: 1,
-            per_page: 10,
-            mode: SearchMode::FullText,
             sort: SearchSort::Newest,
-            from: None,
+            ..search_suite::search_query(community, q)
         })
         .await
 }
@@ -202,8 +230,8 @@ pub async fn delete(db: &Db, community: CommunityId, keys: &Keys, channel: Uuid,
     assert_eq!(deleted, vec![true]);
 }
 
-/// `index` aimed at the recorded active generation, or as configured while
-/// none is recorded.
+/// `index` aimed at the recorded active generation, or as it is while none
+/// is recorded.
 pub async fn active_index(db: &Db, index: &SearchIndex) -> SearchIndex {
     match buzz_db::search_index::active(db.pool())
         .await
@@ -270,7 +298,7 @@ pub async fn wait_until_backfilled(
 pub enum Bulk {
     /// Forward it.
     Pass,
-    /// Answer HTTP 429, as Serverless does while it scales.
+    /// Answer HTTP 429, as a throttling cluster does.
     Throttle,
     /// Answer HTTP 400 for the whole request, as OpenSearch does for an
     /// invalid bulk parameter or cluster-level rejection.
@@ -305,11 +333,13 @@ pub enum Create {
 }
 
 /// An HTTP proxy in front of the test cluster that can throttle or hold
-/// bulk requests, and refuse or lose an index creation.
+/// bulk requests, and refuse or lose an index creation. It keeps the last
+/// search response, as the relay received it.
 pub struct Proxy {
     url: String,
     bulk: std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     create: std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    searched: std::sync::Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     server: tokio::task::JoinHandle<()>,
 }
 
@@ -317,9 +347,11 @@ impl Proxy {
     pub async fn start() -> Self {
         let bulk = std::sync::Arc::new(tokio::sync::Mutex::new(Bulk::Pass));
         let create = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        let searched = std::sync::Arc::new(tokio::sync::Mutex::new(None));
         let state = (
             bulk.clone(),
             create.clone(),
+            searched.clone(),
             reqwest::Client::new(),
             opensearch_url(),
         );
@@ -337,20 +369,20 @@ impl Proxy {
             url,
             bulk,
             create,
+            searched,
             server,
         }
     }
 
-    /// The index behind this proxy, using `prefix`.
+    /// A client of the cluster behind this proxy, using `prefix`, for an
+    /// indexer, which aims it at each recorded generation itself.
     pub fn index(&self, prefix: &str) -> SearchIndex {
-        SearchIndex::new(&OpenSearchConfig {
-            url: self.url.clone(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: prefix.into(),
-            index_settings: Default::default(),
-        })
-        .expect("proxied client")
+        opensearch_client_at(&self.url, prefix)
+    }
+
+    /// The active generation recorded in `db`, reached through this proxy.
+    pub async fn at(&self, db: &Db, prefix: &str) -> SearchIndex {
+        active_index(db, &self.index(prefix)).await
     }
 
     pub async fn set(&self, bulk: Bulk) {
@@ -359,6 +391,11 @@ impl Proxy {
 
     pub async fn set_create(&self, create: Create) {
         *self.create.lock().await = Some(create);
+    }
+
+    /// The body of the last `_search` response the cluster sent back.
+    pub async fn last_search(&self) -> Option<serde_json::Value> {
+        self.searched.lock().await.clone()
     }
 }
 
@@ -371,6 +408,7 @@ impl Drop for Proxy {
 pub type ProxyState = (
     std::sync::Arc<tokio::sync::Mutex<Bulk>>,
     std::sync::Arc<tokio::sync::Mutex<Option<Create>>>,
+    std::sync::Arc<tokio::sync::Mutex<Option<serde_json::Value>>>,
     reqwest::Client,
     String,
 );
@@ -383,7 +421,9 @@ pub fn unavailable() -> axum::response::Response {
 }
 
 pub async fn proxy_request(
-    axum::extract::State((bulk, create, client, upstream)): axum::extract::State<ProxyState>,
+    axum::extract::State((bulk, create, searched, client, upstream)): axum::extract::State<
+        ProxyState,
+    >,
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
@@ -452,6 +492,7 @@ pub async fn proxy_request(
             }
         }
     }
+    let searches = parts.uri.path().ends_with("/_search");
     let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
     let mut forward = client
         .request(parts.method, format!("{upstream}{path}"))
@@ -474,10 +515,12 @@ pub async fn proxy_request(
     if let Some(content_type) = response.headers().get("content-type") {
         builder = builder.header("content-type", content_type);
     }
+    let bytes = response.bytes().await.expect("OpenSearch response");
+    if searches {
+        *searched.lock().await = serde_json::from_slice(&bytes).ok();
+    }
     builder
-        .body(axum::body::Body::from(
-            response.bytes().await.expect("OpenSearch response"),
-        ))
+        .body(axum::body::Body::from(bytes))
         .expect("proxied response")
 }
 
@@ -494,6 +537,7 @@ pub fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocumen
         author_owner: None,
         thread_root: None,
         mentions: Vec::new(),
+        has: Vec::new(),
     }
 }
 
@@ -503,6 +547,44 @@ pub async fn next_version(db: &Db) -> i64 {
         .fetch_one(db.pool())
         .await
         .expect("next version")
+}
+
+/// Record generations straight into the registry at [`MAPPING_VERSION`], in
+/// one transaction so they share one `now()`. Each row is `(generation,
+/// names, state, created)`, where `created` is how long ago its index was
+/// created, or `None` while it is not. A `retired` row is retired now.
+pub async fn seed_generations(db: &Db, rows: &[(i64, &GenerationNames, &str, Option<Duration>)]) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    for (generation, names, state, created) in rows {
+        sqlx::query(
+            "INSERT INTO search_index_generations \
+                 (generation, index_name, write_alias, mapping_version, state, \
+                  index_created_at, retired_at) \
+             VALUES ($1, $2, $3, $4, $5::text, now() - $6 * interval '1 second', \
+                     CASE WHEN $5::text = 'retired' THEN now() END)",
+        )
+        .bind(generation)
+        .bind(&names.index_name)
+        .bind(&names.write_alias)
+        .bind(MAPPING_VERSION as i32)
+        .bind(state)
+        .bind(created.map(|age| age.as_secs_f64()))
+        .execute(&mut *tx)
+        .await
+        .expect("seed generation");
+    }
+    tx.commit().await.expect("commit generations");
+}
+
+/// `base` aimed at recorded generation `generation`.
+pub async fn recorded(db: &Db, base: &SearchIndex, generation: i64) -> SearchIndex {
+    let recorded = db
+        .search_index_store()
+        .get(generation)
+        .await
+        .expect("read generation")
+        .expect("generation is recorded");
+    base.at(&recorded)
 }
 
 /// Each generation's number and state, oldest first.
@@ -528,27 +610,27 @@ pub async fn raw_exists(name: &str) -> bool {
     }
 }
 
-/// `buzz.relay.search.backend` fixed at one value, for every relay.
-pub struct BackendFlag(pub i64);
+/// The text of series `series` in `scrape` (a name, with its labels if it
+/// has any), if it is recorded.
+pub fn series_text(scrape: &PrometheusHandle, series: &str) -> Option<String> {
+    scrape.render().lines().find_map(|line| {
+        line.strip_prefix(series)?
+            .strip_prefix(' ')
+            .map(str::to_owned)
+    })
+}
 
-impl buzz_feature_flags::FlagEvaluator for BackendFlag {
-    fn evaluate_bool(
-        &self,
-        flag: buzz_feature_flags::BooleanFlag,
-        _context: &buzz_feature_flags::EvaluationContext,
-    ) -> bool {
-        flag.default()
-    }
+/// A series' value in `scrape`, unrounded, zero while it is unrecorded.
+pub fn series_value(scrape: &PrometheusHandle, series: &str) -> f64 {
+    series_text(scrape, series).map_or(0.0, |value| value.parse().expect("metric value"))
+}
 
-    fn evaluate_int(
-        &self,
-        flag: buzz_feature_flags::IntegerFlag,
-        _context: &buzz_feature_flags::EvaluationContext,
-    ) -> i64 {
-        if flag == buzz_search::SEARCH_BACKEND_FLAG {
-            self.0
-        } else {
-            flag.default()
-        }
-    }
+/// A series' value in `scrape`, zero while it is unrecorded.
+pub fn series(scrape: &PrometheusHandle, series: &str) -> u64 {
+    series_value(scrape, series) as u64
+}
+
+/// The search backend fixed at one setting, shadowing every search.
+pub fn fixed_backend(setting: buzz_search::BackendSetting) -> buzz_search::BackendGetter {
+    std::sync::Arc::new(move || (setting, 100))
 }

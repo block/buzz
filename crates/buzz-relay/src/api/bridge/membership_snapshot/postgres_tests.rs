@@ -15,7 +15,12 @@ fn filter(viewer: &Keys) -> Value {
         "#t":["dm","forum","stream","system","workflow"],"membership_snapshot":1}])
 }
 
-fn proof(key: &Keys, host: &str, body: &Value, payload: bool) -> (String, nostr::Event) {
+pub(in crate::api::bridge) fn proof(
+    key: &Keys,
+    host: &str,
+    body: &Value,
+    payload: bool,
+) -> (String, nostr::Event) {
     proof_at(key, host, "/query", body, payload)
 }
 
@@ -53,7 +58,7 @@ fn proof_at(
     )
 }
 
-async fn post(
+pub(in crate::api::bridge) async fn post(
     state: Arc<AppState>,
     host: &str,
     body: Value,
@@ -85,7 +90,8 @@ async fn post(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
-async fn setup() -> (Arc<AppState>, String, buzz_core::CommunityId, Keys) {
+pub(in crate::api::bridge) async fn setup() -> (Arc<AppState>, String, buzz_core::CommunityId, Keys)
+{
     let fixture = super::super::postgres_tests::bridge_handler_test_state()
         .await
         .expect("isolated Postgres/Redis fixture");
@@ -563,9 +569,10 @@ async fn public_memberships_share_requester_quota_across_subjects_and_fail_close
     let (base, host, _, requester) = setup().await;
     let mut quota = (*base).clone();
     Arc::make_mut(&mut quota.config).membership_public_enabled = true;
-    let mut config = quota.config.auth.clone();
-    config.rate_limits.human_api_calls_per_min = 1;
-    quota.auth = Arc::new(buzz_auth::AuthService::new(config));
+    quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+        crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+        crate::settings::flags::Value::Int(1),
+    )]));
     let state = Arc::new(quota);
     let body = |subject: &Keys| json!([{"kinds":[39009],"#p":[subject.public_key().to_hex()],"#t":["stream"],"membership_public":1}]);
     for (subject, expected) in [

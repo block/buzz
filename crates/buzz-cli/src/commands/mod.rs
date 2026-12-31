@@ -17,6 +17,7 @@ pub mod message_report;
 pub mod messages;
 pub mod moderation;
 pub mod notes;
+pub mod operator;
 pub mod pack;
 pub mod patches;
 pub mod pr;

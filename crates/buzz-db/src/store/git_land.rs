@@ -387,6 +387,7 @@ async fn facts(
     key: &[u8],
     lock_membership: bool,
 ) -> Result<Facts> {
+    // scope-lint: roster: returns the role; Git authority and governance deny a writer
     let row = sqlx::query(
         "SELECT \
            EXISTS (SELECT 1 FROM community_bans WHERE community_id = $1 AND pubkey = $3 \
@@ -498,6 +499,8 @@ pub enum Miss {
     Superseded,
     /// The swap would have won, but the caller's issuer assertion expired.
     IssuerExpired,
+    /// The virtual grant that admitted this change is no longer current.
+    GrantRetired,
 }
 
 /// Move the repository from `seen` to `new` if it is still at `seen` and the
@@ -519,6 +522,7 @@ pub async fn swap(
     new: &str,
     grant_until: Option<DateTime<Utc>>,
     issuer_until: Option<DateTime<Utc>>,
+    virtual_grant: Option<crate::nip_fi_virtual::VirtualGrant>,
 ) -> Result<std::result::Result<Swapped, Miss>> {
     let community = tx.community();
     sqlx::query(
@@ -531,6 +535,13 @@ pub async fn swap(
     .bind(&repo.owner)
     .execute(tx.conn())
     .await?;
+    // Serialize with removal through commit. Time spent waiting for the
+    // grant lock counts against both deadlines below.
+    if let Some(grant) = virtual_grant {
+        if !grant.lock_current(tx).await? {
+            return Ok(Err(Miss::GrantRetired));
+        }
+    }
     // `cur` reads the locked row against one clock sample; `up` writes only
     // when all three hold. The outer SELECT returns the decision even when
     // `up` is empty, which RETURNING alone would not.
@@ -715,6 +726,8 @@ pub async fn introducers(
 /// Authority and committed state of a pinned, ungoverned repository from one
 /// current primary snapshot.
 pub struct ReadSnapshot {
+    /// Authority version read with the reader and repository.
+    pub version: u64,
     /// The committed manifest digest, if the repository has landed.
     pub manifest: Option<String>,
     /// Whether the reader and its recorded owner chain are admitted.
@@ -752,8 +765,8 @@ impl Db {
             )),
         )
         .await?;
-        let row: Option<(Uuid, Option<String>, bool)> = sqlx::query_as(
-            "SELECT repo.channel_id, repo.manifest, c.require_relay_membership \
+        let row: Option<(Uuid, Option<String>, bool, i64)> = sqlx::query_as(
+            "SELECT repo.channel_id, repo.manifest, c.require_relay_membership, repo.authority_version \
              FROM git_repo_names repo JOIN communities c ON c.id = repo.community_id \
              WHERE repo.community_id = $1 AND repo.repo_id = $2 AND repo.owner_pubkey = $3 \
                AND repo.channel_id IS NOT NULL AND c.deletion_state = 'active' \
@@ -767,7 +780,7 @@ impl Db {
         .bind(&crate::governance::governing_documents(repo)[..])
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((channel, manifest, members_only)) = row else {
+        let Some((channel, manifest, members_only, version)) = row else {
             tx.rollback().await?;
             return Ok(None);
         };
@@ -785,6 +798,8 @@ impl Db {
         };
         tx.commit().await?;
         Ok(Some(ReadSnapshot {
+            version: u64::try_from(version)
+                .map_err(|_| crate::DbError::InvalidData("invalid authority version".into()))?,
             manifest,
             admitted,
             facts,
@@ -856,7 +871,7 @@ impl Db {
         )
         .await?;
         crate::governance::fence_community_shared(&mut tx, community).await?;
-        if swap(&mut tx, repo, Some(row), cache, None, None)
+        if swap(&mut tx, repo, Some(row), cache, None, None, None)
             .await?
             .is_err()
             || crate::governance::governed(&mut tx, repo).await?

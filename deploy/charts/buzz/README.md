@@ -12,7 +12,7 @@ This chart has two operating profiles selected by values:
 ## Quickstart (eval only)
 
 ```sh
-helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.12 \
+helm install buzz oci://ghcr.io/block/buzz/charts/buzz --version 0.1.15 \
   --create-namespace --namespace buzz \
   --set quickstart=true \
   --set postgresql.enabled=true \
@@ -560,10 +560,9 @@ sanitized.
 relay image. Each run checks the relay's core jobs once (NIP-11, connect and
 NIP-42 auth, channel create, publish, fan-out, history, access control and
 cleanup), prints a JSON report and exits: 0 when every check passed, 1 when
-one failed, 2 when the probe could not run or report. The probe ships in the
-relay image, so it needs an explicit `image.tag` or `image.digest`: the chart
-fails to render when both are empty, because the default `Chart.AppVersion`
-image predates the probe.
+one failed, 2 when the probe could not run or report. Relay images include the
+probe from release 0.4.0. If `image.tag` or `image.digest` names an image
+without it, the CronJob's container cannot start.
 
 - The probe connects to `acceptance.relayUrl`, or to `relayUrl` when that is
   empty. Each run creates one private channel with a 1 h TTL and deletes it.
@@ -588,9 +587,9 @@ image predates the probe.
   `$(HOST_IP)` expands to the node IP, for example `$(HOST_IP):8125` for a
   node-local agent. Every series carries `probe_revision`, the relay's NIP-11
   `relay_version`, and each `acceptance.tags` entry. `probe_revision` names the
-  probe's own image (`image.digest`, else `image.tag`), not the relay build the
-  run reached: during a rollout, or with `acceptance.relayUrl` set, the probe
-  can reach pods of another build. `acceptance.tags` keys must be lowercase
+  probe's own image (`image.digest`, else `image.tag`, else
+  `Chart.AppVersion`), not the relay build the run reached: during a rollout, or
+  with `acceptance.relayUrl` set, the probe can reach pods of another build. `acceptance.tags` keys must be lowercase
   (`a-z`, `0-9`, `_`, `.`, `/`, `-`, starting with a letter, with no `__` and
   no trailing `_`), because Datadog lowercases keys, collapses `__` and trims
   `_`. They can't reuse the
@@ -785,11 +784,37 @@ default so long-lived WebSocket connections have time to drain.
 
 Schema migrations are embedded in the relay binary via `sqlx::migrate!` and run at startup, gated by `BUZZ_AUTO_MIGRATE` (default `true`). Multiple replicas race-safely behind a Postgres advisory lock. Outside the required stops below, `helm upgrade` is the entire upgrade procedure.
 
+**From relay 0.3.0.** Upgrade to relay 0.4.0 first, with chart 0.1.14, which defaults to it. Do not run a plain `helm upgrade` from relay 0.3.0: a rolling update from it is not supported. Scale the relay to 0, back up the database, and follow the steps in [the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030). They say when you must also stop at an earlier image, and which of the required stops below the downtime replaces. Then follow the next paragraph to go to 0.5.0. To upgrade the chart but stay on relay 0.3.0 for now, set `image.tag=0.3.0`.
+
+**From relay 0.4.0 to 0.5.0.** Chart 0.1.15 is the first to default to relay 0.5.0. If this database ever ran a relay older than 0.3.0, first run the script in "Reactions and edits that old deletions left behind" below. This upgrade adds no migrations. See [the 0.5.0 release notes](https://github.com/block/buzz/blob/relay-v0.5.0/crates/buzz-relay/CHANGELOG.md#relay-v050) for what else changes.
+
 **Required stop before migrations 0089–0091, 0095 and 0096.** These migrations drop database triggers whose work the relay now does in application code. Before you upgrade to a build that contains any of them, every relay pod, job and rollback target must run a stop build. An older relay that keeps serving after they run can write data the dropped triggers used to refuse, and some older builds refuse to start without the 0032 roster trigger or the community tombstone trigger. [`docs/trigger-retirement-deployment.md`](../../../docs/trigger-retirement-deployment.md) names the stop build and gives the procedure and rollback.
+
+**Per-user mentions index (`user_mentions`).** The tables, the table's community purge and its user-deletion coverage ship in one release; the index itself stays off (`BUZZ_USER_MENTIONS_INDEX`, default `false`) until every relay pod, job and rollback target runs a build that lists the table in the deletion executor. Set it to `true` only one release after that build is everywhere: an older executor skips a table it does not list, so a row the new worker wrote would survive a community deletion. No stop is needed to take this release. A relay with the variable set starts a worker task that first activates the index: it writes a durable marker in Postgres, waits for the writes in flight that did not see it, and only then runs. The task retries until the marker commits and the relay serves meanwhile; a long removal transaction only delays indexing, and never fails or restarts a pod. Whether a write or removal path queues index work depends only on that marker, never on the variable of the process that runs it, so `buzz-admin` and deletion jobs need no variable and still queue the cleanup of rows another process wrote. Before activation nothing queues index work, so the outbox does not accumulate; the backfill fills in what the index missed in that interval. After activation work queues for good, also if every relay later runs with the variable unset, so stopping the worker lets the outbox grow until it runs again. Account deletion deletes the user's own index rows whatever the marker says. Readers must not rely on the index being complete until the backfill has run.
 
 **Required stop before migration 0100.** Migrations 0098–0100 undo migration 0097, and 0100 drops the columns and indexes that 0097 added. No tagged relay release reads them. Only rolling images built from commit `eebf62b6` (#9650) up to, but not including, `a4061916` (#9689) do. Their channel artifact reads and writes fail once 0100 runs. If any relay pod, job or rollback target runs one of those images, move all of them to `sha-a406191` or later before you upgrade. To roll back after 0100 has run, set `migrate.autoMigrate=false` first, because an older binary with auto-migration on refuses a database that has migrations it does not know. Then roll back to `sha-a406191` or later, never to an image in that range. Migration 0098 refuses a database whose `artifact_heads` primary key is not `(community_id, artifact_id)`. Recover such a database as #9689 describes before upgrading.
 
+**Required stop before the release that stores the home channel id.** Rows that belong to no channel now store the all-zero UUID instead of NULL (kind:13534 roster lists, kind:30350 push leases, moderation reports and actions, and the `events` and `event_mentions` rows written without a channel). Before you deploy this release, every relay pod, job and rollback target must already run a build that contains block/buzz#10235, which reads NULL and the all-zero UUID as the same thing. A relay older than #10235 looks for the live roster list with `channel_id IS NULL`, so next to this release it misses the list this release stored, cannot retire it and leaves two live lists. Such a relay is unsupported next to this release. Roll back no further than a build that contains #10235. Existing NULL rows stay and keep working; the roster, lease and moderation writers store the all-zero UUID from this release on.
+
+**Required stop before migration 20261210222000.** Migrations 20261210222000 to 20261210222200 make `channel_id` NOT NULL on `moderation_reports` and `moderation_actions`. A row with no channel stores the nil UUID (`00000000-0000-0000-0000-000000000000`) instead of NULL. Enforcement starts at the first migration: it adds `CHECK (channel_id IS NOT NULL)` constraints as NOT VALID, and from then on every insert or update that leaves a NULL `channel_id` is refused, including an update to an old NULL row. Before you upgrade:
+
+1. Every relay pod, job and rollback target must run a build that writes the nil UUID and registers the backfill below: block/buzz#10367, which includes #10363. An older relay writes NULL, and its report and moderation writes fail once the checks exist.
+2. Run the data backfill `moderation.home_channel.v1` to `completed`. The relay registers it but does not start it, because it ships with the writer release above and must wait until that release is on every pod. Start it with the backfill admin controls (the deployment admin API under `/api/admin/v1/backfills`, or `buzz-admin backfills --origin <admin origin> --key-file <operator key> start moderation.home_channel.v1`) and follow it there until its state is `completed`. It works in batches of at most 1,000 rows, takes the community deletion lock for each community, and is safe to pause, resume and rerun. It waits, without using a retry, while a community is being deleted and may still be aborted: finish that deletion, so the purge removes the rows, or abort it while it is still reversible (inspect the request with `buzz-admin deletions inspect`; abort is accepted at `submitted`, `inventoried`, `approved` and `fenced`, and only once the community's serving-write leases have cleared, otherwise it is refused and you wait for them to drain or complete the purge instead). Rows of a community whose deletion has finished are left alone, and validation then fails and the backfill is `failed`, with the count of rows that remain in its diagnostic: remove them, then run `retry` and wait for the worker to reach `completed`. `validate` on a `failed` row is a diagnostic only and does not complete it.
+3. Run the readiness check, `psql -X -A -t -q -v ON_ERROR_STOP=1 -f scripts/maintenance/check-moderation-home-channel-ready.sql`. It prints `state|null_reports|null_actions`, where `state` is the backfill's state. Upgrade only when it prints `completed|0|0` and exits successfully. It fails when the backfill is not `completed` (a `completed` backfill passed its own validation), and when any community still has a NULL row, because the VALIDATE migration scans every row. A non-zero count after `completed` means a relay wrote NULL after the backfill captured its bound. Bring every relay to the writer release and repair those rows with a new backfill definition (a completed backfill is terminal) before you upgrade.
+
+If you upgrade with NULL rows left, migration 20261210222100 fails, the relay does not start, and the checks from the first migration already refuse NULL writes. No data is lost. In a rolling update the old pods keep serving, and they can finish the backfill: finish it as above, then restart so the migration resumes at the validation. A deployment with no old pod left is stranded: a single relay, or the `Recreate` strategy. Its new pod retries the failing migration on every restart before the worker or the admin API starts, so the backfill cannot run. With `migrate.autoMigrate=false` and a separately run `buzz-admin migrate`, that job fails instead and the serving pods keep running. Recover it by restarting with `migrate.autoMigrate=false` on a build that includes block/buzz#10367. Complete the backfill from the admin controls and confirm the readiness check prints `completed|0|0`. Then set `migrate.autoMigrate=true` again, so the migrations resume at the validation. To roll back after migration 20261210222200 has run, set `migrate.autoMigrate=false` first, then roll back only to a build that includes block/buzz#10363.
+
+**Reactions and edits that old deletions left behind.** Before relay 0.3.0 a failure partway through a deletion could store the deletion and leave its target in place. Clients hid such a reaction or edit because the relay also sent the deletion. Relay 0.5.0 stops looking that deletion up on channel pages, so remove these rows once before you take it. Move every relay pod, job and rollback target to relay 0.3.0 or later first. Then run [`scripts/maintenance/remove-deleted-reactions-and-edits.sql`](../../../scripts/maintenance/remove-deleted-reactions-and-edits.sql) as a role that can write to the database:
+
+```bash
+psql -X "$DATABASE_URL" -f scripts/maintenance/remove-deleted-reactions-and-edits.sql
+```
+
+It prints how many rows it removed and ends with `still_to_remove`, which must be `0`. The relay can serve while it runs, and it is safe to run again. It reads the whole `events` table twice, so on a large database expect minutes. If you skip it, no data is lost, but a few reactions or edits that were deleted before relay 0.3.0 can show again until you run it.
+
 **Per-community members-only.** Close a community with the membership-policy route or `buzz-admin membership-policy close` only after every relay pod runs a release that has it; an older pod ignores the setting and keeps admitting non-members. Rolling the relay back to such a release reopens every closed community.
+
+**Legacy `BUZZ_FEATURE_FLAG_*` vars.** The old `BUZZ_FEATURE_FLAG_*` names now apply under every flag provider, not only `environment`, as a fallback below the new name listed in [`docs/relay-settings.md`](../../../docs/relay-settings.md). When both are set, the new name wins. A malformed or empty old value is ignored with a warning. Rename them to the new names and remove the old ones.
 
 **Channel discovery signed by another key.** Reads of channel discovery events (kinds 39000–39003) that name no author return only events the active relay key signed. If you changed `BUZZ_RELAY_PRIVATE_KEY`, or ran `buzz-admin reconcile-channels` without a relay key, older channels can be missing from those reads after the upgrade. To repair them, restart the relay once with `BUZZ_DISCOVERY_REPAIR_LOOKBACK_HOURS` set to cover your oldest channel. Every replica that starts with the wide value runs its own full sweep, on every restart. The startup sweep then republishes, under the active key, each of kinds 39000–39002 that the active key has not signed. The window has no upper limit, so a large value such as `1000000` covers every channel. The sweep runs in the background, so those channels come back while it runs. A channel it fails to repair is skipped until the next run, so keep the wide lookback until the sweep's completion log reports `failed=0`, then remove it. Do not use `buzz-admin reconcile-channels` for this repair: it visits only the newest 1,000 channels of one community.
 
@@ -812,6 +837,10 @@ WHERE ch.deleted_at IS NULL
 Zero means nothing needs repair. The sweep skips archived, deleted and mid-deletion communities, so their channels can still count. A wide sweep reads the channel table once per page of 200 repaired channels, so its run time grows with the square of the number of affected channels. With many affected channels, expect it to run for a long time after each restart until you remove the wide lookback.
 
 **Required stop before migration 20261209173346.** Migration 20261209173346 drops the unused `delivery_log` and `subscriptions` tables. Builds before commit `7e94503f` (#9746) still use them. On those builds community deletion fails its catalog check and startup partition maintenance logs errors. Builds after `relay-v0.3.0` also fail user deletion. These failures lose no data. Migration 20261209173346 discards any rows in these unused tables; export them first if you need them. Before you upgrade to a build that contains 20261209173346, move every relay pod, job and rollback target to a build that contains both #9746 and migration 0113. A build between `sha-7e94503` and 0113 is not enough: it serves, but its exact deletion catalog rejects the search tables from migrations 0106 and 0107, so community deletion stops. To roll back after 20261209173346 has run, set `migrate.autoMigrate=false` first, then roll back to that build.
+
+**Writer role (migration `20261209173555_member_role_writer`).** Grant the channel `writer` role only after every relay pod runs a release that has it. An older pod reads a writer row as an ordinary member and lets the writer read the channel. For the same reason, don't roll the relay back past that release while any writer rows exist: remove them first, or make those members something else.
+
+**Incremental artifact sync cutover.** Drain old relay instances from incremental reads before new instances accept channel settings changes or deletions. If both versions served this traffic, advance the access-policy stamp once per affected community after all relay instances have upgraded. This starts one recovery for each affected reader. See the [artifact sync deployment guide](../../../docs/artifact-sync-deployment.md#serving-fleet) for the recovery command and batching guidance.
 
 Apply migrations before rolling the relay; for large installations, prefer a controlled `buzz-admin migrate` job with PostgreSQL lock monitoring before the code rollout.
 
@@ -838,8 +867,9 @@ Save these. Losing any of them is data loss. See NOTES.txt printed by `helm inst
 - **Minimal-mode is not yet supported.** The relay's `BUZZ_PUBSUB=local` /
   filesystem media paths are upstream work in progress — even quickstart
   currently stands up real Redis and S3 rather than the relay's single-node
-  fallbacks. (Full-text search already runs in Postgres, so no separate search
-  service is provisioned.)
+  fallbacks. (Full-text search runs in Postgres by default, so the chart provisions no
+  search service; the optional OpenSearch backend is described in
+  [docs/opensearch-search-deployment.md](../../../docs/opensearch-search-deployment.md).)
 - **Cosign signing of the published chart** is a follow-up (the relay image is
   attested via `actions/attest-build-provenance`; the chart is not yet). The
   chart itself is published to GHCR — see [Releasing](#releasing).

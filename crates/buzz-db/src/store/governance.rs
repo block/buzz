@@ -227,11 +227,17 @@ async fn owner(tx: &mut CommunityTx, key: &[u8]) -> Result<Option<Vec<u8>>> {
 }
 async fn channel_role(tx: &mut CommunityTx, ch: Uuid, key: &[u8]) -> Result<Option<String>> {
     let community = tx.community();
+    // scope-lint: roster: returns the role; `admin` names the roles it accepts
     Ok(sqlx::query_scalar("SELECT m.role::text FROM channel_members m JOIN channels c ON c.community_id=m.community_id AND c.id=m.channel_id WHERE m.community_id=$1 AND m.channel_id=$2 AND m.pubkey=$3 AND m.removed_at IS NULL AND c.deleted_at IS NULL")
         .bind(community.as_uuid()).bind(ch).bind(key).fetch_optional(tx.conn()).await?)
 }
 fn reader(role: Option<&str>) -> bool {
     matches!(role, Some("owner" | "admin" | "member" | "guest" | "bot"))
+}
+/// A key the channel made a writer: it may not read the channel, and no
+/// grant from its owner lifts that.
+fn writer(role: Option<&str>) -> bool {
+    role == Some("writer")
 }
 fn admin(role: Option<&str>) -> bool {
     matches!(role, Some("owner" | "admin"))
@@ -248,7 +254,8 @@ pub(crate) async fn community_admin(tx: &mut CommunityTx, key: &[u8]) -> Result<
     Ok(active(tx, key).await? && admin(role.as_deref()))
 }
 /// Whether `key` administers `repo` in channel `ch`: directly, or, when
-/// `delegated`, through a live manage grant from an owner who does.
+/// `delegated`, through a live manage grant from an owner who does, within
+/// the repository's delegation ceiling.
 async fn repo_admin(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
@@ -261,14 +268,50 @@ async fn repo_admin(
     if !facts.read_admitted(tx, key, open, true).await? {
         return Ok(false);
     }
+    if writer(facts.key.channel_role.as_deref()) {
+        return Ok(false);
+    }
     let own_admin = admin(facts.key.channel_role.as_deref());
     if let Some((owner, owner_facts)) = &facts.owner {
         return Ok(own_admin
             || (delegated
                 && admin(owner_facts.channel_role.as_deref())
-                && live_grant_level(tx, repo, key, owner).await? == Some(GrantAction::Manage)));
+                && live_grant_level(tx, repo, key, owner).await? == Some(GrantAction::Manage)
+                && repo_delegation_ceiling(tx, repo)
+                    .await?
+                    .is_none_or(|cap| cap >= GrantAction::Manage)));
     }
     Ok(own_admin)
+}
+
+/// The strictest delegation ceiling the community floor allows for `repo`, or
+/// `None` when no floor or active label cap applies.
+pub async fn repo_delegation_ceiling(
+    tx: &mut CommunityTx,
+    repo: &RepoCoordinate,
+) -> Result<Option<GrantAction>> {
+    let Some(Document {
+        body: Body::Floor {
+            labels: floor_labels,
+            ..
+        },
+        ..
+    }) = body(tx, &DocumentId::Floor).await?
+    else {
+        return Ok(None);
+    };
+    let repo_labels = match body(tx, &DocumentId::Labels(repo.clone())).await? {
+        Some(Document {
+            body: Body::Labels { values },
+            ..
+        }) => Some(values),
+        _ => None,
+    };
+    let effective = buzz_core::governance::effective_labels(&floor_labels, repo_labels.as_ref());
+    Ok(buzz_core::governance::delegation_ceiling(
+        &floor_labels,
+        &effective,
+    ))
 }
 
 /// The highest live grant level `owner` gave `agent` for `repo`. Callers
@@ -385,6 +428,9 @@ pub async fn authorize_read(
         if !facts.read_admitted(tx, actor, open, true).await? {
             return Err(denied());
         }
+        if writer(facts.key.channel_role.as_deref()) {
+            return Err(denied());
+        }
         let own_read = reader(facts.key.channel_role.as_deref());
         let allowed = if let Some((owner, owner_facts)) = &facts.owner {
             own_read
@@ -399,14 +445,15 @@ pub async fn authorize_read(
     } else {
         // A community document governs every key with a place in the
         // community: a relay member, or a role in any live channel of it
-        // other than a DM, archived or not, guest included. An agent's whole
-        // owner chain must also be admitted.
+        // other than a DM, archived or not, guest included. A writer role is
+        // write-only and gives no such place. An agent's whole owner chain
+        // must also be admitted.
         let community = tx.community();
         let member: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM relay_members WHERE community_id=$1 AND pubkey=encode($2,'hex')) \
              OR EXISTS(SELECT 1 FROM channel_members m JOIN channels c ON c.community_id=m.community_id \
              AND c.id=m.channel_id WHERE m.community_id=$1 AND m.pubkey=$2 AND m.removed_at IS NULL \
-             AND c.deleted_at IS NULL AND c.channel_type<>'dm')",
+             AND m.role::text<>'writer' AND c.deleted_at IS NULL AND c.channel_type<>'dm')",
         )
         .bind(community.as_uuid())
         .bind(actor)
@@ -701,6 +748,20 @@ impl Db {
         let level = live_grant_level(&mut tx, repo, agent, owner).await?;
         tx.rollback().await?;
         Ok(level)
+    }
+
+    /// [`repo_delegation_ceiling`] in its own transaction, for the hook outside a land.
+    pub async fn git_repo_delegation_ceiling(
+        &self,
+        community: CommunityId,
+        repo: &RepoCoordinate,
+    ) -> Result<Option<GrantAction>> {
+        let mut tx = self
+            .begin_event_write_transaction(crate::WriteScope::Community(community))
+            .await?;
+        let ceiling = repo_delegation_ceiling(&mut tx, repo).await?;
+        tx.rollback().await?;
+        Ok(ceiling)
     }
 
     /// Read a signed governance head with current repository authorization.

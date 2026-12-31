@@ -3,6 +3,7 @@
 
 CREATE TABLE reactions (
     community_id        UUID NOT NULL,
+    channel_id          UUID,
     event_created_at    TIMESTAMPTZ NOT NULL,
     event_id            BYTEA NOT NULL,
     pubkey              BYTEA NOT NULL,

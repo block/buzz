@@ -14,7 +14,8 @@ CREATE TABLE moderation_actions (
                         'resolve:timeout')),
     target_pubkey   BYTEA CHECK (target_pubkey IS NULL OR length(target_pubkey) = 32),
     target_event_id BYTEA CHECK (target_event_id IS NULL OR length(target_event_id) = 32),
-    channel_id      UUID,
+    -- The nil UUID (the home channel id) when the action names no channel.
+    channel_id      UUID NOT NULL,
     -- Machine-readable rule/reason code (e.g. "spam", "community_rule_3").
     reason_code     TEXT,
     -- Sanitized, safe for the public tombstone.

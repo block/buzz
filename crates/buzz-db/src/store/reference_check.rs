@@ -1,5 +1,6 @@
 //! In-transaction parent checks for the community, channel, user,
-//! relay-member and workflow references that used to be foreign keys.
+//! relay-member and workflow references that used to be foreign keys, and the
+//! event a reply or reaction names, which never could be one.
 //!
 //! Each helper locks the parent row `FOR KEY SHARE`: the lock a foreign key's
 //! check takes, so a concurrent delete of the parent (which locks it
@@ -7,10 +8,12 @@
 //! and makes the check fail. The foreign keys are dropped (migrations
 //! 0102-0104), so these checks are the only guard.
 //!
-//! A missing parent is `DbError::NotFound`, never a silent success. Every
+//! A missing parent is `DbError::NotFound`, never a silent success; only
+//! [`lock_event`] reports it to the caller, which has its own outcome. Every
 //! lookup below the community is scoped by `community_id`, so a parent that
 //! exists only in another community is missing.
 
+use chrono::{DateTime, Utc};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -146,4 +149,46 @@ pub(crate) async fn require_workflow_run(
     .await?
     .map(|_| ())
     .ok_or_else(|| DbError::NotFound(format!("workflow_run {run_id} of workflow {workflow_id}")))
+}
+
+/// Lock `events (community_id, created_at, id)` `FOR KEY SHARE` and say whether
+/// the row exists. With `live_only`, a soft-deleted or erased row counts as
+/// missing.
+///
+/// This is the lock a foreign key from a reply or a reaction to its event
+/// would take, so the check gives the writer the same guarantee: user-deletion
+/// content batches lock the events they erase `FOR UPDATE` before they look for
+/// replies and reactions. An erase is a non-key `UPDATE`, which does not
+/// conflict with this lock, so the batch's explicit `FOR UPDATE` is what makes
+/// it wait.
+///
+/// `events` is partitioned by `created_at`. The key includes it, so Postgres
+/// prunes to the one partition before it locks. The statement is not cached
+/// (`.persistent(false)`): on PostgreSQL 16 a cached statement may switch to a
+/// generic plan, which takes a relation lock on every partition before runtime
+/// pruning. An unnamed statement is planned with its bound parameters.
+///
+/// The caller decides what a missing row means. Call it after the child row's
+/// write, as a foreign key's check runs: a transaction that locks the child
+/// first and then the event (a batch that erases a reaction, then its event)
+/// would otherwise deadlock with a writer that took the event first.
+pub(crate) async fn lock_event(
+    conn: &mut PgConnection,
+    community_id: CommunityId,
+    event_id: &[u8],
+    created_at: DateTime<Utc>,
+    live_only: bool,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, i32>(
+        "SELECT 1 FROM events WHERE community_id = $1 AND id = $2 AND created_at = $3 \
+         AND (NOT $4 OR deleted_at IS NULL) FOR KEY SHARE",
+    )
+    .bind(community_id.as_uuid())
+    .bind(event_id)
+    .bind(created_at)
+    .bind(live_only)
+    .persistent(false)
+    .fetch_optional(conn)
+    .await?
+    .is_some())
 }

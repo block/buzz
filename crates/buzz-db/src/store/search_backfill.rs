@@ -10,15 +10,13 @@
 //! Progress belongs to one index generation (see [`crate::search_index`]):
 //! a row of another generation counts as not started, so a new index never
 //! inherits a backfill that filled the index before it. A row without a
-//! generation, written before generations were recorded, belongs to
-//! [`FIRST_GENERATION`].
+//! generation counts as another generation's.
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
 use sqlx::{PgExecutor, PgPool, Row};
 use uuid::Uuid;
 
-use crate::search_index::FIRST_GENERATION;
 use crate::search_outbox::SEARCHABLE_KINDS;
 use crate::Result;
 
@@ -81,10 +79,9 @@ pub(crate) async fn remaining_with<'e>(
         "SELECT count(*) FROM communities c \
          LEFT JOIN search_backfill b ON b.community_id = c.id \
          WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
-           AND (b.completed_at IS NULL OR COALESCE(b.generation, $2) <> $1)",
+           AND (b.completed_at IS NULL OR b.generation IS DISTINCT FROM $1)",
     )
     .bind(generation)
-    .bind(FIRST_GENERATION)
     .fetch_one(executor)
     .await?;
     Ok(u64::try_from(remaining).unwrap_or_default())
@@ -144,14 +141,13 @@ pub(crate) async fn step_counted_as(
             "SELECT c.id FROM communities c \
              LEFT JOIN search_backfill b ON b.community_id = c.id \
              WHERE c.deletion_state = 'active' AND c.deleted_at IS NULL \
-               AND (b.completed_at IS NULL OR COALESCE(b.generation, $3) <> $2) \
+               AND (b.completed_at IS NULL OR b.generation IS DISTINCT FROM $2) \
                AND c.id <> ALL($1) \
-             ORDER BY CASE WHEN COALESCE(b.generation, $3) = $2 THEN b.updated_at END \
+             ORDER BY CASE WHEN b.generation = $2 THEN b.updated_at END \
                       NULLS FIRST, c.id LIMIT 1",
         )
         .bind(&refused)
         .bind(generation)
-        .bind(FIRST_GENERATION)
         .fetch_optional(pool)
         .await?;
         let Some(id) = candidate else {
@@ -183,17 +179,15 @@ pub(crate) async fn step_counted_as(
         let outbox_generation = Some(generation);
 
         let marker = sqlx::query(
-            "SELECT cursor_created_at, cursor_event_id, completed_at, \
-                    COALESCE(generation, $2) AS generation \
+            "SELECT cursor_created_at, cursor_event_id, completed_at, generation \
              FROM search_backfill WHERE community_id = $1 FOR UPDATE",
         )
         .bind(id)
-        .bind(FIRST_GENERATION)
         .fetch_optional(tx.conn())
         .await?;
         let mut cursor: Option<(DateTime<Utc>, Vec<u8>)> = None;
         let marker = match marker {
-            Some(marker) if marker.try_get::<i64, _>("generation")? != generation => {
+            Some(marker) if marker.try_get::<Option<i64>, _>("generation")? != Some(generation) => {
                 // Progress of another index: this generation starts over.
                 sqlx::query("DELETE FROM search_backfill WHERE community_id = $1")
                     .bind(id)
@@ -218,18 +212,13 @@ pub(crate) async fn step_counted_as(
         }
 
         // The events primary key (community_id, created_at, id), scanned
-        // backwards from the cursor; other kinds are skipped as it goes.
-        let below_cursor = if cursor.is_some() {
-            "AND (e.created_at, e.id) < ($5, $6)"
-        } else {
-            ""
-        };
-        // scope-lint: manual: events and search_outbox use community_id = $1; only {below_cursor} varies
-        let sql = format!(
-            "WITH batch AS ( \
+        // backwards from the cursor; other kinds are skipped as it goes. With
+        // no cursor the bound is `infinity`, which every row is below.
+        let sql = "WITH batch AS ( \
                  SELECT e.id, e.created_at FROM events e \
                  WHERE e.community_id = $1 AND e.kind = ANY($2) AND e.deleted_at IS NULL \
-                   {below_cursor} \
+                   AND (e.created_at, e.id) < \
+                       (COALESCE($5::timestamptz, 'infinity'), COALESCE($6::bytea, ''::bytea)) \
                  ORDER BY e.created_at DESC, e.id DESC LIMIT $3 \
              ), queued AS ( \
                  INSERT INTO search_outbox (community_id, event_id, event_created_at, generation) \
@@ -239,17 +228,16 @@ pub(crate) async fn step_counted_as(
              SELECT count(*) AS queued, \
                     min(event_created_at) AS oldest_at, \
                     (array_agg(event_id ORDER BY event_created_at, event_id))[1] AS oldest_id \
-             FROM queued"
-        );
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+             FROM queued";
+        let row = sqlx::query(sql)
             .bind(id)
             .bind(SEARCHABLE_KINDS.as_slice())
             .bind(limit)
-            .bind(outbox_generation);
-        if let Some((at, event)) = &cursor {
-            query = query.bind(at).bind(event);
-        }
-        let row = query.fetch_one(tx.conn()).await?;
+            .bind(outbox_generation)
+            .bind(cursor.as_ref().map(|(at, _)| at))
+            .bind(cursor.as_ref().map(|(_, event)| event.as_slice()))
+            .fetch_one(tx.conn())
+            .await?;
         let queued: i64 = row.try_get("queued")?;
         let oldest_at: Option<DateTime<Utc>> = row.try_get("oldest_at")?;
         let oldest_id: Option<Vec<u8>> = row.try_get("oldest_id")?;

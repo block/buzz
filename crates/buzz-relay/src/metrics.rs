@@ -145,6 +145,12 @@ const GIT_DURATION_BUCKETS_S: [f64; 13] = [
     0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
+/// Media build buckets: thumbnails and medium take tens to hundreds of
+/// milliseconds, and an animated emoji up to a few seconds.
+const MEDIA_BUILD_BUCKETS_S: [f64; 12] = [
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 10.0, 30.0,
+];
+
 /// Mesh dial and reconcile-pass buckets. A pass dials peers serially, so a
 /// large or stale peer table can stretch it to minutes; the default
 /// five-second ceiling would hide exactly the stall these exist to show.
@@ -182,6 +188,24 @@ const SEARCH_VISIBILITY_BUCKETS_S: [f64; 16] = [
 
 /// Ratio buckets for the shadow search's top-hit overlap.
 const SEARCH_OVERLAP_BUCKETS: [f64; 11] = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+
+/// Byte buckets for `buzz_event_payload_bytes`: a short chat message, a long
+/// one, rendered integration text, and the relay's default frame limit.
+/// The histogram counts accepted submissions, the same set as
+/// `buzz_events_stored_total`. A resent event that is already stored is
+/// accepted as a duplicate and records again, so the sum is accepted
+/// submission volume, not unique bytes stored.
+const EVENT_PAYLOAD_BYTES_BUCKETS: [f64; 9] = [
+    256.0,
+    1024.0,
+    4.0 * 1024.0,
+    16.0 * 1024.0,
+    64.0 * 1024.0,
+    128.0 * 1024.0,
+    256.0 * 1024.0,
+    512.0 * 1024.0,
+    1024.0 * 1024.0,
+];
 
 /// Integer-count buckets for fan-out recipient histograms.
 const FANOUT_BUCKETS: [f64; 9] = [0.0, 1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 500.0, 1000.0];
@@ -237,6 +261,10 @@ fn configured_prometheus_builder(
             &READINESS_DURATION_BUCKETS_S,
         )?
         .set_buckets_for_metric(
+            Matcher::Full("buzz_media_build_seconds".to_owned()),
+            &MEDIA_BUILD_BUCKETS_S,
+        )?
+        .set_buckets_for_metric(
             Matcher::Full("buzz_redis_ping_seconds".to_owned()),
             &READINESS_DURATION_BUCKETS_S,
         )?
@@ -288,6 +316,10 @@ fn configured_prometheus_builder(
         .set_buckets_for_metric(
             Matcher::Full("buzz_fanout_recipients".to_owned()),
             &FANOUT_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full("buzz_event_payload_bytes".to_owned()),
+            &EVENT_PAYLOAD_BYTES_BUCKETS,
         )?;
     Ok(builder)
 }
@@ -347,13 +379,23 @@ pub fn try_install(port: u16, gauge_idle_timeout_secs: u64) -> Result<(), Metric
     describe_community_admission_metrics();
     describe_db_pool_metrics();
     describe_redis_metrics();
+    describe_media_metrics();
     describe_auth_metrics();
     describe_ws_read_metrics();
+    metrics::describe_counter!(
+        "buzz_read_state_signals_total",
+        "Read-state signals by outcome: sent to a person's connections, failed to reach the other nodes, or coalesced into one already about to be sent"
+    );
+    metrics::describe_counter!(
+        DEPRECATED_REQUESTS_METRIC,
+        "Requests to HTTP endpoints listed in docs/deprecations.md, by endpoint, whether answered or refused"
+    );
     crate::startup_steps::describe_metrics();
     buzz_relay_mesh::telemetry::describe_metrics();
     initialize_auth_metric_series();
     initialize_ws_read_metric_series();
     initialize_partition_audit_metric_series();
+    initialize_deprecated_request_series();
     tokio::spawn(exporter);
     Ok(())
 }
@@ -416,6 +458,23 @@ pub(crate) fn describe_redis_metrics() {
     metrics::describe_counter!(
         "buzz_redis_ping_failures_total",
         "Periodic PINGs on the shared Redis command connection that failed or timed out"
+    );
+}
+
+/// Register the media upload, read and build metrics.
+pub(crate) fn describe_media_metrics() {
+    metrics::describe_counter!(
+        "buzz_media_upload_usage_total",
+        "Accepted image uploads by the usage their auth event names"
+    );
+    metrics::describe_counter!(
+        "buzz_media_reads_total",
+        "Media GET and HEAD requests by variant and how they were answered"
+    );
+    metrics::describe_histogram!(
+        "buzz_media_build_seconds",
+        metrics::Unit::Seconds,
+        "Wall time to produce and store media, by build: the upload pass or a variant built on request"
     );
 }
 
@@ -818,6 +877,41 @@ pub(crate) fn record_ws_read_finished(
 pub(crate) fn initialize_partition_audit_metric_series() {
     buzz_db::partition::initialize_audit_metric_series();
     metrics::counter!("buzz_partition_audit_failures_total").increment(0);
+}
+
+const DEPRECATED_REQUESTS_METRIC: &str = "buzz_deprecated_requests_total";
+
+/// An HTTP endpoint that `docs/deprecations.md` lists for removal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DeprecatedEndpoint {
+    /// `GET /api/admin/v1/probe`, replaced by NIP-SR.
+    AdminProbe,
+}
+
+impl DeprecatedEndpoint {
+    const ALL: [Self; 1] = [Self::AdminProbe];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminProbe => "admin_probe",
+        }
+    }
+}
+
+/// Count one request to an endpoint that is due for removal.
+pub(crate) fn record_deprecated_request(endpoint: DeprecatedEndpoint) {
+    add_deprecated_requests(endpoint, 1);
+}
+
+/// Export zeros at boot, so "no requests" differs from "not measured".
+fn initialize_deprecated_request_series() {
+    for endpoint in DeprecatedEndpoint::ALL {
+        add_deprecated_requests(endpoint, 0);
+    }
+}
+
+fn add_deprecated_requests(endpoint: DeprecatedEndpoint, count: u64) {
+    metrics::counter!(DEPRECATED_REQUESTS_METRIC, "endpoint" => endpoint.as_str()).increment(count);
 }
 
 /// Record one issued NIP-42 challenge after it enters the connection writer.

@@ -28,6 +28,7 @@ CREATE TABLE scheduled_sends (
     admitted_at_nanos INTEGER CHECK (admitted_at_nanos IS NULL OR (admitted_at_nanos >= 0 AND admitted_at_nanos < 1000000000)),
     owner BYTEA CHECK (owner IS NULL OR length(owner) = 32),
     owner_provenance TEXT NOT NULL DEFAULT 'none' CHECK (owner_provenance IN ('none', 'nip_fi', 'nip_oa')),
+    virtual_grant_generation BIGINT,
     ended_at BIGINT,
     status_id BYTEA CHECK (status_id IS NULL OR length(status_id) = 32),
     status_created_at BIGINT,
@@ -64,3 +65,5 @@ CREATE INDEX idx_scheduled_sends_issuer_author
     ON scheduled_sends (issuer, author) WHERE state = 'pending' AND issuer IS NOT NULL;
 CREATE INDEX idx_scheduled_sends_issuer_owner
     ON scheduled_sends (issuer, owner) WHERE state = 'pending' AND issuer IS NOT NULL AND owner IS NOT NULL;
+CREATE INDEX idx_scheduled_sends_pending_virtual_grant
+    ON scheduled_sends (community_id, author, schedule_id) WHERE state = 'pending' AND virtual_grant_generation IS NOT NULL;

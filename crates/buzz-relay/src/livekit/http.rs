@@ -1,6 +1,7 @@
 //! Private, body-bound HTTP control requests. No credential enters relay history.
 use super::{
     admission::{check_membership_for_admission, AdmissionRefusal, MembershipAdmission},
+    presence::FI_GRANT,
     transaction::{self, denied},
     ControlError,
 };
@@ -70,13 +71,17 @@ pub(crate) async fn handle(
             (None, Some(parse_admission(&admission)?))
         }
     };
-    let owner = principal.token_owner.or_else(|| {
+    let owner = principal.token_owner.map(|owner| owner.key).or_else(|| {
         relay_members::extract_nip_oa_owner(
             &actor,
             relay_members::extract_auth_tag_header(&headers),
             principal.signed_at,
         )
     });
+    // A Client allowlist grant never admits an agent, however it is proven.
+    if crate::nip_fi_core::virtual_owner_conflict(evidence.assertion.as_ref(), owner.is_some()) {
+        return Err(fi_denied());
+    }
     // A previously linked agent must never fall back to the human grant table
     // by omitting its owner proof on an open relay or a direct membership path.
     let stored = state
@@ -145,6 +150,10 @@ pub(crate) async fn handle(
         if let Some(owner) = assertion.owner() {
             fi.push(' ');
             fi.push_str(&owner.to_hex());
+        }
+        // Sweeps recheck this grant, as each frame of a socket would.
+        if let Some(generation) = assertion.grant_generation() {
+            fi.push_str(&format!(" {FI_GRANT}{generation}"));
         }
         attributes.insert("buzz.fi".into(), fi);
     }
@@ -229,6 +238,22 @@ pub(crate) async fn handle(
         party.timed_out |= read.restriction.active_timeout(Utc::now()).is_some();
     }
     recheck_fi(&state, &evidence)?;
+    // Hold the captured grant through commit, so an allowlist removal lands
+    // before this read or after the mint, where its own sweep finds the seat.
+    if let Some(assertion) = evidence
+        .assertion
+        .as_ref()
+        .filter(|a| a.is_virtual_issuer())
+    {
+        let grant = crate::nip_fi_core::captured_grant(assertion).ok_or_else(Error::unavailable)?;
+        if !grant
+            .lock_current(&mut tx)
+            .await
+            .map_err(|_| Error::unavailable())?
+        {
+            return Err(fi_denied());
+        }
+    }
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_participant_commit(principal.tenant.community()).await;
     let _permit = gate.acquire_effect().await.map_err(|_| denied())?;
@@ -305,6 +330,12 @@ fn control_error(error: ControlError) -> Error {
     }
 }
 
+fn fi_denied() -> Error {
+    Error::Admission(Box::new(crate::nip_fi_core::http_denial(
+        buzz_auth::DenialClass::AuthorizationDenied,
+    )))
+}
+
 fn recheck_fi(state: &AppState, evidence: &Evidence) -> Result<(), Error> {
     if let Some(assertion) = &evidence.assertion {
         if assertion
@@ -312,9 +343,11 @@ fn recheck_fi(state: &AppState, evidence: &Evidence) -> Result<(), Error> {
             .iter()
             .any(|deadline| *deadline <= Utc::now())
         {
-            return Err(Error::Admission(Box::new(crate::nip_fi_core::http_denial(
-                buzz_auth::DenialClass::AuthorizationDenied,
-            ))));
+            return Err(fi_denied());
+        }
+        // Virtual issuers revoke through grants, never the deny map.
+        if assertion.is_virtual_issuer() {
+            return Ok(());
         }
         let deny_map = state
             .nip_fi_deny_map

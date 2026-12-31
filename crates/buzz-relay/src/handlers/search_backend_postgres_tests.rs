@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 
 use buzz_core::TenantContext;
 use buzz_db::search_outbox::SearchDocument;
-use buzz_feature_flags::{BooleanFlag, EvaluationContext, FlagEvaluator, IntegerFlag};
 use buzz_search::opensearch::{OpenSearchConfig, SearchIndex};
-use buzz_search::SearchService;
+use buzz_search::{BackendGetter, BackendSetting, SearchService};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use nostr::{EventBuilder, Keys, Kind, Tag};
 use serde_json::{json, Value};
@@ -32,10 +31,47 @@ fn opensearch_url() -> String {
     std::env::var("BUZZ_TEST_OPENSEARCH_URL").unwrap_or_else(|_| "http://localhost:9200".into())
 }
 
-/// The relay's `buzz.relay.search.backend` and
-/// `buzz.relay.search.shadow-sample-percent` values, changeable while the
-/// relay runs, like a LaunchDarkly flag. They answer only the process
-/// context: neither may be evaluated for the searched community.
+/// A client for the unauthenticated cluster at `url` that names its
+/// indexes with `prefix`.
+fn opensearch_client(url: &str, prefix: &str) -> SearchIndex {
+    SearchIndex::new(&OpenSearchConfig {
+        url: url.into(),
+        basic_auth: None,
+        aws_sigv4: None,
+        index_prefix: prefix.into(),
+        index_settings: Default::default(),
+    })
+    .expect("OpenSearch client")
+}
+
+/// A client for the cluster at `url` aimed at generation 1 under `prefix`
+/// at the newest mapping version, as a fresh deployment records it. Nothing
+/// is recorded or created here.
+fn generation_one(url: &str, prefix: &str) -> SearchIndex {
+    let version = buzz_search::opensearch::MAPPING_VERSION as i32;
+    let index_name = format!("{prefix}messages-v{version}-g1");
+    opensearch_client(url, prefix).at(&buzz_db::search_index::IndexGeneration {
+        generation: 1,
+        write_alias: format!("{index_name}-write"),
+        index_name,
+        mapping_version: version,
+        state: buzz_db::search_index::IndexState::Active,
+        created_age: None,
+        promoted_age: None,
+    })
+}
+
+/// [`generation_one`] on the test cluster, with a prefix of its own.
+fn test_opensearch_client() -> SearchIndex {
+    generation_one(
+        &opensearch_url(),
+        &format!("relay-test-{}-", Uuid::new_v4().simple()),
+    )
+}
+
+/// The relay's `buzz.relay.search.backend` (0 Postgres, 1 shadow,
+/// 2 OpenSearch) and `buzz.relay.search.shadow-sample-percent` values,
+/// changeable while the relay runs, like a LaunchDarkly flag.
 struct BackendFlags {
     backend: AtomicI64,
     shadow_sample_percent: AtomicI64,
@@ -44,10 +80,8 @@ struct BackendFlags {
 impl Default for BackendFlags {
     fn default() -> Self {
         Self {
-            backend: AtomicI64::new(buzz_search::SEARCH_BACKEND_FLAG.default()),
-            shadow_sample_percent: AtomicI64::new(
-                buzz_search::SHADOW_SAMPLE_PERCENT_FLAG.default(),
-            ),
+            backend: AtomicI64::new(0),
+            shadow_sample_percent: AtomicI64::new(100),
         }
     }
 }
@@ -60,27 +94,17 @@ impl BackendFlags {
     fn set_shadow_sample_percent(&self, value: i64) {
         self.shadow_sample_percent.store(value, Ordering::SeqCst);
     }
-}
 
-impl FlagEvaluator for BackendFlags {
-    fn evaluate_bool(&self, flag: BooleanFlag, _context: &EvaluationContext) -> bool {
-        flag.default()
-    }
-
-    fn evaluate_int(&self, flag: IntegerFlag, context: &EvaluationContext) -> i64 {
-        assert_eq!(
-            *context,
-            EvaluationContext::for_process(),
-            "{} is one value for the whole relay",
-            flag.key()
-        );
-        if flag == buzz_search::SEARCH_BACKEND_FLAG {
-            self.backend.load(Ordering::SeqCst)
-        } else if flag == buzz_search::SHADOW_SAMPLE_PERCENT_FLAG {
-            self.shadow_sample_percent.load(Ordering::SeqCst)
-        } else {
-            panic!("unexpected flag {}", flag.key())
-        }
+    fn getter(self: &Arc<Self>) -> BackendGetter {
+        let flags = Arc::clone(self);
+        Arc::new(move || {
+            let mode = match flags.backend.load(Ordering::SeqCst) {
+                1 => BackendSetting::Shadow,
+                2 => BackendSetting::OpenSearch,
+                _ => BackendSetting::Postgres,
+            };
+            (mode, flags.shadow_sample_percent.load(Ordering::SeqCst))
+        })
     }
 }
 
@@ -111,7 +135,7 @@ impl Fixture {
             SearchService::with_opensearch_switch(
                 buzz_db::SearchStore::from_pool(state.db.pool().clone()),
                 index.clone(),
-                Arc::clone(&flags) as Arc<dyn FlagEvaluator>,
+                flags.getter(),
             )
             .with_shadow_deadline(shadow_deadline),
         );
@@ -122,16 +146,10 @@ impl Fixture {
         }
     }
 
-    /// A fixture on a fresh index of its own on the local cluster.
+    /// A fixture on a fresh index of its own on the local cluster, at the
+    /// newest [`buzz_search::opensearch::MAPPING_VERSION`].
     async fn on_opensearch() -> Self {
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: opensearch_url(),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
-            index_settings: Default::default(),
-        })
-        .expect("OpenSearch client");
+        let index = test_opensearch_client();
         index.ensure().await.expect("create index");
         Self::new(index, buzz_search::backend::SHADOW_DEADLINE).await
     }
@@ -216,6 +234,7 @@ impl Fixture {
             author_owner: None,
             thread_root: None,
             mentions: Vec::new(),
+            has: Vec::new(),
         };
         self.index
             .write(
@@ -256,6 +275,47 @@ impl Fixture {
             }
         }
         panic!("no EOSE or CLOSED; events so far: {ids:?}");
+    }
+
+    /// `POST /query` for `filter` as the community's owner, through the router.
+    async fn http_query(
+        &self,
+        community: &Community,
+        filter: Value,
+    ) -> (axum::http::StatusCode, axum::body::Bytes) {
+        use tower::ServiceExt;
+        let host = community.tenant.host();
+        let body = serde_json::to_vec(&[filter]).expect("json");
+        let sha = <sha2::Sha256 as sha2::Digest>::digest(&body);
+        let auth_event = EventBuilder::new(Kind::HttpAuth, "")
+            .tags([
+                Tag::parse(["u", &format!("https://{host}/query")]).expect("u"),
+                Tag::parse(["method", "POST"]).expect("method"),
+                Tag::parse(["payload", &hex::encode(sha)]).expect("payload"),
+            ])
+            .sign_with_keys(&community.owner)
+            .expect("sign nip98");
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            serde_json::to_string(&auth_event).expect("json"),
+        );
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/query")
+            .header("host", host)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Nostr {encoded}"))
+            .body(axum::body::Body::from(body))
+            .expect("req");
+        let response = crate::router::build_router(self.state.clone())
+            .oneshot(request)
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, bytes)
     }
 
     async fn delete(&self) {
@@ -435,14 +495,7 @@ impl FakeCluster {
                 });
             }
         });
-        let index = SearchIndex::new(&OpenSearchConfig {
-            url: format!("http://{address}"),
-            basic_auth: None,
-            aws_sigv4: None,
-            index_prefix: "fake-".into(),
-            index_settings: Default::default(),
-        })
-        .expect("client");
+        let index = generation_one(&format!("http://{address}"), "fake-");
         Self { index, connections }
     }
 
@@ -761,6 +814,7 @@ async fn the_shadow_sample_percent_ramps_shadow_searches() {
         mode: buzz_search::SearchMode::FullText,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     for ineligible in [query(vec![0], 1), query(vec![9], 2)] {
         f.state
@@ -905,6 +959,109 @@ async fn at_two_a_deleted_message_left_in_the_index_is_dropped() {
     f.delete().await;
 }
 
+/// At 2, deleted messages still in the index do not end an HTTP search early.
+/// Clients read `page` after `page` and stop at the first one shorter than
+/// `limit`, so the relay replaces the hits it drops with later ones. A page
+/// that drops nothing still costs one search, and a slow search is not
+/// followed by more: the page comes back short before clients give up.
+/// Mutation: read only the requested page in `handle_bridge_search`, or
+/// ignore `SEARCH_REFILL_WINDOW` → RED.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres, Redis and OpenSearch"]
+async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
+    const LIMIT: usize = 2;
+    let recorder = DebuggingRecorder::new();
+    let _metrics = metrics::set_default_local_recorder(&recorder);
+    let mut recorded = Recorded::new(&recorder);
+    let f = Fixture::on_opensearch().await;
+    let c = f.community().await;
+    f.set_backend(2);
+    let topic = word("topic");
+    let h = Tag::parse(["h", &c.private.to_string()]).unwrap();
+    let now = nostr::Timestamp::now().as_secs();
+    let mut newest_first = Vec::new();
+    for age in 1..=5 {
+        let message = f
+            .publish(
+                &c,
+                EventBuilder::new(Kind::Custom(9), &topic)
+                    .tag(h.clone())
+                    .custom_created_at(nostr::Timestamp::from(now - age)),
+            )
+            .await;
+        f.index_as(&c, &message, &topic, c.private).await;
+        newest_first.push(message.id);
+    }
+    let read_page = async |page: usize| {
+        let (status, body) = f
+            .http_query(
+                &c,
+                json!({"kinds": [9], "search": topic, "search_sort": "newest",
+                       "limit": LIMIT, "page": page}),
+            )
+            .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let events: Vec<Value> = serde_json::from_slice(&body).expect("events");
+        events
+            .iter()
+            .map(|event| event["id"].as_str().expect("id").to_owned())
+            .collect::<Vec<_>>()
+    };
+    let hex = |ids: &[nostr::EventId]| ids.iter().map(|id| id.to_hex()).collect::<Vec<_>>();
+
+    assert_eq!(read_page(1).await, hex(&newest_first[..2]));
+    recorded.collect();
+    assert_eq!(recorded.requests("opensearch", "primary", "hits"), 1);
+
+    // The whole first page is deleted; the index still holds it.
+    for id in &newest_first[..2] {
+        f.publish(
+            &c,
+            EventBuilder::new(Kind::EventDeletion, "")
+                .tag(Tag::event(*id))
+                .tag(h.clone()),
+        )
+        .await;
+    }
+
+    let mut found = Vec::new();
+    for page in 1.. {
+        let ids = read_page(page).await;
+        let last = ids.len() < LIMIT;
+        for id in ids {
+            if !found.contains(&id) {
+                found.push(id);
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    assert_eq!(found, hex(&newest_first[2..]));
+
+    // The same first page, with its one search taking ten seconds. Any longer
+    // would also run out the pool's 30 second wait for a connection.
+    recorded.collect();
+    let before = recorded.requests("opensearch", "primary", "hits");
+    let slow_search = async {
+        while recorded.requests("opensearch", "primary", "hits") == before {
+            tokio::task::yield_now().await;
+            recorded.collect();
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::resume();
+    };
+    let (ids, ()) = tokio::join!(read_page(1), slow_search);
+    assert_eq!(ids, Vec::<String>::new());
+    recorded.collect();
+    assert_eq!(
+        recorded.requests("opensearch", "primary", "hits"),
+        before + 1
+    );
+    f.delete().await;
+}
+
 /// At 2, a member removed from a private channel no longer finds its
 /// messages, though the index still files them under that channel.
 /// Mutation: keep the reader's cached channel access after the removal →
@@ -988,6 +1145,9 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("migrate scratch db");
 
+    // As on the relay holding the indexer lease.
+    let gauges = buzz_search::outbox_metrics::QueueGauges::default();
+    gauges.lead();
     let read = |recorded: &mut Recorded| {
         recorded.collect();
         (
@@ -995,11 +1155,10 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
             recorded.gauge("buzz_search_index_lag_seconds"),
         )
     };
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     // Paused indexer: two queued changes, the older from 90 s ago.
@@ -1022,11 +1181,10 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
         .await
         .expect("queue a change");
     }
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     let (depth, lag) = read(&mut recorded);
     assert_eq!(depth, Some(2.0));
     let lag = lag.expect("lag");
@@ -1034,24 +1192,31 @@ async fn outbox_gauges_follow_a_paused_and_resumed_indexer() {
 
     // Resumed: the indexer drains the queue (the events are gone, so it
     // removes their documents).
-    let index = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: format!("relay-test-{}-", Uuid::new_v4().simple()),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let index = test_opensearch_client();
     index.ensure().await.expect("create index");
+    let store = db.search_index_store();
+    let generation = store
+        .register_first(
+            buzz_db::search_index::GenerationNames {
+                index_name: index.index_name().to_string(),
+                write_alias: format!("{}-write", index.index_name()),
+            },
+            buzz_search::opensearch::MAPPING_VERSION as i32,
+        )
+        .await
+        .expect("record generation 1");
+    store
+        .mark_created(generation.generation)
+        .await
+        .expect("mark generation 1 created");
     buzz_search::indexer::Indexer::new(db, index.clone())
         .drain()
         .await
         .expect("drain");
-    buzz_search::outbox_metrics::record(
-        &buzz_db::Db::from_pool(pool.clone()).search_outbox_store(),
-    )
-    .await
-    .expect("sample");
+    gauges
+        .sample(&buzz_db::Db::from_pool(pool.clone()).search_outbox_store())
+        .await
+        .expect("sample");
     assert_eq!(read(&mut recorded), (Some(0.0), Some(0.0)));
 
     let _ = index.delete().await;
@@ -1094,6 +1259,7 @@ async fn prefix_searches_follow_the_flag() {
         mode: buzz_search::SearchMode::Prefix,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     let found = |hits: buzz_search::SearchResult| {
         hits.hits.iter().map(|hit| hit.event_id).collect::<Vec<_>>()
@@ -1167,6 +1333,7 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         mode,
         sort: buzz_search::SearchSort::Relevance,
         from: None,
+        has: Vec::new(),
     };
     let found = |query: buzz_search::SearchQuery| {
         let search = Arc::clone(&f.state.search);
@@ -1233,4 +1400,158 @@ async fn searches_of_unindexed_kinds_stay_on_postgres() {
         .search(&query(Some(vec![9]), prefix))
         .await
         .expect_err("a message search at 2 goes to the failing cluster");
+}
+
+/// Bridge `/query` `search_has` and NIP-11 `buzz-search-has` advertisement
+/// follow the live `buzz.relay.search.backend` switch:
+/// - Postgres (0) & Shadow (1): NIP-11 omits `buzz-search-has`, `/query` with
+///   `search_has` returns 400 Bad Request.
+/// - OpenSearch (2) with mapping v6: NIP-11 advertises `buzz-search-has`,
+///   standalone textless `search_has`, multi-facet AND, and `has:media`
+///   return 200 OK with the matching events; unknown facets and unindexed
+///   kinds return 400 Bad Request.
+#[tokio::test]
+#[ignore = "requires Postgres, Redis and OpenSearch"]
+async fn bridge_search_has_and_nip11_gating_follow_backend_switch() {
+    use axum::http::StatusCode;
+
+    let f = Fixture::on_opensearch().await;
+    let community = f.community().await;
+    let host = community.tenant.host().to_string();
+
+    let nip11_has_extension = || {
+        let state = f.state.clone();
+        let host = host.clone();
+        async move {
+            let doc = crate::nip11::nip11_document(&state, &host)
+                .await
+                .expect("nip11");
+            doc.supported_extensions
+                .unwrap_or_default()
+                .contains(&"buzz-search-has".to_string())
+        }
+    };
+
+    let post_bridge_query = |filter: Value| f.http_query(&community, filter);
+
+    // 1. Postgres (0): NIP-11 does NOT advertise `buzz-search-has`; `/query` returns 400.
+    f.set_backend(0);
+    assert!(!nip11_has_extension().await);
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 2. Shadow (1): still serves from Postgres, so NIP-11 omits it and `/query` returns 400.
+    f.set_backend(1);
+    assert!(!nip11_has_extension().await);
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. OpenSearch (2): NIP-11 advertises `buzz-search-has` and `/query` serves `search_has`.
+    f.set_backend(2);
+    assert!(nip11_has_extension().await);
+
+    let link_ev = f
+        .post(&community, community.open, "see https://example.org/docs")
+        .await;
+    let link_code_ev = f
+        .post(
+            &community,
+            community.open,
+            "docs https://example.org/api\n```rust\nfn main() {}\n```",
+        )
+        .await;
+    let img_ev = f
+        .post(&community, community.open, "screenshot attached")
+        .await;
+
+    let write_doc = |ev: &nostr::Event, has: Vec<&str>| {
+        let index = f.index.clone();
+        let community_id = community.tenant.community();
+        let channel = community.open;
+        let doc = SearchDocument {
+            event_id: ev.id.to_bytes(),
+            kind: 9,
+            pubkey: ev.pubkey.to_bytes(),
+            channel_id: Some(channel),
+            created_at: chrono::DateTime::from_timestamp(ev.created_at.as_secs() as i64, 0)
+                .expect("timestamp"),
+            content: ev.content.clone(),
+            channel_type: Some("stream".into()),
+            author_owner: None,
+            thread_root: None,
+            mentions: Vec::new(),
+            has: has.into_iter().map(String::from).collect(),
+        };
+        async move {
+            index
+                .write(
+                    community_id,
+                    &[doc],
+                    &[],
+                    chrono::Utc::now().timestamp_micros(),
+                )
+                .await
+                .expect("index doc");
+        }
+    };
+    write_doc(&link_ev, vec!["link"]).await;
+    write_doc(&link_code_ev, vec!["code", "link"]).await;
+    write_doc(&img_ev, vec!["image"]).await;
+    f.index.refresh().await.expect("refresh");
+
+    // Standalone textless `search_has: ["link"]`
+    let (status, bytes) = post_bridge_query(json!({ "kinds": [9], "search_has": ["link"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    let mut ids: Vec<String> = events
+        .iter()
+        .map(|e| e["id"].as_str().expect("id").to_string())
+        .collect();
+    ids.sort();
+    let mut expected = vec![link_ev.id.to_hex(), link_code_ev.id.to_hex()];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    // Multi-filter AND `search_has: ["link", "code"]`
+    let (status, bytes) =
+        post_bridge_query(json!({ "kinds": [9], "search_has": ["link", "code"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0]["id"].as_str(),
+        Some(link_code_ev.id.to_hex().as_str())
+    );
+
+    // Grouped `search_has: ["media"]` matches `image`
+    let (status, bytes) = post_bridge_query(json!({ "kinds": [9], "search_has": ["media"] })).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let events: Vec<Value> = serde_json::from_slice(&bytes).expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"].as_str(), Some(img_ev.id.to_hex().as_str()));
+
+    // Invalid facet -> 400
+    let (status, _) = post_bridge_query(json!({ "kinds": [9], "search_has": ["bogus"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Unindexed kind -> 400
+    let (status, _) = post_bridge_query(json!({ "kinds": [0], "search_has": ["link"] })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    f.delete().await;
 }

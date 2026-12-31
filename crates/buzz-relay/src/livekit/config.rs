@@ -34,8 +34,10 @@ impl std::fmt::Debug for LiveKitConfig {
 }
 
 impl LiveKitConfig {
-    pub(crate) fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::load(|key| std::env::var(key).ok())
+    pub(crate) fn from_env(
+        env: &crate::settings::registry::EnvSnapshot,
+    ) -> Result<Option<Self>, ConfigError> {
+        Self::load(|key| env.var(key).ok())
     }
 
     fn load(get: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {

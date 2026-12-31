@@ -20,7 +20,7 @@ use buzz_db::{search_outbox, Db, Scope};
 use buzz_search::generations::{self, GenerationError, Retired};
 use buzz_search::indexer::Indexer;
 use buzz_search::opensearch::{
-    OpenSearchConfig, SearchIndex, MAPPING_VERSION, TEST_MAPPING_VERSION,
+    supports_mapping_version, SearchIndex, MAPPING_VERSION, TEST_MAPPING_VERSION,
 };
 use buzz_search::SearchService;
 use nostr::{Event, Keys};
@@ -29,9 +29,9 @@ use opensearch::GetParts;
 use uuid::Uuid;
 
 use opensearch_support::{
-    channel, channel_message, delete, document_of, find, message, message_at, next_version,
-    opensearch_url, raw_client, raw_exists, search, sync_db, unsupported_version, BackendFlag,
-    Create, Proxy,
+    channel, channel_message, delete, document_of, find, fixed_backend, message, message_at,
+    new_prefix, next_version, opensearch_client, raw_client, raw_exists, search, series,
+    series_text, service, sync_db, unsupported_version, Create, Proxy,
 };
 
 /// Helper: bootstrap a clean active generation 1 with a completed backfill,
@@ -60,15 +60,8 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("clear outbox");
 
-    let prefix = format!("test-{}-", Uuid::new_v4().simple());
-    let base = SearchIndex::new(&OpenSearchConfig {
-        url: opensearch_url(),
-        basic_auth: None,
-        aws_sigv4: None,
-        index_prefix: prefix.clone(),
-        index_settings: Default::default(),
-    })
-    .expect("OpenSearch client");
+    let prefix = new_prefix();
+    let base = opensearch_client(&prefix);
     let names1 = if version == MAPPING_VERSION as i32 {
         base.generation_names(1)
     } else {
@@ -81,7 +74,7 @@ async fn bootstrap_bluegreen_active_at(
     };
     let gen1 = db
         .search_index_store()
-        .register_first(names1, version, false)
+        .register_first(names1, version)
         .await
         .expect("register gen 1");
     let idx1 = base.at(&gen1);
@@ -91,7 +84,7 @@ async fn bootstrap_bluegreen_active_at(
         .await
         .expect("mark gen 1 created");
 
-    let indexer = Indexer::new(db.clone(), base.clone()).with_new_index_settle(Duration::ZERO);
+    let indexer = Indexer::new(db.clone(), base.clone());
     // Complete backfill & drain for gen 1 across all active communities.
     while db
         .search_outbox_store()
@@ -123,6 +116,17 @@ async fn bluegreen_mapping_change_writes_each_generation_in_its_own_shape() {
     bluegreen_lifecycle(TEST_MAPPING_VERSION).await;
 }
 
+/// The move a deployment at mapping version 4 makes to the newest version:
+/// the version 4 generation keeps message text out of `_source`, the newest
+/// one stores it, and searches return the same hits before and after
+/// `promote`.
+#[tokio::test]
+#[ignore = "requires Postgres and OpenSearch"]
+async fn bluegreen_moves_a_version_4_deployment_to_the_newest_version() {
+    assert!(supports_mapping_version(4));
+    bluegreen_lifecycle(4).await;
+}
+
 /// The stored source of `event`'s document in `index`.
 async fn stored_source(
     index: &SearchIndex,
@@ -142,6 +146,13 @@ async fn stored_source(
     document["_source"].clone()
 }
 
+/// Whether a document of mapping `version` keeps its message text
+/// (`content`) in `_source`: from version 5 on. Version 4 and the test-only
+/// mapping leave it out.
+fn keeps_content(version: i32) -> bool {
+    version >= 5 && version != TEST_MAPPING_VERSION
+}
+
 /// The time field a document of mapping `version` carries, and one only the
 /// other mapping carries.
 fn shape_fields(version: i32) -> (&'static str, &'static str) {
@@ -158,10 +169,25 @@ fn shape_fields(version: i32) -> (&'static str, &'static str) {
 /// - `start` refuses a second time and `replace` refuses while building exists.
 /// - Live searches on `active` succeed with zero errors throughout the build.
 /// - Live inserts, edits, and deletes during the build reach BOTH `active` and `building`.
+/// - Each generation stores its documents in its own shape, with or without the message text.
 /// - `promote` atomically switches `active -> retiring`, `building -> active` with `promoted_at`.
-/// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s).
+/// - `SearchService` switches reads to the promoted generation within `CACHE_AGE` (5s), and
+///   returns the same hits from it as from the demoted one.
 /// - `retire` refuses during the 65s drain window, then succeeds once the window has elapsed.
 async fn bluegreen_lifecycle(active_version: i32) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let scrape = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let indexed_counts = || {
+        [
+            "buzz_search_indexed_documents_total{op=\"write\"}",
+            "buzz_search_indexed_documents_total{op=\"remove\"}",
+            "buzz_search_building_indexed_documents_total{op=\"write\"}",
+            "buzz_search_building_indexed_documents_total{op=\"remove\"}",
+        ]
+        .map(|name| series(&scrape, name))
+    };
+
     let db = sync_db().await;
     let community = search_suite::mk_community(
         db.pool(),
@@ -229,7 +255,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     let svc = SearchService::with_opensearch_switch(
         buzz_db::SearchStore::from_pool(db.pool().clone()),
         base.clone(),
-        std::sync::Arc::new(BackendFlag(2)),
+        fixed_backend(buzz_search::BackendSetting::OpenSearch),
     )
     .with_index_registry(db.search_index_store());
     assert_eq!(
@@ -239,6 +265,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     );
 
     // Run the indexer task so it creates gen 2, backfills it, and dual-writes live events.
+    let before_backfill = indexed_counts();
     let task = tokio::spawn(indexer.clone().run());
 
     // Wait for gen 2 to be created and backfilled.
@@ -264,6 +291,30 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("indexer created and backfilled gen 2");
+
+    // The backfill counts every document it put in gen 2 on the building
+    // counter alone. The indexer task counts a batch after its commit, so wait
+    // for the counts to settle; on a timeout the assertions report them.
+    let idx2 = base.at(&gen2);
+    idx2.refresh().await.expect("refresh gen 2");
+    let backfilled = idx2.count_documents().await.expect("count gen 2");
+    let backfill_deltas = || {
+        let now = indexed_counts();
+        [0, 1, 2, 3].map(|i| now[i] - before_backfill[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        while backfill_deltas() != [0, 0, backfilled, 0] {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(backfilled >= 2, "gen 2 holds the stored messages");
+    assert_eq!(
+        backfill_deltas(),
+        [0, 0, backfilled, 0],
+        "the backfill counts gen 2's documents on the building counter only"
+    );
+    let before = indexed_counts();
 
     // Live insert, edit, and delete during the build.
     let live_insert = channel_message(&keys, ch, 9, "liveinsertduringbuild", &[], -5);
@@ -302,11 +353,42 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("live insert/edit/delete drained to both generations");
+    // Each dual-written document is counted once for `active` and once for
+    // `building`, never twice on the `active` series. The indexer task counts
+    // a batch after its commit, so wait for the counts to settle; on a timeout
+    // the assertions below report what was counted.
+    let deltas = || {
+        let after = indexed_counts();
+        [0, 1, 2, 3].map(|i| after[i] - before[i])
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let [active_written, active_removed, building_written, building_removed] = deltas();
+            if active_written > 0
+                && active_removed > 0
+                && (building_written, building_removed) == (active_written, active_removed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
     task.abort();
+    let after = indexed_counts();
+    let [active_written, active_removed, building_written, building_removed] = deltas();
+    assert!(
+        active_written > 0 && active_removed > 0,
+        "the live writes and delete reach active: {after:?} after {before:?}"
+    );
+    assert_eq!(
+        (building_written, building_removed),
+        (active_written, active_removed),
+        "building counts the same live writes and delete as active"
+    );
 
     // Verify BOTH gen 1 and gen 2 have the exact same state for pre-existing,
     // live insert, live edit (new text, not old), and live delete (absent).
-    let idx2 = base.at(&gen2);
     idx1.refresh().await.expect("refresh gen 1");
     idx2.refresh().await.expect("refresh gen 2");
     for (label, idx, version) in [
@@ -315,15 +397,21 @@ async fn bluegreen_lifecycle(active_version: i32) {
     ] {
         // Under `dynamic: strict`, each index accepts only its own shape.
         let (own, other) = shape_fields(version);
-        for event in [&pre1, &live_insert, &live_to_edit] {
+        for (event, text) in [
+            (&pre1, pre1.content.as_str()),
+            (&live_insert, live_insert.content.as_str()),
+            (&live_to_edit, "aftereditduringbuild"),
+        ] {
             let source = stored_source(idx, community, event).await;
             assert!(source.get(own).is_some(), "{label}: {source}");
             assert!(source.get(other).is_none(), "{label}: {source}");
+            if keeps_content(version) {
+                assert_eq!(source["content"], text, "{label}: {source}");
+            } else {
+                assert!(source.get("content").is_none(), "{label}: {source}");
+            }
         }
-        let s = SearchService::with_opensearch(
-            buzz_db::SearchStore::from_pool(db.pool().clone()),
-            idx.clone(),
-        );
+        let s = service(&db, idx);
         assert_eq!(
             find(&s, community, "bluegreenpreexisting").await.len(),
             2,
@@ -350,6 +438,18 @@ async fn bluegreen_lifecycle(active_version: i32) {
             "{label}: live delete absent"
         );
     }
+
+    // What searches return from gen 1, to compare with gen 2 after promote.
+    let queries = [
+        "bluegreenpreexisting",
+        "liveinsertduringbuild",
+        "aftereditduringbuild",
+    ];
+    let mut before_promote = Vec::new();
+    for q in queries {
+        before_promote.push(find(&svc, community, q).await);
+    }
+    assert!(before_promote.iter().all(|hits| !hits.is_empty()));
 
     // Promote gen 2 with all guards enabled.
     let report = generations::promote(&db, &base, 2, generations::PromoteOptions::default())
@@ -388,9 +488,16 @@ async fn bluegreen_lifecycle(active_version: i32) {
     })
     .await
     .expect("SearchService switched reads to promoted gen 2 within CACHE_AGE");
+    for (q, before) in queries.into_iter().zip(&before_promote) {
+        assert_eq!(
+            &find(&svc, community, q).await,
+            before,
+            "{q}: gen 2 returns what gen 1 did"
+        );
+    }
 
     // `retire` must refuse gen 1 immediately because the 65s drain window has not elapsed.
-    let err = generations::retire(&db, &base, 1)
+    let err = generations::retire(&db, &base, 1, false)
         .await
         .expect_err("retire must refuse before 65s drain window");
     assert!(
@@ -413,7 +520,7 @@ async fn bluegreen_lifecycle(active_version: i32) {
     .expect("backdate promoted_at");
 
     assert_eq!(
-        generations::retire(&db, &base, 1)
+        generations::retire(&db, &base, 1, false)
             .await
             .expect("retire after drain window"),
         Retired::Now
@@ -510,11 +617,10 @@ async fn record_foreign_generation(
 async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_written() {
     let db = sync_db().await;
     let (base, gen1, _indexer) = bootstrap_bluegreen_active(&db).await;
-    let prefix = base
-        .index_name()
-        .strip_suffix(&format!("messages-v{MAPPING_VERSION}"))
-        .expect("configured index name")
-        .to_string();
+    let (prefix, _) = gen1
+        .index_name
+        .split_once("messages-v")
+        .expect("generation index name");
     let community = search_suite::mk_community(
         db.pool(),
         &format!("unsupported-{}.example", Uuid::new_v4().simple()),
@@ -523,13 +629,10 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     let version = i32::try_from(unsupported_version()).expect("version");
     let event = message(&Keys::generate(), "unsupportedword");
     let building =
-        record_foreign_generation(&db, &prefix, 2, "building", version, community, &event).await;
+        record_foreign_generation(&db, prefix, 2, "building", version, community, &event).await;
     let foreign = base.at(&building);
 
-    let service = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        foreign.clone(),
-    );
+    let service = service(&db, &foreign);
     let refused = search(&service, community, "unsupportedword")
         .await
         .expect_err("an unsupported index is never searched");
@@ -575,9 +678,11 @@ async fn an_unsupported_generation_is_aborted_and_retired_but_never_searched_or_
     assert!(!raw_exists(&building.index_name).await);
 
     let retiring =
-        record_foreign_generation(&db, &prefix, 3, "retiring", version, community, &event).await;
+        record_foreign_generation(&db, prefix, 3, "retiring", version, community, &event).await;
     assert_eq!(
-        generations::retire(&db, &base, 3).await.expect("retire"),
+        generations::retire(&db, &base, 3, false)
+            .await
+            .expect("retire"),
         Retired::Now
     );
     assert!(!raw_exists(&retiring.index_name).await);
@@ -655,10 +760,7 @@ async fn bluegreen_abort_deletes_building_without_rebackfilling_active() {
     assert_eq!(search_outbox::depth(db.pool()).await.expect("depth"), 0);
 
     // Active gen 1 still serves the original message.
-    let svc = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
+    let svc = service(&db, &idx1);
     assert_eq!(
         find(&svc, community, "abortkeepsactiveintact").await,
         vec![*msg.id.as_bytes()]
@@ -899,11 +1001,7 @@ async fn bluegreen_prepare_generation_deletes_orphan_index_when_aborted_mid_crea
         })
         .await;
 
-    let task = tokio::spawn(
-        Indexer::new(db.clone(), proxy.index(prefix))
-            .with_new_index_settle(Duration::ZERO)
-            .run(),
-    );
+    let task = tokio::spawn(Indexer::new(db.clone(), proxy.index(prefix)).run());
 
     // Wait until the indexer's PUT created gen 2 in OpenSearch, while the
     // proxy holds the response before `prepare_generation` calls `mark_created`.
@@ -970,12 +1068,7 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let scrape = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let building_depth = || {
-        scrape.render().lines().find_map(|line| {
-            line.strip_prefix("buzz_search_building_outbox_depth ")
-                .map(str::to_owned)
-        })
-    };
+    let building_depth = || series_text(&scrape, "buzz_search_building_outbox_depth");
 
     let db = sync_db().await;
     let community = search_suite::mk_community(db.pool(), "bluegreen-stalled.example").await;
@@ -1009,7 +1102,6 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
     // Run the real lease-holding indexer loop with a small backfill bound.
     let task = tokio::spawn(
         Indexer::new(db.clone(), base.clone())
-            .with_new_index_settle(Duration::ZERO)
             .with_backfill_bound(2)
             .run(),
     );
@@ -1040,10 +1132,7 @@ async fn bluegreen_stalled_build_surfaces_backlog_gauge_and_abort_drains_it() {
 
     // 1. Every live event is searchable in `active`.
     idx1.refresh().await.expect("refresh gen 1");
-    let svc = SearchService::with_opensearch(
-        buzz_db::SearchStore::from_pool(db.pool().clone()),
-        idx1.clone(),
-    );
+    let svc = service(&db, &idx1);
     let hits = find(&svc, community, "stalledbuildliveevent").await;
     assert_eq!(
         hits.len(),

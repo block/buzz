@@ -112,7 +112,6 @@ impl BackfillTx {
     }
 
     /// The connection, for definitions inside this crate.
-    #[allow(dead_code, reason = "used by definitions as they are added")]
     pub(crate) fn conn(&mut self) -> &mut PgConnection {
         &mut self.tx
     }

@@ -72,6 +72,11 @@ make_hook!(observer_event_hook, before_observer_event);
 make_hook!(req_history_hook, before_req_history);
 make_hook!(search_query_hook, before_search_query);
 
+// `after_virtual_verify`: fires in HTTP admission after a virtual-issuer event
+// verified and its `verified` trace step was recorded, immediately before the
+// grant and stored-owner recheck. Removing a grant here must still refuse.
+make_hook!(virtual_verify_hook, after_virtual_verify);
+
 // Huddle admission barriers retained for the LiveKit HTTP journeys.
 // `before_git_membership`: fires in the Git transport after NIP-FI admission,
 // immediately before the relay membership lookup. Closing the pool here makes
@@ -81,6 +86,11 @@ make_hook!(git_membership_hook, before_git_membership);
 // land's locks, immediately before the row swap. An assertion that lapses
 // here was live at the door and must still refuse the swap.
 make_hook!(git_swap_hook, before_git_swap);
+// `before_git_land`: fires in `transport::finalize_push` after receive-pack
+// preflight, the pre-receive hook, and `prepare_publish` have all succeeded,
+// immediately before `land::land` starts its transaction. Lowering a floor cap
+// here exercises the final-land recheck on an in-flight push.
+make_hook!(git_before_land_hook, before_git_land);
 // `before_git_cache_advance`: fires when a write's load advances a cache at
 // the chain bound, under the advance's lease, before its CAS. Moving the
 // pointer here makes that CAS lose.
@@ -118,6 +128,9 @@ make_hook!(group_state_read_hook, after_group_state_read);
 // shared membership check passes, immediately before the fresh ban reread.
 // A ban or closed pool here makes only the reread refuse.
 make_hook!(http_ban_recheck_hook, before_http_ban_recheck);
+
+// After preview selection, before repeating membership and ban checks.
+make_hook!(preview_recheck_hook, before_preview_recheck);
 // `before_write_ban_check`: fires in ingest's write-restriction gates (plain
 // and cached) immediately before the restriction read.
 // `before_command_ban_check`: fires in the moderation and relay-admin command

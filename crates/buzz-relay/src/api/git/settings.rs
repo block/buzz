@@ -107,7 +107,7 @@ impl DefaultBranchSnapshot {
         reader: &nostr::PublicKey,
     ) -> Result<Self, Response> {
         let picked = super::transport::read_picked(
-            &state.db,
+            state,
             tenant.community(),
             &repo,
             reader,
@@ -185,6 +185,7 @@ impl DefaultBranchSnapshot {
         serving_write: &buzz_deletion::ServingWriteGuard,
         caller: &[u8],
         issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+        virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
         request: SetDefaultBranch,
     ) -> Result<(Self, bool), Response> {
         let (digest, manifest) = serving_write
@@ -207,6 +208,7 @@ impl DefaultBranchSnapshot {
                 updates: &[],
                 brought: Some(&[]),
                 issuer_until,
+                virtual_grant,
                 // A no-op leaves HEAD as it is, so it has nothing to announce.
                 notice: changed.then_some(super::land::Notice {
                     tenant: &self.tenant,
@@ -214,8 +216,11 @@ impl DefaultBranchSnapshot {
                 }),
             },
             async |tx, authority| {
-                // The floor's grant cap can decide whether a grant counts.
+                // The floor and the repo's labels together determine the grant cap.
                 let floor = buzz_db::governance::head(tx, &DocumentId::Floor)
+                    .await
+                    .map_err(backend)?;
+                let labels = buzz_db::governance::head(tx, &DocumentId::Labels(self.repo.clone()))
                     .await
                     .map_err(backend)?;
                 Ok(super::gate::Decision {
@@ -232,7 +237,7 @@ impl DefaultBranchSnapshot {
                     heads: Some(super::gate::Heads {
                         floor: floor.map(|e| e.id),
                         trusted: None,
-                        labels: None,
+                        labels: labels.map(|e| e.id),
                         rules: None,
                     }),
                 })
@@ -280,6 +285,7 @@ struct SettingsAuth {
     caller: nostr::PublicKey,
     /// When the verified NIP-FI assertion lapses; `Some` only in Enforce.
     issuer_until: Option<chrono::DateTime<chrono::Utc>>,
+    virtual_grant: Option<buzz_db::nip_fi_virtual::VirtualGrant>,
 }
 
 async fn authenticate(
@@ -319,6 +325,9 @@ async fn authenticate(
         ),
     )
     .await?;
+    let virtual_grant = admission
+        .assertion()
+        .and_then(crate::nip_fi_core::captured_grant);
     let issuer_until = admission
         .assertion()
         .map(buzz_auth::VerifiedAssertion::upstream_authority_deadline);
@@ -347,8 +356,14 @@ async fn authenticate(
         .or_else(|| relay_members::extract_nip_oa_owner(pubkey.as_bytes(), tag, signed_created_at));
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_http_ban_recheck(tenant.community()).await;
-    let ban =
-        deny_banned_git_principal(&state.db, tenant.community(), &pubkey, owner, token_owner).await;
+    let ban = deny_banned_git_principal(
+        &state.db,
+        tenant.community(),
+        &pubkey,
+        owner,
+        token_owner.map(|proof| proof.key),
+    )
+    .await;
     caller
         .admit(ban, |refused| {
             crate::access::AuthResult::Denied(match refused.status() {
@@ -370,6 +385,7 @@ async fn authenticate(
         tenant,
         caller: pubkey,
         issuer_until,
+        virtual_grant,
     })
 }
 
@@ -411,7 +427,7 @@ async fn get_default_branch(
     // refuse until an operator reconciles the cache.
     let repo = super::land::coordinate(&owner, repo_name);
     let (digest, manifest) = super::transport::read_picked(
-        &state.db,
+        &state,
         auth.tenant.community(),
         &repo,
         &auth.caller,
@@ -471,6 +487,7 @@ async fn set_default_branch(
             &serving_write,
             &auth.caller.to_bytes(),
             auth.issuer_until,
+            auth.virtual_grant,
             request,
         )
         .await?;

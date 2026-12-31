@@ -133,6 +133,7 @@ pub(crate) async fn check_membership_for_admission(
             pubkey_bytes,
             write_scope,
             scope_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?
@@ -161,6 +162,7 @@ pub(crate) async fn check_membership_for_admission(
             pubkey_bytes,
             &channel,
             is_member,
+            crate::handlers::ingest::ChannelWrite::Post,
         )
         .await
         .map_err(AdmissionRefusal::Dependency)?

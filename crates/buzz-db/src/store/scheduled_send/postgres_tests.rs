@@ -163,6 +163,8 @@ fn fi_ctx<'a>(
         iat_nanos: iat.1,
         admission: NipFiAdmissionTime::Exact(adm.0, adm.1),
         admission_owner: owner,
+        grant_generation: None,
+        authority_deadline: None,
     }
 }
 
@@ -963,6 +965,7 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         admitted_at_secs: due_row.admitted_at_secs.expect("admitted_at_secs"),
         admitted_at_nanos: due_row.admitted_at_nanos.expect("admitted_at_nanos"),
         owner: None,
+        grant_generation: None,
     };
     let mut tx =
         f.db.begin_event_write_transaction(crate::WriteScope::Home(fenced))
@@ -1002,6 +1005,8 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
                 .unwrap_or_else(std::time::Instant::now),
         ),
         admission_owner: None,
+        grant_generation: None,
+        authority_deadline: None,
     });
     let (_, fresh_outcome) =
         store_gen1(&f.db, fenced, &author, &s_fresh, ACTIVE, fresh_fi, T).await;
@@ -1032,6 +1037,8 @@ async fn nip_fi_disconnect_commits_past_fenced_community_and_release_rechecks_fe
         iat_nanos: 0,
         admission: NipFiAdmissionTime::Exact(frozen_reconnect.0, frozen_reconnect.1),
         admission_owner: None,
+        grant_generation: None,
+        authority_deadline: None,
     });
     let (_, aged_outcome) = store_gen1(&f.db, fenced, &author, &s_aged, ACTIVE, aged_fi, T).await;
     assert_eq!(
@@ -1189,6 +1196,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
                     admitted_at_secs: t0.0,
                     admitted_at_nanos: t0.1,
                     owner: None,
+                    grant_generation: None,
                 };
                 let st = status_event(&Keys::generate(), &racer, &sched);
                 assert_eq!(
@@ -1257,6 +1265,8 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             iat_nanos: 0,
             admission: NipFiAdmissionTime::Monotonic(admitted_mono),
             admission_owner: None,
+            grant_generation: None,
+            authority_deadline: None,
         });
         let (_, delayed_outcome) =
             store_gen1(&f.db, f.community, &delayed_author, &sched, ACTIVE, fi, T).await;
@@ -1283,6 +1293,8 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             iat_nanos: 0,
             admission: NipFiAdmissionTime::Exact(t_adm.0, t_adm.1),
             admission_owner: None,
+            grant_generation: None,
+            authority_deadline: None,
         });
         let (instr_event, outcome) =
             store_gen1(&f.db, f.community, &ser_author, &sched, ACTIVE, fi, T).await;
@@ -1302,6 +1314,7 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             admitted_at_secs: t_adm.0,
             admitted_at_nanos: t_adm.1,
             owner: None,
+            grant_generation: None,
         };
         let st_late = status_event(&Keys::generate(), &ser_author, &sched);
         let mut late_tx =
@@ -1382,4 +1395,360 @@ async fn concurrent_accept_and_disconnect_never_release_fenced_send() {
             "erased instruction must not report Duplicate after send ended"
         );
     }
+}
+
+/// A status event carries a mention of its schedule's author. Expiring the
+/// status deletes its `event_mentions` row and queues a cleanup item that
+/// names the author, in that transaction; the author's index row stays until
+/// the worker applies the item.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn expiring_a_status_queues_cleanup_of_the_authors_index_row() {
+    let f = fixture().await;
+    crate::user_mentions::activate(f.db.pool()).await.unwrap();
+    let author = Keys::generate();
+    let id = schedule_id();
+    f.open(&author, &id, ACTIVE).await;
+    let mut tx =
+        f.db.begin_event_write_transaction(crate::WriteScope::Home(f.community))
+            .await
+            .unwrap();
+    cancel_schedules_in_transaction(
+        &mut tx,
+        CancelTarget::Pubkey(&author.public_key().to_bytes()),
+        "banned",
+        T,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let status = signed(
+        &Keys::generate(),
+        KIND_SCHEDULE_STATUS,
+        T + 5,
+        &[
+            ["d", &format!("{}:{id}", author.public_key().to_hex())],
+            ["p", &author.public_key().to_hex()],
+        ],
+    );
+    assert!(f
+        .db
+        .store_cancellation_status(f.community, &author.public_key().to_bytes(), &id, &status)
+        .await
+        .unwrap());
+
+    let home = crate::Scope::Home(f.community);
+    let claim = || async {
+        f.db.outbox_store()
+            .claim_due(
+                &home,
+                &[crate::user_mentions::OUTBOX_KIND],
+                100,
+                std::time::Duration::from_secs(300),
+            )
+            .await
+            .unwrap()
+            .items
+    };
+    let indexer = f.db.user_mention_indexer();
+    for item in claim().await {
+        indexer.apply(&item).await.unwrap();
+    }
+    let rows = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM user_mentions WHERE community_id = $1 AND pubkey_hex = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(author.public_key().to_hex())
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(rows().await, 1, "the status is indexed");
+
+    f.db.expire_schedules(T, T + 5).await.unwrap();
+    assert!(!f.stored(&status).await);
+    assert_eq!(
+        rows().await,
+        1,
+        "the expiring transaction deletes no index row"
+    );
+    let cleanup = claim().await;
+    assert_eq!(cleanup.len(), 1, "one cleanup item for the removed status");
+    assert_eq!(
+        cleanup[0].payload["recipients"],
+        serde_json::json!([author.public_key().to_hex()])
+    );
+    assert_eq!(cleanup[0].channel_id, None, "status events have no channel");
+    indexer.apply(&cleanup[0]).await.unwrap();
+    assert_eq!(rows().await, 0);
+}
+
+/// A community with its allowlist switched on, its owner, and its issuer.
+async fn allowlisted_community(db: &Db) -> (CommunityId, Keys, String) {
+    let owner = Keys::generate();
+    let host = format!("sched-grant-{}.example.org", Uuid::new_v4().simple());
+    let crate::CreateCommunityWithOwnerResult::Created(community) = db
+        .create_community_with_owner(
+            crate::Scope::Fleet,
+            &host,
+            &owner.public_key().to_hex(),
+            &Keys::generate(),
+        )
+        .await
+        .expect("community")
+        .outcome
+    else {
+        panic!("new community");
+    };
+    db.set_nip_fi_allowlist_enabled(crate::Scope::Home(community.id), &host, true)
+        .await
+        .expect("enable")
+        .expect("switch");
+    (
+        community.id,
+        owner,
+        format!("urn:buzz:nip-fi:allowlist:https://{host}"),
+    )
+}
+
+/// Add or remove `key` on `community`'s list as its `owner`. Returns the
+/// key's generation after the edit (`None` once removed).
+async fn edit_grant(
+    db: &Db,
+    (community, owner, _): &(CommunityId, Keys, String),
+    key: &[u8; 32],
+    add: bool,
+) -> Option<i64> {
+    let mut id = [0u8; 32];
+    id[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    let outcome = db
+        .mutate_nip_fi_allowlist(
+            crate::Scope::Home(*community),
+            &owner.public_key().to_bytes(),
+            key,
+            &id,
+            chrono::Utc::now().timestamp() as u64,
+            add,
+        )
+        .await
+        .expect("mutate");
+    assert!(
+        matches!(
+            outcome.1,
+            crate::store::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
+        ),
+        "list edit refused"
+    );
+    db.nip_fi_virtual_grant(crate::Scope::Home(*community), key)
+        .await
+        .expect("grant read")
+}
+
+/// Release `schedule` in a transaction that is rolled back, reporting only
+/// whether the virtual grant check would let it send.
+#[allow(clippy::too_many_arguments)]
+async fn release_outcome(
+    db: &Db,
+    community: CommunityId,
+    issuer: &str,
+    author: &Keys,
+    owner: Option<[u8; 32]>,
+    schedule: &str,
+    adm: (i64, i32),
+    grant_generation: i64,
+) -> MarkSentOutcome {
+    let author_bytes = author.public_key().to_bytes();
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Home(community))
+        .await
+        .expect("release tx");
+    let status = status_event(&Keys::generate(), author, schedule);
+    let outcome = mark_schedule_sent_in_transaction(
+        &mut tx,
+        &PendingSchedule {
+            author: &author_bytes,
+            schedule_id: schedule,
+            generation: 1,
+        },
+        Some(DueNipFi {
+            modes: ENFORCE_ONLY,
+            issuer,
+            iat_secs: adm.0 - 3600,
+            iat_nanos: 0,
+            admitted_at_secs: adm.0,
+            admitted_at_nanos: adm.1,
+            owner,
+            grant_generation: Some(grant_generation),
+        }),
+        300,
+        || Ok((T, status.clone())),
+    )
+    .await
+    .expect("mark sent");
+    drop(tx);
+    outcome
+}
+
+/// A queued send admitted under a virtual grant keeps the generation it was
+/// accepted under. Removing the principal fences it at release and at accept, a
+/// regrant admits new work but never revives it, and the sweep cancels only
+/// the retired generation. The same owner's grant in another community, and
+/// a self client in the same one, are untouched.
+/// Mutations: `is_grant_withdrawn` returning false → RED (the removed
+/// agent's send releases); dropping the generation from the sweep's
+/// `NOT EXISTS` → RED (a regranted principal's stale send survives the sweep).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn removed_virtual_grant_fences_queued_sends_and_regrant_revives_nothing() {
+    let f = fixture().await;
+    let a = allowlisted_community(&f.db).await;
+    let b = allowlisted_community(&f.db).await;
+    let (block, agent, client) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let block_key = block.public_key().to_bytes();
+    let g1 = edit_grant(&f.db, &a, &block_key, true)
+        .await
+        .expect("granted");
+    let c1 = edit_grant(&f.db, &a, &client.public_key().to_bytes(), true)
+        .await
+        .expect("granted");
+    let gb = edit_grant(&f.db, &b, &block_key, true)
+        .await
+        .expect("granted");
+
+    // Issue time predates admission by an hour. This context carries no expiry.
+    let adm = f.db.storage_clock_now().await.expect("clock");
+    let ctx = |issuer, owner, generation| NipFiAdmissionContext {
+        grant_generation: Some(generation),
+        ..fi_ctx(issuer, (adm.0 - 3600, 0), adm, owner)
+    };
+    let delegated = ActiveSchedule {
+        owner: Some(block_key),
+        owner_provenance: OwnerProvenance::NipFi,
+        ..ACTIVE
+    };
+    let accept = |community, author: &Keys, schedule: &str, active, nip_fi| {
+        let (db, author, schedule) = (f.db.clone(), author.clone(), schedule.to_owned());
+        async move {
+            store_gen1(&db, community, &author, &schedule, active, Some(nip_fi), T)
+                .await
+                .1
+        }
+    };
+    let (s_agent, s_client, s_other) = (schedule_id(), schedule_id(), schedule_id());
+    let owned = Some(block_key);
+    assert_eq!(
+        accept(a.0, &agent, &s_agent, delegated, ctx(&a.2, owned, g1)).await,
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        accept(a.0, &client, &s_client, ACTIVE, ctx(&a.2, None, c1)).await,
+        InstructionOutcome::Stored
+    );
+    assert_eq!(
+        accept(b.0, &agent, &s_other, delegated, ctx(&b.2, owned, gb)).await,
+        InstructionOutcome::Stored
+    );
+    // The original grant still permits release.
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &agent, owned, &s_agent, adm, g1).await,
+        MarkSentOutcome::Sent(_)
+    ));
+
+    // Remove Block in A, then regrant it.
+    assert_eq!(edit_grant(&f.db, &a, &block_key, false).await, None);
+    let g2 = edit_grant(&f.db, &a, &block_key, true)
+        .await
+        .expect("regranted");
+    assert_ne!(g2, g1);
+
+    assert_eq!(
+        release_outcome(&f.db, a.0, &a.2, &agent, owned, &s_agent, adm, g1).await,
+        MarkSentOutcome::Disconnected,
+        "a regrant must not revive work queued under the removed generation"
+    );
+    assert_eq!(
+        accept(a.0, &agent, &schedule_id(), delegated, ctx(&a.2, owned, g1)).await,
+        InstructionOutcome::Disconnected,
+        "an old session cannot enqueue after removal"
+    );
+    let s_fresh = schedule_id();
+    assert_eq!(
+        accept(a.0, &agent, &s_fresh, delegated, ctx(&a.2, owned, g2)).await,
+        InstructionOutcome::Stored,
+        "a session admitted after the regrant enqueues"
+    );
+
+    let (cancelled, drained) =
+        f.db.cancel_ungranted_schedules(T, 100)
+            .await
+            .expect("sweep");
+    assert_eq!((cancelled, drained), (1, true));
+    assert_eq!(f.state_in(a.0, &agent, &s_agent).await, "cancelled");
+    assert_eq!(f.state_in(a.0, &agent, &s_fresh).await, "pending");
+    assert_eq!(f.state_in(a.0, &client, &s_client).await, "pending");
+    assert_eq!(f.state_in(b.0, &agent, &s_other).await, "pending");
+    assert!(matches!(
+        release_outcome(&f.db, b.0, &b.2, &agent, owned, &s_other, adm, gb).await,
+        MarkSentOutcome::Sent(_)
+    ));
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &client, None, &s_client, adm, c1).await,
+        MarkSentOutcome::Sent(_)
+    ));
+}
+
+/// `write_instruction` rechecks `authority_deadline` against the post-lock
+/// storage clock (`now >= deadline` refuses as `Disconnected`), while an
+/// already-accepted send remains eligible to execute after its deadline.
+/// Mutation: removing `is_authority_expired` from `write_instruction` stores
+/// the expired-deadline instruction → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn write_instruction_rejects_expired_authority_deadline_while_release_still_executes() {
+    let f = fixture().await;
+    let a = allowlisted_community(&f.db).await;
+    let client = Keys::generate();
+    let g1 = edit_grant(&f.db, &a, &client.public_key().to_bytes(), true)
+        .await
+        .expect("granted");
+    let now = f.db.storage_clock_now().await.expect("storage clock");
+
+    let mk_fi = |deadline| NipFiAdmissionContext {
+        grant_generation: Some(g1),
+        authority_deadline: Some(deadline),
+        ..fi_ctx(&a.2, (now.0 - 10, 0), now, None)
+    };
+
+    // Future deadline accepts.
+    let s_ok = schedule_id();
+    let (_, outcome) = store_gen1(
+        &f.db,
+        a.0,
+        &client,
+        &s_ok,
+        ACTIVE,
+        Some(mk_fi((now.0 + 300, 0))),
+        T,
+    )
+    .await;
+    assert_eq!(outcome, InstructionOutcome::Stored);
+
+    // At or past storage clock refuses as Disconnected.
+    for expired in [(now.0, 0), (now.0 - 1, 0)] {
+        let s_bad = schedule_id();
+        let (_, outcome) =
+            store_gen1(&f.db, a.0, &client, &s_bad, ACTIVE, Some(mk_fi(expired)), T).await;
+        assert_eq!(
+            outcome,
+            InstructionOutcome::Disconnected,
+            "expired authority_deadline {expired:?} must refuse"
+        );
+    }
+
+    // Already-accepted schedule still releases (independent of assertion expiry).
+    assert!(matches!(
+        release_outcome(&f.db, a.0, &a.2, &client, None, &s_ok, now, g1).await,
+        MarkSentOutcome::Sent(_)
+    ));
 }

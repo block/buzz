@@ -398,6 +398,7 @@ pub(crate) async fn handle_connection(
     nip_fi_shadow: Option<Arc<crate::nip_fi_shadow_session::ShadowSession>>,
     shadow_line: Option<crate::nip_fi_shadow::PendingLine>,
     connection_time: chrono::DateTime<chrono::Utc>,
+    nip_fi_trace: Option<crate::conformance::nip_fi::AdmitTrace>,
 ) {
     // Held through bootstrap, the active handler and any refusal drain, so a
     // socket counts against `BUZZ_MAX_CONNECTIONS` for as long as it is open.
@@ -435,11 +436,14 @@ pub(crate) async fn handle_connection(
     let (pre_terminal_ctrl_tx, pre_terminal_ctrl_rx) = mpsc::channel::<WsMessage>(1);
     let control = CommunityConnectionControl::new(cancel).with_client_ip(client_ip);
     if let Some(assertion) = &nip_fi_assertion {
-        control.attach_nip_fi_enforce(crate::nip_fi_shadow::EnforceSession::new(
-            "ws",
-            crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
-            assertion.asserted_key(),
-        ));
+        control.attach_nip_fi_enforce(
+            crate::nip_fi_shadow::EnforceSession::new(
+                "ws",
+                crate::nip_fi_shadow::enforce_label(&state, tenant.host()),
+                assertion.asserted_key(),
+            )
+            .traced(nip_fi_trace),
+        );
     }
     control.attach_nip_fi_shadow(nip_fi_shadow);
     // Its first verified AUTH writes it; else the read loop's end does.
@@ -2341,6 +2345,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     chrono::Utc::now(),
+                    None,
                 )
                 .await
             }
@@ -2374,6 +2379,7 @@ pub(crate) mod tests {
                     None,
                     None,
                     chrono::Utc::now(),
+                    None,
                 )
                 .await
             }
@@ -5343,6 +5349,7 @@ pub(crate) mod tests {
                                     None,
                                     None,
                                     conn_time,
+                                    None,
                                 )
                                 .await
                             })
@@ -5875,8 +5882,10 @@ pub(crate) mod terminal_close_delivery_tests {
                     ws.on_upgrade(move |socket| async move {
                         let addr = "127.0.0.1:1234".parse().expect("client address");
                         let now = chrono::Utc::now();
-                        handle_connection(socket, state, addr, None, tenant, None, None, line, now)
-                            .await;
+                        handle_connection(
+                            socket, state, addr, None, tenant, None, None, line, now, None,
+                        )
+                        .await;
                         notify.notify_one();
                     })
                 }),
@@ -6100,6 +6109,7 @@ pub(crate) mod terminal_close_delivery_tests {
                             None,
                             None,
                             chrono::Utc::now(),
+                            None,
                         )
                     })
                 }
@@ -6264,7 +6274,7 @@ pub(crate) mod terminal_close_delivery_tests {
                             let addr = "127.0.0.1:1234".parse().expect("client address");
                             let now = chrono::Utc::now();
                             handle_connection(
-                                socket, state, addr, None, tenant, None, None, line, now,
+                                socket, state, addr, None, tenant, None, None, line, now, None,
                             )
                             .await;
                             notify.notify_one();

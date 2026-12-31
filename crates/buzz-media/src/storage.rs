@@ -92,6 +92,9 @@ pub struct ObjectVersionsPage {
 /// S3-compatible object storage client.
 pub struct MediaStorage {
     bucket: Box<Bucket>,
+    /// `bucket` without rust-s3's whole-request deadline, which would also
+    /// cover a streamed body that the client reading it paces.
+    stream_bucket: Box<Bucket>,
 }
 
 #[path = "storage_checked_delete.rs"]
@@ -143,7 +146,16 @@ impl MediaStorage {
             S3AddressingStyle::Path => bucket.with_path_style(),
             S3AddressingStyle::Virtual => bucket,
         };
-        Ok(Self { bucket })
+        Ok(Self::with_bucket(bucket))
+    }
+
+    fn with_bucket(bucket: Box<Bucket>) -> Self {
+        let mut stream_bucket = bucket.clone();
+        stream_bucket.set_request_timeout(None);
+        Self {
+            bucket,
+            stream_bucket,
+        }
     }
 
     /// Store an object from a byte slice.
@@ -209,11 +221,16 @@ impl MediaStorage {
     /// The full object is never buffered — intended for streaming large
     /// blobs (video) directly into HTTP responses via `Body::from_stream()`.
     pub async fn get_stream(&self, key: &str) -> Result<ByteStream, MediaError> {
-        let response = self
-            .bucket
-            .get_object_stream(key)
-            .await
-            .map_err(|e| MediaError::StorageError(e.to_string()))?;
+        let request = self.stream_bucket.get_object_stream(key);
+        // Waiting for the response keeps the bucket's deadline; only the body
+        // goes without one.
+        let response = match self.bucket.request_timeout() {
+            Some(limit) => tokio::time::timeout(limit, request)
+                .await
+                .map_err(|_| MediaError::StorageError("storage response timed out".into()))?,
+            None => request.await,
+        }
+        .map_err(|e| MediaError::StorageError(e.to_string()))?;
 
         if response.status_code == 404 {
             return Err(MediaError::NotFound);
@@ -573,6 +590,41 @@ fn fold_delete_result(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn a_streamed_body_outlives_the_request_deadline() {
+        const CHUNKS: usize = 5;
+        let app = axum::Router::new().fallback(|| async {
+            let chunks = futures_util::stream::unfold(0, |sent| async move {
+                (sent < CHUNKS).then_some(())?;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Some((Ok::<_, std::io::Error>(vec![b'x'; 10]), sent + 1))
+            });
+            (
+                [("content-length", (CHUNKS * 10).to_string())],
+                axum::body::Body::from_stream(chunks),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let region = Region::Custom {
+            region: "us-east-1".into(),
+            endpoint: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let creds = Credentials::new(Some("k"), Some("s"), None, None, None).unwrap();
+        let mut bucket = Bucket::new("buzz-media", region, creds)
+            .unwrap()
+            .with_path_style();
+        bucket.set_request_timeout(Some(std::time::Duration::from_millis(250)));
+        let storage = MediaStorage::with_bucket(bucket);
+
+        let mut stream = storage.get_stream("a.png").await.unwrap();
+        let mut body = Vec::new();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            body.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(body.len(), CHUNKS * 10);
+    }
 
     #[test]
     fn failed_version_reads_distinguish_receipts_from_storage_failures() {

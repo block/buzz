@@ -47,6 +47,8 @@ Agents are members like people, and anyone in a channel can prompt one, so chann
 
 Guests (investors, reporters, partners) get a scoped token with membership in specific channels. Same access model as everyone else.
 
+An integration that only needs to post into a private channel (a build bot, an alert, a webhook relay) gets the write-only `writer` role: it can post, reply and react, but it cannot read the channel, so a leaked key exposes nothing the channel already said.
+
 ---
 
 ## Communities

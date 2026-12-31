@@ -97,9 +97,12 @@ pub(super) async fn prepare(
         if !member || *channel_created_by != created_by {
             return Err(denied());
         }
-        if !buzz_db::channel_members::is_member_in_transaction(membership.tx(), huddle, actor)
+        // Absence is "no active row": `is_member_in_transaction` hides a
+        // `writer`, and the insert below would promote it to `member`.
+        if buzz_db::channel_members::active_role_in_transaction(membership.tx(), huddle, actor)
             .await
             .map_err(|_| Error::unavailable())?
+            .is_none()
         {
             // `admin_adds` turned on since the pre-check: no auto-add.
             if buzz_db::channel_members::channel_write_settings_in_transaction(
@@ -125,7 +128,10 @@ pub(super) async fn prepare(
                     .await
                     .map_err(|_| Error::unavailable())?;
             let allowed = match role.as_deref() {
-                Some(role) => crate::handlers::ingest::role_may_post(Some(role)),
+                Some(role) => crate::handlers::ingest::role_may_post(
+                    Some(role),
+                    crate::handlers::ingest::ChannelWrite::Post,
+                ),
                 None => buzz_db::channel_members::channel_write_settings_in_transaction(
                     membership.tx(),
                     *scope,

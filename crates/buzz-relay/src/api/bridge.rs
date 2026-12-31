@@ -11,6 +11,7 @@ mod governance;
 mod membership_snapshot;
 mod read_state_snapshot;
 pub(crate) mod search_slots;
+mod staff_role;
 
 use buzz_db::Scope;
 use std::sync::Arc;
@@ -113,11 +114,11 @@ pub(crate) struct ProvenCaller {
     event_id_bytes: [u8; 32],
     pub(crate) signed_at: Option<u64>,
     /// The owner named by a verified agent token (Enforce only).
-    pub(crate) token_owner: Option<nostr::PublicKey>,
+    pub(crate) token_owner: Option<crate::nip_fi_http::TokenOwner>,
     /// The class the verified assertion states (Enforce only).
     pub(crate) issuer: Option<buzz_auth::ActorClass>,
     /// Verified NIP-FI assertion + admission timestamps moved from admission so
-    /// `DeferredNipFi` is built lazily only for `kind:30360`.
+    /// `DeferredNipFi` is built lazily for events that need deferred-action fences.
     deferred_nip_fi_inputs: Option<crate::nip_fi_http::DeferredNipFiInputs>,
     slot: AccessSlot,
     /// Set on admission: whether the request proved an agent owner.
@@ -150,7 +151,7 @@ impl ProvenCaller {
         }
     }
 
-    /// Build `DeferredNipFi` lazily for `kind:30360` instructions only.
+    /// Build `DeferredNipFi` lazily for deferred-action acceptance.
     pub(crate) fn deferred_nip_fi(&self) -> Option<crate::handlers::ingest::DeferredNipFi> {
         self.deferred_nip_fi_inputs.as_ref().map(|inputs| {
             crate::handlers::ingest::DeferredNipFi::from_assertion(
@@ -158,6 +159,48 @@ impl ProvenCaller {
                 inputs.admitted_at_mono,
                 inputs.admitted_at_storage,
             )
+        })
+    }
+
+    fn deferred_event_admission(
+        &self,
+        kind: u32,
+        auth_tag: Option<&str>,
+    ) -> Option<crate::handlers::ingest::DeferredActionAdmission> {
+        use crate::handlers::ingest::DeferredActionAdmission;
+        use buzz_core::kind::{KIND_AGENT_ROLE_GRANT, KIND_SCHEDULE_INSTRUCTION};
+
+        if kind == KIND_AGENT_ROLE_GRANT {
+            return Some(DeferredActionAdmission {
+                nip_fi: self.deferred_nip_fi(),
+                ..Default::default()
+            });
+        }
+        if kind != KIND_SCHEDULE_INSTRUCTION {
+            return None;
+        }
+
+        // Only schedules need the deferred NIP-OA credential. NIP-FI proof takes
+        // precedence when it verified the admitting request's owner.
+        let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = self.token_owner {
+            (Some(owner.key.to_bytes()), None)
+        } else if let Some(tag) = auth_tag {
+            let owner = super::relay_members::extract_nip_oa_owner(
+                self.pubkey.as_bytes(),
+                Some(tag),
+                self.signed_at,
+            );
+            match owner {
+                Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        Some(DeferredActionAdmission {
+            nip_fi: self.deferred_nip_fi(),
+            nip_oa_auth_tag,
+            admitted_owner,
         })
     }
 
@@ -296,7 +339,10 @@ pub(crate) async fn enforce_http_admission(
     tenant: &TenantContext,
     pubkey: &nostr::PublicKey,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    let limit = state.auth.config().rate_limits.human_api_calls_per_min;
+    let limit = state.feature_flags.for_community(
+        &crate::settings::HUMAN_API_CALLS_PER_MIN,
+        tenant.community(),
+    );
     match crate::admission::check_principal(
         state.admission_rate_limiter.as_ref(),
         tenant,
@@ -931,11 +977,43 @@ fn extract_search_sort(raw: &Value) -> buzz_search::SearchSort {
     }
 }
 
+/// Bridge-only `search_has` extension, advertised as `buzz-search-has` when
+/// OpenSearch with mapping v6+ is serving: keeps messages carrying every
+/// listed content or attachment facet (ANDed). Unknown values are refused with
+/// `400 Bad Request` rather than silently ignored.
+fn extract_search_has(raw: &Value) -> Result<Vec<buzz_search::SearchHas>, &'static str> {
+    let items = match raw.get("search_has") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(items)) => items,
+        Some(_) => return Err("search_has must be an array of strings"),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let facet = match item.as_str() {
+            Some("link") => buzz_search::SearchHas::Link,
+            Some("media") => buzz_search::SearchHas::Media,
+            Some("image") => buzz_search::SearchHas::Image,
+            Some("video") => buzz_search::SearchHas::Video,
+            Some("file") => buzz_search::SearchHas::File,
+            Some("code") => buzz_search::SearchHas::Code,
+            _ => {
+                return Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                );
+            }
+        };
+        if !out.contains(&facet) {
+            out.push(facet);
+        }
+    }
+    Ok(out)
+}
+
 /// Bridge-only `search_from` extension, advertised as `buzz-search-from`:
 /// `"people"` keeps messages people wrote, `"agents"` messages agents wrote.
-/// It is refused when unknown or on a filter without search text, which
-/// would otherwise drop it, so a client never gets unfiltered results it
-/// asked to filter.
+/// It is refused when unknown or on a filter without search text (or
+/// `search_has`), which would otherwise drop it, so a client never gets
+/// unfiltered results it asked to filter.
 fn extract_search_from(
     raw: &Value,
     filter: &nostr::Filter,
@@ -946,7 +1024,8 @@ fn extract_search_from(
         Some(Value::String(value)) if value == "agents" => buzz_search::AuthorKind::Agent,
         Some(_) => return Err("search_from must be \"people\" or \"agents\""),
     };
-    if filter.search.as_deref().is_none_or(str::is_empty) {
+    let has_facets = extract_search_has(raw).is_ok_and(|facets| !facets.is_empty());
+    if filter.search.as_deref().is_none_or(str::is_empty) && !has_facets {
         return Err("search_from needs search text");
     }
     Ok(Some(kind))
@@ -994,21 +1073,16 @@ const WINDOW_AUX_KINDS: [u32; 4] = [
     buzz_core::kind::KIND_NIP29_DELETE_EVENT,
     buzz_core::kind::KIND_STREAM_MESSAGE_EDIT,
 ];
-/// Second-hop kinds: deletions targeting aux events (delete-of-a-reaction).
-const WINDOW_AUX_DELETE_KINDS: [u32; 2] = [
-    buzz_core::kind::KIND_DELETION,
-    buzz_core::kind::KIND_NIP29_DELETE_EVENT,
-];
 
-/// Page size for one aux-closure hop. Matches the DB clamp
+/// Page size for the aux-closure lookup. Matches the DB clamp
 /// (`buzz_db::DEFAULT_MAX_PAGE_LIMIT`) so each page is one full query.
 const AUX_PAGE_LIMIT: i64 = buzz_db::DEFAULT_MAX_PAGE_LIMIT;
-/// Upper bound on pages drained per hop: 64k aux events referencing one page
+/// Upper bound on pages drained per lookup: 64k aux events referencing one page
 /// of rows is far past any real thread; past it we log and stop rather than
 /// loop forever against a pathological write pattern.
 const AUX_MAX_PAGES: usize = 64;
 
-/// How far before the oldest retained window row the aux hops still look.
+/// How far before the oldest retained window row the aux lookup still looks.
 /// Ingest rejects any event more than 900 s from the relay clock
 /// (`MAX_TIMESTAMP_DRIFT_SECS` in `handlers/ingest.rs`), so an aux event can
 /// predate its target by at most ~30 min; a day covers that with room for
@@ -1017,12 +1091,12 @@ const AUX_MAX_PAGES: usize = 64;
 /// community's whole history.
 const WINDOW_AUX_SINCE_MARGIN_SECS: i64 = 24 * 60 * 60;
 
-/// Lower `created_at` bound for both window aux hops: the oldest aux target
-/// (Unix seconds) minus [`WINDOW_AUX_SINCE_MARGIN_SECS`]. Every aux event, in
-/// either hop, really happened after the row it chains back to, so its
-/// timestamp is at most twice the ingest drift before that row's; the same
-/// bound covers both hops.
-/// `None` when there are no targets (no hops run).
+/// Lower `created_at` bound for window aux lookups: the oldest aux target
+/// (Unix seconds) minus [`WINDOW_AUX_SINCE_MARGIN_SECS`]. Every aux event
+/// really happened after the row it chains back to, so its timestamp is at
+/// most twice the ingest drift before that row's. The same bound covers the
+/// NIP-CW thread window's second hop (deletions of aux events).
+/// `None` when there are no targets (no lookup runs).
 fn window_aux_since(
     target_created_at: impl IntoIterator<Item = i64>,
 ) -> Option<chrono::DateTime<chrono::Utc>> {
@@ -1036,18 +1110,24 @@ fn stored_event_secs(event: &buzz_core::StoredEvent) -> i64 {
     i64::try_from(event.event.created_at.as_secs()).unwrap_or(i64::MAX)
 }
 
+/// The aux closure of a channel window or legacy thread page: live events of
+/// [`WINDOW_AUX_KINDS`] that tag `target_ids`.
+///
+/// There is no second lookup for deletions of those aux events. A stored
+/// deletion soft-deletes its target in the same transaction
+/// (`Db::insert_deletion_event`), so a deleted aux event is not returned here,
+/// and one that is returned has no deletion to report.
 fn build_aux_query(
     community: buzz_core::CommunityId,
     target_ids: Vec<String>,
-    kinds: &[u32],
 ) -> buzz_db::EventQuery {
     let mut query = buzz_db::EventQuery::for_community(community);
-    query.kinds = Some(kinds.iter().map(|kind| *kind as i32).collect());
+    query.kinds = Some(WINDOW_AUX_KINDS.iter().map(|kind| *kind as i32).collect());
     query.e_tags = Some(target_ids);
     query
 }
 
-/// Where an aux hop reads from: the window path pins the request's proved
+/// Where an aux lookup reads from: the window path pins the request's proved
 /// read session; the thread path takes the routed display-read fast path.
 enum AuxReader<'a> {
     Session(&'a mut buzz_db::ReadSession),
@@ -1071,7 +1151,7 @@ impl AuxReader<'_> {
 }
 
 /// Drain every event matching `query`, walking the `(created_at, id)` keyset
-/// cursor `query_events` already orders by until a short page. An aux hop
+/// cursor `query_events` already orders by until a short page. An aux lookup
 /// over a reaction-heavy page can exceed a single page clamp, and because
 /// results are newest-first a one-shot query silently drops the *oldest*
 /// edits and deletions — rendering original or deleted content, not merely
@@ -1100,7 +1180,7 @@ async fn query_all_pages(
     tracing::warn!(
         pages = AUX_MAX_PAGES,
         events = events.len(),
-        "aux closure hop exceeded page cap; returning truncated closure"
+        "aux closure lookup exceeded page cap; returning truncated closure"
     );
     Ok(events)
 }
@@ -1196,57 +1276,39 @@ async fn handle_channel_window_filter(
         events.push(v);
     }
 
-    // 2. Aux closure: reactions/deletions/edits targeting retained rows, plus
-    //    deletions targeting those aux events (the transitive second hop).
+    // 2. Aux closure: reactions/deletions/edits targeting retained rows.
     //    One round trip for the client instead of an #e fan-out. Runs in the
     //    SAME request transaction that served the window: when the page came
     //    from a proved replica session, the heartbeat observation anchored a
-    //    REPEATABLE READ snapshot, so the aux hops see exactly the state the
-    //    proof covered — another pooled session (or even another autocommit
-    //    statement) could sit at a different replay position.
+    //    REPEATABLE READ snapshot, so the aux lookup sees exactly the state
+    //    the proof covered — another pooled session (or even another
+    //    autocommit statement) could sit at a different replay position.
     if extension_flag(raw, "include_aux") && !row_ids_hex.is_empty() {
-        let mut seen_aux: std::collections::HashSet<nostr::EventId> =
-            std::collections::HashSet::new();
-        let mut hop_ids = row_ids_hex.clone();
-        let aux_since = window_aux_since(
+        let mut aux_query = build_aux_query(tenant.community(), row_ids_hex);
+        aux_query.since = window_aux_since(
             window
                 .rows
                 .iter()
                 .map(|row| stored_event_secs(&row.stored_event)),
         );
-        for hop_kinds in [&WINDOW_AUX_KINDS[..], &WINDOW_AUX_DELETE_KINDS[..]] {
-            let mut aux_query =
-                build_aux_query(tenant.community(), std::mem::take(&mut hop_ids), hop_kinds);
-            aux_query.since = aux_since;
-            let aux_events = query_all_pages(
-                aux_query,
-                AUX_PAGE_LIMIT,
-                &mut AuxReader::Session(&mut session),
-            )
-            .await
-            .map_err(|e| db_read_error("window aux error", &e))?;
-            for se in aux_events {
-                if !seen_aux.insert(se.event.id) {
-                    continue;
-                }
-                // Deletions can be stored channel-less; access-check instead
-                // of channel-constraining so they aren't silently dropped.
-                if !event_in_accessible_channel(&se, accessible_channels)
-                    || !crate::handlers::req::event_visible_to_reader(
-                        &se.event,
-                        reader_pubkey_bytes,
-                    )
-                {
-                    continue;
-                }
-                hop_ids.push(se.event.id.to_hex());
-                let v = serde_json::to_value(&se.event)
-                    .map_err(|e| internal_error(&format!("window aux serialize: {e}")))?;
-                events.push(v);
+        let aux_events = query_all_pages(
+            aux_query,
+            AUX_PAGE_LIMIT,
+            &mut AuxReader::Session(&mut session),
+        )
+        .await
+        .map_err(|e| db_read_error("window aux error", &e))?;
+        for se in aux_events {
+            // Deletions can be stored channel-less; access-check instead
+            // of channel-constraining so they aren't silently dropped.
+            if !event_in_accessible_channel(&se, accessible_channels)
+                || !crate::handlers::req::event_visible_to_reader(&se.event, reader_pubkey_bytes)
+            {
+                continue;
             }
-            if hop_ids.is_empty() {
-                break;
-            }
+            let v = serde_json::to_value(&se.event)
+                .map_err(|e| internal_error(&format!("window aux serialize: {e}")))?;
+            events.push(v);
         }
     }
 
@@ -1606,34 +1668,7 @@ async fn submit_event_authed(
             crate::handlers::event::publish_http_agent_observer(state, tenant, event, pubkey).await,
         )
     } else {
-        // Only `kind:30360` consumes `DeferredActionAdmission`; avoid parsing
-        // and running a redundant Schnorr verification on `x-auth-tag` for
-        // ordinary live events (`kind:9`, reactions, profiles, agent posts).
-        let deferred = (u32::from(event.kind.as_u16())
-            == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION)
-            .then(|| {
-                // Populate the deferred NIP-OA credential only when NIP-OA actually
-                // verified the admitted owner and no NIP-FI token owner superseded it.
-                let (admitted_owner, nip_oa_auth_tag) = if let Some(owner) = token_owner {
-                    (Some(owner.to_bytes()), None)
-                } else if let Some(tag) = auth_tag {
-                    match super::relay_members::extract_nip_oa_owner(
-                        &pubkey_bytes,
-                        Some(tag),
-                        signed_auth_created_at,
-                    ) {
-                        Some(owner) => (Some(owner.to_bytes()), Some(tag.to_owned())),
-                        None => (None, None),
-                    }
-                } else {
-                    (None, None)
-                };
-                crate::handlers::ingest::DeferredActionAdmission {
-                    nip_fi: caller.deferred_nip_fi(),
-                    nip_oa_auth_tag,
-                    admitted_owner,
-                }
-            });
+        let deferred = caller.deferred_event_admission(kind_u32, auth_tag);
         crate::handlers::ingest::ingest_event_with_deferred_admission(
             state, tenant, event, auth, deferred,
         )
@@ -1908,6 +1943,11 @@ async fn query_member_events(
     // depth_limit, feed_types) that nostr::Filter silently drops.
     let raw_filters: Vec<Value> = serde_json::from_slice(body)
         .map_err(|e| api_error(StatusCode::BAD_REQUEST, &format!("invalid filters: {e}")))?;
+    // First, so that it refuses a batch another special query would answer.
+    if staff_role::requested(&raw_filters) {
+        caller.read_artifact(&raw_filters);
+        return staff_role::query(state, &pubkey, caller.event_id_bytes, &raw_filters).await;
+    }
     if git_effective::requested(&raw_filters) {
         caller.read_artifact(&raw_filters);
         return git_effective::query(state, tenant, &pubkey, &raw_filters).await;
@@ -2049,12 +2089,29 @@ async fn query_member_events(
     )
     .await?;
 
+    let mut any_search_has = false;
     for (raw, filter) in raw_filters.iter().zip(&filters) {
+        let has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
+        if !has.is_empty() {
+            any_search_has = true;
+        }
         extract_search_from(raw, filter)
             .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
     }
-    if filters.iter().any(|f| f.search.is_some()) {
-        if has_mixed_search_filters(&filters) {
+    if any_search_has {
+        state
+            .search
+            .ensure_search_has_supported()
+            .await
+            .map_err(|e| search_read_error("search error", &e))?;
+    }
+    if raw_filters
+        .iter()
+        .zip(&filters)
+        .any(|(raw, f)| is_search_filter(raw, f))
+    {
+        if has_mixed_search_filters(&raw_filters, &filters) {
             return Err(api_error(
                 StatusCode::BAD_REQUEST,
                 "mixed search and non-search filters not supported",
@@ -2196,10 +2253,11 @@ async fn query_member_events(
                     .db
                     .query_feed_activity_routed(
                         // The feed also reads rows with no channel. The SQL binds
-                        // this list, but HOME_CHANNEL_ID matches no row: the
-                        // filter always ORs in `channel_id IS NULL`, and no
-                        // channel can have the zero id. Revisit this if
-                        // channel-less rows ever store HOME_CHANNEL_ID.
+                        // this list and always ORs in the channel-less test (NULL
+                        // or HOME_CHANNEL_ID), so the home id in the list adds
+                        // nothing: no channel can have the zero id, and the rows
+                        // that store it are channel-less rows the filter already
+                        // keeps.
                         Scope::Channels(
                             tenant.community(),
                             accessible_channels
@@ -2307,35 +2365,24 @@ async fn query_member_events(
         }
 
         if extension_flag(raw, "include_aux") && !thread_row_ids.is_empty() {
-            let mut seen_aux = std::collections::HashSet::new();
-            let mut hop_ids = thread_row_ids;
-            for hop_kinds in [&WINDOW_AUX_KINDS[..], &WINDOW_AUX_DELETE_KINDS[..]] {
-                let aux_query =
-                    build_aux_query(tenant.community(), std::mem::take(&mut hop_ids), hop_kinds);
-                let aux_events = query_all_pages(
-                    aux_query,
-                    AUX_PAGE_LIMIT,
-                    &mut AuxReader::Routed(&state.db, "bridge_thread_aux"),
-                )
-                .await
-                .map_err(|e| db_read_error("thread aux query error", &e))?;
-                for se in aux_events {
-                    if !seen_aux.insert(se.event.id)
-                        || !event_in_accessible_channel(&se, &accessible_channels)
-                        || !buzz_core::filter::reader_authorized_for_event(
-                            &se.event,
-                            &authed_pubkey_hex,
-                        )
-                    {
-                        continue;
-                    }
-                    hop_ids.push(se.event.id.to_hex());
-                    if let Ok(value) = serde_json::to_value(&se.event) {
-                        events.push(value);
-                    }
+            let aux_events = query_all_pages(
+                build_aux_query(tenant.community(), thread_row_ids),
+                AUX_PAGE_LIMIT,
+                &mut AuxReader::Routed(&state.db, "bridge_thread_aux"),
+            )
+            .await
+            .map_err(|e| db_read_error("thread aux query error", &e))?;
+            for se in aux_events {
+                if !event_in_accessible_channel(&se, &accessible_channels)
+                    || !buzz_core::filter::reader_authorized_for_event(
+                        &se.event,
+                        &authed_pubkey_hex,
+                    )
+                {
+                    continue;
                 }
-                if hop_ids.is_empty() {
-                    break;
+                if let Ok(value) = serde_json::to_value(&se.event) {
+                    events.push(value);
                 }
             }
         }
@@ -2756,6 +2803,22 @@ async fn count_member_events(
 
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
+        if let Some(channel) =
+            crate::handlers::count::self_membership_channel(filter, &authed_pubkey_hex)
+        {
+            let n = crate::handlers::count::self_membership_count(
+                state,
+                tenant.community(),
+                channel,
+                &pubkey_bytes,
+            )
+            .await
+            .map_err(|e| internal_error(&format!("self membership lookup: {e}")))?;
+            if n > 0 {
+                total += n;
+                continue;
+            }
+        }
         let accessible_channels = crate::handlers::system_channels::filter_channel_scope(
             filter,
             &accessible_channels,
@@ -2941,8 +3004,20 @@ async fn count_member_events(
     Ok(Json(serde_json::json!({ "count": total })))
 }
 
-fn has_mixed_search_filters(filters: &[nostr::Filter]) -> bool {
-    filters.iter().any(|f| f.search.is_some()) && filters.iter().any(|f| f.search.is_none())
+fn is_search_filter(raw: &Value, filter: &nostr::Filter) -> bool {
+    filter.search.is_some() || extract_search_has(raw).is_ok_and(|facets| !facets.is_empty())
+}
+
+fn has_mixed_search_filters(raw_filters: &[Value], filters: &[nostr::Filter]) -> bool {
+    let any_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| is_search_filter(raw, f));
+    let any_non_search = raw_filters
+        .iter()
+        .zip(filters)
+        .any(|(raw, f)| !is_search_filter(raw, f));
+    any_search && any_non_search
 }
 
 /// Decide whether a search hit should be returned to the caller.
@@ -2977,8 +3052,24 @@ fn search_hit_accepted(
     true
 }
 
+/// Later pages one search filter may read to replace the hits it drops. Each
+/// is another search, so this bounds what a filter that drops nearly every hit
+/// can cost; past it the page is returned short.
+const MAX_SEARCH_REFILLS: u32 = 4;
+
+/// How long after the request starts a refill may still begin. One read can
+/// take as long as a whole search may (15 seconds on OpenSearch, 20 on
+/// Postgres), so this keeps the relay answering before the desktop's 30
+/// second request timeout; past it the page is returned short.
+const SEARCH_REFILL_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Handle search filters by routing to Postgres FTS, then fetching full events
 /// from DB. Supports a bridge-only `page` extension over the FTS result set.
+///
+/// Clients take a page shorter than `limit` as the last one, so hits dropped
+/// here (deleted since they were indexed, or refused by a check below) are
+/// replaced from the pages that follow. A later page still returns the hits
+/// taken from it, so clients drop repeats by event id.
 #[allow(clippy::too_many_arguments)]
 async fn handle_bridge_search(
     state: &AppState,
@@ -2990,16 +3081,32 @@ async fn handle_bridge_search(
     reader_pubkey_hex: &str,
     pubkey_bytes: &[u8; 32],
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let started = tokio::time::Instant::now();
     let mut events: Vec<Value> = Vec::new();
     let mut seen_ids: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
 
     for (raw, filter) in raw_filters.iter().zip(filters) {
         let search_mode = extract_search_mode(raw);
         let search_page = extract_search_page(raw);
+        let search_has = extract_search_has(raw)
+            .map_err(|message| api_error(StatusCode::BAD_REQUEST, message))?;
         let search_text = match &filter.search {
             Some(s) if !s.is_empty() => s.clone(),
+            _ if !search_has.is_empty() => String::new(),
             _ => continue,
         };
+
+        let kinds = filter.kinds.as_ref().and_then(|ks| {
+            if ks.is_empty() {
+                None
+            } else {
+                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
+            }
+        });
+        if !search_has.is_empty() {
+            buzz_search::validate_search_has_filter(kinds.as_deref(), &search_text, search_mode)
+                .map_err(|e| search_read_error("search error", &e))?;
+        }
 
         let limit = buzz_core::filter::clamp_limit(filter.limit, 100, 500);
         if limit == 0 {
@@ -3039,13 +3146,6 @@ async fn handle_bridge_search(
                 }
             };
 
-        let kinds = filter.kinds.as_ref().and_then(|ks| {
-            if ks.is_empty() {
-                None
-            } else {
-                Some(ks.iter().map(|k| k.as_u16() as i32).collect::<Vec<_>>())
-            }
-        });
         let authors = filter.authors.as_ref().and_then(|au| {
             if au.is_empty() {
                 None
@@ -3058,7 +3158,7 @@ async fn handle_bridge_search(
 
         let git_reader =
             crate::handlers::req::git_metadata_reader(kinds.as_deref(), pubkey_bytes, None);
-        let search_query = buzz_search::SearchQuery {
+        let mut search_query = buzz_search::SearchQuery {
             community: tenant.community(),
             q: search_text,
             channel_scope: filter_channel_scope,
@@ -3076,70 +3176,85 @@ async fn handle_bridge_search(
                     kind,
                     relay: state.relay_keypair.public_key().to_bytes(),
                 }),
+            has: search_has,
         };
 
-        let search_result = state
-            .search
-            .search_with_git_reader(&search_query, git_reader.clone())
-            .await
-            .map_err(|e| search_read_error("search error", &e))?;
+        let mut emitted: u32 = 0;
+        for _ in 0..=MAX_SEARCH_REFILLS {
+            let search_result = state
+                .search
+                .search_with_git_reader(&search_query, git_reader.clone())
+                .await
+                .map_err(|e| search_read_error("search error", &e))?;
 
-        // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
-        // arrays from the FTS layer — no hex decode.
-        let hit_keys: Vec<_> = search_result
-            .hits
-            .iter()
-            .map(|h| (h.event_id, h.created_at))
-            .collect();
+            // Fetch full events by exact hit keys. Hit ids are already raw 32-byte
+            // arrays from the FTS layer — no hex decode.
+            let hit_keys: Vec<_> = search_result
+                .hits
+                .iter()
+                .map(|h| (h.event_id, h.created_at))
+                .collect();
 
-        if hit_keys.is_empty() {
-            continue;
-        }
-
-        let stored_events = state
-            .search
-            .hydrate_hits(
-                &state.db,
-                Scope::Community(tenant.community()),
-                "bridge_search_hydrate",
-                &hit_keys,
-                git_reader,
-                &search_result,
-            )
-            .await
-            .map_err(|e| db_read_error("search fetch error", &e))?;
-
-        // Build lookup map to preserve FTS ordering.
-        let event_map: std::collections::HashMap<[u8; 32], &buzz_core::StoredEvent> = stored_events
-            .iter()
-            .map(|ev| (ev.event.id.to_bytes(), ev))
-            .collect();
-
-        for (id_array, _) in &hit_keys {
-            let stored = match event_map.get(id_array) {
-                Some(ev) => ev,
-                None => continue,
-            };
-            if !search_hit_accepted(filter, stored, accessible_channels, reader_pubkey_hex) {
-                continue;
+            if hit_keys.is_empty() {
+                break;
             }
-            // Defense-in-depth: apply the full per-event visibility gate, which
-            // covers author-only kinds, the persona shared-gate (kind:30175), and
-            // result-gated kinds. Kind:30175 is not in the FTS positive allowlist
-            // today (migration 8 indexes only 0,9,40002,45001,45003), so this
-            // branch cannot currently return unshared persona content — but the
-            // check here ensures that a future FTS allowlist change cannot silently
-            // reopen the bypass.
-            if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
-                continue;
+
+            let stored_events = state
+                .search
+                .hydrate_hits(
+                    &state.db,
+                    Scope::Community(tenant.community()),
+                    "bridge_search_hydrate",
+                    &hit_keys,
+                    git_reader.clone(),
+                    &search_result,
+                )
+                .await
+                .map_err(|e| db_read_error("search fetch error", &e))?;
+
+            // Build lookup map to preserve FTS ordering.
+            let event_map: std::collections::HashMap<[u8; 32], &buzz_core::StoredEvent> =
+                stored_events
+                    .iter()
+                    .map(|ev| (ev.event.id.to_bytes(), ev))
+                    .collect();
+
+            for (id_array, _) in &hit_keys {
+                if emitted >= limit {
+                    break;
+                }
+                let stored = match event_map.get(id_array) {
+                    Some(ev) => ev,
+                    None => continue,
+                };
+                if !search_hit_accepted(filter, stored, accessible_channels, reader_pubkey_hex) {
+                    continue;
+                }
+                // Defense-in-depth: apply the full per-event visibility gate, which
+                // covers author-only kinds, the persona shared-gate (kind:30175), and
+                // result-gated kinds, so no search backend's choice of kinds can
+                // return an event the reader may not see.
+                if !crate::handlers::req::event_visible_to_reader(&stored.event, pubkey_bytes) {
+                    continue;
+                }
+                // Dedup across filters.
+                if !seen_ids.insert(*id_array) {
+                    continue;
+                }
+                if let Ok(v) = serde_json::to_value(&stored.event) {
+                    events.push(v);
+                    emitted += 1;
+                }
             }
-            // Dedup across filters.
-            if !seen_ids.insert(*id_array) {
-                continue;
+
+            // A short page of hits is the last one.
+            if emitted >= limit
+                || hit_keys.len() < limit as usize
+                || started.elapsed() >= SEARCH_REFILL_WINDOW
+            {
+                break;
             }
-            if let Ok(v) = serde_json::to_value(&stored.event) {
-                events.push(v);
-            }
+            search_query.page = search_query.page.saturating_add(1);
         }
     }
 
@@ -3813,32 +3928,65 @@ pub(crate) mod postgres_tests {
 
     #[test]
     fn bridge_detects_mixed_search_and_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().kind(Kind::TextNote),
         ];
 
-        assert!(has_mixed_search_filters(&filters));
+        assert!(has_mixed_search_filters(&raw, &filters));
+
+        // Standalone `search_has` (no `search` field) mixed with a non-search filter is also mixed.
+        let raw_has_mixed = vec![
+            serde_json::json!({ "kinds": [9], "search_has": ["link"] }),
+            serde_json::json!({ "kinds": [1] }),
+        ];
+        let filters_has_mixed = vec![
+            nostr::Filter::new().kind(Kind::Custom(9)),
+            nostr::Filter::new().kind(Kind::TextNote),
+        ];
+        assert!(has_mixed_search_filters(&raw_has_mixed, &filters_has_mixed));
     }
 
     #[test]
     fn bridge_accepts_all_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "search": "world" }),
+        ];
         let filters = vec![
             nostr::Filter::new().search("hello"),
             nostr::Filter::new().search("world"),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
+
+        let raw_has = vec![
+            serde_json::json!({ "search": "hello" }),
+            serde_json::json!({ "kinds": [9], "search_has": ["code"] }),
+        ];
+        let filters_has = vec![
+            nostr::Filter::new().search("hello"),
+            nostr::Filter::new().kind(Kind::Custom(9)),
+        ];
+        assert!(!has_mixed_search_filters(&raw_has, &filters_has));
     }
 
     #[test]
     fn bridge_accepts_all_non_search_filters() {
+        let raw = vec![
+            serde_json::json!({ "kinds": [1] }),
+            serde_json::json!({ "kinds": [0] }),
+        ];
         let filters = vec![
             nostr::Filter::new().kind(Kind::TextNote),
             nostr::Filter::new().kind(Kind::Metadata),
         ];
 
-        assert!(!has_mixed_search_filters(&filters));
+        assert!(!has_mixed_search_filters(&raw, &filters));
     }
 
     /// Production-wiring seam for the Redis-outage boundary. Drives the real
@@ -3886,7 +4034,7 @@ pub(crate) mod postgres_tests {
     fn thread_aux_query_targets_root_and_replies() {
         let tenant = fresh_tenant("relay.example");
         let targets = vec!["root".to_string(), "reply".to_string()];
-        let query = build_aux_query(tenant.community(), targets.clone(), &WINDOW_AUX_KINDS);
+        let query = build_aux_query(tenant.community(), targets.clone());
 
         assert_eq!(query.e_tags, Some(targets));
         assert_eq!(
@@ -3932,7 +4080,7 @@ pub(crate) mod postgres_tests {
         let mut calls = Vec::new();
 
         let tenant = fresh_tenant("relay.example");
-        let query = build_aux_query(tenant.community(), vec!["root".into()], &WINDOW_AUX_KINDS);
+        let query = build_aux_query(tenant.community(), vec!["root".into()]);
         let mut fetch = |q: &buzz_db::EventQuery| {
             calls.push((q.limit, q.until, q.before_id.clone()));
             // Emulate `query_events_on`: `created_at < until OR
@@ -3976,7 +4124,7 @@ pub(crate) mod postgres_tests {
     #[tokio::test]
     async fn query_all_pages_stops_at_one_short_page() {
         let tenant = fresh_tenant("relay.example");
-        let query = build_aux_query(tenant.community(), vec!["root".into()], &WINDOW_AUX_KINDS);
+        let query = build_aux_query(tenant.community(), vec!["root".into()]);
         let mut calls = 0;
         let mut fetch = |_q: &buzz_db::EventQuery| {
             calls += 1;
@@ -4050,9 +4198,54 @@ pub(crate) mod postgres_tests {
                 serde_json::json!({ "search": "", "search_from": "people" }),
                 Err("search_from needs search text"),
             ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["link"], "search_from": "people" }),
+                Ok(Some(Person)),
+            ),
         ] {
             let filter: nostr::Filter = serde_json::from_value(raw.clone()).expect("filter");
             assert_eq!(extract_search_from(&raw, &filter), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn bridge_search_has_extension_validates_and_deduplicates() {
+        use buzz_search::SearchHas::{Code, File, Image, Link, Media, Video};
+        for (raw, expected) in [
+            (serde_json::json!({ "search": "pro" }), Ok(vec![])),
+            (
+                serde_json::json!({ "search": "pro", "search_has": null }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({ "search": "pro", "search_has": [] }),
+                Ok(vec![]),
+            ),
+            (
+                serde_json::json!({
+                    "kinds": [9],
+                    "search_has": ["link", "media", "image", "video", "file", "code", "link"]
+                }),
+                Ok(vec![Link, Media, Image, Video, File, Code]),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": "link" }),
+                Err("search_has must be an array of strings"),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": ["audio"] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+            (
+                serde_json::json!({ "kinds": [9], "search_has": [123] }),
+                Err(
+                    "search_has values must be \"link\", \"media\", \"image\", \"video\", \"file\", or \"code\"",
+                ),
+            ),
+        ] {
+            assert_eq!(extract_search_has(&raw), expected, "{raw}");
         }
     }
 
@@ -5323,7 +5516,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -5929,18 +6122,21 @@ pub(crate) mod postgres_tests {
         );
     }
 
-    /// The channel-window aux closure reads both hops from one day before the
+    /// The channel-window aux closure is one lookup, from one day before the
     /// oldest retained row, not before the newest row or the wall clock. The
     /// window holds a row from now and one from 40 days ago; aux on the old
     /// row inside that bound still comes back, on the two-row page and on the
     /// cursor page holding only the old row, and aux dated more than a day
-    /// before the old row is not read. Mutations: drop `aux_query.since`, or
-    /// widen the margin by more than a minute → the out-of-bound events return
-    /// → RED; anchor on the newest row (`.max()`) or on `Utc::now()` → the
-    /// in-bound events vanish → RED.
+    /// before the old row is not read. A deletion of the reaction is not looked
+    /// up: here it is stored without removing the reaction, which only
+    /// `insert_deletion_event` does. Mutations: drop `aux_query.since`, or
+    /// widen the margin by more than a minute → the out-of-bound reaction
+    /// returns → RED; anchor on the newest row (`.max()`) or on `Utc::now()` →
+    /// the in-bound events vanish → RED; look up deletions of the aux events
+    /// again → RED.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
-    async fn channel_window_aux_hops_read_from_a_day_before_the_oldest_row() {
+    async fn channel_window_aux_is_one_lookup_from_a_day_before_the_oldest_row() {
         use buzz_core::kind::{KIND_DELETION, KIND_REACTION};
         use buzz_db::channel::{ChannelType, ChannelVisibility};
 
@@ -5971,8 +6167,8 @@ pub(crate) mod postgres_tests {
 
         // Ingest's ±900 s clock check and the store's channel-event floor
         // both refuse backdated events, so the backdated aux events are
-        // stored channel-less, as a NIP-09 deletion may be; the aux hops are
-        // community-wide `#e` lookups and still find them. The old row must
+        // stored channel-less, as a NIP-09 deletion may be; the aux lookup is
+        // a community-wide `#e` match and still finds them. The old row must
         // be in the channel, so it is written as historical data would be.
         let now = chrono::Utc::now().timestamp() as u64;
         let day = 86_400;
@@ -6028,8 +6224,8 @@ pub(crate) mod postgres_tests {
         .expect("insert old row");
         let reaction_in = store(KIND_REACTION, old_at - day + 60, &old_row.id).await;
         let reaction_out = store(KIND_REACTION, old_at - day - 60, &old_row.id).await;
-        let delete_in = store(KIND_DELETION, old_at - day + 120, &reaction_in).await;
-        let delete_out = store(KIND_DELETION, old_at - day - 120, &reaction_in).await;
+        let row_delete_in = store(KIND_DELETION, old_at - day + 120, &old_row.id).await;
+        let reaction_delete = store(KIND_DELETION, old_at - day + 120, &reaction_in).await;
 
         let query = |filter: Value| {
             let state = state.clone();
@@ -6054,21 +6250,18 @@ pub(crate) mod postgres_tests {
                     .any(|e| e["id"].as_str() == Some(id.to_hex().as_str()))
             };
             assert!(has(&old_row.id), "{page}: old row: {events:?}");
+            assert!(has(&reaction_in), "{page}: reaction in bound: {events:?}");
             assert!(
-                has(&reaction_in),
-                "{page}: hop 1 inside the bound: {events:?}"
-            );
-            assert!(
-                has(&delete_in),
-                "{page}: hop 2 inside the bound: {events:?}"
+                has(&row_delete_in),
+                "{page}: row deletion in bound: {events:?}"
             );
             assert!(
                 !has(&reaction_out),
-                "{page}: hop 1 past the bound: {events:?}"
+                "{page}: reaction past the bound: {events:?}"
             );
             assert!(
-                !has(&delete_out),
-                "{page}: hop 2 past the bound: {events:?}"
+                !has(&reaction_delete),
+                "{page}: deletion of an aux event: {events:?}"
             );
         };
 
@@ -6358,7 +6551,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6469,7 +6662,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -6515,7 +6708,7 @@ pub(crate) mod postgres_tests {
                 .ok()?,
         );
         let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-        let auth = buzz_auth::AuthService::new(config.auth.clone());
+        let auth = buzz_auth::AuthService::new();
         let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
         let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
             db.clone(),
@@ -7345,11 +7538,15 @@ pub(crate) mod postgres_tests {
         let host = with_community(&base).await;
 
         let mut quota = (*base).clone();
-        let mut auth_config = quota.config.auth.clone();
-        auth_config.rate_limits.human_api_calls_per_min = 0;
-        quota.auth = Arc::new(buzz_auth::AuthService::new(auth_config));
-        let (status, lines) =
-            signed_query_auth_lines(Arc::new(quota), &host, &Keys::generate()).await;
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+            crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+            crate::settings::flags::Value::Int(1),
+        )]));
+        // A limit of one: the first query spends it, the second is refused.
+        let quota = Arc::new(quota);
+        let keys = Keys::generate();
+        signed_query_auth_lines(Arc::clone(&quota), &host, &keys).await;
+        let (status, lines) = signed_query_auth_lines(quota, &host, &keys).await;
         assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS);
         assert_one_auth_line(&lines, "denied", Some("quota_exceeded"));
 
@@ -8322,6 +8519,12 @@ pub(crate) mod postgres_tests {
 
     #[tokio::test]
     #[ignore = "requires Postgres"]
+    async fn nip_fi_buzz_v1_follows_wire_contract() {
+        buzz_v1_wire_contract("GET", "/buzz/v1/me/follows?limit=1", b"").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
     async fn nip_fi_buzz_v1_write_wire_contract() {
         let body = serde_json::to_vec(&serde_json::json!({"intents":[{
             "type":"mark_through", "target":{"channel_id":uuid::Uuid::new_v4()},
@@ -8906,13 +9109,19 @@ pub(crate) mod postgres_tests {
         use crate::nip_fi_test_hooks::http_ban_recheck_hook::arm;
         use axum::http::{header, StatusCode};
 
-        for case in ["banned", "owner_banned", "unavailable"] {
-            for route in ["buzz_v1", "git_settings"] {
+        for case in ["banned", "owner_banned", "unavailable", "timeout"] {
+            let routes: &[&str] = if case == "timeout" {
+                &["preview"]
+            } else {
+                &["buzz_v1", "git_settings"]
+            };
+            for &route in routes {
                 let fixture = nip_fi_enforce_test_state().await.expect("local Postgres");
                 let mut state = (*fixture).clone();
                 let config = Arc::make_mut(&mut state.config);
                 config.require_relay_membership = true;
                 config.buzz_v1_enabled = true;
+                config.push_enabled = route == "preview";
                 state.nip_fi_verifier = Some(Arc::new(handler_test_verifier()));
                 let state = Arc::new(state);
                 let host = format!("ban-reread-{}.local", uuid::Uuid::new_v4().simple());
@@ -8942,7 +9151,10 @@ pub(crate) mod postgres_tests {
                 let owner_bytes = owner.public_key().to_bytes();
                 let refuse = tokio::spawn(async move {
                     arrived.await.expect("ban reread reached");
-                    if case == "banned" {
+                    if case == "timeout" {
+                        // Hold the owner check until the outer preview deadline fires.
+                        return;
+                    } else if case == "banned" {
                         db.ban_community_member(
                             Scope::Home(community),
                             &agent_bytes,
@@ -8970,10 +9182,16 @@ pub(crate) mod postgres_tests {
 
                 let path = match route {
                     "buzz_v1" => "/buzz/v1/me/activity".to_owned(),
+                    "preview" => "/buzz/v1/push/eligible".to_owned(),
                     _ => format!("/git/{}/repo/default-branch", owner.public_key().to_hex()),
                 };
                 let url = format!("https://{host}{path}");
-                let mut headers = make_nip98_headers(&agent, &url, "GET", b"");
+                let (method, payload): (&str, &[u8]) = if route == "preview" {
+                    ("POST", b"{}")
+                } else {
+                    ("GET", b"")
+                };
+                let mut headers = make_nip98_headers(&agent, &url, method, payload);
                 headers.insert(
                     buzz_auth::CLIENT_ATTACHED_HEADER,
                     format!("Bearer {}", signed_agent_assertion(&agent, &owner))
@@ -8983,11 +9201,11 @@ pub(crate) mod postgres_tests {
                 let ((status, headers, body), records, lines) =
                     crate::nip_fi_shadow::tests::enforce_records_during(oneshot_request_full(
                         state.clone(),
-                        "GET",
+                        method,
                         &path,
                         &host,
                         headers,
-                        b"",
+                        payload,
                     ))
                     .await;
                 refuse.await.expect("refusal task");
@@ -8997,9 +9215,14 @@ pub(crate) mod postgres_tests {
                 let (expected, reason) = match case {
                     "banned" => ("http admit/admit", None),
                     "owner_banned" => ("http owner/denied", Some("owner_banned")),
+                    "timeout" => ("", None),
                     _ => ("http owner/unavailable", Some("owner_ban_unavailable")),
                 };
-                assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                if case == "timeout" {
+                    assert!(!headers.contains_key(header::RETRY_AFTER));
+                } else {
+                    assert_eq!(records, [expected], "{case} {route}: {lines:?}");
+                }
                 if let Some(reason) = reason {
                     assert!(
                         lines.len() == 1 && lines[0].contains(&format!("reason=\"{reason}\"")),
@@ -9312,6 +9535,11 @@ pub(crate) mod postgres_tests {
         } else if path.starts_with("/buzz/v1/me/mentions") {
             // The feed carries only rows and where they continue.
             assert_eq!(value, serde_json::json!({"rows": [], "next": null}));
+        } else if path.starts_with("/buzz/v1/me/follows") {
+            assert_eq!(
+                value,
+                serde_json::json!({"follows": [], "next": 0, "more": false, "reset": false})
+            );
         } else {
             assert_eq!(value["rows"], serde_json::json!([]));
             assert_eq!(value["removed"], serde_json::json!([]));
@@ -9923,7 +10151,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10163,7 +10391,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10307,7 +10535,7 @@ pub(crate) mod postgres_tests {
                     .ok()?,
             );
             let audit = buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search =
                 buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(pool.clone()));
             let workflow_engine = Arc::new(buzz_workflow::WorkflowEngine::new(
@@ -10910,7 +11138,7 @@ pub(crate) mod postgres_tests {
             );
             let audit =
                 buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer_pool.clone()));
-            let auth = buzz_auth::AuthService::new(config.auth.clone());
+            let auth = buzz_auth::AuthService::new();
             let search = buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(
                 writer_pool.clone(),
             ));
@@ -11164,7 +11392,7 @@ pub(crate) mod postgres_tests {
             redis_pool,
             buzz_audit::AuditService::new(buzz_db::AuditLog::from_pool(writer.clone())),
             pubsub,
-            buzz_auth::AuthService::new(config.auth.clone()),
+            buzz_auth::AuthService::new(),
             buzz_search::SearchService::new(buzz_db::SearchStore::from_pool(search.clone())),
             Arc::new(buzz_workflow::WorkflowEngine::new(
                 db,

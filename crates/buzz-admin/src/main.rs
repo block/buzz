@@ -23,6 +23,7 @@
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
 mod backfills;
+mod clean_gin;
 mod communities;
 mod deletions;
 mod media_backfill;
@@ -30,6 +31,7 @@ mod membership_policy;
 mod nip_fi;
 mod nip_fi_policy;
 mod search_index;
+mod tune_gin;
 mod user_deletions;
 
 use std::future::Future;
@@ -125,6 +127,10 @@ enum Command {
         #[arg(long, default_value_t = buzz_db::partition::PARTITION_MANAGER_MONTHS_AHEAD)]
         months_ahead: u32,
     },
+    /// Flush GIN pending lists on the writer, one bounded transaction per leaf.
+    CleanGinPendingLists(clean_gin::CleanGinArgs),
+    /// Tune GIN storage parameters (`gin_pending_list_limit`, `fastupdate`), one bounded transaction per leaf.
+    TuneGinIndex(tune_gin::TuneGinArgs),
     /// Verify this relay community's audit hash chain from its first entry
     /// and print its head. Record the head elsewhere: a later run that
     /// reports an earlier head means entries were cut from the end.
@@ -155,7 +161,8 @@ enum Command {
         #[command(subcommand)]
         command: deletions::DeletionsCommand,
     },
-    /// Replace or retire the deployment's OpenSearch message index generation.
+    /// List, start, abort, promote, replace or retire the deployment's
+    /// OpenSearch message index generations.
     SearchIndex {
         #[command(subcommand)]
         command: search_index::SearchIndexCommand,
@@ -261,6 +268,8 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Command::StorageSnapshot { max_objects } => cmd_storage_snapshot(max_objects).await,
         Command::PartitionAudit { months_ahead } => cmd_partition_audit(months_ahead).await,
+        Command::CleanGinPendingLists(args) => clean_gin::run(args).await,
+        Command::TuneGinIndex(args) => tune_gin::run(args).await,
         Command::AuditVerify => cmd_audit_verify().await,
         Command::AddMember { pubkey, role } => cmd_add_member(pubkey, role).await,
         Command::RemoveMember { pubkey, role } => cmd_remove_member(pubkey, role).await,
@@ -964,7 +973,12 @@ async fn reconcile_channels(
         if target_channel.is_none() {
             // kind:39000 — channel metadata
             {
-                let tags = buzz_db::channel::group_metadata_tags(channel, &members)
+                // This backfill cannot read the relay's mentionable-groups
+                // switch, so it never advertises a group as mentionable; the
+                // relay adds the flag back on the group's next edit or
+                // re-emission.
+                let channel = channel.clone().publishing_mentionable(false);
+                let tags = buzz_db::channel::group_metadata_tags(&channel, &members)
                     .into_iter()
                     .map(Tag::parse)
                     .collect::<Result<Vec<_>, _>>()?;

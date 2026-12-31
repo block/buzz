@@ -3,7 +3,7 @@ use super::*;
 const OTHER_KEY: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 const ACTOR: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
-async fn snapshot(pool: &PgPool, tables: &[&str]) -> Value {
+pub(super) async fn snapshot(pool: &PgPool, tables: &[&str]) -> Value {
     let mut result = serde_json::Map::new();
     for table in tables {
         let sql = format!(
@@ -46,20 +46,21 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     let before = snapshot(&f.pool, &tables).await;
     let mut options = GlobalAccountBatchOptions {
         pubkey: TARGET.into(),
-        actor: ACTOR.into(),
+        actor: Some(ACTOR.into()),
         batch_size: 1,
         max_items: 100,
+        preview_skip_communities: Vec::new(),
     };
     let store = f.store();
     let preview = store
-        .run_global_account_batches(&options, ExecutionMode::ReadOnly, &mut Vec::new())
+        .run_global_account_batches(&options, ExecutionMode::ReadOnly, &mut Vec::new(), None)
         .await
         .unwrap();
     assert_eq!(preview.items, 6); // role, both listener directions, feedback in both communities and NULL
     assert_eq!(snapshot(&f.pool, &tables).await, before);
     options.max_items = 1;
     let first = store
-        .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+        .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
         .await
         .unwrap();
     assert_eq!(first.items, 1);
@@ -81,7 +82,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     options.max_items = 100;
     assert_eq!(
         store
-            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
             .await
             .unwrap()
             .items,
@@ -111,7 +112,7 @@ async fn global_roles_listeners_feedback_preview_audit_cap_and_retry() {
     }
     assert_eq!(
         store
-            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new())
+            .run_global_account_batches(&options, ExecutionMode::Delete, &mut Vec::new(), None)
             .await
             .unwrap()
             .items,
@@ -141,16 +142,63 @@ async fn global_last_operator_rolls_back_before_other_cleanup() {
         .run_global_account_batches(
             &GlobalAccountBatchOptions {
                 pubkey: TARGET.into(),
-                actor: ACTOR.into(),
+                actor: Some(ACTOR.into()),
                 batch_size: 2,
                 max_items: 100,
+                preview_skip_communities: Vec::new(),
             },
             ExecutionMode::Delete,
             &mut Vec::new(),
+            None,
         )
         .await;
     assert!(matches!(result, Err(DbError::LastOperator)));
     assert_eq!(snapshot(&f.pool, &tables).await, before);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn global_preview_skips_feedback_already_counted_by_community_cleanup() {
+    let f = Fixture::new().await;
+    seed_feedback(&f).await;
+    let preview = |skip: Vec<Uuid>| GlobalAccountBatchOptions {
+        pubkey: TARGET.into(),
+        actor: None,
+        batch_size: 10,
+        max_items: 100,
+        preview_skip_communities: skip,
+    };
+    let store = f.store();
+    // The target has feedback in two communities and one deployment-level row.
+    let all = store
+        .run_global_account_batches(
+            &preview(Vec::new()),
+            ExecutionMode::ReadOnly,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(all.items, 3);
+    let communities = vec![f.options.community, f.other];
+    let rest = store
+        .run_global_account_batches(
+            &preview(communities.clone()),
+            ExecutionMode::ReadOnly,
+            &mut Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest.items, 1);
+    // Deleting ignores the preview exclusion and removes every row.
+    let mut delete = preview(communities);
+    delete.actor = Some(ACTOR.into());
+    let removed = store
+        .run_global_account_batches(&delete, ExecutionMode::Delete, &mut Vec::new(), None)
+        .await
+        .unwrap();
+    assert_eq!(removed.items, 3);
 }
 
 #[tokio::test]
@@ -167,6 +215,13 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
         CROSS JOIN unnest(ARRAY[3,10000,10001,10002,10003,10030,30000,30003,30315,30078,0,9,30030,30180,39002,55555]) kind CROSS JOIN generate_series(1,2) rev")
         .bind(f.options.community).bind(f.other).bind(TARGET).bind(OTHER_KEY).execute(&f.pool).await.unwrap();
     sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind) SELECT community_id,$1,id,created_at,kind FROM events").bind(ACTOR).execute(&f.pool).await.unwrap();
+    // Identity-provider receipts for both owners' agent role grants.
+    sqlx::query("INSERT INTO agent_grant_admissions(community_id,event_id,owner,d_tag,issuer,iat_secs,iat_nanos,admitted_at_secs,admitted_at_nanos)
+        SELECT community,decode(md5(owner||community::text)||md5(owner||community::text),'hex'),decode(owner,'hex'),'agent:admin:channel','https://issuer.example.org',1,0,1,0
+        FROM (VALUES ($1::uuid),($2::uuid)) c(community) CROSS JOIN (VALUES ($3::text),($4::text)) o(owner)")
+        .bind(f.options.community).bind(f.other).bind(TARGET).bind(OTHER_KEY).execute(&f.pool).await.unwrap();
+    // The target's own mention inbox, on everyone's events in both communities.
+    sqlx::query("INSERT INTO event_mentions(community_id,pubkey_hex,event_id,event_created_at,event_kind,read_at) SELECT community_id,$1,id,created_at,kind,now() FROM events").bind(TARGET).execute(&f.pool).await.unwrap();
     sqlx::query(
         "INSERT INTO push_match_queue(community_id,event_id) SELECT community_id,id FROM events",
     )
@@ -180,6 +235,7 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
         "push_match_queue",
         "operator_listener_outbox",
         "product_feedback",
+        "agent_grant_admissions",
         "parameterized_event_watermarks",
     ];
     let before = snapshot(&f.pool, &tables).await;
@@ -214,6 +270,10 @@ async fn personal_events_revisions_copies_and_community_feedback_are_removed() {
                     !(in_community && r["submitter_pubkey"] == format!("\\x{TARGET}"))
                 } else if table == "parameterized_event_watermarks" {
                     true
+                } else if table == "agent_grant_admissions" {
+                    !(in_community && r["owner"] == format!("\\x{TARGET}"))
+                } else if table == "event_mentions" && r["pubkey_hex"] == TARGET {
+                    !in_community
                 } else {
                     !(in_community
                         && r[if table == "events" { "id" } else { "event_id" }]

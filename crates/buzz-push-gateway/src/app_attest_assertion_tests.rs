@@ -338,6 +338,7 @@ fn sdk26_and_sdk27_device_enrollments_verify_with_exact_environment() {
                 fixture["attestation"].as_str().unwrap(),
                 fixture["key_id"].as_str().unwrap(),
                 &transcript,
+                crate::app_attest::testing::now(),
             )
             .unwrap();
         let expected: serde_json::Value = serde_json::from_slice(
@@ -375,7 +376,8 @@ fn sdk26_and_sdk27_device_enrollments_verify_with_exact_environment() {
             .verify_attestation(
                 fixture["attestation"].as_str().unwrap(),
                 fixture["key_id"].as_str().unwrap(),
-                &transcript
+                &transcript,
+                crate::app_attest::testing::now(),
             )
             .is_err());
     }

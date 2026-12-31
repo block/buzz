@@ -1,7 +1,7 @@
 //! imeta tag validation helpers — shared between ingest pipeline and bridge.
 
 use buzz_core::tenant::TenantContext;
-use buzz_media::thumbnail::Thumb;
+use buzz_media::thumbnail::Variant;
 use buzz_media::validation::mime_to_ext;
 
 /// Validate imeta tags for correctness and safety.
@@ -301,7 +301,8 @@ pub async fn verify_imeta_blobs(
             let (_, thumb) = thumb_value
                 .rsplit('/')
                 .next()
-                .and_then(Thumb::parse)
+                .and_then(Variant::parse)
+                .filter(|(_, v)| v.is_thumb())
                 .ok_or_else(|| {
                     ImetaBlobError::Invalid(format!(
                         "imeta thumb is not a thumbnail path: {thumb_value}"
@@ -496,7 +497,7 @@ fn is_local_media_url(url: &str, media_base_url: &str) -> bool {
             let hash = segments[0];
             hash.len() == 64
                 && hash.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
-                && Thumb::parse(path_after_media).is_some()
+                && Variant::parse(path_after_media).is_some_and(|(_, v)| v.is_thumb())
         }
         _ => false,
     }

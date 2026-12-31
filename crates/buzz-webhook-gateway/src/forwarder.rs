@@ -33,7 +33,9 @@ pub use event::{
 };
 
 use crate::config::RelayScheme;
-use crate::metrics::{record_forward, record_forwarder_failure, ForwardResult};
+use crate::metrics::{
+    record_forward, record_forwarder_failure, record_queue_age, ForwardResult, QueueStage,
+};
 use crate::relay_client::{LookupResult, RelayClient, SubmitResult};
 use crate::signer::{Identity, MessageSigner, SignerError};
 use crate::store::{ClaimedMessage, ForwardOutcome, Store, StoreError};
@@ -125,12 +127,25 @@ impl Forwarder {
                     ),
                     outcome = send.attempt(&message) => outcome,
                 };
-                if let Err(error) = store
-                    .complete_message(&message, outcome, (send.now)())
-                    .await
-                {
-                    record_forwarder_failure();
-                    tracing::warn!(%error, "webhook gateway could not record send outcome");
+                let now = (send.now)();
+                let result = match &outcome {
+                    ForwardOutcome::Accepted { .. } => ForwardResult::Accepted,
+                    ForwardOutcome::Failed { .. } => ForwardResult::Failed,
+                    ForwardOutcome::Retry { .. } | ForwardOutcome::Restamp { .. } => {
+                        ForwardResult::Retry
+                    }
+                };
+                match store.complete_message(&message, outcome, now).await {
+                    // Only a stored outcome counts: a lost claim or a store
+                    // error leaves the message queued for another attempt.
+                    Ok(true) => {
+                        record_queue_age(QueueStage::Forward, result.label(), message.received_at, now)
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        record_forwarder_failure();
+                        tracing::warn!(%error, "webhook gateway could not record send outcome");
+                    }
                 }
             });
         }

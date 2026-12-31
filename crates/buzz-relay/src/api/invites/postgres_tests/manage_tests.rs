@@ -419,10 +419,13 @@ mod postgres_tests {
         let revoke_body = serde_json::json!({ "id": invite["invite_id"] }).to_string();
 
         let mut quota = (*state).clone();
-        let mut auth_config = quota.config.auth.clone();
-        auth_config.rate_limits.human_api_calls_per_min = 0;
-        quota.auth = Arc::new(buzz_auth::AuthService::new(auth_config));
+        quota.feature_flags = Arc::new(crate::settings::provider::FeatureFlags::fixed([(
+            crate::settings::HUMAN_API_CALLS_PER_MIN.key,
+            crate::settings::flags::Value::Int(1),
+        )]));
         let quota = Arc::new(quota);
+        // A limit of one, already spent by the mint above, so every route
+        // below is refused.
         let mut unavailable = (*state).clone();
         let dead = buzz_pubsub::redis_connection("redis://127.0.0.1:1").unwrap();
         unavailable.admission_rate_limiter =

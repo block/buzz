@@ -20,7 +20,7 @@
 //! - **Signature verification** — Schnorr signatures are verified against the
 //!   NIP-01 event ID hash. Events with invalid signatures are rejected.
 //! - **No persistence** — events exist only in-flight between matched pub/sub.
-//! - **Bounded resources** — 128 max WS connections, 4 KiB max frame, 120s TTL.
+//! - **Bounded resources** — 128 max WS connections, 16 KiB max frame, 120s TTL.
 //! - **Session cap** — at most 8 attempted EVENTs per connection.
 //! - **Freshness** — `created_at` must be within ±120 s of relay wall-clock.
 //! - **Deduplication** — duplicate event IDs are rejected; dedup entries expire after 300 s.
@@ -64,15 +64,16 @@ pub(crate) const CONN_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNS: u32 = 128;
 const CHANNEL_CAP: usize = 4;
 const KIND_PAIR: u64 = 24134;
-/// Max WebSocket frame/message size. NIP-AB handshake payloads are small
-/// (ephemeral pubkeys + encrypted session data), well under 4 KiB.
-const MAX_FRAME: usize = 4096;
+/// Max WebSocket frame/message size. Handshake messages are small; the
+/// largest message is a NIP-AB remote-agent payload of up to 10 agents,
+/// whose 8 KiB plaintext cap encrypts to about 11.5 KiB on the wire.
+const MAX_FRAME: usize = 16 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(10);
 const RATE_MSG_MAX: u32 = 20;
 const RATE_EVENT_MAX: u32 = 10;
 const SUB_ID_MAX: usize = 64;
 
-/// Hard session cap: at most this many attempted EVENTs (post-sig-check) per connection.
+/// Hard session cap: at most this many attempted EVENTs (structurally valid, counted before the sig check) per connection.
 // Desktop-code pairing needs seven events per peer at the fifth successful
 // guess (including offer/challenge, proof, payload and completion), plus abort.
 const MAX_EVENTS_PER_CONN: u32 = 8;
@@ -163,6 +164,10 @@ impl Relay {
     /// Returns `Ok(true)` if delivered, `Ok(false)` if `try_send` failed,
     /// `Err(reason)` if wrong subscriber count or budget exceeded.
     fn deliver_single(&self, p_value: &[u8; 32], event: &Value) -> Result<bool, &'static str> {
+        // Serialize the event before taking any lock; only the frame wrapper is built under it.
+        let Ok(event_json) = serde_json::to_string(event) else {
+            return Ok(false);
+        };
         // Acquire subs lock once for the entire operation.
         let subs = self.subs.lock();
 
@@ -191,16 +196,10 @@ impl Relay {
             return Err("relay at capacity");
         }
 
-        // Build the EVENT message.
-        let msg = Value::Array(vec![
-            Value::String("EVENT".into()),
-            Value::String(sub.sub_id.clone()),
-            event.clone(),
-        ]);
-        let text = match serde_json::to_string(&msg) {
-            Ok(s) => s,
-            Err(_) => return Ok(false),
+        let Ok(sub_id) = serde_json::to_string(&sub.sub_id) else {
+            return Ok(false);
         };
+        let text = format!("[\"EVENT\",{sub_id},{event_json}]");
 
         // Attempt delivery.
         if sub.writer_tx.try_send(OutMsg::Text(text)).is_ok() {
@@ -636,7 +635,7 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
     let mut msg_rate = RateWindow::new();
     let mut event_rate = RateWindow::new();
     let mut sub_id: Option<String> = None;
-    // Tightening #1: hard session cap — counts all valid+sig-verified EVENT attempts.
+    // Tightening #1: hard session cap — counts all structurally valid EVENT attempts, before the sig check.
     let mut events_attempted: u32 = 0;
     let deadline = tokio::time::sleep(CONN_TIMEOUT);
     tokio::pin!(deadline);
@@ -805,14 +804,15 @@ async fn handle_conn(relay: Arc<Relay>, conn_id: u64, stream: WebSocketStream<To
                         }
                         match validate_event(&arr[1]) {
                             Ok((event_id, id_bytes, p_value)) => {
+                                // Count every structurally valid attempt toward the session
+                                // cap, so failed signature checks are bounded too.
+                                events_attempted += 1;
                                 // Tightening #8: Schnorr signature verification BEFORE dedup.
                                 if let Err(reason) = verify_event_sig(&arr[1]) {
                                     let _ = tx
                                         .try_send(OutMsg::Text(make_ok(&event_id, false, reason)));
                                     continue;
                                 }
-                                // Count all valid+sig-verified attempts toward the session cap.
-                                events_attempted += 1;
                                 // Tightening #7: atomic dedup reservation AFTER sig check.
                                 match relay.reserve_id(&id_bytes) {
                                     Ok(true) => {

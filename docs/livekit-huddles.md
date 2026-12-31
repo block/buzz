@@ -82,27 +82,32 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
 - `buzz.parent`: the lifecycle parent validated at admission (the huddle's
   own UUID for a permanent channel). It is only a lookup hint: the sweep
   rechecks the creator-signed parent link and both scopes' current authority.
-- `buzz.fi`: when NIP-FI is on, `<issuer> <iat> [<owner hex>]` of the verified
-  assertion. Mint appends the third field only for `assertion.owner()`, never
-  merely for a NIP-OA tag. The sweep accepts exactly two or three fields
-  separated by single spaces: a nonempty issuer without whitespace, canonical
-  nonnegative issuance seconds,
-  and, when present, canonical lowercase owner hex equal to `buzz.owner`.
+- `buzz.fi`: when NIP-FI is on, `<issuer> <iat> [<owner hex>]
+  [grant:<generation>]` of the verified assertion. Mint appends the owner only
+  for `assertion.owner()`, never merely for a NIP-OA tag, and the grant exactly
+  when the community's own allowlist (the virtual issuer) admitted the caller.
+  The sweep accepts only these fields, separated by single spaces: a nonempty
+  issuer without whitespace, canonical nonnegative issuance seconds, when
+  present, canonical lowercase owner hex equal to `buzz.owner`, and a canonical
+  grant generation if and only if the issuer is virtual.
   A mismatched owner (including any owner on a human seat) denies the seat.
   Any pod can run the same issuer-scoped deny check `nip_fi_http.rs` runs on
-  requests. Owner membership fallback requires either `allow_nip_oa_auth` or
-  an enforcing FI mode with this verified owner field. The mode is the
-  community's, as requests compute it: stored requirement, shadow rollout
-  cohort or global Enforce. Two-field proofs remain
-  readable but do not establish FI delegation; stopping enforcement removes
-  FI-based fallback. Renewal refreshes the caller's proof from its new assertion
+  requests. A virtual issuer has no deny map: its seat instead requires, in
+  every NIP-FI mode, that the listed key (the owner of a delegated agent, else
+  the holder) still has that exact generation. The mint locks the same row
+  until it commits, and a revocation requests a sweep. Owner membership fallback
+  requires either `allow_nip_oa_auth`, a current grant with this verified owner
+  field, or an enforcing FI mode with it. The mode is the community's, as
+  requests compute it: stored requirement, shadow rollout cohort or global
+  Enforce. Proofs without an owner remain readable but do not establish FI
+  delegation; stopping enforcement removes a JWT issuer's fallback. Renewal refreshes the caller's proof from its new assertion
   and copies each dependent holder's complete proof without reinterpreting it.
 
 ## Wire
 
 All requests are `POST /huddle/{channel_id}` with a JSON body, authenticated
 like `/buzz/v1`: NIP-98 with payload hash, NIP-98 replay guard, NIP-FI
-admission and deny map, relay membership, community ban
+admission with its deny map or allowlist grant, relay membership, community ban
 (`api/buzz_v1/auth.rs::authorize`). A paused relay WebSocket does not matter:
 a locked phone with call audio can still make an HTTP request. The response
 carries `Cache-Control: private, no-store` and is never logged, persisted or
@@ -192,12 +197,12 @@ request:
 - relay membership and community ban, with publishing additionally subject to an
   active community timeout for the holder or their delegated owner;
 - huddle and parent channels exist and are not archived; write role in the
-  huddle and in its lifecycle parent (the rules of
-  `check_membership_for_admission` today, ported with their tests);
+  huddle and in its lifecycle parent, which the chat-only `writer` role does not
+  have (the rules of `check_membership_for_admission` today, ported with their tests);
 - `buzz.deadline` is in the future, and so is the deadline of every
   admission a side seat depends on;
 - no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
-  restores);
+  restores), and its allowlist grant, if it names one, is current;
 - for an agent, the FI or NIP-OA owner link, and the owner's own authority.
 
 The sweep takes the community and huddle from the room name alone, never from

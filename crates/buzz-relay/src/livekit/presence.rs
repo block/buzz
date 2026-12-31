@@ -87,6 +87,9 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
         && !p.can_manage_agent_session
 }
 
+/// Prefix of the grant generation closing a virtual-issuer seat's `buzz.fi`.
+pub(super) const FI_GRANT: &str = "grant:";
+
 // Protected attribute used to restore only the microphone disabled by a timeout.
 pub(super) const TIMEOUT_MIC: &str = "buzz.timeout.mic";
 
@@ -138,8 +141,11 @@ pub(super) fn timeout_update(
 
 /// Validate protected FI evidence and return whether it proves owner fallback.
 /// The mint already capped the protected deadline by every authority expiry.
-fn fi_owner_allowed(
+/// A virtual-issuer seat stands on its allowlist grant in every mode; a JWT
+/// seat on the deny map, and only while the community enforces.
+async fn fi_owner_allowed(
     state: &AppState,
+    community: buzz_core::CommunityId,
     info: &ParticipantInfo,
     seat: &Seat,
     enforcing: bool,
@@ -154,8 +160,23 @@ fn fi_owner_allowed(
     let mut fields = raw.split(' ');
     let issuer = fields.next().ok_or(ControlError::Denied)?;
     let issued_raw = fields.next().ok_or(ControlError::Denied)?;
-    let owner_raw = fields.next();
-    if fields.next().is_some() || issuer.is_empty() || issuer.chars().any(char::is_whitespace) {
+    let mut rest = fields.peekable();
+    let owner_raw = rest.next_if(|field| !field.starts_with(FI_GRANT));
+    let generation = match rest.next() {
+        None => None,
+        Some(field) => Some(
+            field
+                .strip_prefix(FI_GRANT)
+                .and_then(|raw| Some((raw, raw.parse::<i64>().ok()?)))
+                .filter(|(raw, generation)| generation.to_string() == *raw)
+                .ok_or(ControlError::Denied)?
+                .1,
+        ),
+    };
+    if rest.next().is_some() || issuer.is_empty() || issuer.chars().any(char::is_whitespace) {
+        return Err(ControlError::Denied);
+    }
+    if buzz_auth::nip_fi::virtual_issuer::is_virtual_issuer(issuer) != generation.is_some() {
         return Err(ControlError::Denied);
     }
     if let Some(owner) = owner_raw {
@@ -174,6 +195,22 @@ fn fi_owner_allowed(
         return Err(ControlError::Denied);
     }
     let issued = chrono::DateTime::from_timestamp(issued_s, 0).ok_or(ControlError::Denied)?;
+    if let Some(generation) = generation {
+        // The delegating owner's grant admitted an agent; else the actor's own.
+        let principal = match owner_raw {
+            Some(_) => seat.party.owner.ok_or(ControlError::Denied)?,
+            None => seat.party.key,
+        };
+        return match state
+            .db
+            .nip_fi_virtual_grant_current(Scope::Home(community), &principal.to_bytes(), generation)
+            .await
+        {
+            Ok(true) => Ok(owner_raw.is_some()),
+            Ok(false) => Err(ControlError::Denied),
+            Err(_) => Err(ControlError::Unavailable),
+        };
+    }
     if !enforcing {
         return Ok(false);
     }
@@ -242,7 +279,7 @@ async fn check(
     if mode.denies_unconditionally() {
         return Err(ControlError::Denied);
     }
-    let fi_owner = fi_owner_allowed(state, info, seat, mode.enforces())?;
+    let fi_owner = fi_owner_allowed(state, community, info, seat, mode.enforces()).await?;
     let actor = seat.party.key.to_bytes();
     let owner = seat.party.owner.map(Key::to_bytes);
     // An agent seat may count its owner's relay membership only when the
@@ -369,7 +406,10 @@ fn authority(
                     .iter()
                     .filter(|(id, _, _)| *id == channel.id)
                     .all(|(_, _, role)| match role.as_deref() {
-                        Some(role) => crate::handlers::ingest::role_may_post(Some(role)),
+                        Some(role) => crate::handlers::ingest::role_may_post(
+                            Some(role),
+                            crate::handlers::ingest::ChannelWrite::Post,
+                        ),
                         None => crate::handlers::ingest::non_member_may_post(
                             &channel.visibility,
                             &channel.join_role,

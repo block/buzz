@@ -25,14 +25,32 @@ keypair.
 
 ## Upgrade
 
-Compose defaults to the exact relay release `ghcr.io/block/buzz:0.3.0`.
+Compose defaults to the exact relay release `ghcr.io/block/buzz:0.5.0`.
 A `BUZZ_IMAGE` already set in `.env` takes precedence over that default.
 To upgrade to a newer release, set `BUZZ_IMAGE` in `.env` to its exact relay
 image tag, then run `./run.sh upgrade`. For rolling test builds, set
 `BUZZ_IMAGE=ghcr.io/block/buzz:main`.
 
+**From relay 0.3.0:** upgrade to 0.4.0 first, and do not start with
+`./run.sh upgrade`. Stop the relay and back up the database, then follow the
+steps in
+[the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#before-you-upgrade-from-030).
+Some databases need one stop at an earlier image. If `.env` does not set
+`BUZZ_IMAGE`, set it to `ghcr.io/block/buzz:0.3.0` until you are ready, then to
+`ghcr.io/block/buzz:0.4.0` for that upgrade.
+
+**From relay 0.4.0 to 0.5.0:** if this database ever ran a relay older than
+0.3.0, run [the cleanup script from the 0.4.0 release notes](https://github.com/block/buzz/blob/relay-v0.4.0/crates/buzz-relay/CHANGELOG.md#after-you-upgrade-remove-reactions-and-edits-that-old-deletions-left-live)
+once before you upgrade. It removes reactions and edits that were deleted back
+then but are still live in the database. If you skip it, 0.5.0 can show them
+again. See
+[the 0.5.0 release notes](https://github.com/block/buzz/blob/relay-v0.5.0/crates/buzz-relay/CHANGELOG.md#relay-v050)
+for what else changes.
+
 ## Production notes
 
+- Every relay env var, with its default, is listed in
+  [`docs/relay-settings.md`](../../docs/relay-settings.md).
 - Requires Docker Compose v2.24.4 or newer; the TLS override uses Compose's
   `!reset` tag to remove the direct relay port when Caddy terminates HTTPS.
 - Keep `BUZZ_RELAY_PRIVATE_KEY`, `BUZZ_GIT_HOOK_HMAC_SECRET`, database/Redis,

@@ -638,3 +638,38 @@ async fn aux_scan_reads_home_deletions() {
     );
     assert_eq!(page.events[0].channel_id, None);
 }
+
+/// The auxiliary scan is never cached as a prepared statement. After five
+/// runs on one connection Postgres may switch a cached statement to a
+/// generic plan, which skips the `tags` GIN index and scans every
+/// auxiliary-kind event in the accessible channels.
+/// Mutation: drop `.persistent(false)` from `select_aux` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn aux_scan_is_not_cached_as_a_prepared_statement() {
+    let (db, community, channel, _, root) = fixture().await;
+    let targets = [root.id.to_hex()];
+    let query = AuxQuery {
+        community,
+        targets: &targets,
+        kinds: &[7],
+        accessible: &[channel],
+        cursor: None,
+        since: None,
+    };
+    let mut conn = db.pool().acquire().await.unwrap();
+    sqlx::Connection::clear_cached_statements(&mut *conn)
+        .await
+        .unwrap();
+    let mut budget = ScanBudget::default();
+    for _ in 0..6 {
+        select_aux(&mut conn, &query, &mut budget).await.unwrap();
+    }
+    let prepared: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM pg_prepared_statements WHERE statement LIKE $1")
+            .bind("%jsonb_array_elements(tags) tag%")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(prepared, 0, "the auxiliary scan must plan with its values");
+}

@@ -113,6 +113,7 @@ async fn account_workflow_stdout_is_one_document_and_direct_output_remains_ndjso
             stage: name.into(),
             community: scope,
             inputs: inventory.inputs(TARGET, scope).unwrap(),
+            warning: None,
         };
         let result = store
             .transition_stage(&lease, previous, |_, _| {
