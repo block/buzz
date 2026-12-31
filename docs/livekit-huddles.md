@@ -424,6 +424,11 @@ and receive grants for `ws://localhost:7880`. RoomService and webhooks use
 Compose service DNS. Signaling and media ports bind to loopback. Stop the stack
 with `docker compose --profile huddles down`; named volumes retain the data.
 
+That stack suits the live gates and other test clients. The desktop and mobile
+apps accept only `wss://` relays and media servers. To test them, put a TLS
+proxy they trust in front of the relay and LiveKit, and set `RELAY_URL` and
+`BUZZ_LIVEKIT_URL` to its `wss://` addresses.
+
 ## Trace and conformance
 
 Current emitter coverage includes successful `mint` and `remove` at their
