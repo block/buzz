@@ -703,7 +703,11 @@ pub(crate) fn answer_without_db(q: &EventQuery) -> Option<Result<Vec<StoredEvent
 /// reads (`max_limit`, the COUNT fallback) match a fixed set of rows wherever
 /// they sit, so a recent pass rarely fills their page. An `OFFSET` skips rows
 /// on both sides of the floor, so its split point is unknown.
-fn recent_pass_split(
+///
+/// An artifact lookup ([`artifact_head_keys`]) probes its events by id alone,
+/// in every partition, so a recent `since` still gives it the recent pass: that
+/// is then the whole read, and its literal bounds prune the probes.
+pub(super) fn recent_pass_split(
     q: &EventQuery,
     now: DateTime<Utc>,
 ) -> Option<crate::store::recent_pass::Split> {
@@ -715,10 +719,11 @@ fn recent_pass_split(
         || q.d_tags.is_some()
         || q.d_tag_values.is_some()
         || q.max_limit.is_some();
+    let split = crate::store::recent_pass::split_for(now, q.kinds.as_deref(), q.since, q.until);
     if lookup {
-        return None;
+        return split.filter(|split| !split.older && artifact_head_keys(q).is_some());
     }
-    crate::store::recent_pass::split_for(now, q.kinds.as_deref(), q.since, q.until)
+    split
 }
 
 /// The `LIMIT` [`query_events_on`] applies: the requested page, clamped.
@@ -740,7 +745,7 @@ fn reference_tag_fence(q: &EventQuery) -> bool {
 /// Generic SQL for [`query_events_on`], after [`answer_without_db`]: the rows
 /// of `q` inside `range` (see [`crate::store::recent_pass`]), at most
 /// `limit_val`.
-fn build_query_events_sql(
+pub(super) fn build_query_events_sql(
     q: &EventQuery,
     range: Range,
     limit_val: i64,
@@ -777,11 +782,10 @@ fn build_query_events_sql(
                 .push_bind(ids.to_vec())
                 .push("::uuid[]) AS ch) c CROSS JOIN LATERAL (");
         }
-        b.push(
-            "SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id \
-             FROM events WHERE community_id = ",
-        );
-        b.push_bind(q.community_id.as_uuid());
+        b.push("SELECT id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id");
+        push_events_source(&mut b, q, range);
+        b.push(" WHERE community_id = ")
+            .push_bind(q.community_id.as_uuid());
         b.push(" AND deleted_at IS NULL");
         b
     };
@@ -796,6 +800,8 @@ fn build_query_events_sql(
     // A per-channel read scopes each lateral to one channel of the set.
     if per_channel.is_some() {
         qb.push(" AND channel_id = c.ch");
+    } else if let Some(ids) = unnested_channel_scope(q) {
+        push_unnested_channel_scope(&mut qb, ids);
     } else {
         push_channel_scope(&mut qb, col_prefix, q);
     }
@@ -853,13 +859,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     }
     push_notice_visibility(qb, col_prefix, q);
 
-    if let Some(ch) = q.channel_id {
-        qb.push(format!(" AND {col_prefix}channel_id = "))
-            .push_bind(ch);
-    } else if q.global_only {
-        qb.push(" AND ")
-            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
-    }
+    push_channel_test(qb, col_prefix, q);
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
         qb.push(format!(" AND {col_prefix}kind IN ("));
@@ -919,9 +919,7 @@ fn push_event_filters(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         }
     }
 
-    if let Some(ref values) = q.d_tag_values {
-        push_artifact_d_tag_predicate(qb, col_prefix, values);
-    }
+    push_artifact_d_tag_predicate(qb, col_prefix, q);
 
     if let Some((ref name, ref value)) = q.custom_tag {
         qb.push(" AND ");
@@ -1094,8 +1092,8 @@ const PER_CHANNEL_CANDIDATE_BUDGET: usize = 8_192;
 
 /// The channels of a read that takes them one at a time: an explicit `#h` set
 /// (no global events), without a `#p` join, reference-tag fence
-/// ([`reference_tag_fence`]) or offset, whose
-/// channels × page limit fit [`PER_CHANNEL_CANDIDATE_BUDGET`].
+/// ([`reference_tag_fence`]), artifact lookup ([`artifact_head_keys`]) or
+/// offset, whose channels × page limit fit [`PER_CHANNEL_CANDIDATE_BUDGET`].
 ///
 /// `channel_id = ANY($set) ORDER BY created_at DESC LIMIT n` leaves the
 /// planner to guess how many rows the set matches. With the ids as literals
@@ -1116,6 +1114,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
         && !q.global_only
         && q.p_tag_hex.is_none()
         && !reference_tag_fence(q)
+        && artifact_head_keys(q).is_none()
         && q.offset.unwrap_or(0) == 0
         && usize::try_from(page_limit(q))
             .is_ok_and(|n| ids.len().saturating_mul(n) <= PER_CHANNEL_CANDIDATE_BUDGET);
@@ -1490,6 +1489,18 @@ fn push_tag_value_filters(
 }
 
 // scope-lint: manual: pushes a channel_id test only; reads no table
+/// AND the [`EventQuery::channel_id`] or [`EventQuery::global_only`] test.
+fn push_channel_test(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
+    if let Some(ch) = q.channel_id {
+        qb.push(format!(" AND {col_prefix}channel_id = "))
+            .push_bind(ch);
+    } else if q.global_only {
+        qb.push(" AND ")
+            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
+    }
+}
+
+// scope-lint: manual: pushes a channel_id test only; reads no table
 /// AND the [`EventQuery::channel_ids`] scope, before `LIMIT`. Access-scope
 /// queries retain channel-less global events; explicit multi-value `#h`
 /// filters do not.
@@ -1522,6 +1533,61 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
     qb.push(format!("{col_prefix}channel_id = ANY("))
         .push_bind(ch_ids.clone())
         .push("))");
+}
+
+/// Fewest channels in an access scope that [`push_unnested_channel_scope`]
+/// takes.
+///
+/// To estimate `channel_id = ANY($set)`, Postgres compares every id in the set
+/// with every common `channel_id` in the statistics of every `events`
+/// partition it plans. Over 17 partitions, a set of more than 10,000 channels
+/// took about 150 ms to plan, for a page that then ran in under 1 ms.
+/// Unnesting the set hides its ids from the planner, at a cost: each partition
+/// with a row to test hashes the set again, 1 to 2 ms at that size. So a read
+/// that Postgres already ran from a cached generic plan, which plans nothing,
+/// can get slower: up to about 25 ms for a page that reads every partition.
+///
+/// The gain grows with the set. From this size up, every eligible page shape
+/// timed was faster when planned with its values, with JIT on and off, but for
+/// one: with JIT on, a Git visibility read compiles for seconds in either form,
+/// and the hashes make that about 12% longer. Smaller sets take less time to
+/// plan and keep the array test.
+///
+/// The hash must fit in `work_mem * hash_mem_multiplier`, or Postgres scans the
+/// whole set for each row. The Postgres 16 defaults (4 MB, 2) hold about
+/// 200,000 ids; 1 MB holds about 50,000.
+const UNNESTED_CHANNEL_SCOPE_MIN: usize = 6_000;
+
+/// The access scope of a page read that hides it from the planner
+/// ([`push_unnested_channel_scope`]).
+///
+/// Only an access scope qualifies: it is `<channel-less> OR <in set>`, and the
+/// `OR` keeps the subquery a hashed filter. In an explicit `#h` set the
+/// subquery stands alone, so Postgres turns it into a join, and a page that
+/// took 13 ms took 1.9 s.
+///
+/// A `#p` page keeps the array test: the hashes raise its estimated cost, which
+/// can turn on JIT or replace its nested loops with a scan of every partition.
+/// So does [`count_events_sql`], which reads every match, so the row estimate
+/// decides its plan. A COUNT that falls back to a page read is a page here.
+fn unnested_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
+    let ids = q.channel_ids.as_deref()?;
+    let eligible = q.channel_ids_include_global
+        && q.p_tag_hex.is_none()
+        && ids.len() >= UNNESTED_CHANNEL_SCOPE_MIN;
+    eligible.then_some(ids)
+}
+
+// scope-lint: manual: pushes a channel_id test only; the subquery reads only the bound array
+/// [`push_channel_scope`] for a large access scope
+/// ([`unnested_channel_scope`]): the same rows, from a set the planner does not
+/// estimate id by id.
+fn push_unnested_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, ids: &[Uuid]) {
+    qb.push(" AND (")
+        .push(crate::channel_less_sql("channel_id"))
+        .push(" OR channel_id IN (SELECT unnest(")
+        .push_bind(ids.to_vec())
+        .push("::uuid[])))");
 }
 
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
@@ -1573,15 +1639,74 @@ fn push_notice_visibility(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &st
     qb.push(")");
 }
 
+/// The `artifact_heads` keys of a read that names current artifact revisions:
+/// only that kind, by `#d`, with no explicit ids (which also read earlier
+/// revisions) and no `#p` join. `None` for any other read.
+///
+/// A head's key is its revision's one `d` tag
+/// ([`buzz_core::artifact::validate`]), so the keys select every match. A
+/// value that is not a canonical UUID names no artifact.
+fn artifact_head_keys(q: &EventQuery) -> Option<Vec<Uuid>> {
+    let values = q.d_tag_values.as_deref().filter(|v| !v.is_empty())?;
+    let [revision, _] = ARTIFACT_KINDS;
+    let by_key =
+        q.kinds.as_deref() == Some(&[revision]) && q.ids.is_none() && q.p_tag_hex.is_none();
+    by_key.then(|| {
+        values
+            .iter()
+            .filter_map(|value| buzz_core::artifact::canonical_uuid(value).ok())
+            .collect()
+    })
+}
+
+// scope-lint: manual: the lookup binds ah.community_id and joins events on it; callers bind events.community_id
+/// Push the `FROM` of a read without a `#p` join. The caller's predicates
+/// name the row `events` either way.
+///
+/// An artifact lookup ([`artifact_head_keys`]) reads each named head by
+/// primary key, then its event by id. Matching the `d` tag instead reads every
+/// revision the other predicates select. The inner `LIMIT` keeps those
+/// predicates out of the events scan: with a reader's channel list beside the
+/// id, a cached generic plan still walks the channel indexes.
+///
+/// So the lookup repeats two of them. The channel tests on the head, which
+/// has its event's channel, skip the event of an artifact outside the read's
+/// channels. The literal bounds of `range`, which a recent `since` sets
+/// ([`recent_pass_split`]), prune the event's partitions.
+fn push_events_source(qb: &mut QueryBuilder<sqlx::Postgres>, q: &EventQuery, range: Range) {
+    let Some(keys) = artifact_head_keys(q) else {
+        qb.push(" FROM events");
+        return;
+    };
+    qb.push(
+        " FROM (SELECT e.* FROM artifact_heads ah CROSS JOIN LATERAL (SELECT * FROM events \
+         WHERE community_id = ah.community_id AND id = ah.event_id",
+    )
+    .push(range.predicate("created_at").unwrap_or_default())
+    .push(" LIMIT 1) e WHERE ah.community_id = ")
+    .push_bind(q.community_id.as_uuid())
+    .push(" AND ah.artifact_id = ANY(")
+    .push_bind(keys)
+    .push(")");
+    push_channel_test(qb, "ah.", q);
+    push_channel_scope(qb, "ah.", q);
+    qb.push(") events");
+}
+
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
 /// Match `#d` on artifact rows before `LIMIT` while leaving other kinds to the
 /// caller's post-filter: `(kind NOT IN (artifact kinds) OR <exact d match>)`.
+/// Skipped for an artifact lookup, whose keys already are the `d` tags: the
+/// match compares every row with every value.
 fn push_artifact_d_tag_predicate(
     qb: &mut QueryBuilder<sqlx::Postgres>,
     col_prefix: &str,
-    values: &[String],
+    q: &EventQuery,
 ) {
-    if values.is_empty() {
+    let Some(values) = q.d_tag_values.as_deref().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if artifact_head_keys(q).is_some() {
         return;
     }
     let [revision, removal] = ARTIFACT_KINDS;
@@ -1708,7 +1833,7 @@ async fn count_events_with_probe(
 }
 
 /// SQL for [`count_events_on`], after its match-nothing early returns.
-fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
+pub(super) fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postgres> {
     // scope-lint: manual: both FROM branches bind events.community_id; mention join binds it too
     let mut qb = QueryBuilder::new("SELECT COUNT(*) as cnt");
     if probe_git {
@@ -1721,11 +1846,21 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
             .push_bind(crate::git_visibility::KINDS.to_vec())
             .push(")), FALSE) AS has_git");
     }
+    // A `since` at or above the recent-pass floor already excludes every row
+    // below it, so the recent pass's literal range drops no row. The literal
+    // lets Postgres prune `events` partitions while it plans; a bound `since`
+    // prunes only at execution, after a cached generic plan has locked every
+    // partition. A `#p` count repeats it on `e`, as the page read does.
+    let pruning =
+        crate::store::recent_pass::split_for(Utc::now(), q.kinds.as_deref(), q.since, q.until)
+            .filter(|split| !split.older)
+            .map_or(Range::All, Range::Recent);
     if let Some(ref p_hex) = q.p_tag_hex {
         qb.push(" FROM events e INNER JOIN event_mentions m ON ");
         push_mention_join(&mut qb, q, p_hex);
     } else {
-        qb.push(" FROM events WHERE community_id = ")
+        push_events_source(&mut qb, q, pruning);
+        qb.push(" WHERE community_id = ")
             .push_bind(q.community_id.as_uuid())
             .push(" AND deleted_at IS NULL");
     }
@@ -1739,14 +1874,7 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
     }
     push_notice_visibility(&mut qb, col_prefix, q);
 
-    if let Some(ch) = q.channel_id {
-        qb.push(format!(" AND {col_prefix}channel_id = "))
-            .push_bind(ch);
-    } else if q.global_only {
-        qb.push(" AND ")
-            .push(crate::channel_less_sql(&format!("{col_prefix}channel_id")));
-    }
-
+    push_channel_test(&mut qb, col_prefix, q);
     push_channel_scope(&mut qb, col_prefix, q);
 
     if let Some(ks) = q.kinds.as_deref().filter(|k| !k.is_empty()) {
@@ -1799,9 +1927,7 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
         }
     }
 
-    if let Some(ref values) = q.d_tag_values {
-        push_artifact_d_tag_predicate(&mut qb, col_prefix, values);
-    }
+    push_artifact_d_tag_predicate(&mut qb, col_prefix, q);
 
     if let Some((ref name, ref value)) = q.custom_tag {
         qb.push(" AND ");
@@ -1822,24 +1948,13 @@ fn count_events_sql(q: &EventQuery, probe_git: bool) -> QueryBuilder<sqlx::Postg
     if let Some(u) = q.until {
         qb.push(format!(" AND {created} <= ")).push_bind(u);
     }
-    // A `since` at or above the recent-pass floor already excludes every row
-    // below it, so the recent pass's literal range drops no row. The literal
-    // lets Postgres prune `events` partitions while it plans; a bound `since`
-    // prunes only at execution, after a cached generic plan has locked every
-    // partition. A `#p` count repeats it on `e`, as the page read does.
-    let pruning =
-        crate::store::recent_pass::split_for(Utc::now(), q.kinds.as_deref(), q.since, q.until)
-            .filter(|split| !split.older)
-            .map(Range::Recent);
-    if let Some(range) = pruning {
-        let columns: &[&str] = if q.p_tag_hex.is_some() {
-            &["m.event_created_at", "e.created_at"]
-        } else {
-            &["created_at"]
-        };
-        for column in columns {
-            qb.push(range.predicate(column).unwrap_or_default());
-        }
+    let columns: &[&str] = if q.p_tag_hex.is_some() {
+        &["m.event_created_at", "e.created_at"]
+    } else {
+        &["created_at"]
+    };
+    for column in columns {
+        qb.push(pruning.predicate(column).unwrap_or_default());
     }
 
     push_d_tag_filter(&mut qb, col_prefix, q);
@@ -3902,7 +4017,8 @@ mod e_tag_filter_shape_tests {
     }
 
     /// Which reads are split: page reads are; offset reads, lookups that
-    /// match a fixed row set and fetch-everything reads are not.
+    /// match a fixed row set and fetch-everything reads are not. An artifact
+    /// lookup with a recent `since` gets the recent pass, as its whole read.
     #[test]
     fn recent_pass_skips_lookups() {
         let now = Utc::now();
@@ -3932,6 +4048,21 @@ mod e_tag_filter_shape_tests {
             let mut q = base();
             set(&mut q);
             assert!(recent_pass_split(&q, now).is_none(), "{label}");
+            q.since = Some(now);
+            assert!(recent_pass_split(&q, now).is_none(), "recent {label}");
+        }
+
+        let mut artifact = base();
+        artifact.kinds = Some(vec![45010]);
+        artifact.d_tag_values = Some(vec![uuid::Uuid::from_u128(1).to_string()]);
+        for (since, recent) in [
+            (None, false),
+            (Some(now - chrono::Duration::days(400)), false),
+            (Some(now), true),
+        ] {
+            artifact.since = since;
+            let split = recent_pass_split(&artifact, now);
+            assert_eq!(split.map(|s| s.older), recent.then_some(false), "{since:?}");
         }
     }
 
@@ -4041,6 +4172,8 @@ mod e_tag_filter_shape_tests {
     /// change the SQL text, or each count is its own statement that is planned
     /// again on every call. Holds for the `#p` join and plain reads, for
     /// access scope and explicit `#h`, in both the page SELECT and the COUNT.
+    /// The one exception is a large access-scoped page, which has its own text
+    /// (see `only_a_large_access_scoped_page_unnests_its_channels`).
     /// A plain explicit `#h` page within the candidate budget unnests the
     /// bind and reads each channel; over it, the page is the set read.
     #[test]
@@ -4084,6 +4217,49 @@ mod e_tag_filter_shape_tests {
                         "{text}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Only a page with a large access scope hides the set from the planner,
+    /// for plain and `#e` reads. An explicit `#h` set never does (the subquery
+    /// would become a join), nor does a `#p` page (its plan can get slower) or
+    /// `count_events_sql`, and every size on one side of the limit shares one
+    /// SQL text. The sizes are literals: moving the limit needs new timings.
+    /// Mutation: drop any test in `unnested_channel_scope`, or its branch in
+    /// `build_query_events_sql` → RED.
+    #[test]
+    fn only_a_large_access_scoped_page_unnests_its_channels() {
+        type Shape = fn(&mut EventQuery);
+        let shapes: [(bool, Shape); 3] = [
+            (true, |_| ()),
+            (false, |q| q.p_tag_hex = Some("ab".repeat(32))),
+            (true, |q| q.e_tags = Some(vec!["cd".repeat(32)])),
+        ];
+        for (eligible, shape) in shapes {
+            for include_global in [true, false] {
+                let unnests = eligible && include_global;
+                let sql = |n: usize| {
+                    let mut q = EventQuery::for_community(CommunityId::from_uuid(Uuid::nil()));
+                    shape(&mut q);
+                    q.channel_ids = Some((0..n as u128).map(Uuid::from_u128).collect());
+                    q.channel_ids_include_global = include_global;
+                    (
+                        build_query_events_sql(&q, Range::All, page_limit(&q))
+                            .sql()
+                            .as_str()
+                            .to_owned(),
+                        count_events_sql(&q, false).sql().as_str().to_owned(),
+                    )
+                };
+                let unnested = "channel_id IN (SELECT unnest($";
+                let (small, _) = sql(5_999);
+                assert!(!small.contains(unnested), "{small}");
+                let (large, count) = sql(6_000);
+                assert_eq!(large.contains(unnested), unnests, "{large}");
+                assert_eq!(large.contains("channel_id = ANY($"), !unnests, "{large}");
+                assert!(!count.contains("unnest("), "{count}");
+                assert_eq!(large, sql(6_001).0);
             }
         }
     }
@@ -4562,6 +4738,79 @@ mod postgres_tests {
                     "{n} channels, include_global={include_global}: count"
                 );
             }
+        }
+    }
+
+    /// A page whose access scope is large enough to unnest returns exactly the
+    /// rows in the reader's channels and the channel-less rows, newest first,
+    /// for plain and `#e` reads, and never a row in another channel. The set
+    /// stays a hashed filter: no join, and no scan of the set per row.
+    /// Mutation: return `<channel-less>` alone or drop the scope in
+    /// `push_unnested_channel_scope`, or push its subquery without the `OR` → RED.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn unnested_access_scope_returns_only_readable_rows() {
+        let pool = setup_pool().await;
+        let community_uuid = make_test_community(&pool).await;
+        let community = CommunityId::from_uuid(community_uuid);
+        let db = crate::Db::from_pool(pool.clone());
+        let readable = make_test_channel(&pool, community_uuid, None).await;
+        let hidden = make_test_channel(&pool, community_uuid, None).await;
+        let author = Keys::generate();
+        let root = "cd".repeat(32);
+        let now = Utc::now().timestamp() as u64;
+        let mut expected = Vec::new();
+        for (age, scope, visible) in [
+            (1, Scope::Channel(community, hidden), false),
+            (2, Scope::Channel(community, readable), true),
+            (3, Scope::Home(community), true),
+            (4, Scope::Channel(community, hidden), false),
+            (5, Scope::Channel(community, readable), true),
+        ] {
+            let event = EventBuilder::new(Kind::Custom(9), format!("{age} s old"))
+                .tags([Tag::parse(["e", root.as_str()]).expect("e tag")])
+                .custom_created_at(nostr::Timestamp::from(now - age))
+                .sign_with_keys(&author)
+                .expect("sign");
+            db.insert_event(scope, &event).await.expect("insert");
+            if visible {
+                expected.push(event.id);
+            }
+        }
+        // The readable channel is last, behind ids that match no row.
+        let mut ids: Vec<Uuid> = (1..UNNESTED_CHANNEL_SCOPE_MIN)
+            .map(|_| Uuid::new_v4())
+            .collect();
+        ids.push(readable);
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        for shape in ["plain", "#e"] {
+            let q = EventQuery {
+                kinds: Some(vec![9]),
+                e_tags: (shape == "#e").then(|| vec![root.clone()]),
+                channel_ids: Some(ids.clone()),
+                ..EventQuery::for_community(community)
+            };
+            let page: Vec<_> = query_events_on(&mut conn, &q, ReadDeadline::PerRead)
+                .await
+                .expect("page")
+                .into_iter()
+                .map(|stored| stored.event.id)
+                .collect();
+            assert_eq!(page, expected, "{shape}");
+
+            let mut qb = build_query_events_sql(&q, Range::All, page_limit(&q));
+            let explain = format!("EXPLAIN {}", qb.sql().as_str());
+            let args = sqlx::Execute::take_arguments(&mut qb.build())
+                .expect("bind")
+                .expect("binds");
+            let plan = sqlx::query_scalar_with::<_, String, _>(sqlx::AssertSqlSafe(explain), args)
+                .fetch_all(&mut *conn)
+                .await
+                .expect("explain")
+                .join("\n");
+            assert!(plan.contains("hashed SubPlan"), "{shape}: {plan}");
+            assert!(!plan.contains("Semi Join"), "{shape}: {plan}");
         }
     }
 
