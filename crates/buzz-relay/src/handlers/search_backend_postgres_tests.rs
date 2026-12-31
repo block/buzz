@@ -452,11 +452,15 @@ enum Answer {
     Error,
     /// A search OpenSearch ended at its own timeout (`timed_out: true`).
     TimedOut,
+    /// The test cluster's own answer. The first on each connection comes six
+    /// seconds late, on tokio's clock.
+    SixSecondsLate,
 }
 
 /// A stand-in for an OpenSearch cluster that accepts connections and
 /// answers every request the same way.
 struct FakeCluster {
+    url: String,
     index: SearchIndex,
     connections: Arc<AtomicUsize>,
 }
@@ -475,7 +479,7 @@ impl FakeCluster {
                 counted.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
                     let mut request = [0u8; 16 * 1024];
-                    let _ = socket.read(&mut request).await;
+                    let read = socket.read(&mut request).await.unwrap_or(0);
                     let (status, body) = match answer {
                         Answer::Hang => {
                             tokio::time::sleep(Duration::from_secs(120)).await;
@@ -486,6 +490,21 @@ impl FakeCluster {
                             "200 OK",
                             r#"{"timed_out":true,"_shards":{"failed":0},"hits":{"hits":[]}}"#,
                         ),
+                        Answer::SixSecondsLate => {
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(6)).await;
+                            tokio::time::resume();
+                            let addresses = url::Url::parse(&opensearch_url())
+                                .expect("OpenSearch URL")
+                                .socket_addrs(|| None)
+                                .expect("OpenSearch address");
+                            let mut cluster = tokio::net::TcpStream::connect(&addresses[..])
+                                .await
+                                .expect("connect to OpenSearch");
+                            cluster.write_all(&request[..read]).await.expect("forward");
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut cluster).await;
+                            return;
+                        }
                     };
                     let response = format!(
                         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -495,8 +514,13 @@ impl FakeCluster {
                 });
             }
         });
-        let index = generation_one(&format!("http://{address}"), "fake-");
-        Self { index, connections }
+        let url = format!("http://{address}");
+        let index = generation_one(&url, "fake-");
+        Self {
+            url,
+            index,
+            connections,
+        }
     }
 
     fn connections(&self) -> usize {
@@ -973,7 +997,10 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
     let recorder = DebuggingRecorder::new();
     let _metrics = metrics::set_default_local_recorder(&recorder);
     let mut recorded = Recorded::new(&recorder);
-    let f = Fixture::on_opensearch().await;
+    let prefix = format!("relay-test-{}-", Uuid::new_v4().simple());
+    let index = generation_one(&opensearch_url(), &prefix);
+    index.ensure().await.expect("create index");
+    let f = Fixture::new(index, buzz_search::backend::SHADOW_DEADLINE).await;
     let c = f.community().await;
     f.set_backend(2);
     let topic = word("topic");
@@ -992,8 +1019,8 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
         f.index_as(&c, &message, &topic, c.private).await;
         newest_first.push(message.id);
     }
-    let read_page = async |page: usize| {
-        let (status, body) = f
+    let read_page = async |relay: &Fixture, page: usize| {
+        let (status, body) = relay
             .http_query(
                 &c,
                 json!({"kinds": [9], "search": topic, "search_sort": "newest",
@@ -1009,7 +1036,7 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
     };
     let hex = |ids: &[nostr::EventId]| ids.iter().map(|id| id.to_hex()).collect::<Vec<_>>();
 
-    assert_eq!(read_page(1).await, hex(&newest_first[..2]));
+    assert_eq!(read_page(&f, 1).await, hex(&newest_first[..2]));
     recorded.collect();
     assert_eq!(recorded.requests("opensearch", "primary", "hits"), 1);
 
@@ -1026,7 +1053,7 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
 
     let mut found = Vec::new();
     for page in 1.. {
-        let ids = read_page(page).await;
+        let ids = read_page(&f, page).await;
         let last = ids.len() < LIMIT;
         for id in ids {
             if !found.contains(&id) {
@@ -1039,25 +1066,21 @@ async fn at_two_deleted_messages_do_not_end_an_http_search_early() {
     }
     assert_eq!(found, hex(&newest_first[2..]));
 
-    // The same first page, with its one search taking ten seconds. Any longer
-    // would also run out the pool's 30 second wait for a connection.
+    // The same first page and index, with the one search taking six seconds.
+    // The clock moves before the hits arrive, so the relay cannot check it
+    // too early, however fast Postgres loads them.
+    let cluster = FakeCluster::start(Answer::SixSecondsLate).await;
+    let slow_index = generation_one(&cluster.url, &prefix);
+    let slow = Fixture::new(slow_index, buzz_search::backend::SHADOW_DEADLINE).await;
+    slow.set_backend(2);
     recorded.collect();
     let before = recorded.requests("opensearch", "primary", "hits");
-    let slow_search = async {
-        while recorded.requests("opensearch", "primary", "hits") == before {
-            tokio::task::yield_now().await;
-            recorded.collect();
-        }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        tokio::time::resume();
-    };
-    let (ids, ()) = tokio::join!(read_page(1), slow_search);
-    assert_eq!(ids, Vec::<String>::new());
+    assert_eq!(read_page(&slow, 1).await, Vec::<String>::new());
     recorded.collect();
     assert_eq!(
         recorded.requests("opensearch", "primary", "hits"),
-        before + 1
+        before + 1,
+        "one slow search that finds the deleted messages, and none after it"
     );
     f.delete().await;
 }
