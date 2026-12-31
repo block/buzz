@@ -300,6 +300,8 @@ fn run_json(run: &buzz_db::workflow::WorkflowRunRecord) -> Value {
         "status": run.status,
         "current_step": run.current_step,
         "execution_trace": run.execution_trace,
+        // The kind only: a workflow reader may not be entitled to know who.
+        "cause": run.cause.as_ref().map(buzz_db::workflow::RunCause::source),
         "started_at": run.started_at.map(|value| value.timestamp()),
         "completed_at": run.completed_at.map(|value| value.timestamp()),
         "error_code": run.error_code,
@@ -338,6 +340,43 @@ mod tests {
             request_path("/workflows/id/runs", None),
             "/workflows/id/runs"
         );
+    }
+
+    #[test]
+    fn run_wire_reports_the_cause_kind_and_never_the_actor() {
+        use buzz_db::workflow::RunCause;
+
+        let actor = vec![0xcd; 32];
+        let mut run = buzz_db::workflow::WorkflowRunRecord {
+            id: Uuid::new_v4(),
+            community_id: buzz_core::CommunityId::from_uuid(Uuid::new_v4()),
+            workflow_id: Uuid::new_v4(),
+            status: buzz_db::workflow::RunStatus::Completed,
+            trigger_event_id: Some(vec![0xef; 32]),
+            current_step: 1,
+            execution_trace: serde_json::json!([]),
+            trigger_context: Some(serde_json::json!({ "author": hex::encode(&actor) })),
+            cause: None,
+            started_at: None,
+            completed_at: None,
+            error_message: None,
+            error_code: None,
+            created_at: Utc::now(),
+        };
+        // A run with no recorded cause says so instead of omitting the key.
+        assert_eq!(run_json(&run).get("cause"), Some(&Value::Null));
+
+        for (cause, kind) in [
+            (RunCause::Event(actor.clone()), "event"),
+            (RunCause::Schedule, "schedule"),
+            (RunCause::Webhook, "webhook"),
+            (RunCause::Manual(actor.clone()), "manual"),
+        ] {
+            run.cause = Some(cause);
+            let wire = run_json(&run);
+            assert_eq!(wire["cause"], kind);
+            assert!(!wire.to_string().contains(&hex::encode(&actor)));
+        }
     }
 
     #[test]

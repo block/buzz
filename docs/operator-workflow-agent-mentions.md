@@ -31,6 +31,11 @@ as someone else.
 
 Runs created before causes were recorded have no cause, and are never eligible.
 
+The run history (`GET /workflows/{workflow_id}/runs`) returns each run's `cause`
+as `"event"`, `"schedule"`, `"webhook"` or `"manual"`, or `null` for a run with
+no recorded cause. It names the kind only, never who caused the run. An older
+relay leaves the field out.
+
 ## Steps
 
 Every step of the workflow definition must be `send_message` or `delay`. Any
