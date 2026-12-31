@@ -251,9 +251,11 @@ impl Db {
                 Ok(window) if !window.root_in_channel => {
                     // The cursor covers reply insertions, not a root authored
                     // later than its replies. Recheck missing anchors on writer.
+                    tx.mark_clean();
                     Self::record_route(path, "writer", "missing_root");
                 }
                 Ok(window) => {
+                    tx.mark_clean();
                     Self::record_route(path, "replica", reason);
                     return Ok((
                         window,
@@ -484,8 +486,12 @@ impl ReadSession {
                 // Before the await, as in `ReadSession::query_events`, so a
                 // cancelled scan still names the replica it ran on.
                 crate::datastore_span::set_route(DbPoolRole::Reader, "replica", "session");
+                tx.clear_clean();
                 match select_aux(tx, query, budget).await {
-                    Ok(page) => return Ok(page),
+                    Ok(page) => {
+                        tx.mark_clean();
+                        return Ok(page);
+                    }
                     Err(
                         error @ (DbError::InvalidData(_) | DbError::ThreadWindowBudgetExceeded(_)),
                     ) => {

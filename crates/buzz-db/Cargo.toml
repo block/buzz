@@ -17,6 +17,7 @@ test-support = []
 buzz-core = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
 sqlx        = { workspace = true }
+sqlx-core   = { version = "=0.9.0", default-features = false }
 tokio       = { workspace = true }
 tokio-util  = { workspace = true }
 serde       = { workspace = true }

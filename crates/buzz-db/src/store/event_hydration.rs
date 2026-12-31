@@ -116,6 +116,7 @@ impl Db {
             RouteDecision::Replica(mut tx, _entry, reason) => {
                 match lookup_on(&mut tx, community, &keys, None).await {
                     Ok(events) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         return Ok(events);
                     }

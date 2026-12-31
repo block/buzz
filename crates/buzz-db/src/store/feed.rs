@@ -396,6 +396,7 @@ impl Db {
             .await
             {
                 Ok(events) => {
+                    tx.mark_clean();
                     Self::record_route(path, "replica", reason);
                     Ok(events)
                 }
@@ -500,6 +501,7 @@ impl Db {
                 .await
                 {
                     Ok(events) => {
+                        tx.mark_clean();
                         Self::record_route(path, "replica", reason);
                         Ok(events)
                     }
@@ -589,6 +591,7 @@ impl Db {
             .await
             {
                 Ok(events) => {
+                    tx.mark_clean();
                     Self::record_route(path, "replica", reason);
                     Ok(events)
                 }
