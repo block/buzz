@@ -66,9 +66,14 @@ const _: () = assert!(
 /// publication before step 2 anchors `warm_until` strictly after commit.
 const IMPORT_WARMUP_PLACEHOLDER_SECS: i64 = 3600;
 
-/// Maximum future skew permitted for imported `kind:9` `created_at` timestamps
-/// (matching regular relay ingest and strictly inside `recent_pass::MAX_FUTURE`).
-pub const IMPORT_MAX_FUTURE_SECS: i64 = 900;
+/// Minimum historical age (seconds) required for imported `kind:9` `created_at`
+/// timestamps: the 30-day unread retention horizon
+/// ([`crate::activity::HORIZON_SECONDS`]) plus a 15-minute
+/// clock-skew margin. Gating recent imports keeps mobile unread catch-up (which
+/// scans up to 30 days back and enforces a per-channel page limit) from
+/// counting imported posts as unread or overflowing its catch-up window, and
+/// strictly rejects future-dated imports.
+pub const IMPORT_MIN_AGE_SECS: i64 = crate::activity::HORIZON_SECONDS + 900;
 
 /// Idle lifetime of an open import session in seconds. If a client abandons a
 /// session without completing or aborting it, resuming it re-arms the full
@@ -88,6 +93,15 @@ pub const MAX_IMPORT_BATCH_SIZE: usize = 100;
 /// Maximum concurrently open (`warming_up` or `active`, non-expired) import
 /// sessions permitted per community to cap aggregate writer load.
 pub const MAX_OPEN_SESSIONS_PER_COMMUNITY: i64 = 4;
+
+/// Tag carrying an imported message's source message ID. An imported event
+/// is found again by this tag, through `idx_events_tags_gin`.
+pub const IMPORT_ID_TAG: &str = "buzz:import-id";
+
+/// Tag carrying [`ChannelImportSession::source_channel_discriminator`], so
+/// the same source message ID from two source channels imported into one Buzz
+/// channel stays two messages.
+pub const IMPORT_CHANNEL_TAG: &str = "buzz:import-channel";
 
 /// Lifecycle state of a channel import session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,6 +185,23 @@ pub struct ChannelImportSession {
     pub updated_at: DateTime<Utc>,
     /// When the session reached a terminal state.
     pub completed_at: Option<DateTime<Utc>>,
+}
+
+impl ChannelImportSession {
+    /// Deterministic, privacy-preserving 16-hex-char discriminator for the
+    /// source channel, carried in [`IMPORT_CHANNEL_TAG`] so identical messages
+    /// cross-posted across two external channels imported into the same Buzz
+    /// channel never collide on Nostr event IDs, without exposing private slugs.
+    pub fn source_channel_discriminator(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"buzz-channel-import-ch-v1:");
+        hasher.update(self.source_namespace.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(self.source_channel_id.as_bytes());
+        let digest = hasher.finalize();
+        hex::encode(&digest[..8])
+    }
 }
 
 /// Per-request caller authorization context enforced transactionally on every
@@ -263,9 +294,9 @@ pub struct StartImportSessionParams {
     pub require_private_target: bool,
 }
 
-/// Resolved `(event_id, event_created_at)` and native thread ancestry recorded
-/// in `channel_import_event_map` + `thread_metadata` for a previously committed
-/// source message.
+/// An event already imported into the channel for one source message ID, found
+/// by its [`IMPORT_ID_TAG`], with its native thread ancestry from
+/// `thread_metadata`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappedImportEvent {
     /// 32-byte Nostr event ID.
@@ -278,10 +309,10 @@ pub struct MappedImportEvent {
     pub root_created_at: Option<DateTime<Utc>>,
     /// Nesting depth (`0` for channel roots, `>= 1` for replies).
     pub depth: i32,
-    /// Whether this mapped parent (and its thread root, if any) is currently
-    /// live (`deleted_at IS NULL`). `false` when a previously imported parent
-    /// was deleted between batches, allowing the caller to degrade orphaned
-    /// replies to top-level roots rather than stalling the import session.
+    /// Whether this event (and its thread root, if any) is currently live
+    /// (`deleted_at IS NULL`). `false` when a previously imported parent was
+    /// deleted, so the caller degrades new replies under it to top-level roots
+    /// rather than stalling the import session.
     pub is_live: bool,
 }
 
@@ -316,7 +347,8 @@ pub struct ImportedThreadMeta {
 /// One relay-signed historical event and its source mapping for atomic batch commit.
 #[derive(Debug, Clone)]
 pub struct PreparedImportItem {
-    /// Caller-provided source message ID persisted in `channel_import_event_map`.
+    /// Caller-provided source message ID, also carried in the event's
+    /// [`IMPORT_ID_TAG`].
     pub source_message_id: String,
     /// Relay-signed Nostr `kind:9` event carrying the historical `created_at`.
     pub event: Event,
@@ -332,8 +364,6 @@ pub enum BatchPreflightOutcome {
     Ready {
         /// Current session snapshot.
         session: ChannelImportSession,
-        /// Previously committed cross-batch parents with live status.
-        parent_map: HashMap<String, MappedImportEvent>,
     },
     /// Exact retry of `last_batch_seq` with matching digest; return idempotently
     /// without touching media storage or signing.
@@ -365,7 +395,7 @@ pub enum BatchPreflightOutcome {
 /// Outcome of [`Db::commit_channel_import_batch`].
 #[derive(Debug, Clone)]
 pub enum BatchCommitOutcome {
-    /// Batch committed atomically along with event mappings and session progress.
+    /// Batch committed atomically along with session progress.
     Committed {
         /// Updated session row after commit.
         session: ChannelImportSession,
@@ -396,9 +426,10 @@ pub enum BatchCommitOutcome {
         /// Terminal session status.
         status: ImportSessionStatus,
     },
-    /// A reply parent or thread root was deleted concurrently between preflight
-    /// and the locked commit transaction; the caller should re-preflight and
-    /// re-sign once so orphaned replies degrade cleanly to roots.
+    /// A reply parent or thread root was deleted after the caller looked it up
+    /// with [`Db::lookup_imported_channel_messages`]. The caller should run
+    /// preflight and the lookup again and re-sign once, so orphaned replies
+    /// degrade cleanly to roots.
     ParentStale,
 }
 
@@ -599,9 +630,134 @@ async fn lock_and_authorize_import_channel(
     Ok(visibility)
 }
 
-/// Insert a bounded batch of relay-signed historical events, thread metadata,
-/// and `channel_import_event_map` rows inside an already-admitted, locked
-/// channel write transaction using set-based `UNNEST` statements.
+/// Whether `event` has a tag `name` whose first value is `value`.
+fn has_tag(event: &Event, name: &str, value: &str) -> bool {
+    event.tags.iter().any(|tag| {
+        let parts = tag.as_slice();
+        parts.first().map(String::as_str) == Some(name)
+            && parts.get(1).map(String::as_str) == Some(value)
+    })
+}
+
+/// Find the events already imported into `channel_id` for `source_message_ids`
+/// from the source channel `discriminator`, keyed by source message ID, live
+/// or deleted.
+///
+/// This is how imports stay idempotent across sessions: a message whose source
+/// ID is already in the channel is never written again, so a re-import neither
+/// duplicates a message that changed at the source nor brings back one that
+/// was deleted here.
+///
+/// The lookup goes through `idx_events_tags_gin` on the import ID alone. The
+/// `OFFSET 0` fence keeps the community, channel and discriminator filters out
+/// of the scan: given them, the planner can read the whole channel through
+/// its btree index instead, which took seconds on a channel an import had
+/// been writing to. JIT is turned off for the rest of the transaction because
+/// the plan's estimated cost turns it on and compiling takes longer than the
+/// lookup. When a source ID has more than one event, a live one wins.
+async fn lookup_imported_events(
+    conn: &mut sqlx::PgConnection,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    discriminator: &str,
+    source_message_ids: &[String],
+) -> Result<HashMap<String, MappedImportEvent>> {
+    if source_message_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let containments: Vec<serde_json::Value> = source_message_ids
+        .iter()
+        .map(|id| serde_json::json!([[IMPORT_ID_TAG, id]]))
+        .collect();
+    let channel_containment = serde_json::json!([[IMPORT_CHANNEL_TAG, discriminator]]);
+    sqlx::query("SET LOCAL jit = off")
+        .execute(&mut *conn)
+        .await?;
+    // scope-lint: manual: the outer WHERE filters e.community_id = $1, and every join matches it.
+    // The inner scan leaves the filter out so that only the tag index can drive it.
+    let rows = sqlx::query(
+        "SELECT DISTINCT ON (src.source_message_id) \
+                src.source_message_id, e.id, e.created_at, \
+                tm.root_event_id, tm.root_event_created_at, COALESCE(tm.depth, 0) AS depth, \
+                (e.deleted_at IS NULL \
+                 AND (tm.root_event_id IS NULL OR (re.id IS NOT NULL AND re.deleted_at IS NULL))) \
+                    AS is_live \
+         FROM (SELECT e.community_id, e.id, e.created_at, e.channel_id, e.kind, e.tags, \
+                      e.deleted_at \
+               FROM events e \
+               WHERE e.tags @> ANY($3::jsonb[]) \
+               OFFSET 0) e \
+         CROSS JOIN LATERAL ( \
+             SELECT tag->>1 AS source_message_id \
+             FROM jsonb_array_elements(e.tags) AS tag \
+             WHERE tag->>0 = $5 AND tag->>1 = ANY($4) \
+             LIMIT 1) src \
+         LEFT JOIN thread_metadata tm \
+           ON tm.community_id = e.community_id \
+          AND tm.event_created_at = e.created_at \
+          AND tm.event_id = e.id \
+         LEFT JOIN events re \
+           ON re.community_id = e.community_id \
+          AND re.created_at = tm.root_event_created_at \
+          AND re.id = tm.root_event_id \
+          AND re.channel_id = e.channel_id \
+          AND re.kind = 9 \
+         WHERE e.community_id = $1 \
+           AND e.channel_id = $2 \
+           AND e.kind = 9 \
+           AND e.tags @> $6::jsonb \
+         ORDER BY src.source_message_id, is_live DESC, e.created_at, e.id",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(&containments)
+    .bind(source_message_ids)
+    .bind(IMPORT_ID_TAG)
+    .bind(&channel_containment)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut imported = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let source_id: String = row.try_get("source_message_id")?;
+        let event_id: [u8; 32] = row
+            .try_get::<Vec<u8>, _>("id")?
+            .try_into()
+            .map_err(|_| DbError::InvalidData("imported event id must be 32 bytes".into()))?;
+        let root_event_id: Option<[u8; 32]> = row
+            .try_get::<Option<Vec<u8>>, _>("root_event_id")?
+            .map(|v| {
+                v.try_into().map_err(|_| {
+                    DbError::InvalidData("imported root_event_id must be 32 bytes".into())
+                })
+            })
+            .transpose()?;
+        imported.insert(
+            source_id,
+            MappedImportEvent {
+                event_id,
+                created_at: row.try_get("created_at")?,
+                root_event_id,
+                root_created_at: row.try_get("root_event_created_at")?,
+                depth: row.try_get("depth")?,
+                is_live: row.try_get("is_live")?,
+            },
+        );
+    }
+    Ok(imported)
+}
+
+/// Insert a bounded batch of relay-signed historical events and thread
+/// metadata inside an already-admitted, locked channel write transaction using
+/// set-based `UNNEST` statements.
+///
+/// Returns `Ok(Err(()))` (the caller's [`BatchCommitOutcome::ParentStale`])
+/// when a referenced parent is deleted or missing.
+///
+/// Does not look for messages already imported into the channel, because that
+/// search would run under the channel lock. The caller did it before the lock
+/// ([`Db::lookup_imported_channel_messages`]), and the session and sequence
+/// checks made under the lock prove that its answer still holds.
 ///
 /// Enforces [`crate::replica_fence::guard_event_created_at_floor_for_channel_import`],
 /// batch-locks cross-batch reply parents `FOR SHARE` against concurrent
@@ -615,6 +771,7 @@ async fn insert_imported_events_batch_tx(
     tx: &mut CommunityTx,
     job_id: Uuid,
     channel_id: Uuid,
+    discriminator: &str,
     db_now: DateTime<Utc>,
     items: &[PreparedImportItem],
     media_publication_hashes: &[String],
@@ -624,9 +781,8 @@ async fn insert_imported_events_batch_tx(
     }
     if items.len() > MAX_IMPORT_BATCH_SIZE {
         return Err(DbError::InvalidData(format!(
-            "import batch size {} exceeds maximum {}",
-            items.len(),
-            MAX_IMPORT_BATCH_SIZE
+            "import batch size {} exceeds maximum {MAX_IMPORT_BATCH_SIZE}",
+            items.len()
         )));
     }
 
@@ -635,11 +791,10 @@ async fn insert_imported_events_batch_tx(
         .await?;
 
     // Validate all events up front before executing any batch write.
-    let max_future_ts = db_now + chrono::Duration::seconds(IMPORT_MAX_FUTURE_SECS);
+    let max_created_at_ts = db_now - chrono::Duration::seconds(IMPORT_MIN_AGE_SECS);
     let mut seen_source_ids: HashSet<&str> = HashSet::with_capacity(items.len());
     let mut in_batch_ids: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
 
-    let mut source_ids: Vec<&str> = Vec::with_capacity(items.len());
     let mut event_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut pubkeys: Vec<Vec<u8>> = Vec::with_capacity(items.len());
     let mut created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
@@ -665,19 +820,30 @@ async fn insert_imported_events_batch_tx(
                 "imported channel event must be kind 9, got kind {kind_u16}"
             )));
         }
+        if !buzz_core::attention::is_imported(event) {
+            return Err(DbError::InvalidData(
+                "imported channel event must carry buzz:import-source tag".into(),
+            ));
+        }
+        if !has_tag(event, IMPORT_ID_TAG, &item.source_message_id)
+            || !has_tag(event, IMPORT_CHANNEL_TAG, discriminator)
+        {
+            return Err(DbError::InvalidData(
+                "imported channel event must carry its import-id and import-channel tags".into(),
+            ));
+        }
         let created_at_secs = event.created_at.as_secs() as i64;
         let created_at = DateTime::from_timestamp(created_at_secs, 0)
             .ok_or(DbError::InvalidTimestamp(created_at_secs))?;
-        if created_at > max_future_ts {
-            return Err(DbError::InvalidData(
-                "imported event created_at exceeds maximum future skew".into(),
-            ));
+        if created_at > max_created_at_ts {
+            return Err(DbError::InvalidTimestamp(created_at_secs));
         }
 
         let id_arr = event.id.to_bytes();
+        let id_vec = id_arr.to_vec();
         in_batch_ids.insert(id_arr);
-        source_ids.push(item.source_message_id.as_str());
-        event_ids.push(id_arr.to_vec());
+
+        event_ids.push(id_vec);
         pubkeys.push(event.pubkey.to_bytes().to_vec());
         created_ats.push(created_at);
         kinds.push(kind_i32);
@@ -686,28 +852,6 @@ async fn insert_imported_events_batch_tx(
         sigs.push(event.sig.serialize().to_vec());
         d_tags.push(extract_d_tag(event));
         not_befores.push(extract_not_before(event));
-    }
-
-    // Reject duplicate source_message_ids across batches atomically before inserting any event.
-    let existing_source_id: Option<String> = sqlx::query_scalar(
-        "SELECT source_message_id \
-         FROM channel_import_event_map \
-         WHERE community_id = $1 \
-           AND channel_id = $2 \
-           AND job_id = $3 \
-           AND source_message_id = ANY($4) \
-         LIMIT 1",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
-    .bind(job_id)
-    .bind(&source_ids)
-    .fetch_optional(tx.conn())
-    .await?;
-    if let Some(dup) = existing_source_id {
-        return Err(DbError::ChannelImportConflict(format!(
-            "source_message_id '{dup}' already committed in this import session"
-        )));
     }
 
     // Collect distinct reply parents and roots referenced by this batch.
@@ -802,80 +946,57 @@ async fn insert_imported_events_batch_tx(
     )
     .await?;
 
-    // Set `received_at = created_at` for historical imports so activity rebuilds
-    // (`store/activity/fill.rs`) never rank years-old posts above live messages
-    // or mark backfilled history unread today.
-    let inserted_rows = sqlx::query(
-        r#"
-        INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
-        SELECT
-            $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
-            u.created_at, $2, u.d_tag, u.not_before
-        FROM UNNEST(
-            $3::bytea[],
-            $4::bytea[],
-            $5::timestamptz[],
-            $6::int4[],
-            $7::jsonb[],
-            $8::text[],
-            $9::bytea[],
-            $10::text[],
-            $11::int8[]
-        ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
-        ON CONFLICT DO NOTHING
-        RETURNING id, created_at
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(crate::channel_to_db(Some(channel_id)))
-    .bind(&event_ids)
-    .bind(&pubkeys)
-    .bind(&created_ats)
-    .bind(&kinds)
-    .bind(&tags_jsons)
-    .bind(&contents)
-    .bind(&sigs)
-    .bind(&d_tags)
-    .bind(&not_befores)
-    .fetch_all(tx.conn())
-    .await?;
+    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(items.len());
+    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(items.len());
+    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(items.len());
+    if !items.is_empty() {
+        // Set `received_at = LEAST(created_at, clock_timestamp())` for historical
+        // imports so activity reads never rank imported posts ahead of live
+        // messages or stamp an arrival time in the future of the writer's clock.
+        let inserted_rows = sqlx::query(
+            r#"
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, not_before)
+            SELECT
+                $1, u.id, u.pubkey, u.created_at, u.kind, u.tags, u.content, u.sig,
+                LEAST(u.created_at, clock_timestamp()), $2, u.d_tag, u.not_before
+            FROM UNNEST(
+                $3::bytea[],
+                $4::bytea[],
+                $5::timestamptz[],
+                $6::int4[],
+                $7::jsonb[],
+                $8::text[],
+                $9::bytea[],
+                $10::text[],
+                $11::int8[]
+            ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
+            ON CONFLICT DO NOTHING
+            RETURNING id, created_at
+            "#,
+        )
+        .bind(community_id.as_uuid())
+        .bind(crate::channel_to_db(Some(channel_id)))
+        .bind(&event_ids)
+        .bind(&pubkeys)
+        .bind(&created_ats)
+        .bind(&kinds)
+        .bind(&tags_jsons)
+        .bind(&contents)
+        .bind(&sigs)
+        .bind(&d_tags)
+        .bind(&not_befores)
+        .fetch_all(tx.conn())
+        .await?;
 
-    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(inserted_rows.len());
-    let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(inserted_rows.len());
-    let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(inserted_rows.len());
-    for row in inserted_rows {
-        let id_vec: Vec<u8> = row.try_get("id")?;
-        let ts: DateTime<Utc> = row.try_get("created_at")?;
-        if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
-            inserted_set.insert(arr);
+        for row in inserted_rows {
+            let id_vec: Vec<u8> = row.try_get("id")?;
+            let ts: DateTime<Utc> = row.try_get("created_at")?;
+            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
+                inserted_set.insert(arr);
+            }
+            inserted_ids.push(id_vec);
+            inserted_created_ats.push(ts);
         }
-        inserted_ids.push(id_vec);
-        inserted_created_ats.push(ts);
-    }
-
-    // Persist immutable channel-scoped source-message mappings in one statement.
-    let map_res = sqlx::query(
-        "INSERT INTO channel_import_event_map \
-             (community_id, channel_id, job_id, source_message_id, event_id, event_created_at) \
-         SELECT $1, $2, $3, u.source_message_id, u.event_id, u.event_created_at \
-         FROM UNNEST($4::text[], $5::bytea[], $6::timestamptz[]) \
-           AS u(source_message_id, event_id, event_created_at)",
-    )
-    .bind(community_id.as_uuid())
-    .bind(channel_id)
-    .bind(job_id)
-    .bind(&source_ids)
-    .bind(&event_ids)
-    .bind(&created_ats)
-    .execute(tx.conn())
-    .await;
-    if let Err(err) = map_res {
-        return match DbError::from(err) {
-            DbError::Conflict(_) => Err(DbError::ChannelImportConflict(
-                "duplicate source_message_id in import session".into(),
-            )),
-            other => Err(other),
-        };
     }
 
     let newly_inserted = inserted_ids.len();
@@ -1415,10 +1536,8 @@ impl Db {
     /// lock, BEFORE media authorization I/O or Schnorr signing.
     ///
     /// Verifies channel access/role, session ownership, status, duplicate-ack
-    /// idempotency, sequence order, expiry, warm-up, and loads previously
-    /// committed parent mappings (with live status) so the relay can sign
-    /// events off the lock in `spawn_blocking`.
-    #[allow(clippy::too_many_arguments)]
+    /// idempotency, sequence order, expiry and warm-up. Follow a `Ready` outcome
+    /// with [`Self::lookup_imported_channel_messages`].
     pub async fn preflight_channel_import_batch(
         &self,
         scope: Scope,
@@ -1426,7 +1545,6 @@ impl Db {
         auth: &ChannelImportAuth<'_>,
         batch_seq: i64,
         batch_digest: [u8; 32],
-        parent_source_message_ids: &[String],
     ) -> Result<BatchPreflightOutcome> {
         if batch_seq <= 0 {
             return Err(DbError::InvalidData("batch_seq must be positive".into()));
@@ -1559,157 +1677,47 @@ impl Db {
             });
         }
 
-        let mut parent_map: HashMap<String, MappedImportEvent> = HashMap::new();
-        if !parent_source_message_ids.is_empty() {
-            let mapped_rows = sqlx::query(
-                "SELECT m.source_message_id, m.event_id, m.event_created_at, \
-                        tm.root_event_id, tm.root_event_created_at, COALESCE(tm.depth, 0) AS depth, \
-                        (pe.id IS NOT NULL AND pe.deleted_at IS NULL \
-                         AND (tm.root_event_id IS NULL OR (re.id IS NOT NULL AND re.deleted_at IS NULL))) AS is_live \
-                 FROM channel_import_event_map m \
-                 LEFT JOIN thread_metadata tm \
-                   ON tm.community_id = m.community_id \
-                  AND tm.event_id = m.event_id \
-                  AND tm.event_created_at = m.event_created_at \
-                 LEFT JOIN events pe \
-                   ON pe.community_id = m.community_id \
-                  AND pe.created_at = m.event_created_at \
-                  AND pe.id = m.event_id \
-                  AND pe.channel_id = m.channel_id \
-                  AND pe.kind = 9 \
-                 LEFT JOIN events re \
-                   ON re.community_id = m.community_id \
-                  AND re.created_at = tm.root_event_created_at \
-                  AND re.id = tm.root_event_id \
-                  AND re.channel_id = m.channel_id \
-                  AND re.kind = 9 \
-                 WHERE m.community_id = $1 \
-                   AND m.channel_id = $2 \
-                   AND m.job_id = $3 \
-                   AND m.source_message_id = ANY($4)",
-            )
-            .bind(community_id.as_uuid())
-            .bind(channel_id)
-            .bind(job_id)
-            .bind(parent_source_message_ids)
-            .fetch_all(&mut *conn)
-            .await?;
-
-            for mr in mapped_rows {
-                let source_id: String = mr.try_get("source_message_id")?;
-                let event_id: [u8; 32] = mr
-                    .try_get::<Vec<u8>, _>("event_id")?
-                    .try_into()
-                    .map_err(|_| DbError::InvalidData("mapped event_id must be 32 bytes".into()))?;
-                let created_at: DateTime<Utc> = mr.try_get("event_created_at")?;
-                let root_event_id: Option<[u8; 32]> = mr
-                    .try_get::<Option<Vec<u8>>, _>("root_event_id")?
-                    .map(|v| {
-                        v.try_into().map_err(|_| {
-                            DbError::InvalidData("mapped root_event_id must be 32 bytes".into())
-                        })
-                    })
-                    .transpose()?;
-                let root_created_at: Option<DateTime<Utc>> = mr.try_get("root_event_created_at")?;
-                let depth: i32 = mr.try_get("depth")?;
-                let is_live: bool = mr.try_get("is_live")?;
-                parent_map.insert(
-                    source_id,
-                    MappedImportEvent {
-                        event_id,
-                        created_at,
-                        root_event_id,
-                        root_created_at,
-                        depth,
-                        is_live,
-                    },
-                );
-            }
-        }
-
-        Ok(BatchPreflightOutcome::Ready {
-            session,
-            parent_map,
-        })
+        Ok(BatchPreflightOutcome::Ready { session })
     }
 
-    /// Return the subset of `event_ids` that already exist in `channel_id` as
-    /// soft-deleted tombstones (`deleted_at IS NOT NULL`).
+    /// Find which of `source_message_ids` (a batch's messages and the parents
+    /// they reply to) are already in the channel from `session`'s source
+    /// channel, live or deleted, keyed by source message ID. The batch skips
+    /// these messages and resolves replies to them.
     ///
-    /// Called before signing reply events whose parent is a deterministic root
-    /// in the same batch so re-importing a previously soft-deleted root
-    /// degrades its children cleanly to top-level roots instead of rolling back.
-    pub async fn lookup_tombstoned_event_ids(
+    /// Reads the writer in its own transaction and takes no channel or session
+    /// lock, so joins, removals and edits never wait for the search. Call it
+    /// after [`Self::preflight_channel_import_batch`] returned `Ready` with this
+    /// `session`, and commit the batch under the same session and sequence.
+    ///
+    /// The commit does not search again, because its locked checks already rule
+    /// out an import this read missed. A channel has at most one open session,
+    /// and a closed one never reopens, so earlier sessions committed all they
+    /// ever will before this one started. Within the session, each batch that
+    /// commits advances `last_batch_seq` under the channel lock. If the session
+    /// is open and still expects this sequence number at commit, nothing was
+    /// imported since preflight; otherwise the commit returns `SessionClosed` or
+    /// `SequenceConflict` and writes nothing. A parent deleted after this read is
+    /// caught by the commit's own parent check.
+    pub async fn lookup_imported_channel_messages(
         &self,
         scope: Scope,
-        event_ids: &[[u8; 32]],
-    ) -> Result<HashSet<[u8; 32]>> {
-        if event_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let (community_id, channel_id) = scope.channel_key()?;
-        let id_vecs: Vec<Vec<u8>> = event_ids.iter().map(|id| id.to_vec()).collect();
-        let rows: Vec<Vec<u8>> = sqlx::query_scalar(
-            "SELECT id FROM events \
-             WHERE community_id = $1 \
-               AND channel_id = $2 \
-               AND id = ANY($3) \
-               AND deleted_at IS NOT NULL",
-        )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&id_vecs)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = HashSet::with_capacity(rows.len());
-        for id_vec in rows {
-            if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
-                out.insert(arr);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Return the subset of `source_message_ids` that were already imported
-    /// into this `(community_id, channel_id)` from `(source_namespace,
-    /// source_channel_id)` in any session (prior or current).
-    ///
-    /// Used before promoting an orphan reply whose parent is tombstoned so a
-    /// previously imported reply (whether subsequently soft-deleted or still
-    /// live) is never re-signed without its `e` tag and republished or
-    /// duplicated under a new event ID.
-    pub async fn lookup_prior_source_message_ids(
-        &self,
-        scope: Scope,
-        source_namespace: &str,
-        source_channel_id: &str,
+        session: &ChannelImportSession,
         source_message_ids: &[String],
-    ) -> Result<HashSet<String>> {
-        if source_message_ids.is_empty() {
-            return Ok(HashSet::new());
-        }
+    ) -> Result<HashMap<String, MappedImportEvent>> {
         let (community_id, channel_id) = scope.channel_key()?;
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT m.source_message_id \
-             FROM channel_import_event_map m \
-             JOIN channel_import_jobs j \
-               ON j.community_id = m.community_id \
-              AND j.channel_id = m.channel_id \
-              AND j.id = m.job_id \
-             WHERE m.community_id = $1 \
-               AND m.channel_id = $2 \
-               AND m.source_message_id = ANY($3) \
-               AND j.source_namespace = $4 \
-               AND j.source_channel_id = $5",
+        // A transaction scopes the lookup's `SET LOCAL jit = off`.
+        let mut tx = self.pool.begin().await?;
+        let imported = lookup_imported_events(
+            &mut tx,
+            community_id,
+            channel_id,
+            &session.source_channel_discriminator(),
+            source_message_ids,
         )
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(source_message_ids)
-        .bind(source_namespace)
-        .bind(source_channel_id)
-        .fetch_all(&self.pool)
         .await?;
-        Ok(rows.into_iter().collect())
+        tx.commit().await?;
+        Ok(imported)
     }
 
     /// Commit one sequential pre-signed historical import batch atomically
@@ -1847,6 +1855,7 @@ impl Db {
             &mut tx,
             job_id,
             channel_id,
+            &session.source_channel_discriminator(),
             db_now,
             &prepared.items,
             &prepared.media_publication_hashes,
@@ -2216,6 +2225,17 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(ts.map(|dt| dt.timestamp()))
+    }
+
+    /// Whether the search outbox has headroom below `bound` (the search
+    /// indexer's backfill queue ceiling) before admitting another historical
+    /// import batch. Returns `true` immediately when search outbox enqueueing
+    /// is disabled on this process.
+    pub async fn search_outbox_has_backfill_headroom(&self, bound: i64) -> Result<bool> {
+        if !crate::search_outbox::is_enabled() {
+            return Ok(true);
+        }
+        crate::search_backfill::outbox_below(&self.pool, bound).await
     }
 }
 

@@ -1,0 +1,20 @@
+[package]
+name = "buzz-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Source-agnostic historical channel import wire types and export converters for Buzz"
+
+[features]
+default = ["wire"]
+wire = []
+
+[dependencies]
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }

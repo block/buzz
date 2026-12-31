@@ -1633,6 +1633,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "buzz-import"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
 name = "buzz-media"
 version = "0.1.0"
 dependencies = [
@@ -1838,6 +1850,7 @@ dependencies = [
  "buzz-db",
  "buzz-deletion",
  "buzz-git-gate",
+ "buzz-import",
  "buzz-media",
  "buzz-outbox",
  "buzz-pubsub",

@@ -212,8 +212,12 @@ and operator CLI before the next starts.
    list. The list
    (`RETIRING_SCOPED_TABLES`) exists only between the two releases: the
    code-removal PR adds it and the drop PR removes it.
+   `buzz-scope-lint` reads the list by name (`TENANT_LISTS` in
+   `crates/buzz-scope-lint/src/lib.rs`) and fails if it is missing, so add and
+   remove that entry in the same PRs.
 2. **Drop migration.** Ship the drop with its schema removal (Rule 4). In the
-   same PR, remove the table from the retiring list and add it to
+   same PR, remove the table from the retiring list (and an emptied list from
+   `TENANT_LISTS`) and add it to
    `DROPPED_SCOPED_TABLES`. No list names the table now. Deployments apply
    migrations before code, so no database has it at this version; if one
    does, the exact catalog check reports it and deletion skips it like any

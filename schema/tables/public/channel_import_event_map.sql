@@ -1,5 +1,5 @@
--- Source-message to Nostr event-ID mapping for cross-batch thread resolution and
--- idempotent retries within an import session.
+-- Unused: imports find earlier messages by their `buzz:import-id` tag. A later
+-- release drops this table (docs/database.md, "Retiring a tenant-owned table").
 CREATE TABLE channel_import_event_map (
     community_id UUID NOT NULL,
     channel_id UUID NOT NULL,

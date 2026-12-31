@@ -26,7 +26,7 @@ mod workflows;
 use super::event_kinds::CONTENT as KINDS;
 const PAGE_SIZE: i64 = 100;
 use super::agent_ownership::MAX_TARGETS;
-const EVENT_COLUMNS: &str = "e.id,e.created_at,e.channel_id,e.kind,e.tags";
+const EVENT_COLUMNS: &str = "e.id,e.created_at,e.channel_id,e.kind,e.tags,e.pubkey";
 
 /// Scope and bounds for standalone preview or explicitly requested deletion.
 pub struct ContentBatchOptions {
@@ -67,6 +67,23 @@ struct Event {
     channel_id: Option<Uuid>,
     kind: i32,
     tags: Value,
+    pubkey: Vec<u8>,
+}
+
+impl Event {
+    /// Whether this is an imported message, whose [`grouped::IMPORT_TAGS`] must
+    /// outlive it so that a later import still skips it. Only the trusted
+    /// `relay` signs imports; the same tags on any other event mean nothing.
+    fn is_imported_message(&self, relay: Option<&str>) -> bool {
+        let has = |name: &str| {
+            self.tags
+                .as_array()
+                .is_some_and(|tags| tags.iter().any(|tag| tag[0] == name && tag[1].is_string()))
+        };
+        self.kind == buzz_core::kind::KIND_STREAM_MESSAGE as i32
+            && relay == Some(hex::encode(&self.pubkey).as_str())
+            && grouped::IMPORT_TAGS.iter().all(|name| has(name))
+    }
 }
 
 #[derive(Default, Clone)]
@@ -294,7 +311,14 @@ async fn plan(
             }
         }
     }
-    let needed = retention::needed(conn, options.community, &selected, &targets).await?;
+    let needed = retention::needed(
+        conn,
+        options.community,
+        &selected,
+        &targets,
+        relay.as_deref(),
+    )
+    .await?;
     // Children before ancestors: a later batch must not expose a live child
     // whose selected ancestor was already physically removed.
     let metadata = retention::metadata(conn, options.community, &selected).await?;

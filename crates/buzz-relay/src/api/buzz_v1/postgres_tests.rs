@@ -1699,6 +1699,7 @@ async fn accessory_unread_mentions_are_released_only_to_a_member() {
         actor: f.other.public_key(),
         signed_at: None,
         token_owner: None,
+        deferred_nip_fi: None,
     };
     let release = async || {
         let page = Page {

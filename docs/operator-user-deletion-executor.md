@@ -84,7 +84,12 @@ other content. New history or schedule claims block definition deletion before
 any cascade can occur. No device installations or gateway delegations are deleted.
 
 The handler preserves actual reply ancestry and other users' reactions by erasing
-selected messages into structural tombstones. Plain links, quotes and unmarked
+selected messages into structural tombstones. An imported message attributed to
+the user (selected through `--relay-pubkey`) always becomes a tombstone, even with
+no replies: it keeps its `buzz:import-id` and `buzz:import-channel` tags, without
+content or author, so a later import skips it instead of restoring it. If no reply
+needs it, its thread metadata and reply links are removed. Those tags
+are kept only on messages the trusted relay signed. Plain links, quotes and unmarked
 references do not require retaining their destinations. Other authors' signed
 messages remain unchanged. Reply parent/root lookups use existing
 `thread_metadata` indexes; no new permanent index or migration is required.
@@ -96,8 +101,8 @@ not search for all messages marked as replies. Mixed-case references without
 thread metadata may be missed; replies with thread metadata use binary IDs and
 remain covered regardless of spelling.
 
-This fallback runs during planning and before each batch that physically deletes
-events. All probes share one SQL statement and a 10,000-match limit. The
+This fallback runs during planning and once in each batch that physically deletes
+events or erases imported replies, covering both. All probes share one SQL statement and a 10,000-match limit. The
 statement may run for 30 seconds during planning, which holds no community
 lock, and for one second inside a batch, which holds the exclusive community
 deletion lock. A message matching several probes counts several times.

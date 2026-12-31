@@ -40,6 +40,8 @@ pub enum AuditAction {
     RateLimitExceeded,
     /// A media file was uploaded via the Blossom endpoint.
     MediaUploaded,
+    /// A relay operator performed a historical channel import operation.
+    ChannelImport,
 }
 
 impl AuditAction {
@@ -63,6 +65,7 @@ impl AuditAction {
             Self::AuthFailure => "auth_failure",
             Self::RateLimitExceeded => "rate_limit_exceeded",
             Self::MediaUploaded => "media_uploaded",
+            Self::ChannelImport => "channel_import",
         }
     }
 
@@ -84,6 +87,7 @@ impl AuditAction {
         Self::AuthFailure,
         Self::RateLimitExceeded,
         Self::MediaUploaded,
+        Self::ChannelImport,
     ];
 }
 

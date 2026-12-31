@@ -153,16 +153,28 @@ not this API.
 
 ### What earns attention
 
-A message earns attention unless it is tagged `["audience","agents"]`: a
-message meant only for agents, such as coordination between them. One that
-earns none is stored, delivered and shown like any other. It never makes a
-conversation or thread unread or becomes its preview, is never a mention row
-or counted in `totals.mention`, and does not bring back a hidden DM (NIP-DV).
-That holds even when it tags you: agents use this tag exactly when people need
-not look. Any other `audience` value, or none, is for everyone. A reply for
-agents only does not make anyone but its author part of its thread: tagging
-you, answering your message, or arriving in a DM you are in puts no thread on
-your list.
+A message earns attention unless it carries one of two quiet tags:
+
+- `["audience","agents"]`: a message meant only for agents, such as
+  coordination between them. One that earns none is stored, delivered and shown
+  like any other. It never makes a conversation or thread unread or becomes its
+  preview, is never a mention row or counted in `totals.mention`, and does not
+  bring back a hidden DM (NIP-DV). That holds even when it tags you: agents use
+  this tag exactly when people need not look. Any other `audience` value, or
+  none, is for everyone. A reply for agents only does not make anyone but its
+  author part of its thread: tagging you, answering your message, or arriving
+  in a DM you are in puts no thread on your list.
+- `["buzz:import-source", ...]`: a historically imported message written via
+  `/buzz/v1/imports`. Like an agents-only message, it is stored and shown in
+  channel history and search, but never becomes a conversation or thread
+  preview, never makes a conversation or thread unread, is never a mention row
+  or counted in `totals.mention`, does not pull anyone into a thread, and does
+  not bring back a hidden DM — even past the 30-day unread cutoff when activity
+  repair scans older history. Because activity repair keeps its bounded 512-row
+  scan (`FILL_SCAN`) and filters quiet messages after taking those rows, 512
+  newer imported messages ahead of an older live post can leave a rebuilt
+  preview empty rather than making repair unbounded. Ordinary non-import ingest
+  (live and scheduled) rejects `buzz:import-*` tags as reserved.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so

@@ -7,7 +7,7 @@
 //! answer 403.
 
 mod agent_tier;
-mod auth;
+pub(crate) mod auth;
 mod backfills;
 mod direct;
 mod error;

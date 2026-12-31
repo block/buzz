@@ -102,6 +102,7 @@ async fn planning_reply_lookup_outlasts_the_batch_budget() {
         channel_id: Some(ch),
         kind: i32::from(e.kind.as_u16()),
         tags: json!([]),
+        pubkey: e.pubkey.to_bytes().to_vec(),
     }];
     let authors = [alice.public_key().to_bytes().to_vec()];
 
@@ -114,7 +115,7 @@ async fn planning_reply_lookup_outlasts_the_batch_budget() {
     .unwrap();
     let held = lock_events_briefly(&pool).await;
     let started = Instant::now();
-    let result = retention::needed(&mut tx, *c.as_uuid(), &selected, &authors).await;
+    let result = retention::needed(&mut tx, *c.as_uuid(), &selected, &authors, None).await;
     let waited = started.elapsed();
     held.await.unwrap();
     result.unwrap();

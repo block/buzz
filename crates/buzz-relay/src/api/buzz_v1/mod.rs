@@ -3,6 +3,7 @@
 mod auth;
 mod eligible;
 mod handlers;
+mod imports;
 mod signal;
 
 use crate::state::AppState;
@@ -11,6 +12,7 @@ use axum::{
     Router,
 };
 use std::sync::Arc;
+use tower_http::limit::RequestBodyLimitLayer;
 
 /// Public accessory prefix, shared by routing and capability discovery.
 pub const BASE_PATH: &str = "/buzz/v1";
@@ -28,6 +30,11 @@ pub const VERSION: u32 = 2;
 /// only where `buzz_v1` is served and only when
 /// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
 pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
+
+/// The `supported_extensions` name of the opt-in historical channel import API.
+/// Discovery lists it only where `buzz_v1` is served and
+/// `BUZZ_CHANNEL_IMPORT_ENABLED` is true (`docs/channel-import.md`).
+pub const CHANNEL_IMPORT_EXTENSION: &str = "buzz-v1-channel-import";
 
 /// The installation-scoped push preview lookup.
 pub const PUSH_ELIGIBLE_EXTENSION: &str = "buzz-v1-push-eligible";
@@ -53,6 +60,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/me/mentions", get(handlers::mentions))
         .route("/me/follows", get(handlers::follows))
         .route("/me/read-state", post(handlers::write))
+        .route(
+            "/imports/jobs",
+            post(imports::start_or_resume_job).route_layer(RequestBodyLimitLayer::new(
+                buzz_import::wire::MAX_START_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs",
+            get(imports::list_jobs),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}",
+            get(imports::get_job),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/batches",
+            post(imports::commit_batch)
+                .route_layer(RequestBodyLimitLayer::new(buzz_import::MAX_BATCH_BYTES)),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/complete",
+            post(imports::complete_job).route_layer(RequestBodyLimitLayer::new(1024)),
+        )
+        .route(
+            "/imports/channels/{channel_id}/jobs/{id}/abort",
+            post(imports::abort_job).route_layer(RequestBodyLimitLayer::new(1024)),
+        )
         .fallback(|| async { auth::Error::new(axum::http::StatusCode::NOT_FOUND, "not_found") })
         .with_state(state)
 }

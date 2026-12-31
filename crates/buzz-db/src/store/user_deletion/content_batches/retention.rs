@@ -58,16 +58,20 @@ pub(super) fn children_first(
     Ok(ordered)
 }
 
+/// The selected events to erase in place rather than delete: those with a
+/// surviving reply or reaction, those imported through the trusted `relay`
+/// (see [`Event::is_imported_message`]), and every selected ancestor of either.
 pub(super) async fn needed(
     conn: &mut PgConnection,
     community: Uuid,
     selected: &[Event],
     authors: &[Vec<u8>],
+    relay: Option<&str>,
 ) -> Result<HashSet<String>> {
     if selected.is_empty() {
         return Ok(HashSet::new());
     }
-    let legacy = legacy_replies::needed(
+    let mut kept = legacy_replies::needed(
         conn,
         community,
         &selected
@@ -78,6 +82,12 @@ pub(super) async fn needed(
         legacy_replies::PLANNING,
     )
     .await?;
+    kept.extend(
+        selected
+            .iter()
+            .filter(|e| e.is_imported_message(relay))
+            .map(|e| hex::encode(&e.id)),
+    );
     let keys: Vec<Value> = selected
         .iter()
         .map(|e| {
@@ -91,7 +101,7 @@ pub(super) async fn needed(
         .bind(community)
         .bind(json!(keys))
         .bind(authors)
-        .bind(legacy.into_iter().collect::<Vec<_>>())
+        .bind(kept.into_iter().collect::<Vec<_>>())
         .fetch_all(conn)
         .await?;
     Ok(ids.into_iter().collect())

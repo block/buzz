@@ -82,6 +82,7 @@ pub(super) struct Principal {
     pub(super) actor: nostr::PublicKey,
     pub(super) signed_at: Option<u64>,
     pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
+    pub(super) deferred_nip_fi: Option<crate::handlers::ingest::DeferredNipFi>,
 }
 
 pub(super) async fn authorize(
@@ -140,11 +141,13 @@ pub(super) async fn authorize(
         .rate_limit_and_replay(state, &tenant)
         .await
         .map_err(bridge_error)?;
+    let deferred_nip_fi = caller.deferred_nip_fi();
     let principal = Principal {
         tenant,
         actor: caller.pubkey,
         signed_at: caller.signed_at,
         token_owner: caller.token_owner,
+        deferred_nip_fi,
     };
     caller
         .admit(
