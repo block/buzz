@@ -1769,7 +1769,7 @@ async fn a_relay_operator_may_not_rename_an_unlisted_channel() {
 }
 
 /// Ingest a kind:9000 from `actor` putting `target` in `channel_id` as `role`.
-async fn put_role(
+pub(crate) async fn put_role(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     actor: &Keys,
