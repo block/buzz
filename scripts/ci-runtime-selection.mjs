@@ -15,7 +15,7 @@ if (process.env.GITHUB_EVENT_NAME === "pull_request") {
   // potentially incomplete list to skip a runtime suite.
   runAll = count >= 3000;
 }
-for (const key of ["rust", "git-gate", "web"]) {
+for (const key of ["rust", "git-gate", "web", "schema"]) {
   assert.ok(
     runAll || ["true", "false"].includes(filters[key]),
     `Invalid ${key} selection`,

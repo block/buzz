@@ -27,6 +27,7 @@ jobs:
       rust: ${{ steps.selection.outputs.rust }}
       git-gate: ${{ steps.selection.outputs.git-gate }}
       web: ${{ steps.selection.outputs.web }}
+      schema: ${{ steps.selection.outputs.schema }}
       runner-8core: ${{ steps.runners.outputs.runner-8core }}
       runner-16core: ${{ steps.runners.outputs.runner-16core }}
     steps:
@@ -138,6 +139,21 @@ jobs:
               - 'Justfile'
               - 'web/**'
               - 'pnpm-lock.yaml'
+            # What can change the pg-sprite plan of a declarative schema.
+            schema:
+              - 'schema/**'
+              - 'crates/buzz-push-gateway/schema/**'
+              - 'crates/buzz-webhook-gateway/schema/**'
+              - 'bin/pg-sprite'
+              - 'bin/.pg-sprite-*.pkg'
+              - 'bin/node'
+              - 'bin/.node-*.pkg'
+              - 'bin/hermit.hcl'
+              - 'scripts/schema-plan.mjs'
+              - 'scripts/schema-plan.test.mjs'
+              - 'scripts/ci-hermit-retry.sh'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/**'
       - name: Select runtime suites conservatively at the PR file-list limit
         id: selection
         env:
@@ -292,6 +308,78 @@ jobs:
     with:
       rust: ${{ needs.changes.outputs.rust == 'true' }}
 
+  # Plans each declarative schema directory's change with pg-sprite and
+  # shows the plan in the job summary: the result first, then what needs a
+  # reviewed step, then each statement with what pg-sprite does with it and
+  # why. pg-sprite loads the base commit's schema into a scratch PostgreSQL
+  # 17, the version Buzz's compose files run, so no database or secret is
+  # needed, and the check works the same on pull requests from forks.
+  #
+  # scripts/schema-plan.mjs decides what fails the check (docs/database.md
+  # Rule 6, and a run that did not finish) and what only warns (Rule 5 drops,
+  # and changes pg-sprite cannot run online yet). Rules 1, 2 and 4 stay with
+  # `just migration-lint`. The Schema Plan gate below reports the result.
+  schema-plan-domain:
+    name: pg-sprite plan
+    needs: [changes]
+    if: github.event_name == 'push' || needs.changes.outputs.schema == 'true'
+    runs-on: ubuntu-26.04
+    # A plan of every schema directory takes under a minute; the rest is
+    # fetching tools, which ci-hermit-retry.sh bounds.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      # The schemas this change starts from: the PR's base, the merge queue's
+      # base, or the commit a push replaced. They go in base/ after the main
+      # checkout, which would otherwise clean them away.
+      - name: Check out the base commit's schemas
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          path: base
+          sparse-checkout: |
+            schema
+            crates/buzz-push-gateway/schema
+            crates/buzz-webhook-gateway/schema
+          persist-credentials: false
+      - uses: $/.github/actions/setup
+      - name: Fetch pg-sprite and Node
+        run: scripts/ci-hermit-retry.sh sh -c './bin/pg-sprite --version && ./bin/node --version'
+      - name: Test the plan review
+        run: ./bin/node --test scripts/schema-plan.test.mjs
+      # One diff per schema directory, each with the paths it leaves out:
+      # pg-sprite refuses an --exclude pattern that matches nothing. It
+      # downloads its scratch PostgreSQL build on first use and checks it
+      # against the SHA-256 it pins. It exits 0 when every file planned, 2
+      # when some file was refused, and 1 when the run failed; the next step
+      # reads each exit code with its report.
+      - name: Plan
+        run: |
+          set +e
+          for entry in \
+            schema:seeds,schema.sql \
+            crates/buzz-push-gateway/schema:schema.sql \
+            crates/buzz-webhook-gateway/schema:schema.sql; do
+            dir="${entry%%:*}"
+            report="$RUNNER_TEMP/plan-${dir//\//-}.json"
+            ./bin/pg-sprite diff \
+              --source-dir "base/$dir" \
+              --target-dir "$dir" \
+              --exclude "${entry#*:}" \
+              --scratch-version 17 \
+              --json > "$report"
+            printf '%s\n%s\n' "$report" "$?" >> "$RUNNER_TEMP/plan-reports"
+          done
+      - name: Review the plan
+        run: |
+          mapfile -t reports < "$RUNNER_TEMP/plan-reports"
+          PG_SPRITE_VERSION="$(./bin/pg-sprite --version)" \
+            ./bin/node scripts/schema-plan.mjs "${reports[@]}"
+
   rust-lint:
     name: Rust Lint
     if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.rust == 'true')))
@@ -416,4 +504,18 @@ jobs:
         env:
           SELECTION_RESULT: ${{ needs.changes.result }}
           RESULT: ${{ needs.security-domain.outputs.security_result }}
+        run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
+
+  schema-plan:
+    name: Schema Plan
+    if: always() && (needs.changes.result != 'success' || ((github.event_name == 'push' || needs.changes.outputs.schema == 'true')))
+    needs: [changes, schema-plan-domain]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Check Schema Plan result
+        env:
+          SELECTION_RESULT: ${{ needs.changes.result }}
+          RESULT: ${{ needs.schema-plan-domain.result }}
         run: test "$SELECTION_RESULT" = success && test "$RESULT" = success
