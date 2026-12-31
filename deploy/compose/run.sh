@@ -8,6 +8,12 @@ COMPOSE_FILES=(-f compose.yml)
 if [[ "${BUZZ_COMPOSE_TLS:-false}" == "true" ]]; then
   COMPOSE_FILES+=(-f compose.caddy.yml)
 fi
+if [[ "${BUZZ_COMPOSE_WEBHOOKS:-false}" == "true" ]]; then
+  COMPOSE_FILES+=(-f compose.webhooks.yml)
+  if [[ "${BUZZ_COMPOSE_TLS:-false}" == "true" ]]; then
+    COMPOSE_FILES+=(-f compose.webhooks.caddy.yml)
+  fi
+fi
 if [[ "${BUZZ_COMPOSE_DEV:-false}" == "true" ]]; then
   COMPOSE_FILES+=(-f compose.dev.yml)
 fi
@@ -45,6 +51,10 @@ Back up these before upgrades and on a regular schedule:
 - MinIO/S3 bucket contents for media and git objects
 - buzz-git-data volume (BUZZ_GIT_REPO_PATH=/data/git)
 - Caddy data/config volumes if using compose.caddy.yml
+- With compose.webhooks.yml: BUZZ_WEBHOOK_SIGNING_KEY, BUZZ_WEBHOOK_SECRET_KEYRING (losing the
+  keyring makes stored provider signing secrets unreadable) and BUZZ_WEBHOOK_DB_PASSWORD in
+  .env. The gateway database (BUZZ_WEBHOOK_DB_NAME) lives in the same Postgres, so back it up
+  alongside the relay database (pg_dumpall, or a volume snapshot).
 
 Keep Postgres + object/git state snapshots from the same maintenance window.
 MSG
@@ -122,6 +132,10 @@ Commands:
 
 Environment switches:
   BUZZ_COMPOSE_TLS=true   Include compose.caddy.yml for automatic HTTPS
+  BUZZ_COMPOSE_WEBHOOKS=true
+                          Include compose.webhooks.yml (and, with TLS,
+                          compose.webhooks.caddy.yml) to run the webhook gateway.
+                          Keep it set on every run.sh command once enabled.
   BUZZ_COMPOSE_DEV=true   Include compose.dev.yml for local admin ports/tools
 MSG
     ;;

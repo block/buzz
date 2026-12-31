@@ -1,0 +1,103 @@
+# Optional webhook gateway. Not part of a plain `docker compose up`.
+# Enable it with BUZZ_COMPOSE_WEBHOOKS=true ./run.sh start, or add
+# `-f compose.webhooks.yml` to a manual docker compose command.
+# Setup steps and variables are described in README.md.
+services:
+  relay:
+    environment:
+      # Makes the relay advertise `webhook_gateway_api` in NIP-11 so clients
+      # show the Webhooks page. The gateway must answer at this HTTPS origin.
+      BUZZ_WEBHOOK_GATEWAY_API: https://${BUZZ_WEBHOOK_HOST:?set BUZZ_WEBHOOK_HOST}
+
+  # Creates the gateway's own database and runtime login inside the bundled
+  # Postgres. Safe to run repeatedly: it also keeps the login password in sync
+  # with BUZZ_WEBHOOK_DB_PASSWORD.
+  webhook-gateway-db-init:
+    image: postgres:17-alpine
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-buzz}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      PGDATABASE: ${POSTGRES_DB:-buzz}
+      GATEWAY_DB: ${BUZZ_WEBHOOK_DB_NAME:-buzz_webhook_gateway}
+      GATEWAY_ROLE: ${BUZZ_WEBHOOK_DB_USER:-buzz_webhook_gateway}
+      GATEWAY_PASSWORD: ${BUZZ_WEBHOOK_DB_PASSWORD:?set BUZZ_WEBHOOK_DB_PASSWORD}
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        psql -X -v ON_ERROR_STOP=1 \
+          -v role="$${GATEWAY_ROLE}" -v db="$${GATEWAY_DB}" -v password="$${GATEWAY_PASSWORD}" <<'SQL'
+        SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'role', :'password')
+          WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'role') \gexec
+        SELECT format('ALTER ROLE %I LOGIN PASSWORD %L', :'role', :'password') \gexec
+        SELECT format('CREATE DATABASE %I', :'db')
+          WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db') \gexec
+        SQL
+    restart: "no"
+    networks:
+      - buzz-net
+
+  # Applies the gateway schema as the Postgres owner and grants the runtime
+  # login data access. The same image and `--migrate-only` flag the Helm chart's
+  # migration Job uses. Re-running it on an up-to-date database changes nothing.
+  webhook-gateway-migrate:
+    image: ${BUZZ_WEBHOOK_GATEWAY_IMAGE:?set BUZZ_WEBHOOK_GATEWAY_IMAGE}
+    command: ["--migrate-only"]
+    depends_on:
+      webhook-gateway-db-init:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-buzz}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${BUZZ_WEBHOOK_DB_NAME:-buzz_webhook_gateway}
+      BUZZ_WEBHOOK_RUNTIME_DATABASE_ROLE: ${BUZZ_WEBHOOK_DB_USER:-buzz_webhook_gateway}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    networks:
+      - buzz-net
+
+  webhook-gateway:
+    image: ${BUZZ_WEBHOOK_GATEWAY_IMAGE:?set BUZZ_WEBHOOK_GATEWAY_IMAGE}
+    depends_on:
+      webhook-gateway-migrate:
+        condition: service_completed_successfully
+    # Listed explicitly instead of env_file so relay-only secrets stay out of this container.
+    environment:
+      DATABASE_URL: postgres://${BUZZ_WEBHOOK_DB_USER:-buzz_webhook_gateway}:${BUZZ_WEBHOOK_DB_PASSWORD:?set BUZZ_WEBHOOK_DB_PASSWORD}@postgres:5432/${BUZZ_WEBHOOK_DB_NAME:-buzz_webhook_gateway}
+      BUZZ_WEBHOOK_SIGNING_KEY: ${BUZZ_WEBHOOK_SIGNING_KEY:?set BUZZ_WEBHOOK_SIGNING_KEY}
+      BUZZ_WEBHOOK_SECRET_KEYRING: ${BUZZ_WEBHOOK_SECRET_KEYRING:?set BUZZ_WEBHOOK_SECRET_KEYRING}
+      # Owner API origin -> the community relay host it manages.
+      BUZZ_WEBHOOK_MANAGEMENT_ORIGINS: '{"https://${BUZZ_WEBHOOK_HOST:?set BUZZ_WEBHOOK_HOST}":"${BUZZ_DOMAIN:?set BUZZ_DOMAIN}"}'
+      # Providers deliver to https://<BUZZ_WEBHOOK_HOST>/v1/webhooks/<integration id>.
+      BUZZ_WEBHOOK_PUBLIC_HOST: ${BUZZ_WEBHOOK_HOST:?set BUZZ_WEBHOOK_HOST}
+      BUZZ_WEBHOOK_LISTEN_ADDR: 0.0.0.0:8080
+      BUZZ_WEBHOOK_PRIVATE_ADDR: 0.0.0.0:8081
+      RUST_LOG: ${BUZZ_WEBHOOK_RUST_LOG:-info}
+    # Loopback only, for a reverse proxy running on the host. With compose.caddy.yml,
+    # Caddy reaches the gateway over the Compose network instead.
+    ports:
+      - "127.0.0.1:${BUZZ_WEBHOOK_HTTP_PORT:-8480}:8080"
+    # Probe /_readiness on the private listener over /dev/tcp; the image has bash but no curl.
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -ec 'exec 3<>/dev/tcp/127.0.0.1/8081; printf \"GET /_readiness HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n\" >&3; grep -q \"200 OK\" <&3'",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    networks:
+      - buzz-net
