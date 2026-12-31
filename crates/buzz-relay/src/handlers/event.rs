@@ -1115,7 +1115,11 @@ async fn notify_offline_agent_mentions(
 ) {
     use nostr::PublicKey;
 
-    let bots = match state.db.get_bot_members(Scope::Community(tenant.community())).await {
+    let bots = match state
+        .db
+        .get_bot_members(Scope::Community(tenant.community()))
+        .await
+    {
         Ok(bots) => bots,
         Err(e) => {
             warn!(channel = %channel_id, error = %e, "offline-mention: bot lookup failed");
@@ -1169,15 +1173,14 @@ async fn notify_offline_agent_mentions(
             "agent_name": name,
             "message": format!("{name} is offline and may not see this mention."),
         });
-        if let Err(e) =
-            crate::handlers::side_effects::emit_system_message(
-                tenant,
-                state,
-                channel_id,
-                content,
-                chrono::Utc::now(),
-            )
-                .await
+        if let Err(e) = crate::handlers::side_effects::emit_system_message(
+            tenant,
+            state,
+            channel_id,
+            content,
+            chrono::Utc::now(),
+        )
+        .await
         {
             // Emit failure must not fail the original message (already accepted).
             warn!(channel = %channel_id, error = %e, "offline-mention: system notice emit failed");
