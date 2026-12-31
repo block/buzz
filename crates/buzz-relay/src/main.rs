@@ -1,6 +1,8 @@
 // Test code may use the production bans in clippy.toml.
 #![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
 
+mod workflow_cron;
+
 use std::sync::Arc;
 
 use tracing::{error, info, warn};
@@ -1186,10 +1188,6 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     let action_sink = Arc::new(buzz_relay::workflow_sink::RelayActionSink::new(&state));
     workflow_engine.set_action_sink(action_sink);
 
-    // Start the cron loop AFTER the action sink is wired.
-    let wf_cron = Arc::clone(&workflow_engine);
-    tokio::spawn(async move { wf_cron.run().await });
-
     // Ephemeral channel reaper — archives channels whose TTL deadline has passed.
     // Runs every 60s, matching the workflow cron loop pattern. The SQL UPDATE
     // uses `archived_at IS NULL` as a guard, so concurrent runs from multiple
@@ -1584,7 +1582,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Data backfills (docs/data-backfills.md). Registration and, in automatic
     // mode, the readiness gate are settled before the health listener binds,
     // so a required backfill never has a ready interval.
-    let backfill_cancel = CancellationToken::new();
+    let drain_started = CancellationToken::new();
     let backfill_worker = {
         let backfills = buzz_relay::backfill::Backfills::prepare(
             &state.db,
@@ -1596,8 +1594,14 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
             error!("Backfill startup failed: {e:#}");
             anyhow::anyhow!("Backfill startup failed: {e:#}")
         })?;
-        tokio::spawn(backfills.run(backfill_cancel.child_token()))
+        tokio::spawn(backfills.run(drain_started.child_token()))
     };
+
+    // Reuse the engine with its action sink and interval anchors on every restart.
+    let workflow_cron = tokio::spawn(workflow_cron::supervise(
+        async move |cancel| workflow_engine.run_until_cancelled(cancel).await,
+        drain_started.child_token(),
+    ));
 
     let router = build_router(Arc::clone(&state));
     let health_router = build_health_router(Arc::clone(&state));
@@ -1726,9 +1730,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         Arc::clone(&state),
         jwks_refresh_cancel,
         jwks_refresh_handle,
-        backfill_cancel.clone(),
+        drain_started.clone(),
     )
     .await;
+    drain_started.cancel();
     outbox_shutdown.cancel();
     let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
     state.push_cancel.cancel();
@@ -1745,7 +1750,10 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // Each worker releases the items it has not started and finishes the rest
     // before their leases end. Join them all by the one deadline; a worker
     // still running at it is aborted, and its leases expire on their own.
-    join_workers(outbox_workers, outbox_drain_deadline).await;
+    // Give a claimed workflow fire the same bounded window to reach dispatch.
+    let mut workers = outbox_workers;
+    workers.push(("workflow cron", workflow_cron));
+    join_workers(workers, outbox_drain_deadline).await;
     if let Some(handle) = scheduled_release_worker {
         match tokio::time::timeout(std::time::Duration::from_secs(10), handle).await {
             Ok(Ok(())) => {}
@@ -1764,10 +1772,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     state.community_revalidator_cancel.cancel();
     concurrency_limits_cancel.cancel();
-    // The shutdown handler cancelled the backfill worker when draining
-    // began (this covers any other exit path); wait for it to give its
-    // claim back so another relay takes over at once.
-    backfill_cancel.cancel();
+    // Wait for the backfill worker to give its claim back so another relay takes over.
     match tokio::time::timeout(std::time::Duration::from_secs(5), backfill_worker).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%error, "backfill worker ended abnormally"),
@@ -2397,7 +2402,7 @@ async fn serve(
     state: Arc<AppState>,
     jwks_refresh_cancel: CancellationToken,
     jwks_refresh_handle: Option<tokio::task::JoinHandle<()>>,
-    shutdown_backfills: CancellationToken,
+    drain_started: CancellationToken,
 ) -> anyhow::Result<()> {
     let config = &state.config;
 
@@ -2446,9 +2451,8 @@ async fn serve(
     let shutdown_handle = tokio::spawn(async move {
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
-        // Stop claiming and running backfill batches while the pod drains.
-        // An in-flight batch rolls back.
-        shutdown_backfills.cancel();
+        // Stop workflow cron and roll back any in-flight backfill batch.
+        drain_started.cancel();
         info!("Shutdown signal received — readiness now returns 503");
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
