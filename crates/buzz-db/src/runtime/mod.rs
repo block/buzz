@@ -378,7 +378,11 @@ impl ReadSession {
     /// the degraded follow-up can only observe *more* than the proof-time
     /// snapshot, never less — fresher aux rows, the same failure semantics
     /// as a request that routed to the writer to begin with.
-    #[datastore_span(name = "read_session_query_events", system = "postgresql")]
+    #[datastore_span(
+        name = "read_session_query_events",
+        system = "postgresql",
+        shape = crate::query_shape::EventQueryShape(q)
+    )]
     pub async fn query_events(&mut self, q: &EventQuery) -> Result<Vec<StoredEvent>> {
         let degraded = match &mut self.inner {
             ReadSessionInner::Replica { tx, writer } => {
@@ -2952,6 +2956,114 @@ mod span_route_tests {
         db.fence().force_open_for_tests(chrono::Utc::now());
         db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(5)));
         db
+    }
+
+    /// Every production read of an `EventQuery` or a search exports the shape
+    /// of its own query. Each call here fails or returns before it needs a
+    /// connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn reads_export_their_query_shape() {
+        let db = unreachable_db(unresponsive_reader_pool().await).await;
+        let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
+        let mut query = crate::EventQuery::for_community(community);
+        query.kinds = Some(vec![1]);
+        query.before_id = Some(vec![0; 32]);
+        // Not the query's scope, so each read refuses it.
+        let wrong = || crate::Scope::Home(community);
+        let mut session = super::ReadSession {
+            inner: super::ReadSessionInner::Writer(db.pool.clone()),
+        };
+        let search = crate::search::SearchStore::from_pool(db.pool.clone());
+        let search_query = crate::search::SearchQuery {
+            community,
+            q: String::new(),
+            channel_scope: crate::search::ChannelScope::Any,
+            kinds: Some(vec![1]),
+            authors: None,
+            since: None,
+            until: None,
+            page: 1,
+            per_page: 1,
+            mode: crate::search::SearchMode::FullText,
+            sort: crate::search::SearchSort::Newest,
+            from: None,
+            has: Vec::new(),
+        };
+        let ((), fields) = named_records(async {
+            let now = std::time::Instant::now();
+            let q = &query;
+            assert!(db.query_events(wrong(), q).await.is_err());
+            assert!(db.query_events_for_event_write(wrong(), q).await.is_err());
+            assert!(db.query_events_for_maintenance(wrong(), q).await.is_err());
+            assert!(db.query_events_routed(wrong(), "test", q).await.is_err());
+            assert!(db
+                .query_events_routed_bounded(wrong(), "test", q)
+                .await
+                .is_err());
+            assert!(db
+                .query_events_live_history(wrong(), "test", q, now)
+                .await
+                .is_err());
+            assert!(db.count_events(wrong(), q).await.is_err());
+            assert!(db.count_events_routed(wrong(), "test", q).await.is_err());
+            assert!(session.query_events(q).await.is_err());
+            // An invalid timestamp and an empty batch, so neither reads.
+            let hits = [([0; 32], -1); 11];
+            assert!(db
+                .get_events_by_ids_at_routed(wrong(), "test", &hits)
+                .await
+                .is_err());
+            assert!(db.get_events_by_ids(wrong(), &[]).await.is_ok());
+            assert!(search.search(&search_query).await.is_ok());
+            assert!(search
+                .search_profile_names(community, "", None, 1, 1)
+                .await
+                .is_ok());
+        })
+        .await;
+        for span in [
+            "query_events",
+            "query_events_for_event_write",
+            "query_events_for_maintenance",
+            "query_events_routed",
+            "query_events_routed_bounded",
+            "query_events_live_history",
+            "read_session_query_events",
+        ] {
+            assert_eq!(
+                fields.once(span, "db.query.shape"),
+                Some("kinds=1 before_id limit=<=100"),
+                "{span}"
+            );
+        }
+        for (span, shape) in [
+            ("count_events", "kinds=1"),
+            ("count_events_routed", "kinds=1"),
+            ("get_events_by_ids_at_routed", "ids=<=100"),
+            ("get_events_by_ids", "ids=0"),
+        ] {
+            assert_eq!(fields.once(span, "db.query.shape"), Some(shape), "{span}");
+        }
+        assert_eq!(
+            fields.once("search", "db.query.shape"),
+            Some("kinds=1 mode=FullText sort=Newest words=0 page=1 limit=1")
+        );
+        assert_eq!(
+            fields.once("search_profile_names", "db.query.shape"),
+            Some("words=0 verified=false page=1 limit=1")
+        );
+
+        let reader = crate::git_visibility::Reader {
+            pubkey: [7; 32],
+            channel_ids: None,
+        };
+        let (result, fields) =
+            named_records(search.search_git_visible(&search_query, reader)).await;
+        assert!(result.is_ok());
+        assert_eq!(
+            fields.once("search", "db.query.shape"),
+            Some("kinds=1 mode=FullText sort=Newest words=0 git_reader page=1 limit=1")
+        );
     }
 
     /// A production routed read dropped while it waits on its reader

@@ -61,6 +61,16 @@ async fn slow_operation(delay: std::time::Duration) -> Result<(), TestError> {
     Err(TestError::Direct(DIRECT_ERROR))
 }
 
+/// A read whose argument carries a secret and whose shape does not.
+#[datastore_span(
+    name = "shaped_operation",
+    system = "postgresql",
+    shape = format_args!("ids={}", ids.len())
+)]
+async fn shaped_operation(ids: &[&str], delay: std::time::Duration) {
+    tokio::time::sleep(delay).await;
+}
+
 /// A Postgres error whose message, detail-like text, code and constraint are
 /// all under test control.
 #[derive(Debug, thiserror::Error)]
@@ -347,6 +357,43 @@ async fn slow_operation_logging_is_guarded_sampled_and_redacted() {
         "only message and fixed safe fields are logged"
     );
     assert!(!format!("{fields:?}").contains(DIRECT_ERROR));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn slow_operation_logs_its_shape_without_the_arguments() {
+    let capture = EventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+    shaped_operation(&[BOUND_VALUE; 3], std::time::Duration::from_millis(510)).await;
+
+    let events = capture.0.lock().expect("capture lock");
+    assert_eq!(events.len(), 1, "{:?}", events.len());
+    let fields = &events[0].0;
+    assert_eq!(
+        fields.get("db.query.shape").map(String::as_str),
+        Some("ids=3")
+    );
+    assert_eq!(
+        fields.get("operation").map(String::as_str),
+        Some("shaped_operation")
+    );
+    assert_eq!(fields.len(), 5, "{fields:?}");
+    assert!(!format!("{fields:?}").contains(BOUND_VALUE));
+}
+
+/// Every read carries its shape, not only slow ones, so a trace of a read
+/// dropped before it finished still names it.
+#[test]
+fn a_dropped_operation_still_exports_its_shape() {
+    let spans = exported_spans(|| async {
+        let read = shaped_operation(&[BOUND_VALUE; 2], std::time::Duration::from_secs(60));
+        let timeout = std::time::Duration::from_millis(1);
+        assert!(tokio::time::timeout(timeout, read).await.is_err());
+    });
+    assert_eq!(spans.len(), 1);
+    assert_eq!(attributes(&spans[0])["db.query.shape"], "ids=2");
+    assert!(!format!("{:?}", spans[0]).contains(BOUND_VALUE));
 }
 
 #[test]

@@ -5,6 +5,7 @@ use buzz_datastore_tracing::datastore_span;
 use chrono::{DateTime, Utc};
 use sqlx::{PgConnection, QueryBuilder};
 
+use crate::query_shape::Count;
 use crate::{Db, DbError, Result, RouteDecision, RoutePredicate, Scope};
 
 const MAX_BATCH: usize = 500;
@@ -93,7 +94,11 @@ impl Db {
     ///
     /// Scope: any community scope (hydration by event id). The caller passes
     /// the most specific scope it knows; this is a remaining cross-scope query.
-    #[datastore_span(name = "get_events_by_ids_at_routed", system = "postgresql")]
+    #[datastore_span(
+        name = "get_events_by_ids_at_routed",
+        system = "postgresql",
+        shape = format_args!("ids={}", Count(hits.len()))
+    )]
     pub async fn get_events_by_ids_at_routed(
         &self,
         scope: Scope,

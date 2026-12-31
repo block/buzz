@@ -16,6 +16,7 @@ use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
 use buzz_core::CommunityId;
 use buzz_datastore_tracing::datastore_span;
 
+use crate::query_shape::{Count, SearchQueryShape, Words};
 use crate::{DbConfig, DbPoolStats, Result};
 
 pub mod cancel;
@@ -140,7 +141,7 @@ impl SearchStore {
                 Ok(_) | Err(_) => {}
             }
         }
-        search(self.primary_pool(), query, Some(reader)).await
+        search(self.primary_pool(), query, Some(&reader)).await
     }
 
     fn primary_pool(&self) -> &PgPool {
@@ -591,11 +592,16 @@ pub fn normalized_search_text(q: &str) -> Option<String> {
 }
 
 /// Implements [`SearchStore::search`].
-#[datastore_span(name = "search", system = "postgresql", pool = "search")]
+#[datastore_span(
+    name = "search",
+    system = "postgresql",
+    pool = "search",
+    shape = SearchQueryShape { query, git_reader: git_reader.is_some() }
+)]
 pub(crate) async fn search(
     pool: &PgPool,
     query: &SearchQuery,
-    git_reader: Option<crate::git_visibility::Reader>,
+    git_reader: Option<&crate::git_visibility::Reader>,
 ) -> Result<SearchResult> {
     let profile_only = query.kinds.as_deref() == Some(&[0][..]);
     let Some(search_text) = normalized_search_text(&query.q) else {
@@ -741,7 +747,7 @@ pub(crate) async fn search(
     }
 
     if let Some(reader) = git_reader {
-        crate::git_visibility::push_filter(&mut qb, "events", &reader);
+        crate::git_visibility::push_filter(&mut qb, "events", reader);
     }
 
     if let Some(window) = rank_window {
@@ -804,7 +810,18 @@ fn tier_name(column: &str) -> String {
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
 /// Implements [`SearchStore::search_profile_names`].
-#[datastore_span(name = "search_profile_names", system = "postgresql", pool = "search")]
+#[datastore_span(
+    name = "search_profile_names",
+    system = "postgresql",
+    pool = "search",
+    shape = format_args!(
+        "words={} verified={} page={} limit={}",
+        Words(q),
+        verified_by.is_some(),
+        Count(page.clamp(1, PAGE_MAX) as usize),
+        Count(per_page.clamp(1, PROFILE_NAMES_PER_PAGE_MAX) as usize)
+    )
+)]
 pub(crate) async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,
