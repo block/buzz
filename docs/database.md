@@ -66,7 +66,32 @@ cross-store call; `crates/buzz-db/tests/control_plane_source.rs` lists those
 places by function or const and by number of references, and a new entry needs
 a reason a reviewer accepts. The test reads string literals, `include_str!`
 files and paths, so SQL kept in its own file counts. Moved so far:
-`relay_operators` and `relay_operator_audit`.
+`relay_operators` and `relay_operator_audit` (the operator roster),
+`operator_listener_pubkeys` and `operator_listener_outbox` (operator-listener
+registrations and deliveries), and `storage_accounting_snapshots` and
+`storage_taxonomy_sweeps` (the storage-accounting handoff and the taxonomy
+sweep record). The storage-accounting worker's leader lock is a session
+advisory lock on its own connection, so it stays with the other leader locks
+on `Db`, not on `ControlPlane`.
+
+One cross-store write remains by design for now: an event insert enqueues its
+operator-listener deliveries in the same tenant transaction as the event
+(`operator_listener::enqueue_mentions_in_transaction`). The guard test pins its
+two callers.
+
+Also moved: the NIP-FI replay and disconnect store (`nip_fi_command_replays`,
+`nip_fi_disconnects`), the community issuer bindings
+(`community_nip_fi_issuers`), the policy-change receipts
+(`community_auth_upgrades`), the admin-action state (`relay_admin_actions`),
+and `product_feedback`. Only their fleet-keyed calls are `ControlPlane`
+methods: replay claims and pruning, binding reads and the bulk bind, receipt
+lookup, action leases and recovery, and the operator report and feedback reads.
+A writer that changes one of these rows together with a community's rows in one
+transaction stays on `Db` as a known cross-scope write: the per-community
+issuer bind and unbind, the community-creation issuer insert, the policy change
+that writes a receipt with the community row, and the report claim, finalize,
+cancel, reopen and enforcement steps that write an action with moderation or
+membership rows.
 
 ## Rules for changes now
 

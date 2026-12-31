@@ -1,4 +1,5 @@
-//! Operator-global NIP-FI command replay seen-set and durable disconnect store.
+//! Operator-global NIP-FI command replay seen-set and durable disconnect store,
+//! on the control-plane store ([`crate::ControlPlane`]).
 //!
 //! Replaces the Redis command replay / deny persistence (`ACCEPT_SCRIPT`) so
 //! disconnect durability lives in PostgreSQL while Redis carries cross-pod
@@ -6,7 +7,7 @@
 //!
 //! ## Lock ordering
 //!
-//! Every write in [`Db::claim_nip_fi_disconnect`] acquires:
+//! Every write in [`crate::ControlPlane::claim_nip_fi_disconnect`] acquires:
 //! 1. Exclusive per-`(mode, issuer)` advisory lock ([`lock_nip_fi_issuer`]),
 //! 2. Exclusive per-`(mode, issuer, target)` advisory lock
 //!    ([`lock_nip_fi_target_exclusive`]).
@@ -139,7 +140,7 @@ pub struct NipFiCommandClaim<'a> {
     pub max_connection_lifetime_secs: i64,
 }
 
-/// Outcome of [`Db::claim_nip_fi_disconnect`].
+/// Outcome of [`crate::ControlPlane::claim_nip_fi_disconnect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NipFiClaimOutcome {
     /// `(mode, issuer, jti)` was newly claimed and any active disconnect persisted.
@@ -333,7 +334,9 @@ impl Db {
         let (_, secs, nanos) = storage_clock_now_on(&mut conn).await?;
         Ok((secs, nanos))
     }
+}
 
+impl crate::ControlPlane {
     /// Atomically check command replay, demote expired active entries, enforce
     /// active per-issuer capacity, merge or insert an active disconnect row,
     /// and claim `(mode, issuer, jti)` in one transaction.
@@ -911,7 +914,8 @@ mod postgres_tests {
             Some(now_secs - 10),
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c1)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c1)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -919,13 +923,15 @@ mod postgres_tests {
 
         // Replay in same mode is refused; shadow mode has disjoint namespace.
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c1)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c1)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Replay
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Shadow, &c1)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Shadow, &c1)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -934,12 +940,14 @@ mod postgres_tests {
         // 2a. Active merge: later cutoff + shorter until keeps max(until) and max(cutoff).
         let c2 = claim(issuer, "jti-2", target, now_secs + 60, 0, Some(now_secs));
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         let denies = db
+            .control_plane()
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
             .await
             .unwrap();
@@ -959,12 +967,14 @@ mod postgres_tests {
             Some(now_secs - 30),
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2b)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c2b)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         let denies = db
+            .control_plane()
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
             .await
             .unwrap();
@@ -979,18 +989,21 @@ mod postgres_tests {
         let mut past = claim(issuer, "jti-past", target, now_secs - 5, 0, None);
         past.active_capacity = 1; // already at active cap (1)
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Replay
         );
         let denies = db
+            .control_plane()
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
             .await
             .unwrap();
@@ -1019,13 +1032,15 @@ mod postgres_tests {
         let mut neg_past = claim(neg_issuer, "jti-past-neg", target, -100, 0, None);
         neg_past.active_capacity = 1;
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &neg_past)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Replay
@@ -1040,7 +1055,8 @@ mod postgres_tests {
             None,
         );
         assert!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &overflow_active)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &overflow_active)
                 .await
                 .is_err(),
             "active until_secs above MAX_NIP_FI_TIMESTAMP_SECS must fail validation"
@@ -1049,7 +1065,8 @@ mod postgres_tests {
         // 4a. Active whole-key merge widens active row to whole key.
         let c3 = claim(issuer, "jti-3", target, now_secs + 90, 0, None);
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c3)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c3)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -1064,12 +1081,14 @@ mod postgres_tests {
             Some(now_secs + 50),
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c4)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c4)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         let denies = db
+            .control_plane()
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
             .await
             .unwrap();
@@ -1085,14 +1104,16 @@ mod postgres_tests {
         let mut capped = claim(issuer, "jti-cap", other, now_secs + 120, 0, None);
         capped.active_capacity = 1;
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &capped)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &capped)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Full
         );
         capped.active_capacity = 2;
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &capped)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &capped)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -1100,7 +1121,8 @@ mod postgres_tests {
         let mut other_iss = claim(issuer_b, "jti-b", other, now_secs + 120, 0, None);
         other_iss.active_capacity = 1;
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &other_iss)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &other_iss)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -1129,12 +1151,14 @@ mod postgres_tests {
             Some(now_secs - 2),
         );
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &fresh_cutoff)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &fresh_cutoff)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
         );
         let denies = db
+            .control_plane()
             .load_active_nip_fi_denies(NipFiDisconnectMode::Enforce, issuer, now_secs, 0)
             .await
             .unwrap();
@@ -1165,7 +1189,8 @@ mod postgres_tests {
         let mut past_cap = claim(issuer, "jti-past-cap", [0x55; 32], now_secs - 5, 0, None);
         past_cap.retained_capacity = 2;
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Full
@@ -1186,7 +1211,8 @@ mod postgres_tests {
         .await
         .unwrap();
         assert_eq!(
-            db.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
+            db.control_plane()
+                .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &past_cap)
                 .await
                 .unwrap(),
             NipFiClaimOutcome::Claimed
@@ -1212,6 +1238,7 @@ mod postgres_tests {
                 None,
             );
             db_wait
+                .control_plane()
                 .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &short_lived)
                 .await
         });
@@ -1265,7 +1292,8 @@ mod postgres_tests {
                     None,
                 );
                 c.active_capacity = 2;
-                db_c.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
+                db_c.control_plane()
+                    .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
                     .await
                     .unwrap()
             }));
@@ -1308,7 +1336,8 @@ mod postgres_tests {
                     None,
                 );
                 c.retained_capacity = 2;
-                db_c.claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
+                db_c.control_plane()
+                    .claim_nip_fi_disconnect(NipFiDisconnectMode::Enforce, &c)
                     .await
                     .unwrap()
             }));
@@ -1446,7 +1475,11 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
-        let pruned_replays = db.prune_expired_nip_fi_command_replays(100).await.unwrap();
+        let pruned_replays = db
+            .control_plane()
+            .prune_expired_nip_fi_command_replays(100)
+            .await
+            .unwrap();
         assert!(pruned_replays >= 1);
 
         let expected_inactive: i64 =
@@ -1460,7 +1493,11 @@ mod postgres_tests {
             .execute(&pool)
             .await
             .unwrap();
-        let pruned_disconnects = db.prune_expired_nip_fi_disconnects(100).await.unwrap();
+        let pruned_disconnects = db
+            .control_plane()
+            .prune_expired_nip_fi_disconnects(100)
+            .await
+            .unwrap();
         assert_eq!(pruned_disconnects, expected_inactive as u64);
     }
 }

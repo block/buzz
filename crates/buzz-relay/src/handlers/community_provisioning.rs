@@ -451,7 +451,8 @@ pub async fn verify_reserved_hosts_unbound(
     policy: &buzz_auth::ProvisionBindingPolicy,
 ) -> Result<(), ReservedHostsError> {
     let bound = db
-        .nip_fi_bound_hosts(Scope::Fleet, &policy.reserved_hosts())
+        .control_plane()
+        .nip_fi_bound_hosts(&policy.reserved_hosts())
         .await
         .map_err(ReservedHostsError::Check)?;
     if bound.is_empty() {

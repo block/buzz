@@ -4,7 +4,6 @@ use crate::{nip_fi_config::CommunitySource, state::AppState};
 use buzz_auth::VerifiedAssertion;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::verified_profiles::{ProfileAdmission, ProfilePolicy};
-use buzz_db::Scope;
 use std::sync::Arc;
 
 /// Policies that may publish: none without a stable relay key or NIP-FI
@@ -131,7 +130,8 @@ pub(crate) async fn discovery(
                 .is_some_and(|binding| binding.authorizes(&policy.issuer)),
             CommunitySource::Database => state
                 .db
-                .lookup_nip_fi_binding_by_host(Scope::Fleet, tenant.host())
+                .control_plane()
+                .lookup_nip_fi_binding_by_host(tenant.host())
                 .await
                 .ok()
                 .flatten()

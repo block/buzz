@@ -95,6 +95,8 @@ pub struct Mention {
     pub item: String,
     /// The literal's text, or the path segment's identifier.
     pub text: String,
+    /// The mention is a name inside a `use` declaration, not a path in code.
+    pub import: bool,
 }
 
 impl Mention {
@@ -171,6 +173,11 @@ pub struct Scan {
     pub sites: Vec<Site>,
     /// Every literal and path segment in production code (see [`Mention`]).
     pub mentions: Vec<Mention>,
+    /// The last segment of every qualified path (two or more segments) that
+    /// is the callee of a call expression, as a [`Mention`]. Every one also
+    /// appears in `mentions`, so a path in `mentions` with no entry here is
+    /// used as a value, not called.
+    pub calls: Vec<Mention>,
     pub annotations: Vec<Annotation>,
     /// Problems with the source itself: unreadable files, malformed
     /// annotations.
@@ -209,9 +216,11 @@ pub fn scan(lib: &Path) -> Scan {
         };
         let mut walker = Walker {
             file: file.clone(),
+            in_use: false,
             dirs: vec![dir],
             sites: Vec::new(),
             mentions: Vec::new(),
+            calls: Vec::new(),
             items: Vec::new(),
             spans: Vec::new(),
             tests: Vec::new(),
@@ -231,6 +240,7 @@ pub fn scan(lib: &Path) -> Scan {
             .extend(annotations(&file, &text, &walker, &mut scan.errors));
         scan.sites.extend(walker.sites);
         scan.mentions.extend(walker.mentions);
+        scan.calls.extend(walker.calls);
         scan.errors.extend(walker.errors);
         queue.extend(walker.modules);
         executed.extend(walker.executed);
@@ -285,10 +295,13 @@ struct Range {
 
 struct Walker {
     file: PathBuf,
+    /// The walk is inside a `use` declaration.
+    in_use: bool,
     /// Directories that `mod x;` resolves against, innermost last.
     dirs: Vec<PathBuf>,
     sites: Vec<Site>,
     mentions: Vec<Mention>,
+    calls: Vec<Mention>,
     /// The names of the functions, consts and statics being visited,
     /// innermost last.
     items: Vec<String>,
@@ -406,6 +419,7 @@ impl Walker {
             line: span.start().line,
             item: self.items.last().cloned().unwrap_or_default(),
             text,
+            import: self.in_use,
         });
     }
 
@@ -581,6 +595,7 @@ impl Walker {
         if self.fragment > 0 && !executed {
             return;
         }
+        let tokens_again = tokens.clone();
         match concat_text(tokens) {
             Concat::Text(text) if executed => {
                 self.mention(span, text.clone());
@@ -588,6 +603,12 @@ impl Walker {
             }
             Concat::Text(text) => self.literal(span, text),
             Concat::Mixed(first) => {
+                // The literals still name tables, so count them as mentions.
+                let mut literals = Vec::new();
+                string_literals(tokens_again, &mut literals);
+                for (span, text) in literals {
+                    self.mention(span, text);
+                }
                 if executed || first.as_deref().is_some_and(is_sql) {
                     self.site(
                         span,
@@ -966,6 +987,15 @@ impl<'ast> Visit<'ast> for Walker {
                 .map(|segment| segment.ident.to_string())
                 .collect();
             let last = segments.last().map(String::as_str);
+            if let (true, Some(name)) = (segments.len() > 1, path.path.segments.last()) {
+                self.calls.push(Mention {
+                    file: self.file.clone(),
+                    line: name.ident.span().start().line,
+                    item: self.items.last().cloned().unwrap_or_default(),
+                    text: name.ident.to_string(),
+                    import: false,
+                });
+            }
             // The text a `sqlx` query call sends is SQL whatever it looks
             // like.
             let executes = segments.first().is_some_and(|first| first == "sqlx")
@@ -1024,7 +1054,9 @@ impl<'ast> Visit<'ast> for Walker {
                 span.start().line,
             ));
         }
+        self.in_use = true;
         visit::visit_item_use(self, item);
+        self.in_use = false;
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
@@ -1279,6 +1311,24 @@ fn concat_text(tokens: TokenStream) -> Concat {
         Concat::Text(texts.into_iter().flatten().collect())
     } else {
         Concat::Mixed(texts.into_iter().next().flatten())
+    }
+}
+
+/// The string literals in `tokens`, including those inside groups.
+fn string_literals(tokens: TokenStream, out: &mut Vec<(Span, String)>) {
+    for token in tokens {
+        match token {
+            TokenTree::Literal(literal) => {
+                let span = literal.span();
+                if let Ok(text) =
+                    syn::parse2::<LitStr>(TokenStream::from(TokenTree::Literal(literal)))
+                {
+                    out.push((span, text.value()));
+                }
+            }
+            TokenTree::Group(group) => string_literals(group.stream(), out),
+            _ => {}
+        }
     }
 }
 
@@ -2070,12 +2120,101 @@ mod tests {
     }
 
     #[test]
+    fn calls_record_only_qualified_callees_not_values() {
+        let tree = Tree::new(
+            "calls",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "fn f() { crate::store::go(); }\n",
+                    "fn g() { let _ = crate::store::go; }\n",
+                    "fn h() { let go = crate::store::go; go(); local(); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let at = |mentions: &[Mention]| -> Vec<(usize, String)> {
+            mentions
+                .iter()
+                .filter(|mention| mention.names("go"))
+                .map(|mention| (mention.line, mention.item.clone()))
+                .collect()
+        };
+        assert_eq!(at(&scan.calls), [(1, "f".to_owned())]);
+        assert_eq!(
+            at(&scan.mentions),
+            [
+                (1, "f".to_owned()),
+                (2, "g".to_owned()),
+                (3, "h".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mixed_concat_records_its_literals_as_mentions() {
+        let tree = Tree::new(
+            "mixed-concat",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "macro_rules! fence { () => { \"\" }; }\n",
+                    "fn f() -> String { concat!(\"SELECT 1 FROM moved \", fence!()).into() }\n",
+                    "const Q: &str = concat!(\"SELECT 1 FROM moved\", fence!(), \" WHERE x\");\n",
+                    "fn g() { let _ = sqlx::query(concat!(\"DELETE FROM moved\", fence!())); }\n",
+                    "fn h() { let _ = concat!(\"no table\", fence!()); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        let lines: Vec<(usize, String)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("moved"))
+            .map(|mention| (mention.line, mention.item.clone()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (2, "f".to_owned()),
+                (3, "Q".to_owned()),
+                (4, "g".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mention_inside_a_use_declaration_is_marked_as_an_import() {
+        let tree = Tree::new(
+            "import",
+            &[(
+                "src/lib.rs",
+                concat!(
+                    "use crate::store::moved::go;\n",
+                    "fn f() { go(); crate::store::moved::go(); }\n",
+                ),
+            )],
+        );
+        let scan = tree.scan();
+        assert!(scan.errors.is_empty(), "{:?}", scan.errors);
+        let lines: Vec<(usize, bool)> = scan
+            .mentions
+            .iter()
+            .filter(|mention| mention.names("moved"))
+            .map(|mention| (mention.line, mention.import))
+            .collect();
+        assert_eq!(lines, [(1, true), (2, false)]);
+    }
+
+    #[test]
     fn a_mention_names_whole_identifiers_only() {
         let mention = |text: &str| Mention {
             file: PathBuf::new(),
             line: 1,
             item: String::new(),
             text: text.to_owned(),
+            import: false,
         };
         assert!(mention("DELETE FROM moved WHERE").names("moved"));
         assert!(mention("\"moved\" =>").names("moved"));

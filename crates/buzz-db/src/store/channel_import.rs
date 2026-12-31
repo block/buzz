@@ -20,7 +20,6 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::event::{extract_d_tag, extract_not_before};
-use crate::store::nip_fi_disconnect::lock_nip_fi_targets_shared;
 use crate::store::scheduled_send::{self, NipFiAdmissionContext};
 use crate::{CommunityTx, Db, DbError, NipFiDisconnectMode, Result, Scope, WriteScope};
 
@@ -442,7 +441,7 @@ async fn enforce_nip_fi_in_transaction(
     if auth.nip_fi_modes.is_empty() {
         return Ok(());
     }
-    lock_nip_fi_targets_shared(
+    crate::store::nip_fi_disconnect::lock_nip_fi_targets_shared(
         tx.conn(),
         auth.nip_fi_modes,
         fi.issuer,

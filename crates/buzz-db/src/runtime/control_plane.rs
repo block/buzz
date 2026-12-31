@@ -20,21 +20,42 @@ use crate::Db;
 /// same database. [`Db::control_plane`] is the one place that would build it
 /// from a different pool.
 ///
-/// Tables moved here so far: `relay_operators` and `relay_operator_audit`
-/// (the operator roster and its audit trail). The rest of the operator-global
-/// tables move in later steps. `crates/buzz-db/tests/control_plane_source.rs`
-/// lists the tenant code that still touches a moved table.
+/// Tables moved here so far: the operator roster (`relay_operators`,
+/// `relay_operator_audit`), the operator-listener registrations and delivery
+/// outbox (`operator_listener_pubkeys`, `operator_listener_outbox`), and the
+/// storage-accounting handoff (`storage_accounting_snapshots`,
+/// `storage_taxonomy_sweeps`). The rest of the operator-global tables move in
+/// later steps. `crates/buzz-db/tests/control_plane_source.rs` lists the
+/// tenant code that still touches a moved table.
+///
+/// The NIP-FI replay and disconnect store (`nip_fi_command_replays`,
+/// `nip_fi_disconnects`), the community issuer bindings
+/// (`community_nip_fi_issuers`), the policy-change receipts
+/// (`community_auth_upgrades`), the admin-action state (`relay_admin_actions`)
+/// and `product_feedback` also live here. Only their fleet-keyed calls are
+/// methods on this type. A writer that changes one of those rows together with
+/// a community's rows in one transaction stays on [`Db`] as a known
+/// cross-scope write.
+///
+/// Session advisory locks are infrastructure, not control-plane data: they
+/// need a dedicated connection and stay on [`Db`] (see
+/// [`Db::try_lock_session_leader`]).
 #[derive(Clone, Debug)]
 pub struct ControlPlane {
     pub(crate) pool: PgPool,
+}
+
+impl ControlPlane {
+    /// Build the handle from the writer pool of a store that shares it.
+    pub(crate) fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
 }
 
 impl Db {
     /// The control-plane store: operator-global data that no single
     /// community owns. It shares this handle's writer pool.
     pub fn control_plane(&self) -> ControlPlane {
-        ControlPlane {
-            pool: self.pool.clone(),
-        }
+        ControlPlane::new(self.pool.clone())
     }
 }
