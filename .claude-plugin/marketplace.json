@@ -1,0 +1,25 @@
+{
+  "name": "buzz",
+  "description": "Agent skills for Buzz: Buzz CLI, local relay development, and YAML workflows",
+  "owner": {
+    "name": "Block",
+    "url": "https://github.com/block"
+  },
+  "plugins": [
+    {
+      "name": "buzz",
+      "displayName": "Buzz",
+      "source": "./plugins/buzz",
+      "description": "Skills for working with Buzz: the agent-first buzz CLI, local relay development, and YAML workflows.",
+      "category": "development",
+      "keywords": [
+        "buzz",
+        "nostr",
+        "relay",
+        "agents",
+        "cli",
+        "workflows"
+      ]
+    }
+  ]
+}
