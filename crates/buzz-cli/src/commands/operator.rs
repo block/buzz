@@ -1218,6 +1218,38 @@ mod tests {
                 "channel_rename",
                 json!({"community_host": "team.example.org", "channel_id": uuid, "expected_name": "old", "new_name": "new"}),
             ),
+            (
+                vec![
+                    "channel-owner-grant",
+                    "--community-host",
+                    "team.example.org",
+                    "--channel-id",
+                    &uuid,
+                    "--channel-name",
+                    "general",
+                    "--pubkey",
+                    &key,
+                ],
+                "channel_owner_grant",
+                json!({"community_host": "team.example.org", "channel_id": uuid, "channel_name": "general", "pubkey": key}),
+            ),
+            (
+                vec![
+                    "channel-owner-grant",
+                    "--community-host",
+                    "team.example.org",
+                    "--channel-id",
+                    &uuid,
+                    "--channel-name",
+                    "general",
+                    "--pubkey",
+                    &key,
+                    "--reason",
+                    "keeps it running",
+                ],
+                "channel_owner_grant",
+                json!({"community_host": "team.example.org", "channel_id": uuid, "channel_name": "general", "pubkey": key, "reason": "keeps it running"}),
+            ),
         ];
         for (args, kind, expected) in cases {
             let (id, got_kind, got) = propose(&args);

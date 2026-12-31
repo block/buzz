@@ -308,3 +308,81 @@ async fn an_approval_refuses_a_configured_operator() {
     set_signer_mode(&s.state, 2).await;
     assert_eq!(s.refused(&s.intent("general")).await, "target_is_staff");
 }
+
+/// Through the command API: a malformed intent is refused at proposal, and
+/// a grant to either signer is refused at approval, leaving the command
+/// pending with nothing written.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_command_api_refuses_a_signer_as_receiver() {
+    let s = setup("grant_signer", |_| {}).await;
+    set_signer_mode(&s.state, 2).await;
+    let api = |keys: &Keys, step: &'static str, id: Uuid, body: Value| {
+        let (state, signer) = (s.state.clone(), keys.public_key());
+        async move {
+            let body = serde_json::to_vec(&body).expect("body");
+            match step {
+                "propose" => super::super::propose(&state, &signer, id, &body).await,
+                _ => super::super::approve(&state, &signer, id, &body).await,
+            }
+        }
+    };
+
+    let mut malformed = s.intent("general");
+    malformed
+        .as_object_mut()
+        .expect("object")
+        .remove("channel_name");
+    let (status, body) = api(
+        &s.a,
+        "propose",
+        Uuid::new_v4(),
+        json!({ "kind": "channel_owner_grant", "intent": malformed }),
+    )
+    .await
+    .expect_err("malformed");
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::BAD_REQUEST, &json!("invalid_intent"))
+    );
+
+    for signer in [&s.a, &s.b] {
+        let mut intent = s.intent("general");
+        intent["pubkey"] = json!(signer.public_key().to_hex());
+        let id = Uuid::new_v4();
+        let proposed = api(
+            &s.a,
+            "propose",
+            id,
+            json!({ "kind": "channel_owner_grant", "intent": intent }),
+        )
+        .await
+        .expect("propose");
+        assert_eq!(proposed["status"], "pending", "{:?}", proposed.0);
+        let (status, body) = api(&s.b, "approve", id, json!({}))
+            .await
+            .expect_err("a signer never receives");
+        assert_eq!(
+            (status, &body["code"]),
+            (StatusCode::CONFLICT, &json!("target_is_staff"))
+        );
+        let command = s
+            .state
+            .db
+            .control_plane()
+            .get_operator_command(id)
+            .await
+            .expect("read")
+            .expect("command");
+        assert!(command.approved_by.is_none() && command.receipt.is_none());
+    }
+    let written: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(s.community.as_uuid())
+    .bind(s.channel)
+    .fetch_one(s.state.db.pool())
+    .await
+    .expect("count");
+    assert_eq!(written, 0, "nothing was granted");
+}

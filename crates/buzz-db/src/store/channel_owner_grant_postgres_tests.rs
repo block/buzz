@@ -257,30 +257,37 @@ async fn concurrent_copies_of_a_request_grant_once_and_replay() {
     assert_eq!(f.notices(channel).await.len(), 1);
 }
 
-/// A receiver appointed to staff while the grant waits for the channel lock,
-/// after any check the route made, is refused: the grant reads the roster
-/// under the appointment lock in its own transaction.
+/// An appointment that holds the roster lock when the grant starts refuses
+/// it: the grant waits for the roster lock before any channel lock, then
+/// reads the roster the appointment committed.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn a_receiver_appointed_staff_while_the_grant_waits_is_refused() {
+async fn an_appointment_holding_the_roster_lock_refuses_the_grant() {
     let f = fixture().await;
     let channel = f.channel("appointed", "stream", &[]).await;
     let receiver = f.person().await;
 
     let mut holder = f.db.pool.begin().await.expect("begin holder");
-    sqlx::query("SELECT 1 FROM channels WHERE id = $1 FOR UPDATE")
-        .bind(channel)
-        .execute(&mut *holder)
+    f.db.control_plane()
+        .lock_roster(&mut holder)
         .await
-        .expect("hold the channel row");
+        .expect("hold the roster lock");
+    sqlx::query(
+        "INSERT INTO relay_operators (pubkey, role, added_by) VALUES ($1, 'moderator', $2)",
+    )
+    .bind(receiver.as_slice())
+    .bind(OPERATOR.as_slice())
+    .execute(&mut *holder)
+    .await
+    .expect("appoint the receiver");
     let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *holder)
         .await
         .expect("holder pid");
 
     let grant = f.grant(Uuid::new_v4(), channel, &receiver, None);
-    let appoint_then_release = async {
-        // Wait until the grant is blocked behind the held channel row.
+    let commit_once_blocked = async {
+        // Wait until the grant is blocked behind the held roster lock.
         while sqlx::query_scalar::<_, i64>(
             "SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
         )
@@ -292,17 +299,13 @@ async fn a_receiver_appointed_staff_while_the_grant_waits_is_refused() {
         {
             tokio::task::yield_now().await;
         }
-        f.db.control_plane()
-            .upsert_relay_operator(&receiver, "moderator", &OPERATOR, true)
-            .await
-            .expect("appoint the receiver");
-        holder.commit().await.expect("release the channel");
+        holder.commit().await.expect("commit the appointment");
     };
     let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(grant, appoint_then_release)
+        tokio::join!(grant, commit_once_blocked)
     })
     .await
-    .expect("the grant should block on the held channel row lock, then finish once it is released");
+    .expect("the grant should block on the roster lock, then finish once it is released");
 
     assert_eq!(outcome, OwnerGrant::Refused(OwnerGrantRefusal::Staff));
     assert_eq!(f.role(channel, &receiver).await, None);

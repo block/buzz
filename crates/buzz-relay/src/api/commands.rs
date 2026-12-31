@@ -729,25 +729,19 @@ async fn validate_intent(
             Ok(None)
         }
         Kind::ChannelRename | Kind::ChannelOwnerGrant => {
-            let channel_valid = intent["channel_id"]
-                .as_str()
-                .is_some_and(|id| Uuid::parse_str(id).is_ok());
             let (valid, keys) = if kind == Kind::ChannelRename {
                 (
-                    channel_valid
-                        && exact_keys(&[
-                            "community_host",
-                            "channel_id",
-                            "expected_name",
-                            "new_name",
-                        ])
+                    exact_keys(&["community_host", "channel_id", "expected_name", "new_name"])
+                        && intent["channel_id"]
+                            .as_str()
+                            .is_some_and(|id| Uuid::parse_str(id).is_ok())
                         && intent["expected_name"].is_string()
                         && intent["new_name"].is_string(),
                     "community_host, channel_id, expected_name and new_name",
                 )
             } else {
                 (
-                    channel_valid && owner_grant::valid_intent(intent),
+                    owner_grant::valid_intent(intent),
                     "community_host, channel_id, channel_name, pubkey and an optional reason",
                 )
             };

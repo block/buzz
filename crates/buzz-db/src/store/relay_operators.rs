@@ -366,6 +366,30 @@ pub(crate) async fn list(pool: &PgPool) -> Result<Vec<RelayOperatorRecord>> {
 }
 
 impl crate::ControlPlane {
+    /// Take the roster lock on `tx`, a transaction on this handle's writer
+    /// (see [`acquire_roster_lock`]).
+    pub(crate) async fn lock_roster(&self, tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+        acquire_roster_lock(tx).await
+    }
+
+    /// Whether `pubkey` is on the roster or a service operator. The caller
+    /// must already hold the roster lock on `conn`'s transaction, so an
+    /// appointment or service grant either committed before this read or
+    /// waits for that transaction to finish.
+    pub(crate) async fn is_rostered_or_service(
+        &self,
+        conn: &mut PgConnection,
+        pubkey: &[u8],
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM relay_operators WHERE pubkey = $1) \
+                 OR EXISTS (SELECT 1 FROM service_operators WHERE pubkey = $1)",
+        )
+        .bind(pubkey)
+        .fetch_one(conn)
+        .await?)
+    }
+
     /// Fetch one relay operator/moderator row by pubkey (32-byte binary).
     #[datastore_span(name = "get_relay_operator", system = "postgresql")]
     pub async fn get_relay_operator(&self, pubkey: &[u8]) -> Result<Option<RelayOperatorRecord>> {

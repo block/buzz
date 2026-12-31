@@ -186,7 +186,11 @@ struct CommandChecks<'a> {
 /// A direct grant: refused in two-signer mode, then [`grant_on`] in its own
 /// transaction. The mode and roster locks come before community admission,
 /// the order a command completion takes them in.
-async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant> {
+async fn grant(
+    pool: &PgPool,
+    control_plane: &crate::ControlPlane,
+    input: &OwnerGrantInput<'_>,
+) -> Result<OwnerGrant> {
     let connection = crate::observability::acquire_writer(
         pool,
         crate::observability::WriterOperation::Authorization,
@@ -195,14 +199,21 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
     let mut tx = sqlx::Transaction::begin(connection, None).await?;
     crate::runtime::request_deadline::limit(&mut tx).await?;
     crate::store::operator_commands::require_single_signer(&mut tx).await?;
-    crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
+    control_plane.lock_roster(&mut tx).await?;
     let mut tx = crate::CommunityTx::admit(
         tx,
         &crate::deletion::DeletionStore::new(pool.clone()),
         crate::WriteScope::Community(input.request.community_id),
     )
     .await?;
-    let outcome = grant_on(&mut tx, input, true, CommandChecks::default()).await?;
+    let outcome = grant_on(
+        &mut tx,
+        control_plane,
+        input,
+        true,
+        CommandChecks::default(),
+    )
+    .await?;
     if matches!(outcome, OwnerGrant::Granted(_)) {
         tx.commit().await?;
     }
@@ -216,6 +227,7 @@ async fn grant(pool: &PgPool, input: &OwnerGrantInput<'_>) -> Result<OwnerGrant>
 /// commit; every other outcome must be rolled back.
 async fn grant_on(
     tx: &mut crate::CommunityTx,
+    control_plane: &crate::ControlPlane,
     input: &OwnerGrantInput<'_>,
     replay: bool,
     checks: CommandChecks<'_>,
@@ -267,14 +279,10 @@ async fn grant_on(
     // Read under the roster lock the caller holds: an appointment or service
     // grant that committed first refuses the grant, and a later one waits
     // for it to commit.
-    let staff: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM relay_operators WHERE pubkey = $1) \
-             OR EXISTS (SELECT 1 FROM service_operators WHERE pubkey = $1)",
-    )
-    .bind(request.receiver)
-    .fetch_one(tx.conn())
-    .await?;
-    if staff {
+    if control_plane
+        .is_rostered_or_service(tx.conn(), request.receiver)
+        .await?
+    {
         return refuse(OwnerGrantRefusal::Staff);
     }
     let user: Option<Option<Vec<u8>>> = sqlx::query_scalar(
@@ -624,7 +632,7 @@ impl Db {
                 "grant scope does not match its input".into(),
             ));
         }
-        grant(&self.pool, input).await
+        grant(&self.pool, &self.control_plane(), input).await
     }
 
     /// Run an approved `channel_owner_grant` command's grant inside the
@@ -662,9 +670,10 @@ impl Db {
             command,
             signers,
         } = *completion;
+        let control_plane = self.control_plane();
         // Already held since the signer re-check; taken here too so the
         // order holds for any caller.
-        crate::store::relay_operators::acquire_roster_lock(&mut tx).await?;
+        control_plane.lock_roster(&mut tx).await?;
         let mut tx = crate::CommunityTx::admit(
             tx,
             &crate::deletion::DeletionStore::new(self.pool.clone()),
@@ -675,7 +684,7 @@ impl Db {
             approver,
             expected_name: Some(expected_name),
         };
-        let outcome = grant_on(&mut tx, input, false, checks).await?;
+        let outcome = grant_on(&mut tx, &control_plane, input, false, checks).await?;
         let tx = tx.into_transaction().await?;
         Ok((
             Box::new(crate::store::operator_commands::CommandCompletion {
