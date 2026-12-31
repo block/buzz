@@ -55,9 +55,9 @@ async fn store(f: &Fixture, keys: &Keys, event: Event) {
 
 /// The outbox of one community. Tests share a database when run without
 /// nextest's per-test databases, so a worker must not claim another test's items.
-struct OneCommunity {
-    store: OutboxStore,
-    community: CommunityId,
+pub(super) struct OneCommunity {
+    pub(super) store: OutboxStore,
+    pub(super) community: CommunityId,
 }
 
 impl Queue for OneCommunity {

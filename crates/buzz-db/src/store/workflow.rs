@@ -8,7 +8,13 @@
 //! - All list queries have a bounded LIMIT to prevent unbounded scans.
 
 mod deletion;
+mod schedule;
 pub use deletion::WorkflowDeletionOutcome;
+pub use schedule::{
+    schedule_generation, upsert_workflow_scheduled, ScheduleItemTarget, ScheduleSweepCursor,
+    ScheduleWorkflow, ScheduledRunRequest, ScheduledRunStart, WORKFLOW_SCHEDULE_KIND,
+    WORKFLOW_SCHEDULE_MAX_ATTEMPTS,
+};
 
 #[cfg(test)]
 #[path = "workflow/reference_tests.rs"]
@@ -362,6 +368,9 @@ async fn require_workflow_parents(
 ///
 /// NOTE: see the cache-invalidation note on [`update_workflow`]. The relay's
 /// creation path is [`upsert_workflow`] via event ingest. (No current callers.)
+/// It queues no fire item (`workflow.schedule`): a caller that creates, edits or
+/// re-enables a schedule workflow must queue one with [`upsert_workflow_scheduled`]
+/// or [`Db::enqueue_workflow_schedule`], or leave it to the schedule sweep.
 pub async fn create_workflow(
     pool: &PgPool,
     community_id: CommunityId,
@@ -421,46 +430,18 @@ pub async fn upsert_workflow(
     definition_json: &str,
     definition_hash: &[u8],
 ) -> Result<()> {
-    let mut tx = crate::begin_community_write_transaction(
+    schedule::upsert_workflow_scheduled(
         pool,
         community_id,
-        crate::observability::WriterOperation::EventWrite,
+        id,
+        channel_id,
+        owner_pubkey,
+        name,
+        definition_json,
+        definition_hash,
+        None,
     )
-    .await?;
-    require_workflow_parents(tx.conn(), community_id, owner_pubkey, channel_id).await?;
-    let row = sqlx::query(
-        r#"
-        INSERT INTO workflows
-            (community_id, id, name, owner_pubkey, channel_id, definition, definition_hash, status, enabled)
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, 'active', TRUE)
-        ON CONFLICT (community_id, id) DO UPDATE
-        SET name = EXCLUDED.name,
-            definition = EXCLUDED.definition,
-            definition_hash = EXCLUDED.definition_hash,
-            updated_at = NOW()
-        WHERE workflows.owner_pubkey = EXCLUDED.owner_pubkey
-          AND workflows.channel_id IS NOT DISTINCT FROM EXCLUDED.channel_id
-        RETURNING id
-        "#,
-    )
-    .bind(community_id.as_uuid())
-    .bind(id)
-    .bind(name)
-    .bind(owner_pubkey)
-    .bind(channel_id)
-    .bind(definition_json)
-    .bind(definition_hash)
-    .fetch_optional(tx.conn())
-    .await?;
-    tx.commit().await?;
-
-    if row.is_none() {
-        return Err(DbError::AccessDenied(format!(
-            "workflow {id} belongs to a different owner or channel"
-        )));
-    }
-
-    Ok(())
+    .await
 }
 
 /// Fetch a single workflow by ID, scoped to its community.
@@ -560,8 +541,8 @@ pub async fn list_enabled_channel_workflows(
 
 /// List all active, enabled workflows with a `schedule` trigger across all channels.
 ///
-/// Used by the cron scheduler. Filters by trigger type in SQL to avoid loading
-/// event-triggered workflows that the cron loop would immediately discard.
+/// No longer read by the schedule sweep, which pages [`list_unscheduled_workflows`]
+/// instead; the follow-up that removes the sweep removes this too. Filters by trigger type in SQL.
 /// Results are bounded to [`LIST_MAX_LIMIT`] rows.
 pub async fn list_all_enabled_workflows(pool: &PgPool) -> Result<Vec<WorkflowRecord>> {
     // scope-lint: fleet: the cron scheduler lists scheduled workflows in every community
@@ -774,6 +755,9 @@ pub async fn prune_scheduled_workflow_fires_before(
 /// `(community_id, channel_id)`; a caller mutating trigger behavior must
 /// invalidate via `WorkflowEngine::invalidate_channel_workflows` or trigger
 /// matching lags the change by up to the cache TTL. (No current callers.)
+/// It queues no fire item (`workflow.schedule`): a caller that creates, edits or
+/// re-enables a schedule workflow must queue one with [`upsert_workflow_scheduled`]
+/// or [`Db::enqueue_workflow_schedule`], or leave it to the schedule sweep.
 pub async fn update_workflow(
     pool: &PgPool,
     community_id: CommunityId,
@@ -815,6 +799,9 @@ pub async fn update_workflow(
 ///
 /// NOTE: status gates trigger eligibility; see the cache-invalidation note on
 /// [`update_workflow`]. (No current callers.)
+/// It queues no fire item (`workflow.schedule`): a caller that creates, edits or
+/// re-enables a schedule workflow must queue one with [`upsert_workflow_scheduled`]
+/// or [`Db::enqueue_workflow_schedule`], or leave it to the schedule sweep.
 pub async fn update_workflow_status(
     pool: &PgPool,
     community_id: CommunityId,
@@ -852,6 +839,9 @@ pub async fn update_workflow_status(
 ///
 /// NOTE: `enabled` gates trigger eligibility; see the cache-invalidation note
 /// on [`update_workflow`]. (No current callers.)
+/// It queues no fire item (`workflow.schedule`): a caller that creates, edits or
+/// re-enables a schedule workflow must queue one with [`upsert_workflow_scheduled`]
+/// or [`Db::enqueue_workflow_schedule`], or leave it to the schedule sweep.
 pub async fn set_workflow_enabled(
     pool: &PgPool,
     community_id: CommunityId,
