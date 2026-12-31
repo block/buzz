@@ -103,6 +103,7 @@ struct AgentVerdict {
     community: metrics::SharedString,
     pubkey: PublicKey,
     refusal: Option<(DenialClass, &'static str)>,
+    pending_owner_check: Option<&'static str>,
 }
 
 /// Run an enforced, guarded request inside its verdict.
@@ -124,9 +125,23 @@ fn defer_agent_verdict(
                 community: community.clone(),
                 pubkey,
                 refusal: None,
+                pending_owner_check: None,
             });
         })
         .is_ok()
+}
+
+/// A preview can be cancelled before its owner check returns a result.
+/// Keep the in-flight reason on the verdict itself, which outlives the
+/// request deadline scope. A completed check leaves no provisional denial.
+pub(crate) fn pending_owner_check(reason: Option<&'static str>) {
+    if buzz_db::has_request_deadline() {
+        let _ = ENFORCE_VERDICT.try_with(|verdict| {
+            if let Some(agent) = verdict.lock().as_mut() {
+                agent.pending_owner_check = reason;
+            }
+        });
+    }
 }
 
 /// An owner-decided refusal of the request's agent token, with shadow's
@@ -153,7 +168,10 @@ impl Drop for RequestVerdict {
         let Some(agent) = self.lock().take() else {
             return;
         };
-        match agent.refusal {
+        let cancelled = agent
+            .pending_owner_check
+            .map(|reason| (DenialClass::AuthorizationUnavailable, reason));
+        match agent.refusal.or(cancelled) {
             Some((class, reason)) => crate::nip_fi_shadow::record_denial(
                 "http",
                 agent.community,

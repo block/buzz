@@ -58,4 +58,4 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 #[cfg(test)]
-mod postgres_tests;
+pub(super) mod postgres_tests;
