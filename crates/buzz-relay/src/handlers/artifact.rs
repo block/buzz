@@ -4,21 +4,43 @@ use crate::state::AppState;
 use buzz_core::artifact::ArtifactOp;
 use buzz_core::{StoredEvent, TenantContext};
 use buzz_db::artifact::ArtifactOutcome;
+use buzz_db::channel::{ChannelRecord, ChannelType};
 use buzz_db::Scope;
 use nostr::Event;
 use std::sync::Arc;
 
+const MEMBERS_ONLY_ARRIVAL: &str = "restricted: only members can add artifacts to this channel";
+const ADMINS_ONLY_MOVE_OUT: &str =
+    "restricted: only owners and admins can move artifacts out of this channel";
+
 /// Accept a revision whose home channel already passed ingest's kind-9 write
 /// gates. A move must also be writable in its source channel.
+///
+/// `home` is the event's channel row, already read by ingest. A system channel
+/// exists to hold its artifacts, so what enters and leaves it takes more than
+/// write permission: only members add artifacts, by create or by move, and only
+/// its owners and admins move them out.
 pub(crate) async fn accept(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     event: &Event,
     auth: &IngestAuth,
+    home: Option<&ChannelRecord>,
 ) -> Result<IngestResult, IngestError> {
     let env = buzz_core::artifact::validate(event)
         .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     verify_revision_auth(event)?;
+    let home = home.ok_or_else(|| IngestError::Rejected("invalid: channel not found".into()))?;
+    let actor = auth.pubkey().to_bytes();
+    if matches!(env.op, ArtifactOp::Create | ArtifactOp::Move)
+        && is_system(home)
+        && !state
+            .is_member_cached(tenant.community(), env.home, &actor)
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+    {
+        return Err(IngestError::Rejected(MEMBERS_ONLY_ARRIVAL.into()));
+    }
     let source = if env.op == ArtifactOp::Move {
         let source = state
             .db
@@ -27,12 +49,27 @@ pub(crate) async fn accept(
             .map_err(|e| IngestError::Internal(format!("artifact storage: {e}")))?
             .ok_or_else(head_unavailable)?;
         // A source the sender cannot write answers like a missing artifact.
-        super::ingest::check_channel_write(tenant, state, auth, source)
+        let source_channel = super::ingest::check_channel_write(tenant, state, auth, source)
             .await
             .map_err(|e| match e {
                 IngestError::Internal(_) => e,
                 _ => head_unavailable(),
             })?;
+        // The sender can write the source, so naming this rule reveals nothing.
+        // An artifact already at `h` is not leaving: storage answers a resend.
+        if source != env.home
+            && source_channel.as_ref().is_some_and(is_system)
+            && !super::side_effects::actor_has_channel_authority(
+                state,
+                tenant.community(),
+                source,
+                &actor,
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: database error: {e}")))?
+        {
+            return Err(IngestError::Rejected(ADMINS_ONLY_MOVE_OUT.into()));
+        }
         Some(source)
     } else {
         None
@@ -67,6 +104,10 @@ pub(crate) async fn accept(
         accepted: true,
         message: String::new(),
     })
+}
+
+fn is_system(channel: &ChannelRecord) -> bool {
+    channel.channel_type == ChannelType::System.as_str()
 }
 
 fn head_unavailable() -> IngestError {
