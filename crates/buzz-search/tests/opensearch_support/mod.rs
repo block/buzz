@@ -524,7 +524,8 @@ pub async fn proxy_request(
         .expect("proxied response")
 }
 
-/// A stored channel message's document with `content` as its text.
+/// A stored message's document in a listed open stream channel (see
+/// [`channel`]) with `content` as its text.
 pub fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocument {
     SearchDocument {
         event_id: event.id.to_bytes(),
@@ -538,6 +539,7 @@ pub fn document_of(event: &Event, channel: Uuid, content: &str) -> SearchDocumen
         thread_root: None,
         mentions: Vec::new(),
         has: Vec::new(),
+        open: true,
     }
 }
 

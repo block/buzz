@@ -44,6 +44,7 @@ fn document(text: &str) -> SearchDocument {
         thread_root: None,
         mentions: Vec::new(),
         has: Vec::new(),
+        open: false,
         created_at: chrono::Utc::now(),
         content: text.to_string(),
     }
