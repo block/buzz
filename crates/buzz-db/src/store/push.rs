@@ -2350,12 +2350,30 @@ mod postgres_tests {
         .execute(&pool)
         .await
         .expect("insert strangers");
-        // Vacuumed too, as autovacuum does, so the index alone can answer.
+        // Vacuumed too, as autovacuum does, so the index alone can answer. With
+        // `synchronous_commit` off, as on a test server, VACUUM cannot mark a
+        // page all-visible until its rows' commits are flushed, so it repeats
+        // until it has.
         for table in ["channels", "channel_members", "push_leases"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM ANALYZE {table}")))
-                .execute(&pool)
+            let mut pages = (0, 0);
+            for _ in 0..100 {
+                sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM ANALYZE {table}")))
+                    .execute(&pool)
+                    .await
+                    .expect("vacuum");
+                pages = sqlx::query_as::<_, (i32, i32)>(
+                    "SELECT relallvisible, relpages FROM pg_class WHERE oid = $1::text::regclass",
+                )
+                .bind(table)
+                .fetch_one(&pool)
                 .await
-                .expect("vacuum");
+                .expect("visible pages");
+                if pages.0 == pages.1 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(pages.0, pages.1, "{table}: pages not all-visible");
         }
 
         let mut pairs = active_members_up_to(&pool, community, &[live, deleted], 3)
