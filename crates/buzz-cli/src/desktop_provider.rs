@@ -1637,6 +1637,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn proc_net_tcp_treats_an_unaccepted_socket_as_missing_proof() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+           0: 0100007F:1004 0100007F:C350 01 00000000:00000000 00:00000000 00000000     0        0 0\n";
+        assert_eq!(proc_net_tcp_uid(table, 0x1004, 0xC350), None);
+    }
+
+    #[test]
     fn advertisements_require_private_ownership() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
