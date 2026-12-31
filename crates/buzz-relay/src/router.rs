@@ -633,7 +633,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/_mesh/demo/echo", post(api::mesh_demo::demo_echo))
         .route("/livekit/webhook", post(crate::livekit::webhook::handle))
         // Private LiveKit control.
-        .route("/huddle/{channel_id}", post(crate::livekit::http::handle))
+        .route(
+            "/huddle/{channel_id}",
+            post(crate::livekit::http::handle).layer(axum::middleware::map_response(
+                crate::livekit::http::retry_within_lease,
+            )),
+        )
         // Reject request bodies larger than 1 MB to prevent resource exhaustion.
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
         .with_state(state.clone());
@@ -5183,6 +5188,35 @@ mod tests {
             );
             assert_eq!(verifier.calls(), 0, "{mode:?}");
         }
+    }
+
+    // Pins: a database outage during a huddle request is a retryable 503 that
+    // a client can retry several times before its lease ends, never the 404
+    // of an unknown Host, which ends the call.
+    // Mutation: answering a failed Host lookup with 404, or keeping
+    // `/buzz/v1`'s 60 s wait, fails this.
+    #[tokio::test]
+    async fn huddle_control_during_a_database_outage_is_retried_within_the_lease() {
+        use tower::ServiceExt;
+        let (state, _) = guard_state_with(Ok(None)).await;
+        let mut state = (*state).clone();
+        state.db = buzz_db::Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://u@127.0.0.1:1/x")
+                .expect("lazy pool"),
+        );
+        Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Off;
+        let request = Request::post(format!("/huddle/{}", uuid::Uuid::new_v4()))
+            .header(axum::http::header::HOST, "outage.example")
+            .body(Body::from("{}"))
+            .expect("request");
+        let resp = build_router(Arc::new(state))
+            .oneshot(request)
+            .await
+            .expect("router response");
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "5");
     }
 
     // Pins: a 503 from a mapped Host (here the verifier's key source is

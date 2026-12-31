@@ -114,15 +114,8 @@ pub(crate) async fn authorize_with_evidence(
 ) -> Result<(Principal, Evidence), Error> {
     let tenant = match crate::nip_fi_shadow::bind_tenant_result(state, headers).await {
         Ok(Some(tenant)) => tenant,
-        Err(error)
-            if buzz_db::has_request_deadline()
-                && (error.is_statement_cancelled()
-                    || error.is_lock_timeout()
-                    || error.is_connection_unavailable()) =>
-        {
-            return Err(Error::unavailable())
-        }
-        _ => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+        Ok(None) => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+        Err(_) => return Err(Error::unavailable()),
     };
     let path = uri
         .path_and_query()

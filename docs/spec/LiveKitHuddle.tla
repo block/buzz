@@ -323,7 +323,7 @@ DecideRenew(i) ==
 
 \* The relay sets buzz.deadline on every dependent seat it found valid,
 \* and LiveKit refreshes each one's token on the change.  This may land
-\* after the old deadline and bring it back (Meli's interleaving: deadline
+\* after the old deadline and bring it back (for example, deadline
 \* 120, renew decided at 119, applied at 121).  UpdateParticipant fails for
 \* an absent participant (roomservice.go:335-341), so only present seats
 \* refresh.  livekit::renew skips a dependent that fails main_seat or

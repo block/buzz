@@ -15,7 +15,7 @@ use crate::{
 use axum::{
     body::Bytes,
     extract::{OriginalUri, Path, State},
-    http::HeaderMap,
+    http::{header::RETRY_AFTER, HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
 use buzz_db::Scope;
@@ -32,6 +32,17 @@ enum Request {
     Leave { admission: String },
     SideRooms { admission: String },
     Renew { admission: String },
+}
+
+/// Shortens the `Retry-After` of a 503. Clients renew with half their lease
+/// left, so `/buzz/v1`'s 60 s would retry as a default 120 s lease ends.
+pub(crate) async fn retry_within_lease(mut response: Response) -> Response {
+    if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    }
+    response
 }
 
 pub(crate) async fn handle(

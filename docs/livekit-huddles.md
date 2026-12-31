@@ -48,7 +48,7 @@ community (row zero of [multi-tenant-conformance.md](multi-tenant-conformance.md
 the huddle is the path's channel id. Every token names exactly one nonempty
 room: LiveKit skips its revocation check for a token without one
 (`pkg/service/auth.go:114`). At the pinned commit the join is then refused
-(`no room name`, `utils.go:387`, Sami's gate G6), but that is the only thing
+(`no room name`, `utils.go:387`, gate G6), but that is the only thing
 standing between a roomless token and any room, so we never mint one.
 
 ## Grants
@@ -64,7 +64,7 @@ Every token sets every grant explicitly. Anything not listed is false.
 
 Nobody else gets a side-room seat. With `canSubscribe` false in the main room
 and only its owner able to publish in the side room, an agent hears exactly its
-owner (Tyler's owner-only listening rule, enforced by LiveKit, not the client).
+owner. LiveKit enforces that rule, not the client.
 
 Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
 `exp` = `deadline`, and attributes the client cannot change:
@@ -124,10 +124,13 @@ fanned out.
 
 `Grant = {url, token, room, admission, identity, deadline}`; `deadline` is
 Unix seconds (the Buzz admission deadline, not token expiry). Refusals are
-`403 {"error":{"code":"denied"}}`, and an unreadable dependency is `503` with
-`Retry-After`, the shapes `/buzz/v1` already uses. A NIP-FI refusal keeps the
-NIP-FI wire contract. `parent_channel_id` is the existing ephemeral-huddle
-linkage check, never authority.
+`403 {"error":{"code":"denied"}}`, an unknown host is `404`, and an unreadable
+dependency is `503`, the shapes `/buzz/v1` already uses. A `503` from this
+handler carries `Retry-After: 5`, so a client whose renewal fails at half the
+default lease has time to try again. A NIP-FI refusal keeps the NIP-FI wire
+contract; the guard's `503` has no `Retry-After`, and clients wait 5 s.
+`parent_channel_id` is the existing ephemeral-huddle linkage check, never
+authority.
 
 Every request carries a fresh NIP-98 proof bound to the body's hash; a retry
 is a new request with a new proof, never a replay of the old one.
@@ -153,7 +156,11 @@ whose deadline has passed is not renewable; the client joins again. Each seat
 is a separate RPC, and a partial failure only leaves a seat at its older,
 shorter deadline, which is safe; the response reports the admission's own
 deadline, not an atomic renewal of every seat. Clients renew at half the
-lease. A failed renew is not an eviction; the deadline is.
+lease. A failed renew is not an eviction; the deadline is. After a `429`, a
+`5xx` or a network error the client tries again until that deadline, never
+scheduling a retry past it, and then joins again.
+A renew is `403` while LiveKit does not hold the seat, as after a LiveKit
+restart, so the client renews again once it has reconnected.
 Candidate side-room names come from validated agent admissions in the main
 room, without a global room listing. A successful empty participant listing
 has no seats to update; a failed listing makes the decision unavailable.
@@ -437,8 +444,8 @@ complete runtime conformance.
 The relay emits one trace step per authority effect, at one seam (the
 `livekit` module's effect calls). The independent checker in
 `crates/buzz-conformance` (`check_log`) replays the whole trace; each step's
-scope is its room's name. Races span requests, so traces do too (Dawn's
-proposal). Steps (schema 3):
+scope is its room's name. Races span requests, so traces do too. Steps
+(schema 3):
 
 | Step | Fields |
 |---|---|
