@@ -300,6 +300,27 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
     );
 }
 
+/// Mutation: dropping the readiness check before commit leaves a member row
+/// behind the 503.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn http_join_without_revocation_adds_no_member() {
+    let f = Fixture::new().await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    for (failing, expected) in [
+        (true, StatusCode::SERVICE_UNAVAILABLE),
+        (false, StatusCode::OK),
+    ] {
+        f.mock
+            .fail_probes
+            .store(failing, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(f.mock.control.reprobe().await.is_err(), failing);
+        let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+        assert_eq!(status, expected, "failing={failing}: {response}");
+        assert_eq!(f.member().await, !failing);
+    }
+}
+
 // Only the external issuer verifier is replaced. Pairing, deny-map evaluation,
 // owner linking, DB authority, transaction fences and token minting stay real.
 struct Assertion(buzz_auth::VerifiedAssertion);
@@ -932,6 +953,8 @@ async fn http_allowlist_removal_refuses_the_mint_and_evicts_the_seat() {
             format!("{fi} grant:{generation}"),
             // A grant never vouches for a JWT issuer's seat.
             fi.replacen(fi.split(' ').next().unwrap(), "test-issuer", 1),
+            // This pod trusts no JWT issuer, so it can't vouch for one's seat.
+            ungranted.replacen(fi.split(' ').next().unwrap(), "test-issuer", 1),
         ] {
             assert!(evicted(&bad).await, "delegated={delegated}: {bad}");
         }

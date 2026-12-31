@@ -426,16 +426,6 @@ fn nip_fi_guard_exempts(state: &AppState, request: &Request<Body>) -> bool {
         return true;
     }
 
-    // Only the LiveKit control POST owns its FI admission. The retired audio
-    // subtree and any future huddle routes retain the default assertion guard.
-    if request.method() == axum::http::Method::POST
-        && path
-            .strip_prefix("/huddle/")
-            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
-    {
-        return true;
-    }
-
     // Exempt paths bypass the assertion-token check.
     let exempt = NIP_FI_EXEMPT_PREFIXES.iter().any(|pattern| {
         if *pattern == "/" {
@@ -5154,6 +5144,44 @@ mod tests {
                 );
                 assert_eq!(verifier.calls(), 0, "{path} token={token:?}");
             }
+        }
+    }
+
+    // Pins: the LiveKit control POST has no guard exemption. Its handler's own
+    // answers (404 for an unmapped Host, 400 for an oversized body) never
+    // precede the guard's 503.
+    #[tokio::test]
+    async fn nip_fi_guard_covers_the_huddle_control_post() {
+        use tower::ServiceExt;
+        for (mode, body) in [
+            (buzz_auth::NipFiMode::Enforce, "{}".to_owned()),
+            (buzz_auth::NipFiMode::DenyProtected, "a".repeat(4097)),
+        ] {
+            let (state, verifier) = guard_state_with(Ok(None)).await;
+            let mut state = (*state).clone();
+            let nip_fi = &mut Arc::make_mut(&mut state.config).nip_fi;
+            nip_fi.mode = mode;
+            nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test(
+                "https://other.example",
+                &["https://issuer.test"],
+            );
+            let request = Request::post(format!("/huddle/{}", uuid::Uuid::new_v4()))
+                .header(axum::http::header::HOST, "relay.example")
+                .body(Body::from(body))
+                .expect("request");
+            let resp = build_router(Arc::new(state))
+                .oneshot(request)
+                .await
+                .expect("router response");
+            assert_eq!(
+                status_and_body(resp).await,
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    b"authorization unavailable\n".to_vec()
+                ),
+                "{mode:?}"
+            );
+            assert_eq!(verifier.calls(), 0, "{mode:?}");
         }
     }
 

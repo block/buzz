@@ -238,8 +238,9 @@ pub(crate) async fn handle(
         party.timed_out |= read.restriction.active_timeout(Utc::now()).is_some();
     }
     recheck_fi(&state, &evidence)?;
-    // Hold the captured grant through commit, so an allowlist removal lands
-    // before this read or after the mint, where its own sweep finds the seat.
+    // Hold the captured grant through commit, so a removed key never gains a
+    // membership row. A token minted just before a removal can still connect
+    // after the removal's sweep; the join webhook or next tick evicts that seat.
     if let Some(assertion) = evidence
         .assertion
         .as_ref()
@@ -256,6 +257,10 @@ pub(crate) async fn handle(
     }
     #[cfg(test)]
     crate::nip_fi_test_hooks::before_participant_commit(principal.tenant.community()).await;
+    if renewal.is_none() {
+        // A join refused by a known outage must not leave a new member behind.
+        control.ready().map_err(control_error)?;
+    }
     let _permit = gate.acquire_effect().await.map_err(|_| denied())?;
     tx.commit().await.map_err(|_| Error::unavailable())?;
     // A slow commit cannot release an already-expired bearer credential.

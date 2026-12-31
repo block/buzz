@@ -417,7 +417,7 @@ jobs:
       - name: LiveKit sweep lease regression
         run: |
           cargo nextest run \
-            --archive-file target/ci/backend-integration-tests.tar.zst \
+            --archive-file target/ci/test-archive.tar.zst \
             -E 'package(buzz-relay) and test(/^livekit::runtime::tests::/)' \
             --run-ignored ignored-only
       - name: Mesh ready-registry index regressions

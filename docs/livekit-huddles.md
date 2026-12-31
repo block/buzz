@@ -95,7 +95,9 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
   requests. A virtual issuer has no deny map: its seat instead requires, in
   every NIP-FI mode, that the listed key (the owner of a delegated agent, else
   the holder) still has that exact generation. The mint locks the same row
-  until it commits, and a revocation requests a sweep. Owner membership fallback
+  until it commits, and a revocation requests a sweep. A token minted just
+  before a revocation can still connect after that sweep; its join webhook or
+  the next tick evicts it. Owner membership fallback
   requires either `allow_nip_oa_auth`, a current grant with this verified owner
   field, or an enforcing FI mode with it. The mode is the community's, as
   requests compute it: stored requirement, shadow rollout cohort or global
@@ -294,8 +296,9 @@ predates it. The upgrade target is the first tagged release containing #4344; re
 the revocation gates against it before moving the pin. Revocation is load-bearing (with it off, a removed token rejoins,
 gate G1), so the relay refuses to enable huddles until a startup probe shows
 LiveKit enforcing it: `RemoveParticipant("<prefix>:probe", "probe",
-revoke_token_ts = now)` on an absent participant returns Ok only when
+revoke_token_ts = now_secs + 30)` on an absent participant returns Ok only when
 revocation is on, and `not_found` when it is off (`roomservice.go:265-273`).
+It sends the cutoff removals send, so clock skew that rejects removals fails it.
 It creates no room. Each scheduled sweep pass repeats the probe on every
 replica, and mint answers 503 while the latest probe fails. Joins refused
 this way stay refused until after the next successful probe; the relay logs
@@ -571,8 +574,9 @@ have no shared write fence.
   its microphone once the permission update succeeds. The focused timeout
   grant check groups decision and effect. A separate coverage trace models
   the delayed restore and checks that a later successful sweep corrects it.
-- A LiveKit server whose clock is more than 60 s off the relay's: every
-  removal then fails loudly, and the sweep keeps retrying.
+- A LiveKit server whose clock is more than 30 s behind the relay's, or more
+  than 90 s ahead: every removal then fails loudly, mint answers 503, and
+  existing seats outlive their deadlines while the sweep keeps retrying.
 - RoomService removal cannot fence its deciding reads. An exact main seat
   can reconnect between revalidation and the removal RPC
   (`livekit-sweep-unfenced`, an expected TLC counterexample). A side

@@ -214,10 +214,8 @@ async fn fi_owner_allowed(
     if !enforcing {
         return Ok(false);
     }
-    let deny = state
-        .nip_fi_deny_map
-        .as_ref()
-        .ok_or(ControlError::Unavailable)?;
+    // Fixed at startup: a pod without one trusts no JWT issuer.
+    let deny = state.nip_fi_deny_map.as_ref().ok_or(ControlError::Denied)?;
     for key in std::iter::once(seat.party.key).chain(seat.party.owner) {
         let key =
             nostr::PublicKey::from_slice(&key.to_bytes()).map_err(|_| ControlError::Denied)?;

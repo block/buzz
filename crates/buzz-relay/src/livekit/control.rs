@@ -107,6 +107,14 @@ impl Control {
         result
     }
 
+    /// Refuse while the latest probe shows a minted token could not be revoked.
+    pub(super) fn ready(&self) -> Result<(), ControlError> {
+        self.revocable
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then_some(())
+            .ok_or(ControlError::Unavailable)
+    }
+
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.
     pub async fn remove(
         &self,
@@ -117,9 +125,7 @@ impl Control {
         if matches!(parse_room(&self.config.prefix, room), Parsed::Foreign) {
             return Err(ControlError::Denied);
         }
-        let cutoff = now_seconds()?
-            .checked_add(30)
-            .ok_or(ControlError::Unavailable)?;
+        let cutoff = revocation_cutoff()?;
         self.rooms
             .remove_participant_with_options(
                 room,
@@ -152,9 +158,7 @@ impl Control {
         deadline: u64,
         attributes: HashMap<String, String>,
     ) -> Result<GrantResponse, ControlError> {
-        if !self.revocable.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ControlError::Unavailable);
-        }
+        self.ready()?;
         let (response, grant) = mint(
             &self.config,
             party,
@@ -175,7 +179,8 @@ impl Control {
 }
 
 /// LiveKit answers `not_found` here when token revocation is off, so only an
-/// accepted removal shows that a revoked admission stays out.
+/// accepted removal shows that a revoked admission stays out. It sends the
+/// cutoff evictions send, so clock skew that rejects them fails the probe too.
 async fn probe(rooms: &RoomClient, prefix: &str) -> Result<(), ControlError> {
     // Random, deliberately noncanonical room: no real admission can use it.
     let probe = format!("{prefix}:probe:{}", uuid::Uuid::new_v4());
@@ -184,7 +189,7 @@ async fn probe(rooms: &RoomClient, prefix: &str) -> Result<(), ControlError> {
             &probe,
             "probe",
             RemoveParticipantOptions {
-                revoke_token_ts: now_seconds()?,
+                revoke_token_ts: revocation_cutoff()?,
             },
         )
         .await
@@ -233,6 +238,13 @@ fn now_seconds() -> Result<i64, ControlError> {
         return Err(ControlError::Unavailable);
     }
     Ok(now)
+}
+
+/// LiveKit accepts a cutoff only within 60 s of its own clock.
+fn revocation_cutoff() -> Result<i64, ControlError> {
+    now_seconds()?
+        .checked_add(30)
+        .ok_or(ControlError::Unavailable)
 }
 
 #[derive(Serialize)]
@@ -389,7 +401,9 @@ mod tests {
         let probe = rx.recv().await.unwrap();
         assert!(probe.room.starts_with("buzz-test:probe:"));
         assert_eq!(probe.identity, "probe");
-        assert!((before_probe..=now_seconds().unwrap()).contains(&probe.revoke_token_ts));
+        // LiveKit bounds the cutoff against its own clock, so a probe with any
+        // other cutoff could pass while it rejects every removal.
+        assert!((before_probe + 30..=now_seconds().unwrap() + 30).contains(&probe.revoke_token_ts));
         enabled.store(true, Ordering::SeqCst);
         let control = Control::connect(config).await.unwrap();
         rx.recv().await.unwrap();
