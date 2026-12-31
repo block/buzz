@@ -1,3 +1,8 @@
+use buzz_core::CommunityId;
+use buzz_db::Scope;
+use buzz_outbox::{Claim, ClaimedItem, DbError, Finish, Finished, OutboxStore, Queue};
+use std::time::Duration;
+
 const DEFAULT_DATABASE_URL: &str = "postgres://buzz:buzz_dev@localhost:5432/buzz"; // sadscan:disable np.postgres.1 -- local test-only credentials
 
 /// Serialize lib tests whose assertions depend on which tracing dispatchers
@@ -313,5 +318,63 @@ impl Drop for ScratchDatabase {
             Ok(Err(error)) => eprintln!("warning: failed to drop scratch database: {error}"),
             Err(_) => eprintln!("warning: scratch database cleanup thread panicked"),
         }
+    }
+}
+
+/// The outbox of one community. Tests share a database when run without
+/// nextest's per-test databases, so a worker must not claim another test's items.
+pub(crate) struct OneCommunity {
+    pub(crate) store: OutboxStore,
+    pub(crate) community: CommunityId,
+}
+
+impl Queue for OneCommunity {
+    async fn due_scopes(
+        &self,
+        kind: &'static str,
+        skip: &[CommunityId],
+        _limit: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        let scopes = OutboxStore::due_scopes(&self.store, &[kind], skip, 10_000).await?;
+        Ok(scopes
+            .into_iter()
+            .filter(|scope| scope.community() == Some(self.community))
+            .collect())
+    }
+
+    async fn claim(
+        &self,
+        scope: &Scope,
+        kind: &'static str,
+        limit: i64,
+        lease: Duration,
+    ) -> Result<Claim, DbError> {
+        Queue::claim(&self.store, scope, kind, limit, lease).await
+    }
+
+    async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished, DbError> {
+        Queue::finish(&self.store, item, finish).await
+    }
+
+    async fn finished_scopes(
+        &self,
+        kind: &'static str,
+        done_age: Duration,
+        failed_age: Duration,
+        skip: &[CommunityId],
+        limit: i64,
+    ) -> Result<Vec<Scope>, DbError> {
+        Queue::finished_scopes(&self.store, kind, done_age, failed_age, skip, limit).await
+    }
+
+    async fn prune(
+        &self,
+        scope: &Scope,
+        kind: &'static str,
+        done_age: Duration,
+        failed_age: Duration,
+        limit: i64,
+    ) -> Result<u64, DbError> {
+        Queue::prune(&self.store, scope, kind, done_age, failed_age, limit).await
     }
 }

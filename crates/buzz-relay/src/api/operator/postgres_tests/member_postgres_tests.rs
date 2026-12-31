@@ -336,6 +336,8 @@ mod postgres_tests {
             "communities",
             "events",
             "event_mentions",
+            // An admission queues its default-channel job in the home transaction.
+            "outbox",
         ];
         let mut ddl = format!("CREATE SCHEMA {schema};");
         for table in tables {

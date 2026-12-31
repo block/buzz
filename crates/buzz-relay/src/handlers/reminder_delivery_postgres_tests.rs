@@ -4,16 +4,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
 use buzz_core::kind::KIND_EVENT_REMINDER;
-use buzz_core::CommunityId;
 use buzz_db::reminder::{claim_token, DueReminderKey, REMINDER_DUE_KIND};
 use buzz_db::Scope;
-use buzz_outbox::{
-    Claim, ClaimedItem, DbError, Finish, Finished, Handler, OutboxStore, Outcome, Policy, Queue,
-    TickReport, Worker, MIN_LEASE,
-};
+use buzz_outbox::{ClaimedItem, DbError, Handler, Outcome, Policy, TickReport, Worker, MIN_LEASE};
 use chrono::Utc;
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use tokio_util::sync::CancellationToken;
@@ -23,6 +18,7 @@ use super::reminder_delivery::{deliver, deliver_with, scan_pass, DeliveryError, 
 use super::system_channel_postgres_tests::{fixture, Fixture};
 use crate::handlers::ingest::{ingest_event, HttpAuthMethod, IngestAuth};
 use crate::state::AppState;
+use crate::test_support::OneCommunity;
 
 fn reminder(keys: &Keys, d: &str, not_before: Option<i64>, created_at: i64) -> Event {
     let mut tags = vec![Tag::parse(["d", d]).unwrap()];
@@ -51,64 +47,6 @@ async fn store(f: &Fixture, keys: &Keys, event: Event) {
         .await
         .unwrap_or_else(|error| panic!("ingest reminder: {error:?}"));
     assert!(result.accepted, "reminder refused: {}", result.message);
-}
-
-/// The outbox of one community. Tests share a database when run without
-/// nextest's per-test databases, so a worker must not claim another test's items.
-struct OneCommunity {
-    store: OutboxStore,
-    community: CommunityId,
-}
-
-impl Queue for OneCommunity {
-    async fn due_scopes(
-        &self,
-        kind: &'static str,
-        skip: &[CommunityId],
-        _limit: i64,
-    ) -> Result<Vec<Scope>, DbError> {
-        let scopes = OutboxStore::due_scopes(&self.store, &[kind], skip, 10_000).await?;
-        Ok(scopes
-            .into_iter()
-            .filter(|scope| scope.community() == Some(self.community))
-            .collect())
-    }
-
-    async fn claim(
-        &self,
-        scope: &Scope,
-        kind: &'static str,
-        limit: i64,
-        lease: Duration,
-    ) -> Result<Claim, DbError> {
-        Queue::claim(&self.store, scope, kind, limit, lease).await
-    }
-
-    async fn finish(&self, item: &ClaimedItem, finish: Finish) -> Result<Finished, DbError> {
-        Queue::finish(&self.store, item, finish).await
-    }
-
-    async fn finished_scopes(
-        &self,
-        kind: &'static str,
-        done_age: Duration,
-        failed_age: Duration,
-        skip: &[CommunityId],
-        limit: i64,
-    ) -> Result<Vec<Scope>, DbError> {
-        Queue::finished_scopes(&self.store, kind, done_age, failed_age, skip, limit).await
-    }
-
-    async fn prune(
-        &self,
-        scope: &Scope,
-        kind: &'static str,
-        done_age: Duration,
-        failed_age: Duration,
-        limit: i64,
-    ) -> Result<u64, DbError> {
-        Queue::prune(&self.store, scope, kind, done_age, failed_age, limit).await
-    }
 }
 
 /// Run one worker tick of the `reminder.due` kind over `f`'s community, with
