@@ -90,6 +90,10 @@ pub(super) fn permissions_match(permission: Option<&ParticipantPermission>, gran
 /// Prefix of the grant generation closing a virtual-issuer seat's `buzz.fi`.
 pub(super) const FI_GRANT: &str = "grant:";
 
+/// Protected attribute: when the relay began judging this admission, in Unix
+/// milliseconds. Renewals leave it alone.
+pub(super) const ADMITTED: &str = "buzz.admitted";
+
 // Protected attribute used to restore only the microphone disabled by a timeout.
 pub(super) const TIMEOUT_MIC: &str = "buzz.timeout.mic";
 
@@ -216,7 +220,17 @@ async fn fi_owner_allowed(
     }
     // Fixed at startup: a pod without one trusts no JWT issuer.
     let deny = state.nip_fi_deny_map.as_ref().ok_or(ControlError::Denied)?;
+    let admitted = info
+        .attributes
+        .get(ADMITTED)
+        .and_then(|raw| chrono::DateTime::from_timestamp_millis(raw.parse().ok()?));
     for key in std::iter::once(seat.party.key).chain(seat.party.owner) {
+        if state
+            .livekit_closes
+            .covers(issuer, &key.to_bytes(), issued, admitted)
+        {
+            return Err(ControlError::Denied);
+        }
         let key =
             nostr::PublicKey::from_slice(&key.to_bytes()).map_err(|_| ControlError::Denied)?;
         match deny.deny_status(issuer, &key, issued, chrono::Utc::now()) {

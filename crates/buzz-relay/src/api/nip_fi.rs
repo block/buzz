@@ -148,7 +148,7 @@ pub async fn disconnect(
                 )
             });
             let closed = if !state.config.nip_fi.mode.observes_only() {
-                state.request_livekit_sweep();
+                state.close_livekit_seats(&cmd.caller_iss, &pubkey_bytes, scope);
                 state
                     .conn_manager
                     .disconnect_nip_fi(&cmd.caller_iss, &pubkey_bytes, scope)
@@ -737,7 +737,7 @@ fn close_nip_fi_sessions(
         let sessions = &state.nip_fi_shadow_sessions;
         return sessions.would_close(&message.issuer, &message.pubkey_bytes, scope);
     }
-    state.request_livekit_sweep();
+    state.close_livekit_seats(&message.issuer, &message.pubkey_bytes, scope);
     let closed =
         state
             .conn_manager
@@ -1138,10 +1138,11 @@ pub(crate) mod route_integration_tests {
         issuer_policy(TEST_ISS)
     }
 
-    fn issuer_policy(iss: &str) -> buzz_auth::IssuerPolicy {
+    pub(crate) fn issuer_policy(iss: &str) -> buzz_auth::IssuerPolicy {
         use buzz_auth::{FreshnessClass, IssuerPolicy, JwksSourceContract, TokenClass};
-        let contract = JwksSourceContract::new(format!("{iss}/.well-known/jwks.json"), 300, 86400)
-            .expect("valid JWKS contract");
+        let contract =
+            JwksSourceContract::new(format!("{TEST_ISS}/.well-known/jwks.json"), 300, 86400)
+                .expect("valid JWKS contract");
         IssuerPolicy::new(
             iss.to_owned(),
             vec![TEST_AUD.to_owned()],
@@ -2218,9 +2219,11 @@ pub(crate) mod route_integration_tests {
 
     const OTHER_ISS: &str = "https://idp-b.test.example.com";
 
-    /// Live root session for one (issuer, key).
+    /// Live root session and huddle seat for one (issuer, key).
     struct IssuerSessions {
         root: tokio_util::sync::CancellationToken,
+        /// Whether the next LiveKit pass is told to evict the seat.
+        seat_closes: Box<dyn Fn() -> bool>,
     }
 
     impl IssuerSessions {
@@ -2261,11 +2264,19 @@ pub(crate) mod route_integration_tests {
                     issuer, None, issued_at,
                 )),
             );
-            Self { root }
+            let admitted = Some(chrono::Utc::now());
+            let (closes, issuer, key) = (
+                state.livekit_closes.clone(),
+                issuer.to_owned(),
+                key.to_bytes(),
+            );
+            let seat_closes = Box::new(move || closes.covers(&issuer, &key, issued_at, admitted));
+            Self { root, seat_closes }
         }
 
         fn assert_closed(&self, who: &str) {
             assert!(self.root.is_cancelled(), "{who}: root session must close");
+            assert!((self.seat_closes)(), "{who}: huddle seat must close");
         }
 
         fn assert_open(&self, who: &str) {
@@ -2273,6 +2284,7 @@ pub(crate) mod route_integration_tests {
                 !self.root.is_cancelled(),
                 "{who}: root session must survive"
             );
+            assert!(!(self.seat_closes)(), "{who}: huddle seat must survive");
         }
     }
 

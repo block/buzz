@@ -1,6 +1,7 @@
 //! LiveKit control plane. Media travels directly between clients and LiveKit.
 
 pub(crate) mod admission;
+mod closes;
 mod config;
 mod control;
 mod hooks;
@@ -16,6 +17,7 @@ mod sweep;
 mod transaction;
 pub(crate) mod webhook;
 
+pub use closes::Closes;
 pub use config::LiveKitConfig;
 pub use control::{Control, ControlError, GrantResponse};
 pub use runtime::Runtime;

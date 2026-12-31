@@ -197,11 +197,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // TLS connection (rediss:// to ElastiCache, wss://, S3 over TLS): both
     // aws-lc-rs and ring are compiled in transitively, so rustls can't
     // auto-select a provider and would panic at first use without this.
+    //
+    // jsonwebtoken has its own process-wide provider. Install the full one
+    // before LiveKit's client installs its HMAC-only one, which would refuse
+    // every NIP-FI assertion.
     let (mut boot, ()) = boot
         .run_required(
             StartupPhase::CryptoInit,
             || {
                 rustls::crypto::ring::default_provider()
+                    .install_default()
+                    .map_err(|_provider| ())?;
+                jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
                     .install_default()
                     .map_err(|_provider| ())
             },
@@ -209,7 +216,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         )
         .map_err(|()| {
             anyhow::anyhow!(
-                "failed to install rustls crypto provider: another provider is already installed"
+                "failed to install a crypto provider: another provider is already installed"
             )
         })?;
 

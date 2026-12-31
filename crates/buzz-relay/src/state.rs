@@ -1493,6 +1493,8 @@ pub const THREAD_SUMMARY_REFRESH_TIMEOUT: std::time::Duration = std::time::Durat
 pub struct AppState {
     /// LiveKit is installed only by its eviction runtime, once its probe passes.
     pub livekit: Arc<std::sync::OnceLock<Arc<crate::livekit::Control>>>,
+    /// Recent NIP-FI closes of huddle seats, kept even before LiveKit answers.
+    pub livekit_closes: Arc<crate::livekit::Closes>,
     /// Relay configuration.
     pub config: Arc<Config>,
     /// Database connection pool.
@@ -1959,6 +1961,7 @@ impl AppState {
         let shared_read_wait = db.acquire_timeout() + SHARED_READ_STATEMENT_WAIT;
         let state = Self {
             livekit: Default::default(),
+            livekit_closes: Default::default(),
             config: Arc::new(config),
             db,
             redis_pool,

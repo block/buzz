@@ -33,6 +33,9 @@ impl std::fmt::Debug for LiveKitConfig {
     }
 }
 
+/// Longest configurable admission lease.
+pub(super) const MAX_LEASE: chrono::TimeDelta = chrono::TimeDelta::seconds(120);
+
 impl LiveKitConfig {
     pub(crate) fn from_env(
         env: &crate::settings::registry::EnvSnapshot,
@@ -83,7 +86,13 @@ impl LiveKitConfig {
             prefix,
             api_key: required("BUZZ_LIVEKIT_API_KEY")?,
             api_secret: required("BUZZ_LIVEKIT_API_SECRET")?,
-            lease: seconds(&get, "BUZZ_LIVEKIT_LEASE_SECONDS", 120, 1, 120)?,
+            lease: seconds(
+                &get,
+                "BUZZ_LIVEKIT_LEASE_SECONDS",
+                120,
+                1,
+                MAX_LEASE.num_seconds() as u64,
+            )?,
             sweep_tick: seconds(&get, "BUZZ_LIVEKIT_SWEEP_SECONDS", 30, 1, 30)?,
         }))
     }

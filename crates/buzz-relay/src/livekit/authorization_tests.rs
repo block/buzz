@@ -995,6 +995,123 @@ async fn http_allowlist_removal_refuses_the_mint_and_evicts_the_seat() {
     }
 }
 
+/// A disconnect whose `until` is already past leaves no deny, yet still ends
+/// every seat admitted before it, and only those: the same key may come back.
+/// Mutations: a bare sweep request keeps and renews the old seat; forgetting a
+/// close once it ends a seat keeps one that reconnects; trusting a seat with no
+/// admission time keeps it; ignoring that time evicts the rejoin; rounding the
+/// issue time down puts it before its assertion.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_past_fi_disconnect_ends_only_earlier_seats() {
+    for delegated in [false, true] {
+        let mut f = Fixture::new().await;
+        let owner = Keys::generate();
+        for channel in [f.parent, f.child] {
+            f.role(channel, &f.actor, Some("member")).await;
+            f.role(channel, &owner, Some("member")).await;
+        }
+        let expires = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let mut assertion =
+            buzz_auth::VerifiedAssertion::for_test(Some(f.actor.public_key()), vec![expires]);
+        if delegated {
+            assertion = assertion.with_owner_for_test(owner.public_key());
+        }
+        let issued = assertion.issued_at();
+        f.fi(assertion);
+        let config = Arc::make_mut(&mut Arc::make_mut(&mut f.state).config);
+        config
+            .nip_fi
+            .registry
+            .insert(crate::api::nip_fi::route_integration_tests::issuer_policy(
+                "test-issuer",
+            ));
+
+        let seat = |grant: &Value| {
+            let claims = jsonwebtoken::decode::<Value>(
+                grant["token"].as_str().unwrap(),
+                &jsonwebtoken::DecodingKey::from_secret(b"test-secret"),
+                &jsonwebtoken::Validation::default(),
+            )
+            .unwrap()
+            .claims;
+            livekit_protocol::ParticipantInfo {
+                identity: grant["identity"].as_str().unwrap().into(),
+                attributes: serde_json::from_value(claims["attributes"].clone()).unwrap(),
+                permission: Some(livekit_protocol::ParticipantPermission::default()),
+                ..Default::default()
+            }
+        };
+        let renew = |grant: &Value| {
+            let body = json!({"op":"renew","admission":grant["admission"]});
+            let (state, host) = (f.state.clone(), f.host.clone());
+            Fixture::fi_request(state, host, f.child, f.actor.clone(), body, None)
+        };
+        // Runs one pass over these seats and returns who it removed.
+        let pass = async |seats: Vec<livekit_protocol::ParticipantInfo>, room: &Value| {
+            let room = room.as_str().unwrap().to_owned();
+            *f.mock.rooms.lock().unwrap() = [(room, seats)].into();
+            f.mock.control.sweep(&f.state).await.unwrap();
+            std::mem::take(&mut *f.mock.removed.lock().unwrap())
+                .into_iter()
+                .map(|(_, identity)| identity)
+                .collect::<Vec<_>>()
+        };
+
+        let (status, response) = f.with_fi().await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let old = &response["grant"];
+        let room = &old["room"];
+        // Whole seconds, never before the assertion: no cutoff just short of
+        // it may cover the seat.
+        let fi = &seat(old).attributes["buzz.fi"];
+        let whole = fi.split(' ').nth(1).unwrap().parse().unwrap();
+        assert!(chrono::DateTime::from_timestamp(whole, 0).unwrap() >= issued);
+        assert!(pass(vec![seat(old)], room).await.is_empty());
+        assert_eq!(renew(old).await.0, StatusCode::OK);
+
+        let target = if delegated { &owner } else { &f.actor }.public_key();
+        let message = buzz_pubsub::NipFiDisconnect {
+            issuer: "test-issuer".into(),
+            pubkey_bytes: target.to_bytes().to_vec(),
+            until_unix: chrono::Utc::now().timestamp() - 1,
+            until_unix_nanos: 0,
+            revoke_through: None,
+            virtual_generation: None,
+            virtual_through: None,
+        };
+        // It arrives while this pod has yet to reach LiveKit.
+        let mut starting = (*f.state).clone();
+        starting.livekit = Default::default();
+        crate::api::nip_fi::apply_nip_fi_disconnect(&starting, &message, chrono::Utc::now);
+        let deny = f.state.nip_fi_deny_map.as_ref().unwrap();
+        assert!(!deny.is_denied("test-issuer", &target, chrono::Utc::now()));
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+
+        let (status, response) = f.with_fi().await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let new = &response["grant"];
+
+        // The old seat's client is reconnecting, so the first pass misses it.
+        assert!(pass(vec![seat(new)], room).await.is_empty());
+        let mut unstamped = seat(new);
+        unstamped
+            .attributes
+            .remove(super::presence::ADMITTED)
+            .unwrap();
+        for mut covered in [seat(old), seat(old), unstamped] {
+            covered.identity = old["identity"].as_str().unwrap().into();
+            assert_eq!(
+                pass(vec![covered, seat(new)], room).await,
+                [old["identity"].as_str().unwrap()],
+                "delegated={delegated}"
+            );
+        }
+        assert_eq!(renew(old).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(renew(new).await.0, StatusCode::OK);
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn http_fi_refusal_and_expiry_cannot_commit_membership_or_mint() {

@@ -269,6 +269,12 @@ impl LiveRelay {
             ("BUZZ_NIP_FI_ISSUERS", issuer_env),
             ("BUZZ_NIP_FI_COMMUNITIES", communities_env),
             ("BUZZ_NIP_FI_MAX_CONNECTION_LIFETIME_SECS", "600"),
+            // LiveKit's client brings a JWT provider that only does HMAC. It
+            // must not become the one that verifies these assertions.
+            ("BUZZ_LIVEKIT_URL", "ws://127.0.0.1:9"),
+            ("BUZZ_LIVEKIT_API_URL", "http://127.0.0.1:9"),
+            ("BUZZ_LIVEKIT_API_KEY", "devkey"),
+            ("BUZZ_LIVEKIT_API_SECRET", "devsecret"),
         ];
         let mut process = RelayProcess::spawn(&env);
         let readiness =

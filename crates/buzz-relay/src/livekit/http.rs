@@ -1,7 +1,7 @@
 //! Private, body-bound HTTP control requests. No credential enters relay history.
 use super::{
     admission::{check_membership_for_admission, AdmissionRefusal, MembershipAdmission},
-    presence::FI_GRANT,
+    presence::{ADMITTED, FI_GRANT},
     transaction::{self, denied},
     ControlError,
 };
@@ -56,6 +56,8 @@ pub(crate) async fn handle(
     if body.len() > 4096 {
         return Err(Error::invalid());
     }
+    // Read before any authority, so a close during this request covers the seat.
+    let received = Utc::now();
     let (principal, evidence) =
         auth::authorize_with_evidence(&state, &slot, &headers, &uri, "POST", Some(&body)).await?;
     let request: Request = serde_json::from_slice(&body).map_err(|_| Error::invalid())?;
@@ -149,15 +151,15 @@ pub(crate) async fn handle(
         } => parent_channel_id,
     };
     attributes.insert("buzz.parent".into(), parent.to_string());
+    attributes.insert(ADMITTED.into(), received.timestamp_millis().to_string());
     if let Some(assertion) = &evidence.assertion {
         for bound in assertion.authority_deadlines() {
             deadline = deadline.min(bound.timestamp());
         }
-        let mut fi = format!(
-            "{} {}",
-            assertion.identity().issuer(),
-            assertion.issued_at().timestamp()
-        );
+        // Rounded up: a cutoff is whole seconds, so it compares the same.
+        let issued = assertion.issued_at();
+        let issued_s = issued.timestamp() + i64::from(issued.timestamp_subsec_nanos() > 0);
+        let mut fi = format!("{} {issued_s}", assertion.identity().issuer());
         if let Some(owner) = assertion.owner() {
             fi.push(' ');
             fi.push_str(&owner.to_hex());

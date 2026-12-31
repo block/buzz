@@ -82,8 +82,12 @@ Token claims: `sub` = identity, `video.room` = the room, `nbf` = now,
 - `buzz.parent`: the lifecycle parent validated at admission (the huddle's
   own UUID for a permanent channel). It is only a lookup hint: the sweep
   rechecks the creator-signed parent link and both scopes' current authority.
+- `buzz.admitted`: Unix milliseconds when the relay began judging this
+  admission. A renewal never writes it. A NIP-FI disconnect ends the seats
+  admitted before it, so a seat without it counts as admitted before any.
 - `buzz.fi`: when NIP-FI is on, `<issuer> <iat> [<owner hex>]
-  [grant:<generation>]` of the verified assertion. Mint appends the owner only
+  [grant:<generation>]` of the verified assertion, with a fractional `iat`
+  rounded up so a whole-second cutoff reads the same. Mint appends the owner only
   for `assertion.owner()`, never merely for a NIP-OA tag, and the grant exactly
   when the community's own allowlist (the virtual issuer) admitted the caller.
   The sweep accepts only these fields, separated by single spaces: a nonempty
@@ -212,6 +216,8 @@ request:
   admission a side seat depends on;
 - no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
   restores), and its allowlist grant, if it names one, is current;
+- no NIP-FI disconnect received in the last 120 s (the longest lease) covers
+  `buzz.fi` and arrived at or after `buzz.admitted`;
 - for an agent, the FI or NIP-OA owner link, and the owner's own authority.
 
 The sweep takes the community and huddle from the room name alone, never from
@@ -347,6 +353,16 @@ the periodic tick through a short `SET NX EX` lease; each pass is idempotent.
 Each pod leaves at least 2 s between the end of a triggered pass and the start
 of its next one. Triggers during that gap share the next pass, so a busy
 deployment does not run full passes back to back.
+
+A NIP-FI disconnect closes sessions even when its `until` has already passed,
+and then it leaves no deny for a later pass to read. So each pod also remembers
+the disconnects it received, in memory, for the longest lease. Until then they
+end every seat admitted before them, including one whose client was
+reconnecting during the first pass or had not used its token yet, and refuse
+its renewal, so nothing it covers is left when they are forgotten. A seat
+admitted later stays. A pod that restarts forgets them, so a disconnect with a
+past `until` can miss a seat if every pod that received it restarts before
+evicting. An active deny is durable and has no such gap.
 
 The webhook endpoint is `POST /livekit/webhook`, authenticated by LiveKit’s
 body-hash JWT in `Authorization`, using the configured API key and secret.
