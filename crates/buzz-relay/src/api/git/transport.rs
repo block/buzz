@@ -1238,7 +1238,7 @@ fn build_upload_pack_advertisement(
 /// non-empty pointer, digest mismatch, pack 404, `index-pack` failure)
 /// → 5xx via `HydrateError`. The legacy "leave disk as-is on hydrate
 /// error" behavior is gone — A1 detectability holds on the read side too.
-pub async fn info_refs(
+async fn info_refs<const ADVERTISE_V2: bool>(
     State(state): State<Arc<AppState>>,
     auth: GitAuth,
     AxumPath(params): AxumPath<GitRepoParams>,
@@ -1246,7 +1246,8 @@ pub async fn info_refs(
     headers: axum::http::HeaderMap,
 ) -> Result<Response, Response> {
     let trace = ReadTrace::arm(&state, &auth, &params, ReadDoor::InfoRefs);
-    let served = info_refs_inner(&state, &auth, &params, &query, &headers, &trace).await;
+    let v2 = ADVERTISE_V2 && requested_git_v2(&headers);
+    let served = info_refs_inner(&state, &auth, &params, &query, v2, &trace).await;
     trace.finish(served)
 }
 
@@ -1255,7 +1256,7 @@ async fn info_refs_inner(
     auth: &GitAuth,
     params: &GitRepoParams,
     query: &InfoRefsQuery,
-    headers: &axum::http::HeaderMap,
+    v2: bool,
     trace: &ReadTrace,
 ) -> Result<Response, Response> {
     // Validate service parameter: exact allowlist.
@@ -1306,7 +1307,7 @@ async fn info_refs_inner(
     // tagged repo. A v2 advertisement lists no refs, so any repo with one
     // takes the fast path.
     let upload_pack = service == "git-upload-pack";
-    let protocol_v2 = upload_pack && requested_git_v2(headers);
+    let protocol_v2 = upload_pack && v2;
     let fast = if protocol_v2 {
         !manifest.refs.is_empty()
     } else {
@@ -2754,10 +2755,19 @@ async fn finalize_push_inner(
 ///
 /// Mounted at `/git/{owner}/{repo}/...` with a configurable max pack size.
 pub fn git_router(state: Arc<AppState>) -> Router {
+    // Release one accepts v2 POSTs. Only advertise v2 once every relay
+    // can handle the next request, which may land on a different pod.
+    git_router_with_discovery::<false>(state)
+}
+
+pub(super) fn git_router_with_discovery<const ADVERTISE_V2: bool>(state: Arc<AppState>) -> Router {
     let body_limit = state.config.git_max_pack_bytes as usize;
 
     Router::new()
-        .route("/git/{owner}/{repo}/info/refs", get(info_refs))
+        .route(
+            "/git/{owner}/{repo}/info/refs",
+            get(info_refs::<ADVERTISE_V2>),
+        )
         .route("/git/{owner}/{repo}/git-upload-pack", post(upload_pack))
         .route("/git/{owner}/{repo}/git-receive-pack", post(receive_pack))
         .merge(super::settings::router())
@@ -5325,6 +5335,7 @@ mod track_c_tests {
         assert!(caps.contains("symref=HEAD:refs/heads/main"));
         assert!(caps.contains("object-format=sha1"));
         assert!(caps.contains("side-band-64k"));
+        assert!(!caps.split_whitespace().any(|cap| cap == "filter"));
 
         // 3,4: refs sorted ascending — feature before main (BTreeMap order),
         // each "<oid> <refname>\n", no NUL.

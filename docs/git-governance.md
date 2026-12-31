@@ -275,10 +275,16 @@ document describes.
 
 ### What a fetch can return
 
-Upload-pack speaks Git protocol v2 when the client asks for it, and accepts
-two partial-clone filters, `blob:none` and `tree:0`. It refuses every other
-filter. A partial clone fetches deferred blobs later, by id, and each of
-those fetches is a separate read that is decided and recorded.
+During the first rollout, discovery answers in protocol v0 without the
+`filter` capability. Stock Git falls back to a full clone even when asked
+for `--filter=blob:none`. Deploy this release to every relay serving the
+repository before enabling v2 discovery in the second release. Otherwise
+a client can receive a v2 offer and send its next request to an older
+relay that cannot parse it.
+
+This release already accepts direct upload-pack POSTs with a single
+`Git-Protocol: version=2` header. It accepts `blob:none` and `tree:0`
+and refuses other filters. Each deferred fetch is a separate read.
 
 The relay previously spoke only protocol v0, which refused requests by id
 for unadvertised commits. With v2, any authorized reader who knows an

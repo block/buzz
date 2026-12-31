@@ -2844,6 +2844,74 @@ mod external_infra {
         server.abort();
     }
 
+    // Simulate a release-two GET followed by release-one POSTs. Only
+    // discovery changes. The upload-pack handler is shared by both routers.
+    fn next_release_discovery(f: &Fixture) -> axum::Router {
+        super::super::super::transport::git_router_with_discovery::<true>(f.state.clone())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated Postgres, Redis and MinIO"]
+    async fn v2_clients_use_full_clones_during_the_first_rollout() {
+        let f = Fixture::new().await;
+        f.floor().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        sqlx::query("UPDATE communities SET host = $1 WHERE id = $2")
+            .bind(addr.to_string())
+            .bind(f.tenant.community().as_uuid())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let router = super::super::super::transport::git_router(f.state.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let repo_url = format!(
+            "http://{addr}/git/{}/{}",
+            f.owner.public_key().to_hex(),
+            f.repo
+        );
+        let auth = format!(
+            "http.extraHeader=Authorization: {}",
+            token(&f.member, "GET", &repo_url, None)
+        );
+        let root = f.scratch.path();
+        let args = ["-c", auth.as_str(), "-c", "protocol.version=2"];
+        let refs = git(root, &[&args[..], &["ls-remote", &repo_url]].concat()).await;
+        assert!(refs.contains("refs/heads/main"));
+        // A v2 offer would require a second request for ls-refs.
+        assert_eq!(f.reads(&f.member).await, ["fetch"]);
+
+        git(root, &[&args[..], &["clone", &repo_url, "full"]].concat()).await;
+        git(root, &["init", "--bare", "empty.git"]).await;
+        let empty = root.join("empty.git");
+        git(&empty, &[&args[..], &["fetch", &repo_url, "main"]].concat()).await;
+        assert_eq!(
+            git(&empty, &["show", "FETCH_HEAD:main.txt"]).await,
+            "selected branch\n"
+        );
+
+        // No checkout or lazy fetch can hide a missing blob.
+        let clone = [
+            "clone",
+            "--filter=blob:none",
+            "--no-checkout",
+            &repo_url,
+            "fallback",
+        ];
+        git(root, &[&args[..], &clone].concat()).await;
+        server.abort();
+        let objects = git(
+            &root.join("fallback"),
+            &["rev-list", "--objects", "--missing=print", "--all"],
+        )
+        .await;
+        assert!(objects.lines().any(|line| line.ends_with(" main.txt")));
+        assert!(
+            !objects.lines().any(|line| line.starts_with('?')),
+            "{objects}"
+        );
+    }
+
     /// Seeds unrecorded-read and archive-drops-record: once governance is in
     /// force, every door that shows the repo records whom it showed it to,
     /// by door, before showing it; a refused read records nothing, and
@@ -2906,7 +2974,7 @@ mod external_infra {
             .execute(&f.pool)
             .await
             .unwrap();
-        let router = super::super::super::transport::git_router(f.state.clone());
+        let router = next_release_discovery(&f);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let repo_url = format!(
             "http://{addr}/git/{}/{}",
@@ -3085,7 +3153,7 @@ mod external_infra {
             .execute(&f.pool)
             .await
             .unwrap();
-        let router = super::super::super::transport::git_router(f.state.clone());
+        let router = next_release_discovery(&f);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
         let auth = format!(
@@ -3196,7 +3264,7 @@ mod external_infra {
             .execute(&f.pool)
             .await
             .unwrap();
-        let router = super::super::super::transport::git_router(f.state.clone());
+        let router = next_release_discovery(&f);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let repo_url = format!("http://{addr}/git/{owner}/{}", f.repo);
         let auth = |keys: &Keys| {
@@ -3599,7 +3667,7 @@ mod external_infra {
             .execute(&f.pool)
             .await
             .unwrap();
-        let router = super::super::super::transport::git_router(f.state.clone());
+        let router = next_release_discovery(&f);
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let repo_url = format!(
             "http://{addr}/git/{}/{}",
