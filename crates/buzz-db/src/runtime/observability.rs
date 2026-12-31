@@ -1951,7 +1951,9 @@ mod tests {
             .execute(&mut *holder)
             .await
             .expect("holder acquires contention key");
-        let mut waiter = pool.begin().await.expect("begin lock waiter");
+        let waiter_name = "observability-advisory-lock-waiter";
+        let waiter_pool = crate::test_support::named_pool_on(&database_url, waiter_name).await;
+        let mut waiter = waiter_pool.begin().await.expect("begin lock waiter");
         let waiter_task = tokio::spawn(async move {
             let result = observe_advisory_lock(
                 LockType::Deletion,
@@ -1962,11 +1964,10 @@ mod tests {
             .await;
             (waiter, result)
         });
+        // Start the measured hold only after PostgreSQL reports the waiter blocked.
+        // The observer's timer starts when the spawned task is first polled.
+        crate::test_support::wait_for_lock_wait(&pool, waiter_name).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(
-            !waiter_task.is_finished(),
-            "waiter must be blocked by holder"
-        );
         holder.commit().await.expect("release contention key");
         let (waiter, waited) = waiter_task.await.expect("join lock waiter");
         waited.expect("contended lock succeeds after release");
