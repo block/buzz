@@ -72,12 +72,47 @@ pub(crate) async fn insert_mentions_in_transaction(
     event: &nostr::Event,
     channel_id: Option<Uuid>,
 ) -> Result<()> {
-    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
-    let community_id = tx.community();
     // Valid, lowercased p-tag pubkeys; malformed ones are logged and skipped.
     let valid_pubkeys = crate::user_mentions::mentioned_pubkeys(event);
     if valid_pubkeys.is_empty() {
         return Ok(());
+    }
+    insert_mention_rows_in_transaction(tx, event, channel_id, &valid_pubkeys).await?;
+    // The per-user index is written later by an outbox worker, never here:
+    // this transaction holds the event's key, not the mentioned users'.
+    crate::user_mentions::stage_add(tx, event, channel_id).await?;
+    Ok(())
+}
+
+/// Index `event` under each of `pubkeys` in `event_mentions` on the caller's
+/// transaction, skipping malformed pubkeys and existing rows. Returns the
+/// number of rows added.
+pub(crate) async fn insert_mention_rows_in_transaction(
+    tx: &mut CommunityTx,
+    event: &nostr::Event,
+    channel_id: Option<Uuid>,
+    pubkeys: &[String],
+) -> Result<u64> {
+    // scope-lint: manual: INSERT writes community_id (bound from tx) on every event_mentions row
+    let community_id = tx.community();
+    let valid_pubkeys: Vec<String> = pubkeys
+        .iter()
+        .filter(|pk| {
+            if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
+                tracing::debug!(
+                    event_id = %event.id,
+                    invalid_ptag = pk.as_str(),
+                    "skipping malformed p-tag in insert_mentions"
+                );
+                false
+            } else {
+                true
+            }
+        })
+        .map(|pk| pk.to_ascii_lowercase())
+        .collect();
+    if valid_pubkeys.is_empty() {
+        return Ok(0);
     }
 
     let event_id_bytes = event.id.as_bytes();
@@ -116,6 +151,7 @@ pub(crate) async fn insert_mentions_in_transaction(
                 (Some(at), root)
             }),
         };
+    let mut inserted = 0;
     for chunk in valid_pubkeys.chunks(MENTION_INSERT_CHUNK_ROWS) {
         let mut qb: QueryBuilder<sqlx::Postgres> = QueryBuilder::new(
             "INSERT INTO event_mentions \
@@ -136,12 +172,9 @@ pub(crate) async fn insert_mentions_in_transaction(
 
         qb.push(" ON CONFLICT DO NOTHING");
 
-        qb.build().execute(tx.conn()).await?;
+        inserted += qb.build().execute(tx.conn()).await?.rows_affected();
     }
-    // The per-user index is written later by an outbox worker, never here:
-    // this transaction holds the event's key, not the mentioned users'.
-    crate::user_mentions::stage_add(tx, event, channel_id).await?;
-    Ok(())
+    Ok(inserted)
 }
 
 /// Start a tenant-local write transaction and take the shared community
