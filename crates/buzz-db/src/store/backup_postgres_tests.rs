@@ -33,6 +33,7 @@ async fn wait_until(deadline: tokio::time::Instant, what: &str) {
 }
 
 #[tokio::test]
+#[ignore = "requires Postgres"]
 async fn backup_guards_refuse_unsafe_databases() {
     let scratch = ScratchDb::create(&crate::test_support::database_url(), "backup_guards").await;
     let mut lock = single(scratch.url())
