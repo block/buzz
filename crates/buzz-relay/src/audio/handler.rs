@@ -2605,7 +2605,19 @@ impl crate::audio::room::RoomEndHandler for CommittedRoomEnd {
             )
             .await
         {
-            Ok(true) => {}
+            // Publish the archived state, as the ephemeral reaper does. Without
+            // it clients keep treating the ended huddle room as open.
+            Ok(true) => {
+                if let Err(error) = crate::handlers::side_effects::emit_group_discovery_events(
+                    &self.tenant,
+                    &state,
+                    room.channel_id,
+                )
+                .await
+                {
+                    warn!(channel_id = %room.channel_id, %error, "auto-archive discovery update failed");
+                }
+            }
             Ok(false) => return true,
             Err(error) => {
                 warn!(channel_id = %room.channel_id, %error, "auto-archive failed, huddle stays alive");
