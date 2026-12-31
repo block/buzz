@@ -404,7 +404,7 @@ impl Fixture {
             .state
             .db
             .add_relay_member(
-                scope,
+                scope.clone(),
                 &self.creator.public_key().to_hex(),
                 "admin",
                 None,
@@ -434,13 +434,10 @@ impl Fixture {
             )
             .await
             .unwrap();
-        assert!(
-            matches!(
-                outcome,
-                buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
-            ),
-            "{outcome:?}"
-        );
+        assert!(matches!(
+            outcome,
+            buzz_db::nip_fi_virtual::NipFiAllowlistMutation::Applied { .. }
+        ));
     }
     /// Join as the actor on its own allowlist grant, or on `owner`'s.
     fn allowlisted_join(
