@@ -16,6 +16,41 @@ pub(crate) async fn prebuild_media_edit_index(pool: &sqlx::PgPool) {
         .execute(pool).await.expect("operator media index prebuild on isolated fixture");
 }
 
+/// Vacuum and analyze `tables` until every page is all-visible, so that the
+/// planner can count on an index-only scan.
+///
+/// One `VACUUM` is a race. Another session in the database, such as an
+/// autovacuum worker, can hold a snapshot from before the test's inserts, and
+/// `VACUUM` then leaves those pages unmarked.
+pub(crate) async fn vacuum_until_all_visible(pool: &sqlx::PgPool, tables: &[&str]) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for table in tables {
+        loop {
+            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM (ANALYZE) {table}")))
+                .execute(pool)
+                .await
+                .expect("vacuum");
+            let (visible, pages): (i32, i32) = sqlx::query_as(
+                "SELECT relallvisible, relpages FROM pg_class WHERE oid = $1::text::regclass",
+            )
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .expect("page counts");
+            if visible == pages {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{table}: only {visible} of {pages} pages are all-visible"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
 /// A uniquely named database on the test server that is dropped when the
 /// guard goes out of scope, including when the test panics.
 ///

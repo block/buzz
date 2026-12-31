@@ -2351,12 +2351,11 @@ mod postgres_tests {
         .await
         .expect("insert strangers");
         // Vacuumed too, as autovacuum does, so the index alone can answer.
-        for table in ["channels", "channel_members", "push_leases"] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("VACUUM ANALYZE {table}")))
-                .execute(&pool)
-                .await
-                .expect("vacuum");
-        }
+        crate::test_support::vacuum_until_all_visible(
+            &pool,
+            &["channels", "channel_members", "push_leases"],
+        )
+        .await;
 
         let mut pairs = active_members_up_to(&pool, community, &[live, deleted], 3)
             .await
