@@ -175,9 +175,50 @@ pub async fn cmd_publish(
     writeln!(out, "{resp}").map_err(|e| CliError::Other(format!("write failed: {e}")))
 }
 
+/// Sign only a structured request proof. The desktop validates the configured
+/// destination and never exposes the agent key; no paired-owner fallback.
+async fn cmd_sign_service(client: &BuzzClient) -> Result<(), CliError> {
+    use nostr::JsonUtil;
+    let raw = read_or_stdin("-")?;
+    let signed = sign_service(client, &raw).await?;
+    println!("{}", signed.as_json());
+    Ok(())
+}
+
+async fn sign_service(client: &BuzzClient, raw: &str) -> Result<nostr::Event, CliError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        url: String,
+        payload: String,
+        nonce: String,
+        created_at: u64,
+    }
+    if raw.len() > 8192 {
+        return Err(CliError::Usage("request too large".into()));
+    }
+    let request: Request = serde_json::from_str(&raw)
+        .map_err(|_| CliError::Usage("invalid service request".into()))?;
+    let tags = vec![
+        vec!["u".into(), request.url],
+        vec!["method".into(), "POST".into()],
+        vec!["payload".into(), request.payload],
+        vec!["nonce".into(), request.nonce],
+    ];
+    let builder = EventBuilder::new(Kind::Custom(27235), "")
+        .tags(build_tags(&tags)?)
+        .custom_created_at(Timestamp::from(request.created_at));
+    client.credentials().sign(builder).await
+}
+
 pub async fn dispatch(cmd: crate::RawCmd, client: &BuzzClient) -> Result<(), CliError> {
     use crate::RawCmd;
     match cmd {
+        RawCmd::SignService => cmd_sign_service(client).await,
+        RawCmd::ServiceIdentity => {
+            println!("{}", client.credentials().public_key().to_hex());
+            Ok(())
+        }
         RawCmd::Query { filter } => cmd_query(client, &filter, &mut std::io::stdout()).await,
         RawCmd::Publish {
             kind,
@@ -291,6 +332,30 @@ mod tests {
             crate::credentials::Credentials::from_keys(Keys::generate()),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn service_proof_binds_the_request_and_is_signed_by_the_caller() {
+        let client = client("http://localhost:3000");
+        let raw =
+            serde_json::json!({"url":"https://service.example/path", "payload":"a".repeat(64),
+            "nonce":"b".repeat(64), "created_at":1000})
+            .to_string();
+        let proof = sign_service(&client, &raw).await.unwrap();
+        proof.verify().unwrap();
+        assert_eq!(proof.pubkey, client.credentials().public_key());
+        let value = serde_json::to_value(proof).unwrap();
+        assert_eq!(value["kind"], 27235);
+        assert_eq!(value["created_at"], 1000);
+        assert_eq!(
+            value["tags"],
+            serde_json::json!([
+                ["u", "https://service.example/path"],
+                ["method", "POST"],
+                ["payload", "a".repeat(64)],
+                ["nonce", "b".repeat(64)]
+            ])
+        );
     }
 
     fn client_with_auth_tag(url: &str) -> (BuzzClient, String) {
