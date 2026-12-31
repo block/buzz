@@ -920,6 +920,7 @@ fn every_route() -> Vec<(&'static str, String, Check)> {
         ("DELETE", format!("/members/{PK}/ban?{host}"), Act),
         ("DELETE", format!("/members/{PK}/timeout?{host}"), Act),
         ("POST", format!("/members/{PK}/ban?{host}"), Act),
+        ("POST", format!("/channel-owners?{host}"), Operator),
         ("POST", format!("/members/{PK}/timeout?{host}"), Act),
         ("POST", format!("/events/{PK}/delete?{host}"), Act),
     ]

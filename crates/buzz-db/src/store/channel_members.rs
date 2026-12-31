@@ -1183,34 +1183,9 @@ async fn put_members_on(
     let mut written: std::collections::HashMap<Vec<u8>, MemberRecord> =
         std::collections::HashMap::with_capacity(write_keys.len());
     if !write_keys.is_empty() {
-        let rows = sqlx::query(concat!(
-            r#"
-            INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
-            SELECT $1, $2, t.pubkey, t.role::member_role, $5
-            FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
-            ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
-                sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
-                    OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
-                        AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
-                    THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
-                "#,
-            "member_since = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.member_since END",
-            r#",
-                removed_at = NULL,
-                removed_by = NULL,
-                role = EXCLUDED.role
-            RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
-            "#,
-        ))
-        .bind(community_id.as_uuid())
-        .bind(channel_id)
-        .bind(&write_keys)
-        .bind(&write_roles)
-        .bind(invited_by)
-        .fetch_all(tx.conn())
-        .await?;
-        for row in rows {
-            let member = row_to_member_record(row)?;
+        for member in
+            upsert_member_roles(tx, channel_id, &write_keys, &write_roles, invited_by).await?
+        {
             written.insert(member.pubkey.clone(), member);
         }
     }
@@ -1226,6 +1201,45 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+/// Upsert `keys` into `channel_id` with the matching `roles`, on a
+/// transaction that already holds [`lock_channel_for_member_put`]. A removed
+/// row is restored. The caller has decided every write; this only stores it.
+pub(super) async fn upsert_member_roles(
+    tx: &mut CommunityTx,
+    channel_id: Uuid,
+    keys: &[Vec<u8>],
+    roles: &[&str],
+    invited_by: Option<&[u8]>,
+) -> Result<Vec<MemberRecord>> {
+    let community_id = tx.community();
+    let rows = sqlx::query(
+        r#"
+        INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
+        SELECT $1, $2, t.pubkey, t.role::member_role, $5
+        FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
+        ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL
+                OR (channel_members.role::text IS DISTINCT FROM EXCLUDED.role::text
+                    AND 'writer' IN (channel_members.role::text, EXCLUDED.role::text))
+                THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
+            member_since = CASE WHEN channel_members.removed_at IS NOT NULL
+                THEN clock_timestamp() ELSE channel_members.member_since END,
+            removed_at = NULL,
+            removed_by = NULL,
+            role = EXCLUDED.role
+        RETURNING channel_id, pubkey, role::text AS role, joined_at, invited_by, removed_at
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(keys)
+    .bind(roles)
+    .bind(invited_by)
+    .fetch_all(tx.conn())
+    .await?;
+    rows.into_iter().map(row_to_member_record).collect()
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].
@@ -1547,6 +1561,7 @@ async fn remove_member_on(
 /// This is the one definition of "is a member" for every read, fan-out and
 /// notification decision, and so are the other membership readers below
 /// ([`get_active_membership_ids_read_at`], [`membership_pairs`],
+/// [`active_members_up_to`],
 /// [`get_member_channels_read_at`], [`get_readable_named_only_channels`],
 /// [`get_accessible_channels`]): a `writer` row is active and counts for write
 /// authority (see [`get_member_role`]) but never for read authority. A writer
@@ -1859,6 +1874,53 @@ pub async fn membership_pairs(
     rows.into_iter()
         .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
         .collect()
+}
+
+/// [`active_members_up_to`]'s statement: `$1` community, `$2` channels, `$3`
+/// the most rows to return. Public so a test can pin its cost.
+///
+/// The role is compared without a cast so the rows come from
+/// `idx_channel_members_active` alone, and the channels are checked once, not
+/// once per member.
+pub const ACTIVE_MEMBERS_UP_TO_SQL: &str = "SELECT cm.channel_id, cm.pubkey \
+     FROM channel_members cm \
+     WHERE cm.community_id = $1 AND cm.channel_id = ANY(ARRAY( \
+         SELECT c.id FROM channels c \
+         WHERE c.community_id = $1 AND c.id = ANY($2) AND c.deleted_at IS NULL)) \
+       AND cm.removed_at IS NULL AND cm.role <> 'writer' \
+     LIMIT $3";
+
+/// Every active (channel, pubkey) membership in `channel_ids`, in one
+/// statement, or `None` when there are more than `max`: never a partial list.
+/// Membership per pair matches [`is_member`].
+pub async fn active_members_up_to(
+    pool: &PgPool,
+    community_id: CommunityId,
+    channel_ids: &[Uuid],
+    max: usize,
+) -> Result<Option<Vec<(Uuid, Vec<u8>)>>> {
+    if channel_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut connection = crate::observability::acquire_writer(
+        pool,
+        crate::observability::WriterOperation::Authorization,
+    )
+    .await?;
+    let rows = sqlx::query(ACTIVE_MEMBERS_UP_TO_SQL)
+        .bind(community_id.as_uuid())
+        .bind(channel_ids)
+        // One more than `max` tells a full list from a cut one.
+        .bind(i64::try_from(max).unwrap_or(i64::MAX).saturating_add(1))
+        .fetch_all(&mut *connection)
+        .await?;
+    if rows.len() > max {
+        return Ok(None);
+    }
+    rows.into_iter()
+        .map(|row| Ok((row.try_get("channel_id")?, row.try_get("pubkey")?)))
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 /// Returns all active members of the given channel, ordered by `joined_at`.
@@ -3405,6 +3467,20 @@ impl Db {
     ) -> Result<Vec<(Uuid, Vec<u8>)>> {
         let (community_id, channel_ids) = scope.channels_key()?;
         membership_pairs(&self.pool, community_id, channel_ids, pubkeys).await
+    }
+
+    /// Every active (channel, pubkey) membership in the given channels, in
+    /// one statement, or `None` when there are more than `max`.
+    ///
+    /// Scope: [`Scope::Channels`].
+    #[datastore_span(name = "active_members_up_to", system = "postgresql")]
+    pub async fn active_members_up_to(
+        &self,
+        scope: Scope,
+        max: usize,
+    ) -> Result<Option<Vec<(Uuid, Vec<u8>)>>> {
+        let (community_id, channel_ids) = scope.channels_key()?;
+        active_members_up_to(&self.pool, community_id, channel_ids, max).await
     }
 
     /// Returns all active members of a channel.

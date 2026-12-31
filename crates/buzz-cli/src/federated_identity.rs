@@ -167,6 +167,15 @@ impl AdapterSession {
     /// The base must be `https` (or `http` on a loopback host, for local
     /// development) with no query, fragment or credentials.
     pub fn new(adapter_base: &str, token: &str, relay_url: &str) -> Result<Self, CliError> {
+        Self::for_endpoint(adapter_base, token, relay_url, ASSERTIONS_PATH)
+    }
+
+    pub(crate) fn for_endpoint(
+        adapter_base: &str,
+        token: &str,
+        relay_url: &str,
+        path: &str,
+    ) -> Result<Self, CliError> {
         let relay_url = canonical_relay_url(relay_url)?;
         let invalid = |why: &str| CliError::Auth(format!("{FEDERATED_IDENTITY_ADAPTER_ENV} {why}"));
         let base = url::Url::parse(adapter_base.trim()).map_err(|_| invalid("is not a URL"))?;
@@ -188,11 +197,8 @@ impl AdapterSession {
         {
             return Err(invalid("must not carry a query, fragment or credentials"));
         }
-        let endpoint = url::Url::parse(&format!(
-            "{}{ASSERTIONS_PATH}",
-            base.as_str().trim_end_matches('/')
-        ))
-        .map_err(|_| invalid("is not a URL"))?;
+        let endpoint = url::Url::parse(&format!("{}{path}", base.as_str().trim_end_matches('/')))
+            .map_err(|_| invalid("is not a URL"))?;
         let token = token.trim();
         if token.is_empty() || token.contains(['\r', '\n']) {
             return Err(CliError::Auth(format!(
@@ -216,18 +222,35 @@ impl AdapterSession {
     /// The assertion for its relay, minted with `keys` on first use and
     /// re-minted at its refresh point. Concurrent callers share one mint.
     pub async fn assertion(&self, keys: &Keys) -> Result<Option<String>, CliError> {
+        self.assertion_validated(keys, |_| Ok(())).await
+    }
+
+    /// Validate the assertion profile before any successful response enters the cache.
+    pub(crate) async fn assertion_validated(
+        &self,
+        keys: &Keys,
+        validate: impl Fn(&str) -> Result<(), CliError> + Sync,
+    ) -> Result<Option<String>, CliError> {
         self.cached
-            .get(|| async { self.mint(&self.relay_url, keys).await.map(Some) })
+            .get(|| async { self.mint(&self.relay_url, keys, &validate).await.map(Some) })
             .await
     }
 
     /// Mint with bounded retries; a refusal or a definitive error returns at once.
     /// Returns the assertion and when the attempt that got it was sent.
-    async fn mint(&self, relay_url: &str, keys: &Keys) -> Result<(String, u64), CliError> {
+    async fn mint(
+        &self,
+        relay_url: &str,
+        keys: &Keys,
+        validate: &(impl Fn(&str) -> Result<(), CliError> + Sync),
+    ) -> Result<(String, u64), CliError> {
         let mut attempt = 0;
         loop {
             match self.mint_once(relay_url, keys).await? {
-                Ok(issued) => return Ok(issued),
+                Ok(issued) => {
+                    validate(&issued.0)?;
+                    return Ok(issued);
+                }
                 Err(transient) if attempt + 1 == MINT_ATTEMPTS => {
                     return Err(CliError::Adapter(format!(
                         "the identity adapter could not issue an assertion after \
