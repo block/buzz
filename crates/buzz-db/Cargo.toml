@@ -15,6 +15,7 @@ test-support = []
 
 [dependencies]
 buzz-core = { workspace = true }
+buzz-conformance = { workspace = true }
 buzz-datastore-tracing = { workspace = true }
 sqlx        = { workspace = true }
 tokio       = { workspace = true }
@@ -26,6 +27,7 @@ chrono      = { workspace = true }
 hex         = { workspace = true }
 futures-util = { workspace = true }
 sha2        = { workspace = true }
+blake3      = "1.8"
 tracing     = { workspace = true }
 thiserror   = { workspace = true }
 nostr       = { workspace = true }

@@ -184,6 +184,38 @@ The package test runner exercises the same executable with committed fixtures.
   or `git-receive-pack`. The public NIP-98 event ID joins the two files.
   Headers, signatures, tokens and pack data stay out of both.
 
+## Discussion audience seam (`discussion`, schema 1)
+
+The relay emits one `DiscussionStep` per fact as JSONL:
+`{"schema_version":1,"origin":"relay"|"fixture","action":{...}}`. Labels
+are opaque: events and repositories are hashed, readers are `ActorLabel`,
+channels are UUIDs. No content, tags or keys are included.
+
+| `action.type` | Emitted where | Carries |
+|---|---|---|
+| `stamp` | ingest tx (`RETURNING`), restamp | `event`, `coord` (`resolved{repo}`/`unresolved`/`not_repo`), `phase`, `root` |
+| `legacy` | fixture only | a row an old relay stored unstamped, its `root`, and `own` coord |
+| `bind` / `visibility` | binding and channel-visibility writes | repo → channel (`null` means deleted), private |
+| `member` | `channel_members` add/remove/role change | `reader`, `channel`, `present`: read membership, so a `writer` row is absent |
+| `grant` | Git grant write | `reader`, `repo` |
+| `evict` | membership revocation, even when no `#h` sub closes | `reader`, `channel` |
+| `deliver` | every candidate of every decision | `pass`, `event`, `conn`, `reader`, the `coord` and `required[]` the decision read, `verdict` |
+| `pass` | end of each decision | `path` (`live`/`history`/`search`/`count`), `seam`, `candidates` |
+| `impl_bug` | `DiscussionGuard` drop with nothing recorded | `seam` |
+
+The checker never trusts what `deliver` says it read. It compares those
+inputs with the state it builds from the write-site facts. It fails on four
+kinds of step:
+
+- an illegal transition: an unresolved event delivered, a delivery outside
+  the audience or after an eviction, a reply resolved before its root or
+  away from its root's repository, or a final stamp that changes
+- a state mismatch: a decision read differs from the write-site state. A
+  Git grantee read as a member gets its own named error.
+- a short `pass`
+- an unstored event, a silent seam, or a required seam that never appeared.
+  These are coverage breaches.
+
 ## Git land seam (`src/git_land.rs`, `LAND_SCHEMA_VERSION` = 2)
 
 A separate schema from the ingest seam above, replayed by

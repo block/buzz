@@ -1859,11 +1859,10 @@ async fn query_events_routed_defaults_dark_and_routes_covered_when_enabled() {
     assert!(!contents(&rows).contains("writer-only"));
 }
 
-/// Compare the actual routes before and after adding Git authorization to
-/// the same synthetic workload, with a fresh replica and bounded reads enabled.
+/// Git-aware queries with no matching rows can stay on a fresh replica.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn git_visibility_routes_history_and_count_to_primary() {
+async fn git_visibility_routes_empty_history_and_count_to_replica() {
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
     let (writer, _writer_db) = ScratchDb::migrated(&admin_url().await, "git_route_w").await;
@@ -1891,10 +1890,10 @@ async fn git_visibility_routes_history_and_count_to_primary() {
     let sample = [
         (kindless_id, 2, 0),
         (kindless_author, 2, 0),
-        (with_kinds(vec![issue]), 2, 2),
-        (with_kinds(vec![9, issue]), 2, 2),
+        (with_kinds(vec![issue]), 2, 0),
+        (with_kinds(vec![9, issue]), 2, 0),
         (with_kinds(vec![9]), 2, 0),
-        (with_kinds(vec![]), 1, 1),
+        (with_kinds(vec![]), 1, 0),
     ];
     let mut baseline_replica = 0;
     let mut shifted = 0;
@@ -1949,6 +1948,121 @@ async fn git_visibility_routes_history_and_count_to_primary() {
     }
     eprintln!("Git route sample: {shifted}/{baseline_replica} baseline replica routes shifted");
     assert_eq!(observed, expected);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn discussion_stamps_route_history_count_and_mentions() {
+    let (writer, _writer_db) = ScratchDb::migrated(&admin_url().await, "discussion_route_w").await;
+    let (replica, _replica_db) =
+        ScratchDb::migrated(&admin_url().await, "discussion_route_r").await;
+    let author = nostr::Keys::generate();
+    let mentioned = nostr::Keys::generate().public_key();
+    let community = CommunityId::from_uuid(Uuid::new_v4());
+    let channel = Uuid::new_v4();
+    let base = 1_700_000_000;
+    let make_event = |kind, content, seconds, parent| {
+        let mut builder = nostr::EventBuilder::new(nostr::Kind::Custom(kind), content)
+            .tag(nostr::Tag::public_key(mentioned))
+            .custom_created_at(nostr::Timestamp::from(seconds));
+        if let Some(parent) = parent {
+            builder = builder.tag(nostr::Tag::event(parent));
+        }
+        builder.sign_with_keys(&author).unwrap()
+    };
+    let chat = make_event(9, "historical chat", base, None);
+    let note = make_event(1, "ordinary tagged note", base + 1, Some(chat.id));
+    let missing = nostr::EventId::from_byte_array([0x5a; 32]);
+    let unresolved = make_event(1, "unresolved note", base + 2, Some(missing));
+    for pool in [&writer, &replica] {
+        seed_community_channel(pool, *community.as_uuid(), channel, &author).await;
+        crate::test_support::insert_historical_event(pool, community, &chat, channel).await;
+        sqlx::query("UPDATE events SET repo_coordinate = NULL WHERE community_id = $1 AND id = $2")
+            .bind(community.as_uuid())
+            .bind(chat.id.as_bytes().as_slice())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    crate::test_support::insert_historical_event(&replica, community, &note, channel).await;
+    sqlx::query("UPDATE events SET repo_coordinate = '' WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(note.id.as_bytes().as_slice())
+        .execute(&replica)
+        .await
+        .unwrap();
+
+    let mut db = Db::from_pools(writer.clone(), replica.clone());
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(30)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    let mut q = EventQuery::for_community(community);
+    q.git_reader = Some(crate::git_visibility::Reader {
+        pubkey: mentioned.to_bytes(),
+        channel_ids: None,
+    });
+    q.limit = Some(1);
+    let read = async |q: &EventQuery| {
+        db.query_events_routed(q.scope(), "discussion_stamps", q)
+            .await
+            .unwrap()
+    };
+    let count = async |q: &EventQuery| {
+        db.count_events_routed(q.scope(), "discussion_stamps", q)
+            .await
+            .unwrap()
+    };
+    let mentions = async || {
+        db.query_feed_mentions_routed(
+            Scope::User(community, mentioned),
+            "discussion_stamps",
+            &[channel],
+            None,
+            1,
+        )
+        .await
+        .unwrap()
+    };
+    for kinds in [Some(vec![9, 1, 7, 5]), None] {
+        q.kinds = kinds;
+        assert_eq!(contents(&read(&q).await), ["ordinary tagged note"]);
+        assert_eq!(count(&q).await, 2);
+    }
+    assert_eq!(contents(&mentions().await), ["ordinary tagged note"]);
+
+    for pool in [&writer, &replica] {
+        crate::test_support::insert_historical_event(pool, community, &unresolved, channel).await;
+    }
+    assert_eq!(contents(&read(&q).await), ["historical chat"]);
+    assert_eq!(count(&q).await, 1);
+    assert_eq!(contents(&mentions().await), ["historical chat"]);
+
+    // A clean first page can miss a hidden row further down. COUNT must
+    // inspect every match, and OFFSET must apply to the authorized ordering.
+    let newest = make_event(9, "newest chat", base + 3, None);
+    for pool in [&writer, &replica] {
+        crate::test_support::insert_historical_event(pool, community, &newest, channel).await;
+    }
+    assert_eq!(contents(&read(&q).await), ["newest chat"]);
+    assert_eq!(count(&q).await, 2);
+    q.offset = Some(2);
+    assert!(read(&q).await.is_empty());
+
+    let historical = make_event(9, "replica-only historical chat", base + 4, None);
+    crate::test_support::insert_historical_event(&replica, community, &historical, channel).await;
+    sqlx::query("UPDATE events SET repo_coordinate = NULL WHERE community_id = $1 AND id = $2")
+        .bind(community.as_uuid())
+        .bind(historical.id.as_bytes().as_slice())
+        .execute(&replica)
+        .await
+        .unwrap();
+    q.offset = None;
+    q.ids = Some(vec![historical.id.to_bytes().to_vec()]);
+    assert_eq!(contents(&read(&q).await), ["replica-only historical chat"]);
+    assert_eq!(count(&q).await, 1);
+    assert_eq!(
+        contents(&mentions().await),
+        ["replica-only historical chat"]
+    );
 }
 
 /// A Git candidate forces a fresh page and COUNT, even when the replica
@@ -2007,9 +2121,12 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         .unwrap();
         crate::test_support::insert_historical_event(pool, community, &chat, public_channel).await;
         crate::test_support::insert_historical_event(pool, community, &repo, channel).await;
-        sqlx::query("UPDATE events SET channel_id = NULL WHERE community_id=$1 AND id=$2")
+        sqlx::query(
+            "UPDATE events SET channel_id = NULL, repo_coordinate = $3 WHERE community_id=$1 AND id=$2",
+        )
             .bind(community.as_uuid())
             .bind(repo.id.as_bytes().as_slice())
+            .bind(format!("30617:{}:app", owner.public_key().to_hex()))
             .execute(pool)
             .await
             .unwrap();
@@ -2098,7 +2215,7 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
         channel_ids: None,
     };
     assert!(
-        live.git_metadata_recipients(community, &stored, &[recipient()])
+        live.repository_event_recipients(community, &stored, &[recipient()])
             .await
             .unwrap()
             .is_empty(),
@@ -2106,7 +2223,7 @@ async fn kindless_replica_candidates_recheck_git_on_primary() {
     );
     set_role("owner").await;
     assert_eq!(
-        live.git_metadata_recipients(community, &stored, &[recipient()])
+        live.repository_event_recipients(community, &stored, &[recipient()])
             .await
             .unwrap(),
         [Uuid::nil()],
@@ -2783,6 +2900,12 @@ async fn routed_reads_are_confined_to_the_requested_community() {
         .await
         .expect("routed mentions");
     assert_a_only(&rows, "a-replica-only", "query_feed_mentions_routed");
+
+    let rows = db
+        .query_feed_mentions(Scope::User(cid_a, mentioned.public_key()), &both, None, 50)
+        .await
+        .expect("primary mentions");
+    assert_eq!(contents(&rows), ["a-shared".to_owned()].into());
 
     let rows = db
         .query_feed_needs_action_routed(
@@ -3935,6 +4058,8 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     .expect("set replica statement_timeout");
     let db = fx.routed_db().await;
     let q = fx.e_tag_query();
+    let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
+    let channels = [fx.channel];
 
     // Healthy control: the replica serves before it is locked.
     let rows = db
@@ -3945,6 +4070,11 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
         contents(&rows).contains(&"replica-reply"),
         "fixture must route to replica"
     );
+    let rows = db
+        .query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
+        .await
+        .expect("healthy mentions");
+    assert_eq!(contents(&rows), vec!["replica-reply"]);
 
     let mut locker = fx.replica.begin().await.expect("begin locker");
     sqlx::query("LOCK TABLE events, relay_members IN ACCESS EXCLUSIVE MODE")
@@ -3991,8 +4121,6 @@ async fn replica_statement_cancel_propagates_without_writer_rerun() {
     // The routed reads with their own SQL (feed, thread, channel window,
     // relay membership) fall back to the writer on replica failure, but not
     // on a cancel: the writer would repeat the same expensive work.
-    let mentioned = nostr::PublicKey::from_hex(&fx.mentioned_hex).expect("hex");
-    let channels = [fx.channel];
     cancelled(
         db.query_feed_mentions_routed(Scope::User(fx.cid, mentioned), "t_cxl", &channels, None, 10)
             .await
@@ -4200,7 +4328,11 @@ async fn thread_window_statement_cancel_propagates_without_writer_rerun() {
     let aux = AuxQuery {
         community: fx.cid,
         targets: &targets,
-        kinds: &[7],
+        kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &accessible,
         cursor: None,
         since: None,
@@ -4255,7 +4387,11 @@ async fn cancelled_thread_window_aux_names_the_replica_session() {
     let aux = AuxQuery {
         community: fx.cid,
         targets: &targets,
-        kinds: &[7],
+        kinds: &[40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &accessible,
         cursor: None,
         since: None,

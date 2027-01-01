@@ -755,3 +755,127 @@ async fn erased_pin_commands_keep_only_a_replay_record() {
         "the unpin stands"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn discussion_scope_survives_scrubbed_comment() {
+    check_discussion_after_erasure(Kind::TextNote, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn discussion_scope_survives_deleted_comment() {
+    check_discussion_after_erasure(Kind::Custom(1111), false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn discussion_scope_unknown_after_unstamped_scrub() {
+    check_discussion_after_erasure(Kind::TextNote, true).await;
+}
+
+async fn check_discussion_after_erasure(child_kind: Kind, legacy: bool) {
+    let (db, c, _, alice, bob) = setup().await;
+    let owner = bob.public_key().to_hex();
+    let coordinate = format!("30617:{owner}:example");
+    let channel = db
+        .create_channel(
+            Scope::Home(c),
+            "private",
+            ChannelType::Stream,
+            ChannelVisibility::Private,
+            None,
+            bob.public_key().as_bytes(),
+            None,
+        )
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id)
+         VALUES ($1, 'example', $2, $3)",
+    )
+    .bind(c.as_uuid())
+    .bind(&owner)
+    .bind(channel.id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let comment = EventBuilder::new(Kind::Custom(1111), "private comment")
+        .tag(Tag::parse(["A", &coordinate]).unwrap())
+        .sign_with_keys(&alice)
+        .unwrap();
+    // NIP-10 markers retain a scrubbed parent. A NIP-22 author in the same
+    // position leaves no marked reference, so deletion removes the parent.
+    let marked = child_kind == Kind::TextNote;
+    let author = alice.public_key().to_hex();
+    let marker = if marked { "reply" } else { &author };
+    let child = EventBuilder::new(child_kind, "surviving reply")
+        .tag(Tag::parse(["e", &comment.id.to_hex(), "", marker]).unwrap())
+        .sign_with_keys(&bob)
+        .unwrap();
+    for event in [&comment, &child] {
+        db.insert_event(Scope::Home(c), event).await.unwrap();
+        assert_eq!(row(&db, c, event).await["repo_coordinate"], coordinate);
+    }
+    if legacy {
+        // Simulate a mixed-version deployment before either row was stamped.
+        sqlx::query(
+            "UPDATE events SET repo_coordinate=NULL WHERE community_id=$1 AND id IN ($2,$3)",
+        )
+        .bind(c.as_uuid())
+        .bind(comment.id.as_bytes().as_slice())
+        .bind(child.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    let result = db
+        .user_deletion_store()
+        .run_message_batches(
+            &options(c, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.scrubbed_events, usize::from(marked));
+    if marked {
+        assert_eq!(row(&db, c, &comment).await["tags"], json!([]));
+    } else {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE community_id=$1 AND id=$2)",
+        )
+        .bind(c.as_uuid())
+        .bind(comment.id.as_bytes().as_slice())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert!(!exists);
+    }
+
+    let reply = EventBuilder::new(Kind::TextNote, "later reply")
+        .tag(Tag::parse(["e", &child.id.to_hex(), "", "reply"]).unwrap())
+        .sign_with_keys(&bob)
+        .unwrap();
+    db.insert_event(Scope::Home(c), &reply).await.unwrap();
+    let stamp = &row(&db, c, &reply).await["repo_coordinate"];
+    if legacy {
+        assert!(stamp.is_null(), "{stamp}");
+    } else {
+        assert_eq!(stamp, &coordinate);
+    }
+    let mut query = crate::event::EventQuery::for_community(c);
+    query.ids = Some(vec![reply.id.to_bytes().to_vec()]);
+    for (reader, expected) in [(bob, usize::from(!legacy)), (Keys::generate(), 0)] {
+        query.git_reader = Some(crate::git_visibility::Reader {
+            pubkey: reader.public_key().to_bytes(),
+            channel_ids: None,
+        });
+        assert_eq!(
+            db.query_events(query.scope(), &query).await.unwrap().len(),
+            expected
+        );
+    }
+}

@@ -2446,7 +2446,7 @@ fn every_search_hydrator_preserves_the_exact_hit_timestamp() {
     );
     let lookup = compact_function(hydration, "lookup_on");
     assert!(
-        lookup.contains("letmutquery=lookup_sql(community,keys);")
+        lookup.contains("letmutquery=lookup_sql(community,keys,trace_reader);")
             && lookup.contains("query.build().persistent(false).fetch_all(conn).await?"),
         "hydration must execute the SQL built from the paired keys"
     );
@@ -2472,12 +2472,12 @@ fn is_channel_null_event_writer(function: &str) -> bool {
     if header.starts_with("pub(crate) async fn write_nip43_membership_snapshot(") {
         // Kind 13534: channel_id is the tenth value, the literal home id.
         return sql.contains(&format!(
-            "values($1,$2,$3,$4,$5,$6,$7,$8,$9,{HOME_UUID_LITERAL},$10)"
+            "values($1,$2,$3,$4,$5,$6,$7,$8,$9,{HOME_UUID_LITERAL},$10,'')"
         ));
     }
     if header.starts_with("pub async fn accept_lease_event(") {
         // Kind 30350: channel_id is the literal home id after received_at.
-        return sql.contains(&format!("now(),{HOME_UUID_LITERAL},$8)"));
+        return sql.contains(&format!("now(),{HOME_UUID_LITERAL},$8,'')"));
     }
     false
 }
@@ -2629,6 +2629,16 @@ fn literal_updates_event_floor_columns(sql: &str, prior_insert: Option<&str>, la
     })
 }
 
+// The repository audience stamp assigns only `repo_coordinate` from the
+// pushed resolver, and its next push must close the SET list, so no floor
+// column can follow.
+fn is_repo_coordinate_stamp(function: &str, sql: &str, later: &[String]) -> bool {
+    function_header(function).starts_with("pub(crate) async fn stamp_coordinate(")
+        && sql.trim() == "update events as candidate set repo_coordinate ="
+        && matches!(later, [resolved, next, ..]
+            if resolved == "candidate" && next.trim_start().starts_with("where "))
+}
+
 fn updates_event_floor_columns(function: &str) -> bool {
     let literals = source_spans(function)
         .iter()
@@ -2636,6 +2646,9 @@ fn updates_event_floor_columns(function: &str) -> bool {
         .map(normalized_sql)
         .collect::<Vec<_>>();
     let direct_update = literals.iter().enumerate().any(|(index, sql)| {
+        if is_repo_coordinate_stamp(function, sql, &literals[index + 1..]) {
+            return false;
+        }
         let prior_insert = literals[..index]
             .iter()
             .rev()
@@ -3077,6 +3090,27 @@ async fn guarded_partition_upsert_rehome(tx: &mut CommunityTx) {
 async fn events_prefixed_table(tx: &mut CommunityTx) {
     sqlx::query("UPDATE events_per_domain SET created_at = $1 WHERE id = $2");
 }
+pub(crate) async fn stamp_coordinate(tx: &mut CommunityTx) {
+    let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
+    push_resolve_coordinate(&mut q, "candidate");
+    q.push(" WHERE candidate.id = ").push_bind(id);
+}
+pub(crate) async fn stamp_coordinate(tx: &mut CommunityTx, channel: Uuid) {
+    let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
+    push_resolve_coordinate(&mut q, "candidate");
+    q.push(", channel_id = ").push_bind(channel).push(" WHERE candidate.id = ").push_bind(id);
+}
+pub(crate) async fn stamp_coordinate(tx: &mut CommunityTx, created_at: Time) {
+    let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
+    push_resolve_coordinate(&mut q, "candidate");
+    q.push(" WHERE candidate.id = ").push_bind(id);
+    sqlx::query("UPDATE events SET created_at = $1 WHERE id = $2");
+}
+async fn borrowed_stamp_literal(tx: &mut CommunityTx) {
+    let mut q = QueryBuilder::new("UPDATE events AS candidate SET repo_coordinate = ");
+    push_resolve_coordinate(&mut q, "candidate");
+    q.push(" WHERE candidate.id = ").push_bind(id);
+}
 "#;
     assert_eq!(
         event_floor_policy_violations(source),
@@ -3106,6 +3140,9 @@ async fn events_prefixed_table(tx: &mut CommunityTx) {
             "async fn partition_insert(tx: &mut CommunityTx) {",
             "async fn public_partition_insert(tx: &mut CommunityTx) {",
             "async fn guarded_partition_upsert_rehome(tx: &mut CommunityTx) {",
+            "pub(crate) async fn stamp_coordinate(tx: &mut CommunityTx, channel: Uuid) {",
+            "pub(crate) async fn stamp_coordinate(tx: &mut CommunityTx, created_at: Time) {",
+            "async fn borrowed_stamp_literal(tx: &mut CommunityTx) {",
         ]
     );
 }
@@ -3114,7 +3151,7 @@ async fn events_prefixed_table(tx: &mut CommunityTx) {
 fn event_floor_policy_requires_nip43_home_id_at_its_insert_position() {
     let literal_home = r#"
 pub(crate) async fn write_nip43_membership_snapshot(tx: &mut CommunityTx) {
-    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'00000000-0000-0000-0000-000000000000'::uuid,$10)");
+    sqlx::query("INSERT INTO events (community_id,id,pubkey,kind,content,tags,sig,created_at,received_at,channel_id,d_tag,repo_coordinate) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'00000000-0000-0000-0000-000000000000'::uuid,$10,'')");
 }
 "#;
     assert!(event_floor_policy_violations(literal_home).is_empty());
@@ -4372,7 +4409,7 @@ fn queues_search_outbox(function_source: &str) -> bool {
 /// kinds that are never searchable (or columns search never reads). A slice
 /// runs to the next function, so a module-level SQL constant counts toward the
 /// function above it.
-const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
+const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 14] = [
     (
         "store/event.rs: pub async fn soft_delete_discovery_events(",
         "NIP-29 discovery kinds 39000-39002",
@@ -4425,6 +4462,10 @@ const SEARCH_OUTBOX_EXEMPT_EVENT_WRITERS: [(&str, &str); 13] = [
     (
         "store/user_deletion/profile_batches/events.rs: pub(super) async fn replace_snapshot(",
         "profile and identity kinds",
+    ),
+    (
+        "store/git_visibility.rs: pub(crate) async fn stamp_coordinate(",
+        "stamps repo_coordinate only; sole caller after_admitted_insert queues the outbox in the same transaction (pinned below)",
     ),
 ];
 
@@ -4539,6 +4580,28 @@ fn every_production_event_change_queues_the_search_outbox() {
             "stale exemption, no longer an events writer: {exempt}"
         );
     }
+    // The repository stamp's exemption holds only while its one caller
+    // queues the outbox in the same transaction.
+    let mut stamp_callers = Vec::new();
+    for path in production_event_writer_source_files() {
+        let production = strip_cfg_test_items(&std::fs::read_to_string(&path).expect("read"));
+        for function in function_slices(&production) {
+            let code = mask_comments_and_literals(function);
+            if code.contains("stamp_coordinate(") && !code.contains("fn stamp_coordinate(") {
+                assert!(
+                    queues_search_outbox(function),
+                    "{}",
+                    function_header(function)
+                );
+                stamp_callers.push(function_header(function).to_owned());
+            }
+        }
+    }
+    assert_eq!(
+        stamp_callers,
+        ["pub(crate) async fn after_admitted_insert("],
+        "a new stamp_coordinate caller must queue the search outbox"
+    );
 }
 
 /// Store log lines name an error by its fixed kind (`error_kind = %e.kind()`),

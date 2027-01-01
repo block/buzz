@@ -109,6 +109,16 @@ use crate::{DbError, Result};
 pub struct CommunityTx {
     tx: Transaction<'static, Postgres>,
     scope: WriteScope,
+    /// The pool this transaction came from, for the activity hand-off.
+    pool: sqlx::PgPool,
+    /// Boxed so the many write futures that hold a `CommunityTx` across
+    /// awaits stay small; debug builds nest two of them per scheduled send.
+    staged: Box<Staged>,
+}
+
+/// Work this transaction stages for [`CommunityTx::commit`].
+#[derive(Default)]
+struct Staged {
     /// Channels whose TTL deadline [`CommunityTx::commit`] refreshes.
     ttl_refresh_channels: BTreeSet<Uuid>,
     /// Activity rows [`CommunityTx::commit`] hands off once committed.
@@ -116,10 +126,9 @@ pub struct CommunityTx {
     /// Arrival facts of events inserted on this transaction, for the mention
     /// rows written after them.
     arrivals: Vec<Arrival>,
-    /// The pool this transaction came from, for that hand-off.
-    pool: sqlx::PgPool,
     push_enqueue: Option<super::push_enqueue::PushEnqueue>,
     push_events: Vec<StagedPushEvent>,
+    repo_trace: Vec<serde_json::Value>,
 }
 
 /// When an event inserted on this transaction arrived, and its thread root
@@ -153,12 +162,8 @@ impl CommunityTx {
         Ok(Self {
             tx,
             scope,
-            ttl_refresh_channels: BTreeSet::new(),
-            activity: BTreeMap::new(),
-            arrivals: Vec::new(),
             pool: store.pool().clone(),
-            push_enqueue: None,
-            push_events: Vec::new(),
+            staged: Box::default(),
         })
     }
 
@@ -181,17 +186,13 @@ impl CommunityTx {
         Ok(Self {
             tx,
             scope,
-            ttl_refresh_channels: BTreeSet::new(),
-            activity: BTreeMap::new(),
-            arrivals: Vec::new(),
             pool: store.pool().clone(),
-            push_enqueue: None,
-            push_events: Vec::new(),
+            staged: Box::default(),
         })
     }
 
     pub(crate) fn set_push_enqueue(&mut self, producer: Option<super::push_enqueue::PushEnqueue>) {
-        self.push_enqueue = producer;
+        self.staged.push_enqueue = producer;
     }
 
     pub(crate) fn record_push_event(
@@ -200,12 +201,12 @@ impl CommunityTx {
         created_at: DateTime<Utc>,
         kind: i32,
     ) {
-        if self.push_enqueue.is_some()
+        if self.staged.push_enqueue.is_some()
             && crate::store::event_follow_up::PUSH_MATCH_KINDS.contains(&kind)
         {
             // Bound transaction-local staging as well as the shared worker queue.
-            if self.push_events.len() < super::push_enqueue::CAPACITY {
-                self.push_events.push(StagedPushEvent {
+            if self.staged.push_events.len() < super::push_enqueue::CAPACITY {
+                self.staged.push_events.push(StagedPushEvent {
                     event_id: event_id.to_vec(),
                     created_at,
                 });
@@ -250,7 +251,7 @@ impl CommunityTx {
     pub(crate) fn record_channel_event(&mut self, channel_id: Option<Uuid>, kind: i32) {
         if let Some(channel) = crate::store::event_follow_up::ttl_refresh_channel(channel_id, kind)
         {
-            self.ttl_refresh_channels.insert(channel);
+            self.staged.ttl_refresh_channels.insert(channel);
         }
     }
 
@@ -262,7 +263,7 @@ impl CommunityTx {
     /// acquiring that second lock, preserving the deletion lock order
     /// (channel TTL/row lock before `scheduled_sends`) and avoiding deadlocks.
     pub async fn flush_channel_ttl_refreshes(&mut self) -> Result<()> {
-        let channels = std::mem::take(&mut self.ttl_refresh_channels);
+        let channels = std::mem::take(&mut self.staged.ttl_refresh_channels);
         if !channels.is_empty() {
             crate::store::event_follow_up::refresh_channel_ttls(
                 &mut self.tx,
@@ -279,30 +280,35 @@ impl CommunityTx {
         &mut self,
         channel: Uuid,
     ) -> &mut crate::store::activity::Staged {
-        self.activity.entry(channel).or_default()
+        self.staged.activity.entry(channel).or_default()
     }
 
     /// What this transaction contributes so far, to every channel's rows.
     pub(crate) fn staged_activity(
         &mut self,
     ) -> impl Iterator<Item = &mut crate::store::activity::Staged> {
-        self.activity.values_mut()
+        self.staged.activity.values_mut()
     }
 
     /// Remember when an event inserted on this transaction arrived.
     pub(crate) fn record_arrival(&mut self, arrival: Arrival) {
-        if self.arrivals.len() < MAX_ARRIVALS {
-            self.arrivals.push(arrival);
+        if self.staged.arrivals.len() < MAX_ARRIVALS {
+            self.staged.arrivals.push(arrival);
         }
     }
 
     /// The arrival recorded for `event_id` on this transaction, if any.
     pub(crate) fn arrival(&self, event_id: &[u8; 32]) -> Option<Arrival> {
-        self.arrivals
+        self.staged
+            .arrivals
             .iter()
             .rev()
             .find(|arrival| &arrival.event_id == event_id)
             .copied()
+    }
+
+    pub(crate) fn stage_repo_trace(&mut self, record: serde_json::Value) {
+        self.staged.repo_trace.push(record);
     }
 
     /// Commit the transaction. This is the only commit path for admitted
@@ -314,11 +320,21 @@ impl CommunityTx {
     pub async fn commit(mut self) -> Result<()> {
         self.flush_channel_ttl_refreshes().await?;
         self.tx.commit().await?;
-        if !self.activity.is_empty() {
-            crate::store::activity::submit(&self.pool, self.scope.community(), self.activity);
+        let Staged {
+            activity,
+            push_enqueue,
+            push_events,
+            repo_trace,
+            ..
+        } = *self.staged;
+        for record in repo_trace {
+            crate::git_visibility::trace::emit(&record);
         }
-        if let Some(producer) = self.push_enqueue {
-            for event in self.push_events {
+        if !activity.is_empty() {
+            crate::store::activity::submit(&self.pool, self.scope.community(), activity);
+        }
+        if let Some(producer) = push_enqueue {
+            for event in push_events {
                 producer.submit(self.scope.community(), event.event_id, event.created_at);
             }
         }

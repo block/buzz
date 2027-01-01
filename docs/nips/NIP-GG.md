@@ -34,11 +34,15 @@ how reviews and checks count, the receipts it writes) is described in
 [VISION_GOVERNANCE.md](../../VISION_GOVERNANCE.md). This NIP defines only
 what goes over the wire.
 
-Buzz follows at most 16 links when resolving NIP-34 ancestry for reads. A
-linear series can contain 17 patches, including the patch being read. A
-link beyond the bound withholds that patch from every reader, including
-its author and channel members, even if the patch has its own repository
-tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
+Buzz checks up to 128 distinct events when resolving NIP-34 ancestry for
+reads, including the event being read. Shared ancestors count once. A
+stamped ancestor counts as one event and ends that branch of the walk. Its
+stored scope survives erasure of earlier events. An erased, unstamped
+ancestor of a kind that can carry repository scope leaves the result
+unresolved. Ancestry beyond the budget leaves the repository scope
+unresolved, and the relay withholds the event from every reader even when
+it carries its own repository tag.
+See [Discussion scope and rollout](../git-governance.md#discussion-scope-and-rollout).
 
 ## Conventions
 

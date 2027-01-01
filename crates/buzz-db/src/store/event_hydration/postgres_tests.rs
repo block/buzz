@@ -321,7 +321,7 @@ async fn hydration_production_sql_executes_only_requested_partitions() {
     for (hits, expected_rows) in &cases {
         let validated = validate(hits).unwrap();
         assert_eq!(validated.len(), hits.len(), "plan keys must stay distinct");
-        let query = lookup_sql(community, &validated);
+        let query = lookup_sql(community, &validated, None);
         sqlx::query("SET plan_cache_mode = force_custom_plan")
             .execute(&mut *conn)
             .await

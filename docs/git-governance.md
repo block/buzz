@@ -262,24 +262,33 @@ These reads produce no `git_read` entry:
 - A refused read. It shows nothing and records nothing.
 - `governance_head` for a community document (the floor or the trusted
   checks). It is authorized by community membership, not by a repository.
-- Raw NIP-34 events (repository announcements, kind:30618 ref state,
-  patches, pull requests, issues and statuses) read through REQ, COUNT,
-  search or live delivery. They are ordinary relay events, not a governed
-  read door. For a private repository binding, the relay checks current
-  channel membership and any channel restriction on the reader's
-  credential. These reads produce no `git_read` receipt. The caveats are in
+- NIP-34 events and repository discussion read through REQ, COUNT, search
+  or live delivery. For a private repository binding, the relay checks current
+  channel membership and any channel restriction on the reader's credential.
+  These reads produce no `git_read` receipt. The caveats are in
   [VISION_GOVERNANCE.md](../VISION_GOVERNANCE.md#honest-edges).
 
 Other logging may also see these reads. The audit log is the record this
 document describes.
 
-### NIP-34 ancestry limit
+### Discussion scope and rollout
 
-The relay follows at most 16 links to resolve the audience of a NIP-34
-event. A linear series can contain 17 patches, including the patch being
-read. From the eighteenth patch onward, its unresolved ancestor withholds
-the patch from every reader, including the author and channel members.
-This applies even if the patch has its own repository tag.
+The event store records the resolved coordinate or confirms that an event has
+no repository scope. An unstamped row goes through the same classifier on read.
+This covers events written by an older relay during a rolling upgrade and
+allows a reply to become visible in history once its root arrives. The relay
+withholds an event while it cannot confirm the scope. Deploy the new readers
+everywhere before relying on private discussion in a mixed-version community.
+Rolling back a reader reopens the same gap. Older readers do not check
+repository access for notes, deletions, reactions or NIP-22 comments
+(kinds 1, 5, 7 and 1111).
+
+The relay checks up to 128 distinct events, including the event being classified.
+A shared ancestor counts once. A stamped ancestor counts as one event and
+ends that branch of the walk. Its stored scope survives erasure of earlier
+events. An erased, unstamped ancestor of a kind that can carry repository
+scope leaves the result unresolved. Missing parents, cycles, and ancestry beyond the
+budget leave scope unresolved, even when the event has a repository tag of its own.
 
 ## What the proofs cover
 
@@ -345,11 +354,35 @@ receipt may have been recorded" when it would have refused it. A lost
 acknowledgement can't be produced in a test, so a unit test pins the source
 instead.
 
-**Metadata resolution is outside the models.** `GitGovernance` starts from a
-resolved repository. Raw NIP-34 reads resolve the repository from the event
-in SQL (`buzz-db`'s `git_visibility`) and write no `git_read`. No model
-covers that resolution, so none of them establishes confidentiality for
-patch chains or for ref-state notices.
+**Discussion audience is modeled apart from `GitGovernance`.**
+`GitGovernance` still starts from a resolved repository and covers Git reads
+and changes. `GitDiscussionAudience.tla` (`MCGitDiscussionAudience.tla`,
+checked in `docs/spec/check.sh`) models NIP-34 and discussion visibility
+separately: three-state coordinate stamps (`Resolved`, `Unresolved`,
+`NotRepo`), rolling-upgrade legacy writes (`Unresolved` on disk, resolved on
+read), open-to-private channel flips, live-subscription eviction and
+re-admission, credential channel scope, missing-channel bindings, and Git-only
+grants across `live`, `req`, `search`, and `count`. An unbound NIP-34
+repository (`bind[r] = None`) is explicitly community-public (matching
+`git_visibility.rs::push_bindings`), whereas a bound repository whose channel
+is missing or deleted (`bind[r] = Missing`) fails closed. TLC checks five
+properties restated directly from ground truth (`SpecAudience` and `TrueCoord`,
+never calling the relay evaluator): `NeverDeliversUnresolved`,
+`DeliversOnlyToAudience`, `NothingAfterEvict`, `GitGrantGivesNoAudience`, and
+`ReplyWaitsForRoot` over its small bounded casts (two channels, two
+repositories, four events, up to four readers), plus nine seeded faults and
+two reachability checks (`NeverDelivers` for resolved replies and
+`NeverDeliversUnbound` as the unbound-repo positive control). `NothingAfterEvict` and
+`GitGrantGivesNoAudience` are structural corollaries of
+`DeliversOnlyToAudience`, so `skip-evict-on-live` and `grant-is-audience`
+violate both their named property and `DeliversOnlyToAudience`; similarly
+`orphan-uses-own-a-tag` and `read-uses-own-a-tag` violate both unresolved
+withholding and current-audience delivery (their `*-others` checks prove the
+remaining orthogonal properties still hold). The model stops at one parent hop
+and leaves SQL ancestry traversal, the 128-distinct-node recursive-`UNION` walk
+cap, multi-owner `30618` ref-state bindings (including discussion that
+addresses a `30618`, which is stamped by registry name as `30618:<d>`), and
+production query plumbing to `buzz-db`'s `git_visibility` and trace replay.
 
 **Conformance replay checks traces that ran.** `buzz_conformance::git_land`
 replays the land's trace against an independent checker, only in runs with a
@@ -384,6 +417,27 @@ NIP-98 signer. The proof checks are observations from the verifier.
 Cryptography and CI authorization remain outside this replay. See the
 [trace schema](../crates/buzz-conformance/TRACE_SCHEMA.md) and
 [limits](../crates/buzz-conformance/LIMITS.md).
+
+`buzz_conformance::discussion` replays discussion audience against the
+five properties of `GitDiscussionAudience.tla`. The relay emits each ingest
+stamp, each delivery candidate on every path (live, history, search, count),
+each eviction at membership revocation, and the membership, binding and grant
+writes. The checker rebuilds audience from those writes and never trusts the
+inputs a delivery reports. Five limits apply (full list in
+`crates/buzz-conformance/LIMITS.md`):
+
+- It derives a reply's repository from its root's stamp and parses no tags.
+  A root's own stamp is taken as written.
+- A membership, binding or grant write that emits no fact is invisible to
+  it, and so is credential scope (`in_scope`).
+- Withholding is always allowed. Over-withholding is caught by the laps,
+  not by the replay.
+- Traced reads run a different query. History and COUNT skip recent-pass
+  splitting and the per-channel lateral, and page in a CTE. Those shapes are
+  covered by the untraced laps and the existing unit tests, not by replay.
+- History traces all delivered rows and up to 1,024 withheld rows. COUNT
+  traces up to 1,024 rows in total, even when every row is visible. Replay
+  reports a coverage breach when the trace omits a candidate.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

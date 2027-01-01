@@ -280,6 +280,7 @@ impl ChannelMembershipLocks<'_> {
         .bind(invited_by)
         .execute(self.tx.conn())
         .await?;
+        crate::git_visibility::trace::stage_member(self.tx, pubkey, channel_id, true);
         Ok(())
     }
 }
@@ -559,7 +560,7 @@ impl LockedMemberSnapshot {
         .await?;
         let received_at = Utc::now();
         let sig = event.sig.serialize();
-        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT DO NOTHING")
+        let inserted = sqlx::query("INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id, d_tag, repo_coordinate) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'') ON CONFLICT DO NOTHING")
             .bind(community_id.as_uuid()).bind(event.id.as_bytes().as_slice())
             .bind(pubkey.as_slice()).bind(created_at).bind(kind).bind(tags)
             .bind(&event.content).bind(sig.as_slice()).bind(received_at).bind(channel_id)
@@ -1239,7 +1240,16 @@ pub(super) async fn upsert_member_roles(
     .bind(invited_by)
     .fetch_all(tx.conn())
     .await?;
-    rows.into_iter().map(row_to_member_record).collect()
+    rows.into_iter()
+        .map(|row| {
+            let member = row_to_member_record(row)?;
+            // A writer reads nothing in the channel, so it is traced as absent,
+            // and a member <-> writer change as a membership change.
+            let reads = member.role != MemberRole::Writer.as_str();
+            crate::git_visibility::trace::stage_member(tx, &member.pubkey, channel_id, reads);
+            Ok(member)
+        })
+        .collect()
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].
@@ -1552,6 +1562,7 @@ async fn remove_member_on(
     }
     crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, pubkey).await?;
 
+    crate::git_visibility::trace::stage_member(tx, pubkey, channel_id, false);
     Ok(())
 }
 

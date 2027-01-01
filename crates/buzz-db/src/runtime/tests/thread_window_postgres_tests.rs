@@ -98,7 +98,7 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
         .custom_created_at(Timestamp::from(base + 1000))
         .sign_with_keys(&keys)
         .unwrap();
-    let deletion = EventBuilder::new(Kind::Custom(5), "")
+    let deletion = EventBuilder::new(Kind::Custom(9005), "")
         .tags([Tag::parse(["e", &edit.id.to_hex()]).unwrap()])
         .custom_created_at(Timestamp::from(base + 1001))
         .sign_with_keys(&keys)
@@ -113,7 +113,11 @@ async fn thread_window_upper_fence_terminal_snapshot_and_fallback() {
     let query = AuxQuery {
         community,
         targets: &targets,
-        kinds: &[5, 40003],
+        kinds: &[9005, 40003],
+        reader: crate::git_visibility::Reader {
+            pubkey: [42; 32],
+            channel_ids: None,
+        },
         accessible: &[channel],
         cursor: None,
         since: None,

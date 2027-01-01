@@ -1120,10 +1120,14 @@ fn stored_event_secs(event: &buzz_core::StoredEvent) -> i64 {
 fn build_aux_query(
     community: buzz_core::CommunityId,
     target_ids: Vec<String>,
+    reader_pubkey: &[u8; 32],
 ) -> buzz_db::EventQuery {
     let mut query = buzz_db::EventQuery::for_community(community);
     query.kinds = Some(WINDOW_AUX_KINDS.iter().map(|kind| *kind as i32).collect());
     query.e_tags = Some(target_ids);
+    query.git_reader =
+        crate::handlers::req::git_metadata_reader(query.kinds.as_deref(), reader_pubkey, None);
+    query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpQuery);
     query
 }
 
@@ -1199,7 +1203,7 @@ async fn handle_channel_window_filter(
     raw: &Value,
     filter: &nostr::Filter,
     accessible_channels: &[uuid::Uuid],
-    reader_pubkey_bytes: &[u8],
+    reader_pubkey_bytes: &[u8; 32],
     events: &mut Vec<Value>,
 ) -> Result<(), (StatusCode, Json<Value>)> {
     use buzz_core::kind::{KIND_THREAD_SUMMARY, KIND_WINDOW_BOUNDS};
@@ -1256,16 +1260,36 @@ async fn handle_channel_window_filter(
         .as_ref()
         .map(|ks| ks.iter().map(|k| k.as_u16() as u32).collect());
 
-    let (window, mut session) = state
-        .db
-        .get_channel_window_with_session(
-            Scope::Channel(tenant.community(), ch_id),
-            limit,
-            cursor.clone(),
-            kind_filter.as_deref(),
-        )
-        .await
-        .map_err(|e| db_read_error("channel window error", &e))?;
+    let scope = Scope::Channel(tenant.community(), ch_id);
+    let include_aux = extension_flag(raw, "include_aux");
+    // A room reaction may also reference a private repository. Check current
+    // membership in the same snapshot that determines the page and cursor.
+    let kinds = kind_filter
+        .as_ref()
+        .map(|ks| ks.iter().map(|&k| k as i32).collect::<Vec<_>>());
+    let reader =
+        crate::handlers::req::git_metadata_reader(kinds.as_deref(), reader_pubkey_bytes, None);
+    let (window, mut session) = if include_aux || reader.is_some() {
+        state
+            .db
+            .get_channel_window_with_primary_snapshot(
+                scope,
+                limit,
+                cursor.clone(),
+                kind_filter.as_deref(),
+                reader.as_ref(),
+            )
+            .await
+    } else {
+        state
+            .db
+            .get_channel_window_with_session(scope, limit, cursor.clone(), kind_filter.as_deref())
+            .await
+    }
+    .map_err(|e| db_read_error("channel window error", &e))?;
+
+    #[cfg(test)]
+    let _ = WINDOW_ROUTES.try_with(|routes| routes.borrow_mut().push(session.is_replica()));
 
     // 1. Rows, in keyset order.
     let mut row_ids_hex = Vec::with_capacity(window.rows.len());
@@ -1276,15 +1300,9 @@ async fn handle_channel_window_filter(
         events.push(v);
     }
 
-    // 2. Aux closure: reactions/deletions/edits targeting retained rows.
-    //    One round trip for the client instead of an #e fan-out. Runs in the
-    //    SAME request transaction that served the window: when the page came
-    //    from a proved replica session, the heartbeat observation anchored a
-    //    REPEATABLE READ snapshot, so the aux lookup sees exactly the state
-    //    the proof covered — another pooled session (or even another
-    //    autocommit statement) could sit at a different replay position.
-    if extension_flag(raw, "include_aux") && !row_ids_hex.is_empty() {
-        let mut aux_query = build_aux_query(tenant.community(), row_ids_hex);
+    // Read direct auxiliary events in the same primary snapshot as the page.
+    if include_aux && !row_ids_hex.is_empty() {
+        let mut aux_query = build_aux_query(tenant.community(), row_ids_hex, reader_pubkey_bytes);
         aux_query.since = window_aux_since(
             window
                 .rows
@@ -2185,7 +2203,7 @@ async fn query_member_events(
                 &accessible_channels,
                 &named_only,
             ),
-            &pubkey_bytes,
+            &pubkey.to_bytes(),
             &mut events,
         )
         .await?;
@@ -2366,7 +2384,7 @@ async fn query_member_events(
 
         if extension_flag(raw, "include_aux") && !thread_row_ids.is_empty() {
             let aux_events = query_all_pages(
-                build_aux_query(tenant.community(), thread_row_ids),
+                build_aux_query(tenant.community(), thread_row_ids, &pubkey.to_bytes()),
                 AUX_PAGE_LIMIT,
                 &mut AuxReader::Routed(&state.db, "bridge_thread_aux"),
             )
@@ -2429,6 +2447,7 @@ async fn query_member_events(
             tenant.community(),
         )
         .await;
+        query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpQuery);
         crate::handlers::req::apply_channel_scope_to_query(
             &mut query,
             filter,
@@ -2864,6 +2883,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpCount);
             crate::handlers::req::apply_channel_scope_to_query(
                 &mut query,
                 filter,
@@ -2936,6 +2956,7 @@ async fn count_member_events(
                 tenant.community(),
             )
             .await;
+            query.repo_trace_path = Some(buzz_db::git_visibility::TraceSeam::HttpCount);
             query.channel_ids = Some(accessible_channels.to_vec());
             crate::handlers::system_channels::narrow_system_discovery(
                 &mut query,
@@ -4034,9 +4055,10 @@ pub(crate) mod postgres_tests {
     fn thread_aux_query_targets_root_and_replies() {
         let tenant = fresh_tenant("relay.example");
         let targets = vec!["root".to_string(), "reply".to_string()];
-        let query = build_aux_query(tenant.community(), targets.clone());
+        let query = build_aux_query(tenant.community(), targets.clone(), &[42; 32]);
 
         assert_eq!(query.e_tags, Some(targets));
+        assert_eq!(query.git_reader.unwrap().pubkey, [42; 32]);
         assert_eq!(
             query.kinds,
             Some(WINDOW_AUX_KINDS.iter().map(|kind| *kind as i32).collect())
@@ -4080,7 +4102,7 @@ pub(crate) mod postgres_tests {
         let mut calls = Vec::new();
 
         let tenant = fresh_tenant("relay.example");
-        let query = build_aux_query(tenant.community(), vec!["root".into()]);
+        let query = build_aux_query(tenant.community(), vec!["root".into()], &[42; 32]);
         let mut fetch = |q: &buzz_db::EventQuery| {
             calls.push((q.limit, q.until, q.before_id.clone()));
             // Emulate `query_events_on`: `created_at < until OR
@@ -4124,7 +4146,7 @@ pub(crate) mod postgres_tests {
     #[tokio::test]
     async fn query_all_pages_stops_at_one_short_page() {
         let tenant = fresh_tenant("relay.example");
-        let query = build_aux_query(tenant.community(), vec!["root".into()]);
+        let query = build_aux_query(tenant.community(), vec!["root".into()], &[42; 32]);
         let mut calls = 0;
         let mut fetch = |_q: &buzz_db::EventQuery| {
             calls += 1;
@@ -12818,4 +12840,9 @@ pub(crate) mod postgres_tests {
             assert_eq!(ids, [profile.id.to_hex()], "{events}");
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static WINDOW_ROUTES: std::cell::RefCell<Vec<bool>>;
 }

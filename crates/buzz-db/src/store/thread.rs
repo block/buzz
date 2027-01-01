@@ -638,9 +638,44 @@ pub(crate) async fn get_channel_window_on(
     kind_filter: Option<&[u32]>,
     deadline: crate::event::ReadDeadline,
 ) -> Result<ChannelWindow> {
-    let mut param_idx = 3u32; // $1 is community_id, $2 is channel_id
-    let mut sql = String::from(
-        r#"
+    select_channel_window(
+        conn,
+        (community_id, channel_id),
+        limit,
+        cursor,
+        kind_filter,
+        deadline,
+        None,
+    )
+    .await
+}
+
+async fn select_channel_window(
+    conn: &mut sqlx::PgConnection,
+    (community_id, channel_id): (CommunityId, Uuid),
+    limit: u32,
+    cursor: Option<(DateTime<Utc>, Vec<u8>)>,
+    kind_filter: Option<&[u32]>,
+    deadline: crate::event::ReadDeadline,
+    reader: Option<&crate::git_visibility::Reader>,
+) -> Result<ChannelWindow> {
+    // Recent-first (see `recent_pass`): the newest partitions answer a window
+    // that fills there (with its +1 probe row); older rows are read only for
+    // what is still missing.
+    let kinds: Option<Vec<i32>> =
+        kind_filter.map(|ks| ks.iter().filter_map(|&k| i32::try_from(k).ok()).collect());
+    let split = crate::store::recent_pass::split_for(
+        Utc::now(),
+        kinds.as_deref(),
+        None,
+        cursor.as_ref().map(|(ts, _)| *ts),
+    );
+    // The +1 probe row is the server-internal has_more evidence.
+    let probe_limit = i64::from(limit) + 1;
+    let pass_query = |range: Range, pass_limit: i64| {
+        // scope-lint: manual: e.community_id is bound and thread_metadata joins on it
+        let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            r#"
         SELECT
             e.id,
             e.pubkey,
@@ -659,8 +694,13 @@ pub(crate) async fn get_channel_window_on(
             ON tm.community_id = e.community_id
            AND tm.event_created_at = e.created_at
            AND tm.event_id         = e.id
-        WHERE e.community_id = $1
-          AND e.channel_id = $2
+        WHERE e.community_id = "#,
+        );
+        q.push_bind(*community_id.as_uuid())
+            .push(" AND e.channel_id = ")
+            .push_bind(channel_id)
+            .push(
+                r#"
           AND e.deleted_at IS NULL
           AND (
                 tm.depth IS NULL
@@ -668,68 +708,42 @@ pub(crate) async fn get_channel_window_on(
              OR (tm.depth = 1 AND tm.broadcast = true)
           )
         "#,
-    );
-
-    if cursor.is_some() {
-        // Composite keyset: with ORDER BY created_at DESC, id ASC, the page
-        // after (ts, id) is created_at < ts OR (created_at = ts AND id > id).
-        // The redundant upper bound gives PostgreSQL an index range start
-        // instead of filtering every newer row at a deep cursor.
-        let ts_idx = param_idx;
-        let id_idx = param_idx + 1;
-        sql.push_str(&format!(
-            " AND e.created_at <= ${ts_idx} \
-             AND (e.created_at < ${ts_idx} OR (e.created_at = ${ts_idx} AND e.id > ${id_idx}))"
-        ));
-        param_idx += 2;
-    }
-
-    if let Some(kinds) = kind_filter {
-        if !kinds.is_empty() {
+            );
+        if let Some((ts, id)) = &cursor {
+            // The redundant upper bound gives the index a range start at deep cursors.
+            q.push(" AND e.created_at <= ")
+                .push_bind(*ts)
+                .push(" AND (e.created_at < ")
+                .push_bind(*ts)
+                .push(" OR (e.created_at = ")
+                .push_bind(*ts)
+                .push(" AND e.id > ")
+                .push_bind(id.clone())
+                .push("))");
+        }
+        if let Some(kinds) = kind_filter.filter(|ks| !ks.is_empty()) {
             let list = kinds
                 .iter()
-                .map(|k| k.to_string())
+                .map(u32::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            sql.push_str(&format!(" AND e.kind IN ({list})"));
+            q.push(format!(" AND e.kind IN ({list})"));
         }
-    }
-
-    // Recent-first (see `recent_pass`): the newest partitions answer a window
-    // that fills there (with its +1 probe row); older rows are read only for
-    // what is still missing.
-    let kinds: Option<Vec<i32>> =
-        kind_filter.map(|ks| ks.iter().filter_map(|&k| i32::try_from(k).ok()).collect());
-    let split = crate::store::recent_pass::split_for(
-        Utc::now(),
-        kinds.as_deref(),
-        None,
-        cursor.as_ref().map(|(ts, _)| *ts),
-    );
-    // The +1 probe row is the server-internal has_more evidence.
-    let probe_limit = i64::from(limit) + 1;
-    let pass_query = |range: Range, pass_limit: i64| {
-        let mut pass_sql = sql.clone();
         if let Some(bound) = range.predicate("e.created_at") {
-            pass_sql.push_str(&bound);
+            q.push(bound);
         }
-        pass_sql.push_str(&format!(
-            " ORDER BY e.created_at DESC, e.id ASC LIMIT ${param_idx}"
-        ));
-        // scope-lint: manual: base SQL has e.community_id = $1; passes only append AND terms
-        let mut q = sqlx::query(sqlx::AssertSqlSafe(pass_sql))
-            .bind(community_id.as_uuid())
-            .bind(channel_id);
-        if let Some((ts, id)) = &cursor {
-            q = q.bind(*ts).bind(id.clone());
+        if let Some(reader) = reader {
+            crate::git_visibility::push_filter(&mut q, "e", reader);
         }
-        q.bind(pass_limit)
+        q.push(" ORDER BY e.created_at DESC, e.id ASC LIMIT ")
+            .push_bind(pass_limit);
+        q
     };
     let mut db_rows = match split {
         None => {
             crate::event::fetch_with_read_deadline(
                 &mut *conn,
-                pass_query(Range::All, probe_limit),
+                pass_query(Range::All, probe_limit).build(),
                 deadline,
             )
             .await?
@@ -741,7 +755,7 @@ pub(crate) async fn get_channel_window_on(
             let mut rows = Vec::new();
             let mut pass = Some((Range::Recent(split), probe_limit));
             while let Some((range, pass_limit)) = pass {
-                rows.extend(read.fetch(pass_query(range, pass_limit)).await?);
+                rows.extend(read.fetch(pass_query(range, pass_limit).build()).await?);
                 pass = crate::store::recent_pass::next(range, rows.len(), probe_limit);
             }
             read.finish().await?;
@@ -1252,6 +1266,49 @@ impl Db {
             window,
             ReadSession {
                 inner: ReadSessionInner::Writer(self.pool.clone()),
+            },
+        ))
+    }
+
+    /// Return a channel window and a primary snapshot for its auxiliary reads.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "get_channel_window", system = "postgresql")]
+    pub async fn get_channel_window_with_primary_snapshot(
+        &self,
+        scope: Scope,
+        limit: u32,
+        cursor: Option<(DateTime<Utc>, Vec<u8>)>,
+        kind_filter: Option<&[u32]>,
+        reader: Option<&crate::git_visibility::Reader>,
+    ) -> Result<(crate::thread::ChannelWindow, ReadSession)> {
+        let (community, channel) = scope.channel_key()?;
+        let path = if cursor.is_some() {
+            "channel_cursor"
+        } else {
+            "channel_head"
+        };
+        let reason = if reader.is_some() {
+            "git_visibility"
+        } else {
+            "auxiliary_snapshot"
+        };
+        Self::record_route(path, "writer", reason);
+        let mut tx = ReadSession::begin_writer_snapshot(&self.pool).await?;
+        let window = select_channel_window(
+            &mut tx,
+            (community, channel),
+            limit,
+            cursor,
+            kind_filter,
+            crate::event::ReadDeadline::PerRead,
+            reader,
+        )
+        .await?;
+        Ok((
+            window,
+            ReadSession {
+                inner: ReadSessionInner::WriterSnapshot(tx),
             },
         ))
     }

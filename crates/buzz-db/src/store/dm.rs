@@ -291,15 +291,7 @@ pub async fn create_dm(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let found = find_or_create_dm(
-        tx.conn(),
-        community_id,
-        participants,
-        created_by,
-        by_people,
-        policy,
-    )
-    .await?;
+    let found = find_or_create_dm(&mut tx, participants, created_by, by_people, policy).await?;
     tx.commit().await?;
     Ok(found)
 }
@@ -328,13 +320,14 @@ pub async fn create_dm_if_missing(
 /// [`create_dm`] on the caller's transaction, so a caller holding a DM's lock
 /// makes the new DM without another connection.
 async fn find_or_create_dm(
-    conn: &mut sqlx::PgConnection,
-    community_id: CommunityId,
+    tx: &mut CommunityTx,
     participants: &[&[u8]],
     created_by: &[u8],
     by_people: bool,
     policy: AgentAddPolicy<'_>,
 ) -> Result<(ChannelRecord, bool)> {
+    let community_id = tx.community();
+    let conn = tx.conn();
     if participants.len() < 2 {
         return Err(DbError::InvalidData(
             "DM requires at least 2 participants".to_string(),
@@ -452,6 +445,10 @@ async fn find_or_create_dm(
     .fetch_one(&mut *conn)
     .await?;
 
+    crate::git_visibility::trace::stage_visibility(tx, id, true);
+    for pk in participants {
+        crate::git_visibility::trace::stage_member(tx, pk, id, true);
+    }
     Ok((row_to_channel_record(row)?, true))
 }
 
@@ -853,6 +850,7 @@ pub async fn grow_dm(
         .bind(actor)
         .execute(tx.conn())
         .await?;
+        crate::git_visibility::trace::stage_member(&mut tx, pk, channel_id, true);
     }
 
     tx.commit().await?;
@@ -910,15 +908,8 @@ pub async fn fork_dm(
         }
     }
     let refs: Vec<&[u8]> = members.iter().map(Vec::as_slice).collect();
-    let (channel, created) = find_or_create_dm(
-        tx.conn(),
-        community_id,
-        &refs,
-        actor,
-        by_people && people_join,
-        policy,
-    )
-    .await?;
+    let (channel, created) =
+        find_or_create_dm(&mut tx, &refs, actor, by_people && people_join, policy).await?;
     if !created {
         // scope-lint: roster: a write to DM members, not a read; DMs refuse the writer role
         let shown = sqlx::query(

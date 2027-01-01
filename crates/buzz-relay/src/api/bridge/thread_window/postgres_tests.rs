@@ -296,6 +296,155 @@ async fn post(
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 
+async fn repository_reactions() -> (Fixture, Uuid, Keys, Event, Event) {
+    let f = Fixture::new().await;
+    let repo_channel = Uuid::new_v4();
+    private_channel(&f.state.db, f.community, repo_channel, &f.keys).await;
+    let owner = f.keys.public_key().to_hex();
+    let outsider = Keys::generate();
+    sqlx::query(
+        "INSERT INTO git_repo_names (community_id, repo_id, owner_pubkey, channel_id)
+         VALUES ($1, 'example', $2, $3)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(&owner)
+    .bind(repo_channel)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO channel_members (community_id, channel_id, pubkey, role)
+         VALUES ($1, $2, $3, 'member')",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(outsider.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let issue = EventBuilder::new(Kind::Custom(1621), "repository issue")
+        .tag(Tag::parse(["a", &format!("30617:{owner}:example")]).unwrap())
+        .sign_with_keys(&f.keys)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Home(f.community), &issue)
+        .await
+        .unwrap();
+    let ordinary = f.aux(7, &f.root, Some(f.channel)).await;
+    let reaction = EventBuilder::new(Kind::Custom(7), "repository reaction")
+        .tags([
+            Tag::parse(["e", &issue.id.to_hex()]).unwrap(),
+            Tag::parse(["e", &f.root.id.to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(&f.keys)
+        .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Channel(f.community, f.channel), &reaction)
+        .await
+        .unwrap();
+    (f, repo_channel, outsider, ordinary, reaction)
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn main_window_rechecks_stale_replica_membership() {
+    let (mut f, repo_channel, _, ordinary, reaction) = repository_reactions().await;
+    let filter = json!({"top_level":true,"#h":[f.channel],"kinds":[7]});
+    assert!(ids(&f.query(&filter).await, Some(7)).contains(&reaction.id.to_hex().as_str()));
+
+    // Freeze membership on one reader connection before revoking it on the writer.
+    let replica = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&crate::test_support::database_url())
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE channel_members AS SELECT * FROM public.channel_members WHERE community_id=$1")
+        .bind(f.community.as_uuid()).execute(&replica).await.unwrap();
+    sqlx::query("UPDATE channel_members SET removed_at=now() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3")
+        .bind(f.community.as_uuid()).bind(repo_channel).bind(f.keys.public_key().to_bytes().as_slice())
+        .execute(&f.pool).await.unwrap();
+    let mut db = buzz_db::Db::from_pools(f.pool.clone(), replica);
+    db.set_replica_read_max_age_for_tests(Some(std::time::Duration::from_secs(60)));
+    db.fence().force_open_for_tests(chrono::Utc::now());
+    Arc::make_mut(&mut f.state).db = db;
+    for include_aux in [false, true] {
+        let filter =
+            json!({"top_level":true,"#h":[f.channel],"kinds":[7],"include_aux":include_aux});
+        let routes = &crate::api::bridge::WINDOW_ROUTES;
+        let (response, observed) = routes
+            .scope(Default::default(), async {
+                let response = f.query(&filter).await;
+                (response, routes.with(|r| r.take()))
+            })
+            .await;
+        let rows = ids(&response, Some(7));
+        assert_eq!(observed, [false]);
+        assert_eq!(rows, [ordinary.id.to_hex()]);
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn auxiliary_windows_apply_current_repository_audience() {
+    let (f, repo_channel, outsider, ordinary, reaction) = repository_reactions().await;
+    let deletion = f.aux(5, &reaction, None).await;
+    let filters = [
+        f.filter(),
+        json!({"top_level":true,"#h":[f.channel],"kinds":[9],"include_aux":true}),
+        json!({"depth_limit":1,"#h":[f.channel],"#e":[f.root.id.to_hex()],"kinds":[9],
+            "include_aux":true}),
+    ];
+
+    let mut pages = Vec::new();
+    for include_aux in [false, true] {
+        let filter =
+            json!({"top_level":true,"#h":[f.channel],"kinds":[7],"include_aux":include_aux});
+        assert_eq!(ids(&f.query(&filter).await, Some(7)).len(), 2);
+        let (status, response) = f.post(&outsider, "/query", json!([filter])).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        pages.push(
+            ids(&response, Some(7))
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    assert_eq!(pages, vec![vec![ordinary.id.to_hex()]; 2]);
+    for filter in &filters {
+        let response = f.query(filter).await;
+        assert_eq!(ids(&response, Some(7)).len(), 2, "{filter}");
+        // Only NIP-CW follows the second hop from the reaction to its deletion.
+        if filter["thread_window"] == true {
+            assert_eq!(ids(&response, Some(5)), [deletion.id.to_hex()], "{filter}");
+        } else {
+            assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+        }
+        let (status, response) = f.post(&outsider, "/query", json!([filter])).await;
+        assert_eq!(status, StatusCode::OK, "{filter}: {response}");
+        assert_eq!(ids(&response, Some(7)), [ordinary.id.to_hex()], "{filter}");
+        assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+    }
+
+    sqlx::query(
+        "UPDATE channel_members SET removed_at = now()
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(repo_channel)
+    .bind(f.keys.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for filter in &filters {
+        let response = f.query(filter).await;
+        assert_eq!(ids(&response, Some(7)), [ordinary.id.to_hex()], "{filter}");
+        assert!(ids(&response, Some(5)).is_empty(), "{filter}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn thread_window_real_query_signed_bounds_and_sentinel_aux() {
@@ -561,8 +710,8 @@ mod review_postgres_tests;
 
 /// A deletion of an author-only event is private by its `k` tag alone. Neither
 /// window's aux closure returns one to anyone but its signer, and a read by id
-/// stays author-only after its target is physically gone. Ordinary ingest can
-/// build neither case, so both use stored fixtures.
+/// stays author-only after its target is physically gone. The window fixtures
+/// exercise stored deletions with privacy tags that disagree with their targets.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads() {
@@ -585,12 +734,27 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     let thread_public = deletion(&reply_reaction.id.to_hex(), "7");
     let channel_private = deletion(&f.root.id.to_hex(), &reminder);
     let channel_public = deletion(&f.root.id.to_hex(), "9");
+    let reminder_target = EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_EVENT_REMINDER as u16),
+        "",
+    )
+    .tag(Tag::parse(["d", "fixture-reminder"]).unwrap())
+    .custom_created_at(Timestamp::from(f.root.created_at.as_secs() + 119))
+    .sign_with_keys(&signer)
+    .unwrap();
+    f.state
+        .db
+        .insert_event(Scope::Home(f.community), &reminder_target)
+        .await
+        .unwrap();
+    let retained_deletion = deletion(&reminder_target.id.to_hex(), &reminder);
     let orphan_private = deletion(&"ab".repeat(32), &reminder);
     for event in [
         &thread_private,
         &thread_public,
         &channel_private,
         &channel_public,
+        &retained_deletion,
         &orphan_private,
     ] {
         f.state
@@ -611,11 +775,29 @@ async fn private_deletions_reach_only_their_signer_through_windows_and_id_reads(
     assert!(window.contains(&channel_public.id.to_hex().as_str()));
     assert!(!window.contains(&channel_private.id.to_hex().as_str()));
 
-    let by_id = json!([{"ids":[orphan_private.id.to_hex()]}]);
-    for (reader, visible) in [(&f.keys, false), (&signer, true)] {
+    let stamp: Option<String> = sqlx::query_scalar(
+        "SELECT repo_coordinate FROM events WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(retained_deletion.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stamp.as_deref(), Some(""));
+    let removed = sqlx::query("DELETE FROM events WHERE community_id = $1 AND id = $2")
+        .bind(f.community.as_uuid())
+        .bind(reminder_target.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(removed.rows_affected(), 1);
+
+    let retained_id = retained_deletion.id.to_hex();
+    let by_id = json!([{"ids":[retained_id, orphan_private.id.to_hex()]}]);
+    for (reader, expected) in [(&f.keys, vec![]), (&signer, vec![retained_id.as_str()])] {
         let (status, body) = f.post(reader, "/query", by_id.clone()).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(ids(&body, Some(5)).len(), usize::from(visible), "{body}");
+        assert_eq!(ids(&body, Some(5)), expected, "{body}");
     }
 }
 

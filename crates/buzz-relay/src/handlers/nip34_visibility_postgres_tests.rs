@@ -265,23 +265,33 @@ async fn nip34_visibility_follows_current_binding() {
         &owner,
         1630,
         "rooted status",
+        &[&["e", &issue_id, "", "root"], &["a", &coord]],
+        at,
+    );
+    let conflicting_status = signed(
+        &owner,
+        1630,
+        "conflicting status",
         &[&["e", &issue_id, "", "root"], &["a", &public_coord]],
         at,
     );
-    let status_id = status.id.to_hex();
-    state
-        .db
-        .insert_event(Scope::Home(tenant.community()), &status)
-        .await
-        .unwrap();
+    for event in [&status, &conflicting_status] {
+        state
+            .db
+            .insert_event(Scope::Home(tenant.community()), event)
+            .await
+            .unwrap();
+    }
+    let status_filter = json!({"ids": [status.id.to_hex(), conflicting_status.id.to_hex()]});
     assert!(
-        req_event_ids(&state, &tenant, &outsider, json!({"ids": [status_id]}))
+        req_event_ids(&state, &tenant, &outsider, status_filter.clone())
             .await
             .is_empty()
     );
     assert_eq!(
-        req_event_ids(&state, &tenant, &reader, json!({"ids": [status_id]})).await,
-        [status_id]
+        req_event_ids(&state, &tenant, &reader, status_filter).await,
+        [status.id.to_hex()],
+        "a member sees the consistent status and neither reader sees the conflicting status"
     );
 
     let relay_state = signed(&state.relay_keypair, 30618, "", &[&["d", "private"]], at);
@@ -678,13 +688,7 @@ async fn nip34_patch_series_inherits_repository_audience() {
         "a missing ancestor grants no visibility"
     );
 
-    let ordinary = signed(
-        &member,
-        1,
-        "ordinaryvisibilityfixture",
-        &[&["e", &tip.id.to_hex()]],
-        at + 4,
-    );
+    let ordinary = signed(&member, 1, "ordinaryvisibilityfixture", &[], at + 4);
     publish(&state, &tenant, &member, &ordinary).await;
     let id_filter = json!({"ids": [ordinary.id.to_hex()]});
     let search_filter = json!({"kinds": [1], "search": "ordinaryvisibilityfixture"});
@@ -717,37 +721,87 @@ async fn nip34_patch_series_inherits_repository_audience() {
     expect_delivery(&mut member_live, &ordinary);
     expect_delivery(&mut outsider_live, &ordinary);
 
-    // The existing tip is two links from its repository coordinate.
-    let mut ancestor = tip.id;
-    for depth in 3..=17 {
+    let reply = signed(
+        &member,
+        1,
+        "patchreplyvisibilityfixture",
+        &[&["e", &tip.id.to_hex()]],
+        at + 4,
+    );
+    publish(&state, &tenant, &member, &reply).await;
+    assert_metadata_audience(
+        &state,
+        &tenant,
+        &member,
+        &outsider,
+        &reply,
+        Some("patchreplyvisibilityfixture"),
+    )
+    .await;
+
+    // Use insert_event to extend the series without hitting the relay admission rate limiter.
+    let mut series = vec![root.id, review.id, tip.id];
+    while series.len() < 129 {
+        let ancestor = series.last().unwrap();
         let patch = signed(
             &member,
             1617,
             "bounded fixture",
             &[&["e", &ancestor.to_hex(), "", "reply"]],
-            at + depth + 3,
+            at + 5,
         );
-        publish(&state, &tenant, &member, &patch).await;
-        ancestor = patch.id;
-        if depth >= 16 {
-            let expected = if depth == 16 {
-                vec![ancestor.to_hex()]
-            } else {
-                vec![]
-            };
-            assert_eq!(
-                req_event_ids(
-                    &state,
-                    &tenant,
-                    &member,
-                    json!({"ids": [ancestor.to_hex()]})
-                )
-                .await,
-                expected,
-                "repository ancestry at depth {depth}"
-            );
-        }
+        assert!(
+            state
+                .db
+                .insert_event(Scope::Home(tenant.community()), &patch)
+                .await
+                .unwrap()
+                .1
+        );
+        series.push(patch.id);
     }
+
+    let read = async |reader: &Keys, nodes: usize| {
+        req_event_ids(
+            &state,
+            &tenant,
+            reader,
+            json!({"ids": [series[nodes - 1].to_hex()]}),
+        )
+        .await
+    };
+    assert_eq!(read(&member, 129).await, [series[128].to_hex()]);
+    assert!(read(&outsider, 129).await.is_empty());
+
+    // Simulate historical patches by clearing only this series' insert-time stamps.
+    let clear_stamps = async |range: std::ops::Range<usize>| {
+        let ids: Vec<_> = series[range]
+            .iter()
+            .map(|id| id.to_bytes().to_vec())
+            .collect();
+        let updated = sqlx::query(
+            "UPDATE events SET repo_coordinate = NULL \
+             WHERE community_id = $1 AND id = ANY($2) AND repo_coordinate = $3",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(&ids)
+        .bind(&coordinate)
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), ids.len() as u64);
+    };
+    clear_stamps(3..129).await;
+    // The walk stops at the stamped third patch after visiting 127 nodes.
+    assert_eq!(read(&member, 129).await, [series[128].to_hex()]);
+
+    clear_stamps(0..3).await;
+    assert_eq!(read(&member, 128).await, [series[127].to_hex()]);
+    assert!(read(&outsider, 128).await.is_empty());
+    assert!(
+        read(&member, 129).await.is_empty(),
+        "129 unstamped patches exceed the ancestry budget"
+    );
 }
 
 #[tokio::test]

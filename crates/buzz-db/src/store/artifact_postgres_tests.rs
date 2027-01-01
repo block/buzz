@@ -1195,7 +1195,7 @@ async fn generic_d_read_finds_heads_by_key() {
     {
         q.since = recent.then(|| now - chrono::Duration::hours(1));
         let range = recent_pass_split(&q, now).map_or(Range::All, Range::Recent);
-        let page = super::event::build_query_events_sql(&q, range, 1);
+        let page = super::event::build_query_events_sql(&q, range, 1, false);
         let count = super::event::count_events_sql(&q, false);
         for qb in [page, count] {
             assert_reads_named_heads(&mut conn, qb.sql().as_str(), recent).await;
