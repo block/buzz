@@ -56,6 +56,13 @@ impl Invariant {
         Self::ShortBeatsScattered,
     ];
 
+    /// The rules checked on live messages too.
+    pub const LIVE: [Self; 3] = [
+        Self::ExactTextFirst,
+        Self::FilterSubset,
+        Self::NewestSameSet,
+    ];
+
     /// The name metrics use.
     pub fn label(self) -> &'static str {
         match self {
@@ -123,6 +130,17 @@ pub struct Check {
     pub events: Vec<EventId>,
 }
 
+/// What the reason of a check says when its search failed.
+const SEARCH_FAILED: &str = " search failed: ";
+
+impl Check {
+    /// Whether a search failed, so the rule was not checked.
+    pub(super) fn search_failed(&self) -> bool {
+        let reason = self.reason.as_deref();
+        reason.is_some_and(|reason| reason.contains(SEARCH_FAILED))
+    }
+}
+
 /// How many checks of a rule had each outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckCounts {
@@ -165,6 +183,13 @@ pub struct InvariantReport {
     pub counts: Vec<CheckCounts>,
     /// Every check that didn't pass.
     pub problems: Vec<Check>,
+}
+
+impl InvariantReport {
+    /// Read a saved report.
+    pub fn from_json(json: &str) -> Result<Self, EvalError> {
+        super::report::read_report(json)
+    }
 }
 
 /// How an invariants run draws its live messages.
@@ -311,7 +336,7 @@ impl Evaluator<'_> {
     ) -> Result<Result<Page, Finding>, EvalError> {
         let searched = self.page_with_retry(engine, search).await;
         let failed =
-            |kind| Finding::unknown(format!("the {} search failed: {kind}", engine.label()));
+            |kind| Finding::unknown(format!("the {}{SEARCH_FAILED}{kind}", engine.label()));
         Ok(checks.failures.count(engine, searched)?.map_err(failed))
     }
 
@@ -442,7 +467,7 @@ impl Evaluator<'_> {
             .filter(|message| searchable_whole(&message.text))
             .take(options.messages);
         for message in exact {
-            let Ok(target) = self.current(key(message)).await? else {
+            let Ok(target) = self.current(message.key()).await? else {
                 continue;
             };
             for &engine in engines {
@@ -465,7 +490,7 @@ impl Evaluator<'_> {
             .filter(|message| !rarity.rarest(&text::words(&message.text)).is_empty())
             .take(options.messages);
         for message in with_a_word {
-            let Ok(target) = self.current(key(message)).await? else {
+            let Ok(target) = self.current(message.key()).await? else {
                 continue;
             };
             // One word matches enough messages to filter, and the rarest is
@@ -527,7 +552,7 @@ impl Evaluator<'_> {
                 .iter_mut()
                 .filter_map(|(_, page)| page.as_mut().ok());
             let target = self
-                .recheck(key(target), pages.chain([&mut unfiltered]))
+                .recheck(target.key(), pages.chain([&mut unfiltered]))
                 .await?;
             for (filter, page) in filtered {
                 let finding = match (page, &target) {
@@ -556,7 +581,7 @@ impl Evaluator<'_> {
         // Read after every engine has searched, so a message deleted between
         // two searches isn't one the later engine missed.
         let found = pages.values_mut().filter_map(|page| page.as_mut().ok());
-        let now = self.recheck(key(target), found).await?;
+        let now = self.recheck(target.key(), found).await?;
         for (&engine, page) in &pages {
             let finding = match (page, &now, pages.get(&Engine::Postgres)) {
                 (Err(failed), _, _) => failed.clone(),
@@ -591,15 +616,11 @@ impl Evaluator<'_> {
             Ok(page) => page,
             Err(failed) => return Ok(failed),
         };
-        Ok(match self.recheck(key(target), [&mut page]).await? {
+        Ok(match self.recheck(target.key(), [&mut page]).await? {
             Ok(target) => exact_text_first(&page, &target),
             Err(_) => Finding::unknown(CHANGED),
         })
     }
-}
-
-fn key(message: &EvalMessage) -> ([u8; 32], i64) {
-    (message.event_id, message.created_at)
 }
 
 /// Whether a live message can be searched for by its whole text.
@@ -717,20 +738,20 @@ fn short_first(page: &Page, short: &HashSet<[u8; 32]>, long: &HashSet<[u8; 32]>)
 /// On the canary the filtered hits must be exactly the expected ones: an
 /// engine that returns nothing would pass a subset check.
 fn exact_filter(unfiltered: &Page, filtered: &Page, expected: &HashSet<[u8; 32]>) -> Finding {
-    let all = unfiltered.ids();
-    if *expected == all {
-        return Finding::unknown("the filter leaves no message out");
-    }
     let ids = filtered.ids();
     if ids != *expected {
         let wrong = ids.symmetric_difference(expected).copied().collect();
         return Finding::fail("the filter keeps the wrong messages", wrong);
     }
+    let all = unfiltered.ids();
     let extra: Vec<_> = ids.difference(&all).copied().collect();
-    if extra.is_empty() {
-        Finding::PASS
-    } else {
+    if !extra.is_empty() {
         Finding::fail("found only with the filter", extra)
+    } else if ids == all {
+        // An ignored filter would look the same.
+        Finding::unknown("the filter leaves no message out")
+    } else {
+        Finding::PASS
     }
 }
 

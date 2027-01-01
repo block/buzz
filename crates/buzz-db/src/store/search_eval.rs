@@ -58,6 +58,13 @@ pub struct EvalMessage {
     pub edited: bool,
 }
 
+impl EvalMessage {
+    /// The key [`SearchStore::listed_messages`] reads it by.
+    pub fn key(&self) -> ([u8; 32], i64) {
+        (self.event_id, self.created_at)
+    }
+}
+
 /// Leaves the text out, so logging a message can't log what it says.
 impl std::fmt::Debug for EvalMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
