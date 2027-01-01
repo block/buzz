@@ -341,20 +341,22 @@ sweep durations.
 The sweep runs `valid` on LiveKit participants and removes the invalid ones.
 It runs:
 
-- on a verified `participant_joined` webhook;
-- on a change that can end a seat: a NIP-FI disconnect or revocation, a ban,
-  leaving the community, an owner revoke, a member removal or role change, a
-  channel visibility change or deletion, or a community policy change or archive;
-- on a jittered 30 s tick.
+- on a verified `participant_joined`, `participant_left` or `room_finished`
+  webhook;
+- on a NIP-FI disconnect or revocation, a ban, leaving the community, an owner
+  revoke, a member removal or role change, a channel visibility change or
+  deletion, or a community policy change or archive;
+- on a jittered 30 s tick, which also catches what nothing above reports, such
+  as an archived channel.
 
 A tick covers every `<prefix>:` room (`ListRooms`, `ListParticipants`), with
 eight concurrent operations, so its work scales with all rooms on the
-deployment. A NIP-FI disconnect or revocation does too. Every other trigger
-covers only the rooms of its community. A webhook, a member removal or a role
-change is swept by the pod that handled it; if that pod dies or cannot reach
-RoomService, the removal waits for the next tick. The rest are swept by every
-pod. A write that only adds a member, such as joining a huddle's chat, asks for
-no sweep, since it ends no seat.
+deployment. So does a NIP-FI disconnect or revocation, and a webhook for a room
+whose name doesn't parse. Every other trigger covers only the rooms of its
+community. A webhook, a member removal or a role change is swept by the pod that
+handled it; if that pod dies or cannot reach RoomService, the removal waits for
+the next tick. The rest are swept by every pod. A write that only adds a member,
+such as joining a huddle's chat, asks for no sweep, since it ends no seat.
 
 With Redis configured, the deployment runs one tick pass per interval. The pod
 that runs it keeps a lease until one interval after the pass began. If the pass

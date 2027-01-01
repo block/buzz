@@ -471,20 +471,8 @@ mod postgres_tests {
         let removed = |who: &str| mock.removed.lock().unwrap().iter().any(|(_, id)| id == who);
         eventually(|| removed("invalid"), "a webhook must bypass the lease").await;
         // The same owned worker handles local and received authority-change hooks,
-        // each for its own community only.
-        mock.rooms.lock().unwrap().insert(
-            buzz_huddle_gate::room_name(
-                "buzz-http-test",
-                buzz_huddle_gate::Name::Main {
-                    community: 1,
-                    huddle: 1,
-                },
-            ),
-            vec![livekit_protocol::ParticipantInfo {
-                identity: "elsewhere".into(),
-                ..Default::default()
-            }],
-        );
+        // each for its own community only: the malformed room stays listed.
+        let steps = || std::mem::take(&mut *mock.control.trace_steps.lock().unwrap());
         let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let tenant = buzz_core::TenantContext::resolved(community, "hooks.local");
         let room = buzz_huddle_gate::room_name(
@@ -502,6 +490,7 @@ mod postgres_tests {
             "disconnect",
         ] {
             let who = format!("invalid-{hook}");
+            steps();
             mock.rooms.lock().unwrap().insert(
                 room.clone(),
                 vec![livekit_protocol::ParticipantInfo {
@@ -524,8 +513,12 @@ mod postgres_tests {
                 _ => unreachable!(),
             }
             eventually(|| removed(&who), "an authority change must ask for a sweep").await;
+            let swept = steps().into_iter().find_map(|step| match step.action {
+                buzz_conformance::livekit::HuddleAction::Pass { rooms, .. } => Some(rooms),
+                _ => None,
+            });
+            assert_eq!(swept, Some(vec![room.clone()]), "{hook}");
         }
-        assert!(!removed("elsewhere"), "a hook swept another community");
         shutdown.cancel();
         worker.await.unwrap();
         assert_eq!(
