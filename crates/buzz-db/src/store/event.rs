@@ -2854,14 +2854,17 @@ fn check_query_scope(scope: &Scope, q: &EventQuery) -> Result<()> {
     Ok(())
 }
 
-/// Returns `true` when `q` names NIP-SL schedule instructions (`kind:30360`)
-/// or statuses (`kind:30361`) and therefore must read from the writer rather
-/// than a lagging read replica (NIP-SL complete-read guarantee).
-pub(crate) fn requires_writer_for_schedule_kinds(q: &EventQuery) -> bool {
+/// Returns `true` when `q` names a kind that must be read from the writer
+/// rather than a lagging read replica: NIP-SL schedule instructions
+/// (`kind:30360`) and statuses (`kind:30361`), for its complete-read guarantee,
+/// and NIP-PMA agent records (`kind:30179`), as an old one names a computer
+/// that no longer runs the agent.
+pub(crate) fn requires_writer_for_kinds(q: &EventQuery) -> bool {
     q.kinds.as_ref().is_some_and(|kinds| {
         kinds.iter().any(|&k| {
             k == buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32
                 || k == buzz_core::kind::KIND_SCHEDULE_STATUS as i32
+                || k == buzz_core::kind::KIND_PRIVATE_MANAGED_AGENT as i32
         })
     })
 }
@@ -3089,7 +3092,7 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
-        if crate::event::requires_writer_for_schedule_kinds(q) || self.git_read_needs_primary(q) {
+        if crate::event::requires_writer_for_kinds(q) || self.git_read_needs_primary(q) {
             Self::record_route(path, "writer", "kind_requires_writer");
             return self.query_events(scope, q).await;
         }
@@ -3156,7 +3159,7 @@ impl Db {
         if let Some(answer) = crate::event::answer_without_db(q) {
             return answer;
         }
-        if crate::event::requires_writer_for_schedule_kinds(q) {
+        if crate::event::requires_writer_for_kinds(q) {
             return crate::event::query_events_with_operation(
                 &self.pool,
                 q,
@@ -3269,7 +3272,7 @@ impl Db {
         q: &EventQuery,
     ) -> Result<i64> {
         check_query_scope(&scope, q)?;
-        if crate::event::requires_writer_for_schedule_kinds(q) {
+        if crate::event::requires_writer_for_kinds(q) {
             return crate::event::count_events(&self.pool, q).await;
         }
         if self.git_read_needs_primary(q) {
@@ -3779,18 +3782,18 @@ mod e_tag_filter_shape_tests {
         let community = CommunityId::from_uuid(Uuid::new_v4());
         let mut q = EventQuery::for_community(community);
         assert!(
-            !requires_writer_for_schedule_kinds(&q),
+            !requires_writer_for_kinds(&q),
             "kindless queries stay on normal routing"
         );
         q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
-        assert!(requires_writer_for_schedule_kinds(&q));
+        assert!(requires_writer_for_kinds(&q));
         q.kinds = Some(vec![buzz_core::kind::KIND_SCHEDULE_STATUS as i32]);
-        assert!(requires_writer_for_schedule_kinds(&q));
+        assert!(requires_writer_for_kinds(&q));
         q.kinds = Some(vec![9, buzz_core::kind::KIND_SCHEDULE_INSTRUCTION as i32]);
-        assert!(requires_writer_for_schedule_kinds(&q));
+        assert!(requires_writer_for_kinds(&q));
         q.kinds = Some(vec![9, 0]);
         assert!(
-            !requires_writer_for_schedule_kinds(&q),
+            !requires_writer_for_kinds(&q),
             "ordinary message/profile reads remain replica-eligible"
         );
     }

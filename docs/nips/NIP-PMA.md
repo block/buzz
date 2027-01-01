@@ -69,8 +69,11 @@ silently undo another's change.
 6. Replacing or deleting a version removes it from storage. It is not kept as
    history, because every version contains the key. Database backups can still
    hold older versions.
+7. It answers a query that names this kind from current data, never from a
+   replica that may lag.
 
-A NIP-09 deletion removes the record completely, and `none` is accepted again. A
+A NIP-09 deletion removes the record completely, and `none` is accepted again. It
+must carry `["k", "30179"]`, so that only the author can see it. A
 client SHOULD publish the deleted record above instead, so that an offline
 computer cannot bring the agent back.
 
