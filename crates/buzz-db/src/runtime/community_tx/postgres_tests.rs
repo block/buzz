@@ -74,7 +74,7 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
             .unwrap()
             .1
     );
-    assert_eq!(tx.push_events.len(), 1);
+    assert_eq!(tx.staged.push_events.len(), 1);
     let error = db
         .replace_parameterized_event_in_transaction(
             Scope::Home(tx.community()),
@@ -86,7 +86,11 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
         .await
         .expect_err("index failure rolls replacement back to savepoint");
     assert!(error.to_string().contains("reject_failed_timestamp_test"));
-    assert_eq!(tx.push_events.len(), 1, "failed savepoint stages nothing");
+    assert_eq!(
+        tx.staged.push_events.len(),
+        1,
+        "failed savepoint stages nothing"
+    );
     let replay = db
         .replace_parameterized_event_in_transaction(
             Scope::Home(tx.community()),
@@ -99,7 +103,7 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
         .unwrap();
     assert_eq!(replay.status, ParameterizedReplaceStatus::Duplicate);
     assert_eq!(
-        tx.push_events.len(),
+        tx.staged.push_events.len(),
         1,
         "duplicate savepoint stages nothing"
     );
@@ -114,8 +118,8 @@ async fn savepoint_failure_and_duplicate_preserve_only_surviving_timestamp_pairs
         .await
         .unwrap();
     assert_eq!(result.status, ParameterizedReplaceStatus::Inserted);
-    assert_eq!(tx.push_events.len(), 2);
-    for (staged, event) in tx.push_events.iter().zip([&retained, &later]) {
+    assert_eq!(tx.staged.push_events.len(), 2);
+    for (staged, event) in tx.staged.push_events.iter().zip([&retained, &later]) {
         assert_eq!(staged.event_id, event.id.as_bytes().as_slice());
         assert_eq!(
             staged.created_at.timestamp(),
