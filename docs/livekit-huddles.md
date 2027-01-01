@@ -356,9 +356,9 @@ removal waits for the next tick.
 With Redis configured, the deployment runs one tick pass per interval. The pod
 that runs it keeps a lease until one interval after the pass began. If the pass
 fails, the pod gives the lease up early and waits a full interval before it
-tries again, so a healthy pod goes first. A pod that finds the lease taken tries
-again when it runs out. If the pod holding it stops, the lease delays the others
-by at most one interval from then. Each pass is idempotent.
+tries again, to give a healthy pod a chance to go first. A pod that finds the
+lease taken tries again when it runs out. If the pod holding it stops, the lease
+delays the others by at most one interval from then. Each pass is idempotent.
 
 Each pod leaves at least 2 s between the end of a triggered pass and the start
 of its next one. Triggers during that gap share the next pass, so a busy
