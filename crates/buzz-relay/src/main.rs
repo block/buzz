@@ -772,6 +772,20 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "git-auth-trace")]
+    if let Some(path) = env
+        .var_os(settings::GIT_RELAY_TRACE.name)
+        .filter(|p| !p.is_empty())
+    {
+        let trace_path = std::path::Path::new(&path);
+        let sink = buzz_relay::conformance::open_git_auth_jsonl_sink(trace_path).map_err(|e| {
+            anyhow::anyhow!(
+                "BUZZ_GIT_RELAY_TRACE failed to open {}: {e}",
+                trace_path.display()
+            )
+        })?;
+        app_state.git_auth_tracer = Some(sink);
+    }
     #[cfg(feature = "nip-fi-conformance-breakpoint")]
     if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
         let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
@@ -1354,6 +1368,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         );
         info!("Admin action recovery worker started");
     }
+
+    // Channel owner grants: the grant transaction queues the roster refresh and
+    // channel notice, and this worker is the only code that publishes them.
+    outbox_workers.push((
+        "channel owner grant notice worker",
+        tokio::spawn(
+            buzz_relay::handlers::channel_owner_grant_notice::run_worker(
+                Arc::clone(&state),
+                outbox_shutdown.clone(),
+            ),
+        ),
+    ));
 
     // NIP-ER due items: each stored reminder queued a `reminder.due` outbox item,
     // and the worker is the only code that claims and publishes a reminder. The
