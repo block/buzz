@@ -956,6 +956,33 @@ pub async fn disable_workflows_for_owner_in_channel_on_conn(
     Ok(affected)
 }
 
+/// [`disable_workflows_for_owner_in_channel_on_conn`] for several owners in one
+/// statement: the write an authority list makes for everyone it removes or
+/// demotes, in the transaction that applies the list.
+pub(crate) async fn disable_workflows_for_owners_in_channel_on_conn(
+    tx: &mut crate::CommunityTx,
+    channel_id: Uuid,
+    owners: &[Vec<u8>],
+) -> Result<u64> {
+    if owners.is_empty() {
+        return Ok(0);
+    }
+    let community_id = tx.community();
+    Ok(sqlx::query(
+        r#"
+        UPDATE workflows
+        SET enabled = FALSE
+        WHERE community_id = $1 AND channel_id = $2 AND owner_pubkey = ANY($3) AND enabled = TRUE
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(owners)
+    .execute(tx.conn())
+    .await?
+    .rows_affected())
+}
+
 // -- Workflow Run CRUD --------------------------------------------------------
 
 /// Insert a new workflow run. Returns the new run's UUID.

@@ -5741,3 +5741,175 @@ async fn test_nip29_writer_role_wire_open_channel() {
     );
     writer_client.disconnect().await.ok();
 }
+
+/// Create a stream whose membership an authority sets (NIP-MA) over the
+/// WebSocket and return its id. The relay ignores the tag unless it runs with
+/// `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true`.
+async fn create_authority_channel_ws(
+    url: &str,
+    creator: &Keys,
+    authority: &Keys,
+    visibility: &str,
+) -> String {
+    let channel_id = Uuid::new_v4().to_string();
+    let event = EventBuilder::new(Kind::Custom(9007), "")
+        .tags([
+            Tag::parse(["h", &channel_id]).unwrap(),
+            Tag::parse(["name", &format!("authority-e2e-{channel_id}")]).unwrap(),
+            Tag::parse(["channel_type", "stream"]).unwrap(),
+            Tag::parse(["visibility", visibility]).unwrap(),
+            Tag::parse(["membership_authority", &authority.public_key().to_hex()]).unwrap(),
+        ])
+        .sign_with_keys(creator)
+        .unwrap();
+    let mut client = BuzzTestClient::connect(url, creator)
+        .await
+        .expect("connect creator");
+    let ok = client.send_event(event).await.expect("create channel");
+    client.disconnect().await.ok();
+    assert!(ok.accepted, "create authority channel: {}", ok.message);
+    channel_id
+}
+
+/// The authority's kind:39002 for `channel_id`, naming `members` (key, role),
+/// signed by `signer` and dated `at` seconds from now.
+fn authority_list(
+    signer: &Keys,
+    creator: &Keys,
+    community: &str,
+    channel_id: &str,
+    at: i64,
+    members: &[(&Keys, &str)],
+) -> nostr::Event {
+    let mut tags = vec![
+        Tag::parse(["d", channel_id]).unwrap(),
+        Tag::parse(["t", "stream"]).unwrap(),
+        Tag::parse(["P", &creator.public_key().to_hex()]).unwrap(),
+        Tag::parse(["community", community]).unwrap(),
+    ];
+    for (member, role) in members {
+        tags.push(Tag::parse(["p", &member.public_key().to_hex(), "", role]).unwrap());
+    }
+    let created_at = nostr::Timestamp::now().as_secs().saturating_add_signed(at);
+    EventBuilder::new(Kind::Custom(39002), "")
+        .tags(tags)
+        .custom_created_at(nostr::Timestamp::from(created_at))
+        .sign_with_keys(signer)
+        .unwrap()
+}
+
+/// Submit `event` over the WebSocket as `signer` and return the OK frame.
+async fn submit_event_ws(url: &str, signer: &Keys, event: nostr::Event) -> (bool, String) {
+    let mut client = BuzzTestClient::connect(url, signer)
+        .await
+        .expect("connect submitter");
+    let ok = client.send_event(event).await.expect("submit event");
+    client.disconnect().await.ok();
+    (ok.accepted, ok.message)
+}
+
+/// A channel whose membership an authority sets (NIP-MA), through the real
+/// relay: the authority, who is neither the creator nor a member, publishes a
+/// list and the listed members post while an unlisted key cannot; a newer
+/// list removes someone, who can post no more but reads the list that removed
+/// them; the list is served to a member and to the authority, not to an
+/// outsider, and a kind:39002 anyone else signs is refused.
+///
+/// Needs `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true` on the relay.
+#[tokio::test]
+#[ignore]
+async fn test_membership_authority_list_wire() {
+    let url = relay_url();
+    let (creator, authority) = (Keys::generate(), Keys::generate());
+    let (owner, member, outsider) = (Keys::generate(), Keys::generate(), Keys::generate());
+
+    // The community UUID is on an authority channel's kind:39000, which an
+    // open channel serves to anyone. A relay with the flag off made an
+    // ordinary channel, which has no `community` tag.
+    let probe = create_authority_channel_ws(&url, &creator, &authority, "open").await;
+    let metadata = read_filter_lenient(
+        &url,
+        &outsider,
+        Filter::new()
+            .kind(Kind::Custom(39000))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), probe.as_str()),
+    )
+    .await;
+    let community = metadata
+        .iter()
+        .flat_map(|event| event.tags.iter())
+        .find(|tag| tag.as_slice().first().map(String::as_str) == Some("community"))
+        .and_then(|tag| tag.as_slice().get(1).cloned())
+        .expect("kind:39000 carries a community tag: start the relay with BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true");
+
+    let channel_id = create_authority_channel_ws(&url, &creator, &authority, "private").await;
+    let list = |signer: &Keys, at: i64, members: &[(&Keys, &str)]| {
+        authority_list(signer, &creator, &community, &channel_id, at, members)
+    };
+
+    let (accepted, message) = post_ws(&url, &channel_id, &member, "before the list").await;
+    assert!(
+        !accepted,
+        "a channel has no members before its list: {message}"
+    );
+
+    let first = list(&authority, -10, &[(&owner, "owner"), (&member, "member")]);
+    let (accepted, message) = submit_event_ws(&url, &authority, first.clone()).await;
+    assert!(accepted, "the authority's list is accepted: {message}");
+
+    let (accepted, message) = post_ws(&url, &channel_id, &member, "hello").await;
+    assert!(accepted, "a listed member posts: {message}");
+    let (accepted, _) = post_ws(&url, &channel_id, &outsider, "let me in").await;
+    assert!(!accepted, "an unlisted key is refused");
+
+    let served = read_filter_lenient(
+        &url,
+        &member,
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str()),
+    )
+    .await;
+    assert_eq!(
+        served.iter().map(|event| event.id).collect::<Vec<_>>(),
+        vec![first.id],
+        "a member reads the authority's list"
+    );
+
+    let impostor = list(&outsider, -8, &[(&outsider, "owner")]);
+    let (accepted, message) = submit_event_ws(&url, &outsider, impostor).await;
+    assert!(
+        !accepted && message.contains("restricted"),
+        "a list anyone else signs is refused: {message}"
+    );
+
+    let second = list(&authority, -5, &[(&owner, "owner")]);
+    let (accepted, message) = submit_event_ws(&url, &authority, second.clone()).await;
+    assert!(accepted, "a newer list is accepted: {message}");
+    let by_d = || {
+        Filter::new()
+            .kind(Kind::Custom(39002))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str())
+    };
+    let ids = |events: Vec<nostr::Event>| events.iter().map(|event| event.id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(read_filter_lenient(&url, &member, by_d()).await),
+        vec![second.id],
+        "the key the list removed reads the list that removed it"
+    );
+    assert_eq!(
+        ids(read_filter_lenient(&url, &authority, by_d()).await),
+        vec![second.id],
+        "the authority, who is no member, reads its own list"
+    );
+    assert!(
+        read_filter_lenient(&url, &outsider, by_d())
+            .await
+            .is_empty(),
+        "an outsider reads nothing"
+    );
+    let (accepted, _) = post_ws(&url, &channel_id, &member, "still here?").await;
+    assert!(!accepted, "a member the newer list dropped is refused");
+    let (accepted, message) = post_ws(&url, &channel_id, &owner, "just us").await;
+    assert!(accepted, "the remaining owner posts: {message}");
+}

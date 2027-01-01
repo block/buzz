@@ -167,3 +167,44 @@ async fn staff_role_lookup_failure_is_not_a_missing_role() {
         .unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+/// A key admitted only as a channel's named membership authority (NIP-MA)
+/// reads that channel's authority kinds and nothing else: its staff role
+/// query is refused before it is answered, even for a key that is staff.
+/// Mutation: move the authority-only gate in `query_member_events` below the
+/// staff role query → RED (it is answered).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn staff_role_is_refused_to_an_authority_only_key() {
+    let relay = Relay::new(Some(AdminAuth::Nip98)).await;
+    let authority = Keys::generate();
+    relay.grant(&authority, "operator").await;
+    let community = relay
+        .state
+        .db
+        .lookup_community_by_host(buzz_db::Scope::Fleet, &relay.host)
+        .await
+        .unwrap()
+        .expect("the test community");
+    let tenant = buzz_core::TenantContext::resolved(community.id, relay.host.clone());
+    let body = serde_json::to_vec(&filter(&authority)).unwrap();
+
+    let caller = crate::api::bridge::admitted_authority_caller(authority.public_key()).unwrap();
+    let (status, Json(body_refused)) =
+        crate::api::bridge::query_member_events(&relay.state, &tenant, &body, &caller)
+            .await
+            .expect_err("an authority-only key has no staff role read");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        body_refused["error"],
+        crate::handlers::membership_authority::AUTHORITY_READS_PLAIN_ONLY
+    );
+
+    // The same filter answers the same key admitted as itself.
+    let caller = crate::api::bridge::admitted_caller(authority.public_key()).unwrap();
+    let Json(answer) =
+        crate::api::bridge::query_member_events(&relay.state, &tenant, &body, &caller)
+            .await
+            .expect("a member's own staff role");
+    assert_eq!(answer[0]["kind"], 39012);
+}

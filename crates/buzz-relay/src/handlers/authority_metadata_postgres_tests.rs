@@ -692,7 +692,7 @@ async fn a_channel_scoped_token_reads_no_other_channels_metadata_by_grant() {
 /// list, over REQ, WS COUNT and HTTP `/query` and `/count`, and a filter that
 /// asks for more kinds gets that kind only. Everyone else, and the creator once
 /// the authority has signed a list, reads nothing.
-/// Mutation: drop `metadata_read_channels` from the REQ authorization, the
+/// Mutation: drop `granted_read_channels` from the REQ authorization, the
 /// COUNT arm, or either bridge arm → the matching path goes RED; drop the
 /// channel-id clearing in `grant_group_metadata` → the REQ and COUNT rows go
 /// RED.

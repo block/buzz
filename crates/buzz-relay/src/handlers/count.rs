@@ -24,9 +24,13 @@ pub async fn handle_count(
 ) {
     let mut access = crate::access::ReadLog::count(&conn, &sub_id, &filters);
     // Require auth
-    let (pubkey, token_channel_ids) = {
+    let (pubkey, token_channel_ids, authority_only) = {
         match conn.auth_state_snapshot() {
-            AuthState::Authenticated(ctx) => (ctx.pubkey.to_bytes(), ctx.channel_ids.clone()),
+            AuthState::Authenticated(ctx) => (
+                ctx.pubkey.to_bytes(),
+                ctx.channel_ids.clone(),
+                crate::api::relay_members::is_authority_only(&ctx.scopes),
+            ),
             _ => {
                 conn.send(RelayMessage::closed(
                     &sub_id,
@@ -37,6 +41,22 @@ pub async fn handle_count(
             }
         }
     };
+
+    // A key admitted only as a channel's named membership authority (NIP-MA)
+    // counts that channel's metadata and member list, through the grants, and
+    // nothing else.
+    if authority_only
+        && !filters
+            .iter()
+            .all(super::membership_authority::authority_only_may_read_filter)
+    {
+        conn.send(RelayMessage::closed(
+            &sub_id,
+            super::membership_authority::AUTHORITY_READS_PLAIN_ONLY,
+        ));
+        access.deny("not_relay_member");
+        return;
+    }
 
     // P-gated kinds (gift wraps, member notifications, observer frames) require
     // the caller's own pubkey in the #p tag — same enforcement as WS REQ handler.
@@ -129,12 +149,37 @@ pub async fn handle_count(
         }
     };
 
-    // The metadata this reader may read without the channel (NIP-MA), looked
-    // up once when any filter counts kind:39000.
-    let group_metadata_channels = super::req::within_token_scope(
-        super::req::resolve_group_metadata_channels(filters.iter(), &cached_access, &named_only),
-        token_channel_ids.as_deref(),
-    );
+    // The metadata and lists this reader may read without the channel (NIP-MA),
+    // looked up once, from the same access read, before an authority-only
+    // key's ordinary access is dropped.
+    let read_grants = match super::req::resolve_read_grants(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        &filters,
+        &cached_access,
+        &mut accessible_channels,
+        &mut named_only,
+        authority_only,
+    )
+    .await
+    {
+        Ok(grants) => grants,
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Group metadata lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+    let group_metadata_channels =
+        super::req::within_token_scope(read_grants.metadata, token_channel_ids.as_deref());
+    let member_list_grants =
+        super::req::list_grants_within_token_scope(read_grants.lists, token_channel_ids.as_deref());
+    let grants = super::req::Grants {
+        metadata: &group_metadata_channels,
+        lists: member_list_grants.channels(),
+    };
 
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
@@ -234,24 +279,26 @@ pub async fn handle_count(
                 access.error("database_error");
                 return;
             }
+            if authority_only {
+                accessible_channels.clear();
+                named_only = Default::default();
+            }
             let filter_scope = super::system_channels::filter_channel_scope(
                 filter,
                 &accessible_channels,
                 &named_only,
             );
-            // A channel whose kind:39000 this reader may read without reading
-            // the channel (NIP-MA) is authorized for that kind only. The
-            // requested names are indexed (the short side) and the filter's
-            // scope scanned once, not hashed whole.
-            let reads_metadata = super::req::filter_reads_group_metadata(filter);
+            // A channel whose kind:39000 or kind:39002 this reader may read
+            // without reading the channel (NIP-MA) is authorized for that kind
+            // only. The requested names are indexed (the short side) and the
+            // filter's scope scanned once, not hashed whole.
             let in_scope =
                 buzz_db::grant_set::names_found_in(&requested_channels, [filter_scope.as_ref()]);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
                 .filter(|channel_id| {
-                    in_scope.contains(channel_id)
-                        || (reads_metadata && group_metadata_channels.contains(channel_id))
+                    in_scope.contains(channel_id) || grants.covers(filter, channel_id)
                 })
                 .collect();
             if authorized_requested.is_empty() {
@@ -286,6 +333,7 @@ pub async fn handle_count(
                 &group_metadata_channels,
                 &filter_scope,
             );
+            super::req::grant_member_lists(&mut query, filter, &member_list_grants, &filter_scope);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -360,6 +408,10 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
+            if authority_only {
+                accessible_channels.clear();
+                named_only = Default::default();
+            }
             let filter_scope = super::system_channels::filter_channel_scope(
                 filter,
                 &accessible_channels,
@@ -374,6 +426,7 @@ pub async fn handle_count(
                 &group_metadata_channels,
                 &filter_scope,
             );
+            super::req::grant_member_lists(&mut query, filter, &member_list_grants, &filter_scope);
             // The readable list is the query's own: moved in (a copy only when
             // the scope was borrowed, once), after the grants were narrowed
             // from it by reference.
