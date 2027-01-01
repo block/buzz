@@ -945,3 +945,78 @@ async fn traced_count_caps_total_observations_even_when_all_are_visible() {
     );
     assert_eq!(actions.last().unwrap()["candidates"], 1025);
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_grant_to_a_nonmember_traces_membership() {
+    use crate::channel_owner_grant::{ChannelSelector, GrantRequest, OwnerGrant, OwnerGrantInput};
+    use tracing_subscriber::prelude::*;
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "owner_trace").await;
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "owner-trace.example")
+        .await
+        .unwrap()
+        .id;
+    let operator = Keys::generate().public_key().to_bytes();
+    let receiver = Keys::generate().public_key().to_bytes();
+    crate::user::ensure_user(&pool, community, &receiver)
+        .await
+        .unwrap();
+    let channel = crate::channel::create_channel(
+        &pool,
+        community,
+        "private",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Private,
+        None,
+        &operator,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    let grant = db
+        .grant_channel_owner(
+            Scope::Channel(community, channel),
+            &OwnerGrantInput {
+                request: GrantRequest {
+                    community_id: community,
+                    request_id: Uuid::new_v4(),
+                    actor_pubkey: &operator,
+                    receiver: &receiver,
+                    reason: None,
+                    channel: ChannelSelector::Id(channel),
+                },
+                channel_id: channel,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(grant, OwnerGrant::Granted(receipt) if receipt.prior_role.is_none()));
+    let members: Vec<_> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].clone())
+        .filter(|a| a["type"] == "member")
+        .collect();
+    assert_eq!(
+        members,
+        [serde_json::json!({
+            "type": "member", "community": community.as_uuid(), "reader": trace::actor(&receiver),
+            "channel": channel, "present": true
+        })]
+    );
+}

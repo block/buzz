@@ -42,6 +42,7 @@
 
 pub mod checker;
 pub mod discussion;
+pub mod git_auth;
 pub mod git_land;
 pub mod nip_fi;
 pub mod transitions;
