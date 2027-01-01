@@ -16,6 +16,7 @@
 -- populated databases; an actually empty table upgrades briefly to ACCESS
 -- EXCLUSIVE for the generated-column replacement and index build.
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '5s';
 LOCK TABLE events IN SHARE ROW EXCLUSIVE MODE;
 
 DO $$
