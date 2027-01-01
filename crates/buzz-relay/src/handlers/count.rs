@@ -1,6 +1,5 @@
 //! NIP-45 COUNT handler — aggregate queries with channel access enforcement.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use nostr::Filter;
@@ -130,6 +129,13 @@ pub async fn handle_count(
         }
     };
 
+    // The metadata this reader may read without the channel (NIP-MA), looked
+    // up once when any filter counts kind:39000.
+    let group_metadata_channels = super::req::within_token_scope(
+        super::req::resolve_group_metadata_channels(filters.iter(), &cached_access, &named_only),
+        token_channel_ids.as_deref(),
+    );
+
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
     // Off-mode: proceed unconditionally.
@@ -233,20 +239,24 @@ pub async fn handle_count(
                 &accessible_channels,
                 &named_only,
             );
-            let scope: HashSet<_> = filter_scope.iter().collect();
+            // A channel whose kind:39000 this reader may read without reading
+            // the channel (NIP-MA) is authorized for that kind only. The
+            // requested names are indexed (the short side) and the filter's
+            // scope scanned once, not hashed whole.
+            let reads_metadata = super::req::filter_reads_group_metadata(filter);
+            let in_scope =
+                buzz_db::grant_set::names_found_in(&requested_channels, [filter_scope.as_ref()]);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
-                .filter(|channel_id| scope.contains(channel_id))
+                .filter(|channel_id| {
+                    in_scope.contains(channel_id)
+                        || (reads_metadata && group_metadata_channels.contains(channel_id))
+                })
                 .collect();
             if authorized_requested.is_empty() {
                 continue;
             }
-            // Preserve the original explicit multi-channel shape even when
-            // authorization narrows it to one channel. The helper must write
-            // that intersection into `channel_ids`; synthesizing `Some(A)` here
-            // would leave a query built from multi-#h completely unscoped.
-            let ch_id = (requested_channels.len() == 1).then_some(authorized_requested[0]);
             // Channel is accessible — count with pushability check.
             let mut query = super::req::build_event_query_from_filter(
                 filter,
@@ -256,9 +266,26 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
+            // Preserve the original explicit multi-channel shape even when
+            // authorization narrows it to one channel. The helper must write
+            // that intersection into `channel_ids`; synthesizing `Some(A)` here
+            // would leave a query built from multi-#h completely unscoped. The
+            // single-channel shortcut is the query's own: the builder names a
+            // channel only for a filter with exactly one `#h` value. The
+            // normalized request set is not that: `#h` values that parse to the
+            // same channel, or one channel and a malformed value, are one
+            // requested channel in a query the builder saw as several values,
+            // and a shortcut taken from the set leaves such a query unscoped.
+            let ch_id = query.channel_id;
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_group_metadata(
+                &mut query,
+                filter,
+                &group_metadata_channels,
+                &filter_scope,
+            );
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -333,17 +360,24 @@ pub async fn handle_count(
                 conn.tenant.community(),
             )
             .await;
-            query.channel_ids = Some(
-                super::system_channels::filter_channel_scope(
-                    filter,
-                    &accessible_channels,
-                    &named_only,
-                )
-                .into_owned(),
+            let filter_scope = super::system_channels::filter_channel_scope(
+                filter,
+                &accessible_channels,
+                &named_only,
             );
             super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_group_metadata(
+                &mut query,
+                filter,
+                &group_metadata_channels,
+                &filter_scope,
+            );
+            // The readable list is the query's own: moved in (a copy only when
+            // the scope was borrowed, once), after the grants were narrowed
+            // from it by reference.
+            query.channel_ids = Some(filter_scope.into_owned());
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

@@ -29,12 +29,15 @@ const NOTICE_MAX_ATTEMPTS: i32 = 100;
 
 /// Channels a grant may target: streams and forums that are live, not
 /// archived and not Solo chats. DMs, groups, workflow and system channels
-/// (agent config and attention channels) never qualify.
+/// (agent config and attention channels) never qualify, and neither does a
+/// channel with a membership authority (NIP-MA): only the authority's own
+/// list changes who is in it.
 macro_rules! grantable {
     () => {
         "c.channel_type::text IN ('stream', 'forum') \
          AND c.deleted_at IS NULL AND c.archived_at IS NULL \
-         AND NOT ('buzz.solo' = ANY(c.labels))"
+         AND NOT ('buzz.solo' = ANY(c.labels)) \
+         AND c.membership_authority IS NULL"
     };
 }
 

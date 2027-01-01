@@ -716,6 +716,19 @@ pub(crate) fn test_conn_with_buffer(
     Arc<crate::connection::ConnectionState>,
     tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
 ) {
+    test_conn_scoped(tenant, reader, buffer, None)
+}
+
+/// [`test_conn_with_buffer`] for a token limited to `channels`, when given.
+pub(crate) fn test_conn_scoped(
+    tenant: &TenantContext,
+    reader: &Keys,
+    buffer: usize,
+    channels: Option<Vec<Uuid>>,
+) -> (
+    Arc<crate::connection::ConnectionState>,
+    tokio::sync::mpsc::Receiver<axum::extract::ws::Message>,
+) {
     let (send_tx, send_rx) = tokio::sync::mpsc::channel(buffer);
     let (ctrl_tx, _ctrl_rx) = tokio::sync::mpsc::channel(4);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -728,7 +741,7 @@ pub(crate) fn test_conn_with_buffer(
             buzz_auth::AuthContext {
                 pubkey: reader.public_key(),
                 scopes: Vec::new(),
-                channel_ids: None,
+                channel_ids: channels,
                 auth_method: buzz_auth::AuthMethod::Nip42,
                 agent_owner_pubkey: None,
             },

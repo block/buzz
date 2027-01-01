@@ -252,6 +252,107 @@ async fn journey() {
     assert_eq!(heads, 0);
 }
 
+/// Account deletion removes the account's memberships everywhere except in a
+/// channel with a membership authority, where only the authority's list
+/// changes who is in it: the row stays, the run finishes, and every ordinary
+/// channel is cleaned as before.
+/// Mutation: drop `account_memberships!` from the `channel_members` operation
+/// → RED (the sealed row is deleted).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_keeps_the_membership_rows_of_an_authority_channel() {
+    let f = Fixture::new().await;
+    let sealed: Uuid = sqlx::query_scalar("SELECT md5('1')::uuid")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channels SET membership_authority = decode(repeat('ab', 32), 'hex') WHERE community_id = $1 AND id = $2")
+        .bind(f.options.community)
+        .bind(sealed)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let rows = |channel_filter: &'static str| {
+        let sql = format!(
+            "SELECT count(*) FROM channel_members WHERE community_id = $1 AND pubkey = decode($2, 'hex') AND channel_id {channel_filter} $3"
+        );
+        let pool = f.pool.clone();
+        let (community, sealed) = (f.options.community, sealed);
+        async move {
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                .bind(community)
+                .bind(TARGET)
+                .bind(sealed)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(rows("=").await, 1);
+    assert_eq!(rows("<>").await, 2);
+
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+
+    assert_eq!(rows("=").await, 1, "the authority channel keeps the row");
+    assert_eq!(rows("<>").await, 0, "ordinary channels are cleaned");
+    let again = f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+    assert_eq!(
+        again.items, 0,
+        "the rows left behind do not make the run resume forever"
+    );
+}
+
+/// The preflight that guards relay-signed lists ignores a channel with a
+/// membership authority: its list is signed by the authority, not the relay,
+/// so it is neither a key mismatch nor a reason to demand the relay key when
+/// that channel holds the only membership rows.
+/// Mutation: drop the narrowing from the `has_members` query or the
+/// authority exclusion from the `mismatch` query → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_preflight_ignores_lists_the_authority_signs() {
+    let f = Fixture::new().await;
+    let sealed: Uuid = sqlx::query_scalar("SELECT md5('1')::uuid")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let authority = nostr::Keys::generate();
+    sqlx::query(
+        "UPDATE channels SET membership_authority = $3 WHERE community_id = $1 AND id = $2",
+    )
+    .bind(f.options.community)
+    .bind(sealed)
+    .bind(authority.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let list = nostr::EventBuilder::new(nostr::Kind::Custom(39002), "")
+        .tags([nostr::Tag::identifier(sealed.to_string())])
+        .sign_with_keys(&authority)
+        .unwrap();
+    sqlx::query("INSERT INTO events(community_id,id,pubkey,created_at,kind,tags,content,sig,channel_id) VALUES($1,$2,$3,now(),39002,$4,'',$5,$6)")
+        .bind(f.options.community)
+        .bind(list.id.to_bytes().as_slice())
+        .bind(list.pubkey.to_bytes().as_slice())
+        .bind(serde_json::to_value(&list.tags).unwrap())
+        .bind(list.sig.serialize().as_slice())
+        .bind(sealed)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Ordinary rows remain too, so the relay-signed checks run: the
+    // authority's list in the other channel must not trip the key mismatch.
+    f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
+
+    // With nothing but the sealed channel's rows left, no relay key is needed.
+    let keyless = Db::from_pool(f.pool.clone()).user_deletion_store();
+    keyless
+        .run_account_batches(&f.options, ExecutionMode::Delete, &mut Vec::new(), None)
+        .await
+        .unwrap();
+}
+
 /// Account cleanup rebuilds a group's kind:39000 without reading the relay's
 /// mentionable-groups switch, so it keeps whatever the live snapshot says: it
 /// never turns `mentionable` on, keeps it where the relay advertised it, and

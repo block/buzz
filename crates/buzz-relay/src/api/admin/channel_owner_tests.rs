@@ -230,6 +230,94 @@ async fn a_grant_replays_after_its_receiver_becomes_a_moderator() {
     );
 }
 
+/// Only its authority's list changes who is in a channel with a membership
+/// authority (NIP-MA): an operator's grant is refused by id and by name, and
+/// writes nothing. An ordinary channel beside it is still granted.
+///
+/// Mutation: drop `c.membership_authority IS NULL` from `grantable!()`, and
+/// both grants succeed and write a seat.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_with_a_membership_authority_is_never_granted() {
+    let (state, host) = state_with(|_| {}).await;
+    let community = state
+        .db
+        .lookup_community_by_host(Scope::Fleet, &host)
+        .await
+        .expect("lookup")
+        .expect("community")
+        .id;
+    let sealed: Uuid = sqlx::query_scalar(
+        "INSERT INTO channels (community_id, name, channel_type, created_by, membership_authority) \
+         VALUES ($1, 'sealed', 'stream', $2, $3) RETURNING id",
+    )
+    .bind(community.as_uuid())
+    .bind([9u8; 32].as_slice())
+    .bind([7u8; 32].as_slice())
+    .fetch_one(state.db.pool())
+    .await
+    .expect("sealed channel");
+    let receiver = Keys::generate().public_key();
+    state
+        .db
+        .ensure_user(Scope::Home(community), &receiver.to_bytes())
+        .await
+        .expect("user record");
+    let operator = test_operator_keys();
+
+    for (selector, expected) in [
+        (
+            json!({ "requestId": Uuid::new_v4(), "channelId": sealed }),
+            (StatusCode::CONFLICT, "channel_excluded"),
+        ),
+        (
+            json!({ "requestId": Uuid::new_v4(), "channelName": "sealed" }),
+            (StatusCode::NOT_FOUND, "channel_not_found"),
+        ),
+    ] {
+        let (status, body) = post(&state, &operator, &host, &receiver.to_hex(), &selector).await;
+        assert_eq!(
+            (status, body["error"]["code"].as_str()),
+            (expected.0, Some(expected.1)),
+            "{body}"
+        );
+    }
+    let written: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT \
+            (SELECT COUNT(*) FROM channel_members WHERE community_id = $1), \
+            (SELECT COUNT(*) FROM relay_admin_actions WHERE report_community_id = $1), \
+            (SELECT COUNT(*) FROM moderation_actions WHERE community_id = $1), \
+            (SELECT COUNT(*) FROM outbox WHERE community_id = $1 AND kind = $2)",
+    )
+    .bind(community.as_uuid())
+    .bind(buzz_db::channel_owner_grant::GRANT_NOTICE_KIND)
+    .fetch_one(state.db.pool())
+    .await
+    .expect("count writes");
+    assert_eq!(
+        written,
+        (0, 0, 0, 0),
+        "members, actions, audit rows, notices"
+    );
+
+    let ordinary: Uuid = sqlx::query_scalar(
+        "INSERT INTO channels (community_id, name, channel_type, created_by) \
+         VALUES ($1, 'ordinary', 'stream', $2) RETURNING id",
+    )
+    .bind(community.as_uuid())
+    .bind([9u8; 32].as_slice())
+    .fetch_one(state.db.pool())
+    .await
+    .expect("ordinary channel");
+    let body = json!({ "requestId": Uuid::new_v4(), "channelName": "ordinary" });
+    let (status, granted) = post(&state, &operator, &host, &receiver.to_hex(), &body).await;
+    assert_eq!(
+        (status, &granted["channelId"]),
+        (StatusCode::OK, &json!(ordinary)),
+        "{granted}"
+    );
+}
+
 /// A copy of a by-name request whose receipt commits while this one
 /// resolves the name: the receipt wins over the 404 or 409 this request
 /// would otherwise return.

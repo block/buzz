@@ -17,9 +17,12 @@ impl UserDeletionStore {
             .iter()
             .map(|key| hex::decode(key).map_err(|_| invalid("invalid target")))
             .collect::<Result<_>>()?;
-        let has_members: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM channel_members WHERE community_id=$1 AND pubkey=ANY($2))",
-        )
+        // scope-lint: manual: the EXISTS filters channel_members by community_id = $1; the macro only adds a channels NOT EXISTS
+        let has_members: bool = sqlx::query_scalar(concat!(
+            "SELECT EXISTS(SELECT 1 FROM channel_members WHERE community_id=$1 AND (",
+            account_memberships!("pubkey=ANY($2)"),
+            "))"
+        ))
         .bind(community)
         .bind(&targets)
         .fetch_one(&mut *tx)
@@ -34,7 +37,7 @@ impl UserDeletionStore {
         )
         })?;
         let mismatch: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.community_id=$1 AND e.kind IN (39000,39001,39002) AND e.deleted_at IS NULL AND e.pubkey<>$3 AND EXISTS(SELECT 1 FROM channel_members m WHERE m.community_id=e.community_id AND m.channel_id=e.channel_id AND m.pubkey=ANY($2)))",
+            "SELECT EXISTS(SELECT 1 FROM events e WHERE e.community_id=$1 AND e.kind IN (39000,39001,39002) AND e.deleted_at IS NULL AND e.pubkey<>$3 AND EXISTS(SELECT 1 FROM channel_members m WHERE m.community_id=e.community_id AND m.channel_id=e.channel_id AND m.pubkey=ANY($2)) AND NOT EXISTS(SELECT 1 FROM channels c WHERE c.community_id=e.community_id AND c.id=e.channel_id AND c.membership_authority IS NOT NULL))",
         ).bind(community).bind(&targets).bind(signer.public_key().to_bytes().as_slice()).fetch_one(&mut *tx).await?;
         if mismatch {
             return Err(invalid(

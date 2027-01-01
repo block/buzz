@@ -37,6 +37,12 @@ pub const COMMUNITY_TAG: &str = "community";
 /// a list.
 pub const VALID_UNTIL_TAG: &str = "valid_until";
 
+/// Why the relay refuses to change the membership of a channel with a
+/// membership authority by any route but the authority's own list. The relay
+/// prefixes it with `restricted: ` when it answers a client.
+pub const MEMBERSHIP_SET_BY_AUTHORITY: &str =
+    "membership in this channel is set by its membership authority";
+
 /// How far ahead of the reader's clock a list may be dated, in seconds.
 /// A list dated later is set aside and checked again later.
 pub const MAX_FUTURE_SKEW_SECS: u64 = 10 * 60;

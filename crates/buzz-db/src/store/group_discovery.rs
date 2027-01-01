@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 use crate::{observability, Db, Result, Scope};
 
-/// The relay-signed kinds every live channel has one live event of.
+/// The relay-signed kinds every live channel has one live event of. A channel
+/// with a membership authority has no relay-signed kind:39002, and the reads
+/// below leave it out of what they require.
 pub const GROUP_DISCOVERY_KINDS: [i32; 3] = [39000, 39001, 39002];
 
 /// A live channel with at least one of [`GROUP_DISCOVERY_KINDS`] missing.
@@ -38,6 +40,11 @@ pub struct ChannelMissingDiscovery {
 // `$also` adds further conditions on `e`, such as a constant floor the
 // planner can prune with whatever join it picks.
 //
+// A channel with a membership authority (NIP-MA) has no relay-signed
+// kind:39002, ever: its list is the authority's. The probe does not want one,
+// or such a channel would read as missing a kind forever and be republished on
+// every reopen and sweep. The literal is `KIND_NIP29_GROUP_MEMBERS`.
+//
 // Expands to the probe as a string literal, with the kinds array and relay
 // pubkey as the given bind parameters, so each query stays static SQL.
 // scope-lint: manual: probe reads events with e.community_id = ch.community_id (outer row is filtered)
@@ -47,7 +54,8 @@ macro_rules! missing_kind_probe {
             "SELECT 1 FROM unnest(",
             $kinds,
             "::int[]) AS wanted(kind)
-             WHERE NOT EXISTS (
+             WHERE (wanted.kind <> 39002 OR ch.membership_authority IS NULL)
+               AND NOT EXISTS (
                  SELECT 1 FROM events e
                  WHERE e.community_id = ch.community_id
                    AND e.kind = wanted.kind
