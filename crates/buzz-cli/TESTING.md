@@ -499,6 +499,171 @@ buzz notes get --name dco-check   # exits non-zero: not found
 buzz notes rm --name does-not-exist   # exits non-zero
 ```
 
+
+### 6.13 Membership authority (NIP-MA)
+
+Start the relay with `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true`. Use four
+identities: `$AUTHORITY`, `$CREATOR`, `$JOINER`, `$MEMBER` (hex pubkeys; the
+bracket on each line names whose `BUZZ_PRIVATE_KEY` runs it). Every list is the
+whole list; `--valid-until` takes a unix time or a duration. A publish in the
+same second as a list an operator took down gets `NotNewer` from the relay: run
+it again. The outputs below are from a run against a local relay; ids are
+shortened to `…`.
+
+```bash
+# 1. Open channel
+# [creator] create it; refused before sending if NIP-11 lacks
+# "buzz-membership-authority", and fails unless the kind:39000 names the key
+CH=$(buzz channels create --name ops --type stream --visibility open \
+  --membership-authority "$AUTHORITY" | jq -r .channel_id)
+# {"accepted":true,"channel_id":"2a809196-…","event_id":"a68a94f3…","message":""}
+
+# [authority] first list
+buzz members publish --channel "$CH" --owner "$CREATOR" --member "$MEMBER" --valid-until 7d
+# {"accepted":true,"event_id":"8ea8890c…","message":""}
+
+# [joiner] a join is stored, not applied
+buzz channels join --channel "$CH"
+# {"accepted":true,"event_id":"e0ba9559…","message":"pending: e0ba9559…"}
+
+# [authority] the relay answers the channel's current authority with the
+# requests still pending, an open channel included, so the rows are confirmed.
+# One shape always, keys in the order the CLI prints them (alphabetical):
+# {complete, events_read, message?, pages_read, reason?, requests}
+REQ=$(buzz requests list --channel "$CH" | jq -r '.requests[0].request_id')
+# {"complete":true,"events_read":1,"pages_read":2,"requests":[
+#  {"action":"join","content":"","created_at":1797398533,"kind":9021,"pending_confirmed":true,
+#   "pubkey":"$JOINER","request_id":"e0ba9559…","role":null,"targets":["$JOINER"]}]}
+
+# [authority] approving before a list carries the change: exit 2
+buzz requests decide --request "$REQ" --approve-all
+# {"error":"relay_error","message":"relay error 400: invalid: the cited list was accepted before the request was stored","retryable":false}
+
+# [authority] publish the change, decide, and nothing is pending
+buzz members publish --channel "$CH" --from-current --member "$JOINER" --valid-until 7d
+# {"accepted":true,"event_id":"ea563ded…","message":""}
+buzz requests decide --request "$REQ" --approve-all --reason welcome
+# {"accepted":true,"event_id":"d5c14655…","message":""}
+buzz requests list --channel "$CH"
+# {"complete":true,"events_read":0,"pages_read":1,"requests":[]}
+
+# [creator] an add is a request too
+REQ2=$(buzz channels add-member --channel "$CH" --pubkey "$AUTHORITY" | jq -r .event_id)
+# {"accepted":true,"event_id":"ba546052…","message":"pending: ba546052…"}
+# [authority] a key the request doesn't name: exit 1
+buzz requests decide --request "$REQ2" --approve "$JOINER"
+# {"error":"user_error","message":"$JOINER is not named by the request (its targets: $AUTHORITY)","retryable":false}
+# [creator] only the authority decides: exit 1
+buzz requests decide --request "$REQ2" --decline-all
+# {"error":"user_error","message":"channel 2a809196-…'s membership authority is $AUTHORITY, not this identity ($CREATOR); only the authority decides its requests","retryable":false}
+# [authority] a decline cites no list
+buzz requests decide --request "$REQ2" --decline "$AUTHORITY" --reason "not needed"
+# {"accepted":true,"event_id":"dd876336…","message":""}
+
+# [authority] remove someone
+buzz members publish --channel "$CH" --from-current --remove "$MEMBER" --valid-until 1d
+# {"accepted":true,"event_id":"683e3af2…","message":""}
+buzz channels members --channel "$CH"   # [creator]
+# [{"pubkey":"$CREATOR","role":"owner"},{"pubkey":"$JOINER","role":"member"}]
+# [creator] anyone but the authority is refused before signing: exit 1
+buzz members publish --channel "$CH" --owner "$CREATOR" --valid-until 1d
+# {"error":"user_error","message":"channel 2a809196-…'s membership authority is $AUTHORITY, not this identity ($CREATOR)","retryable":false}
+
+# 2. Private channel whose authority isn't a member: no --type, --creator or
+# --community. The creator reads the kind:39000 until the first list, the
+# authority always, and the authority reads the relay's pending set.
+P=$(buzz channels create --name svc --type stream --visibility private \
+  --membership-authority "$AUTHORITY" | jq -r .channel_id)   # [creator]
+# {"accepted":true,"channel_id":"9db62b7d-…","event_id":"26e3fadb…","message":""}
+buzz members publish --channel "$P" --owner "$CREATOR" --member "$MEMBER" --valid-until 1d   # [authority]
+# {"accepted":true,"event_id":"438a72b0…","message":""}
+buzz channels add-member --channel "$P" --pubkey "$JOINER" --role guest   # [member]
+# {"accepted":true,"event_id":"e6870da3…","message":"pending: e6870da3…"}
+buzz requests list --channel "$P"   # [authority]: no note
+# {"complete":true,"events_read":1,"pages_read":2,"requests":[
+#  {"action":"add","content":"","created_at":1797398534,"kind":9000,"pending_confirmed":true,
+#   "pubkey":"$MEMBER","request_id":"e6870da3…","role":"guest","target_roles":{"$JOINER":"guest"},
+#   "targets":["$JOINER"]}]}
+buzz members publish --channel "$P" --from-current --guest "$JOINER" --valid-until 1d   # [authority]
+buzz requests decide --request e6870da3… --approve-all                                  # [authority] (cites its newest list; --list <id> names another)
+# {"accepted":true,"event_id":"aa4f4b66…","message":""}
+buzz channels members --channel "$P"   # [creator]
+# [{"pubkey":"$CREATOR","role":"owner"},{"pubkey":"$MEMBER","role":"member"},{"pubkey":"$JOINER","role":"guest"}]
+
+# 3. Private channel whose creator is its own authority: every list it signs
+# names its own key, and lists in the same second still order
+S=$(buzz channels create --name self-run --type forum --visibility private \
+  --membership-authority "$CREATOR" | jq -r .channel_id)   # [creator]
+buzz members publish --channel "$S" --owner "$CREATOR" --member "$MEMBER" --valid-until 1d   # [creator]
+buzz members publish --channel "$S" --from-current --admin "$MEMBER" --valid-until 1d        # [creator]
+buzz raw query "{\"kinds\":[39002],\"#d\":[\"$S\"],\"limit\":1}" | jq -c '.[0].tags[] | select(.[0] != "p")'
+# ["d","ade0c819-…"] ["t","forum"] ["P","$CREATOR"] ["community","0649da4a-…"]
+# ["valid_until","1797484935"] ["membership_authority","$CREATOR"]
+buzz channels add-member --channel "$S" --pubkey "$JOINER"   # [member]: pending:
+buzz requests list --channel "$S"   # [creator]: one add in .requests, pending_confirmed true (the relay answered the authority)
+buzz requests decide --request ee6b1f6e… --decline-all --reason "no thanks"   # [creator]
+# {"accepted":true,"event_id":"d9d66f16…","message":""}
+
+# A creator-authority's handoff carries exactly one membership_authority tag:
+# the next key or none, never its own key as well
+H=$(buzz channels create --name relay-me --type stream --visibility private \
+  --membership-authority "$CREATOR" | jq -r .channel_id)   # [creator]
+buzz members publish --channel "$H" --owner "$CREATOR" --member "$MEMBER" --valid-until 1d   # [creator]
+buzz members publish --channel "$H" --from-current --valid-until 1d --hand-off "$AUTHORITY"  # [creator]
+# {"accepted":true,"event_id":"f0d7405e…","message":""}
+buzz raw query "{\"kinds\":[39002],\"#d\":[\"$H\"],\"authors\":[\"$CREATOR\"],\"limit\":1}" \
+  | jq -c '[.[0].tags[] | select(.[0] == "membership_authority")]'
+# [["membership_authority","$AUTHORITY"]]
+# The current list is the creator's handoff naming $AUTHORITY, which builds on it.
+buzz members publish --channel "$H" --from-current --guest "$JOINER" --valid-until 1d   # [authority]: accepted
+buzz members publish --channel "$H" --from-current --valid-until 1d   # [creator]: exit 1
+# {"error":"user_error","message":"channel d97f1a34-…'s membership authority is $AUTHORITY, not this identity ($CREATOR)","retryable":false}
+N=$(buzz channels create --name back --type stream --visibility open \
+  --membership-authority "$CREATOR" | jq -r .channel_id)   # [creator]
+buzz members publish --channel "$N" --owner "$CREATOR" --valid-until 1d                      # [creator]
+buzz members publish --channel "$N" --from-current --valid-until 1d --hand-off none          # [creator]
+# {"accepted":true,"event_id":"b9b3efa1…","message":""}
+# the same query on $N: [["membership_authority","none"]]
+buzz channels join --channel "$N"   # [joiner]: applied, message "" (not pending:)
+
+# 4. Ordinary channel: its kind:39000 carries the community; no requests
+O=$(buzz channels create --name plain --type stream --visibility open | jq -r .channel_id)   # [creator]
+buzz raw query "{\"kinds\":[39000],\"#d\":[\"$O\"]}" | jq -c '.[0].tags[] | select(.[0] == "community")'
+# ["community","0649da4a-…"]
+buzz channels join --channel "$O"   # [member]: applied, message ""
+buzz requests list --channel "$O"   # [creator]: exit 1
+# {"error":"user_error","message":"channel 377174b1-… has no membership authority, so it has no membership requests: the relay applies joins, adds, removals and leaves directly","retryable":false}
+
+# 5. Upgrade (the community is copied from that kind:39000), then hand off
+# the roster is the channel's current kind:39002 (the relay's own here), read from the writer
+buzz members publish --channel "$O" --from-current --valid-until 1d --upgrade "$AUTHORITY"   # [creator]
+# {"accepted":true,"event_id":"81b0f626…","message":""}
+buzz channels join --channel "$O"   # [joiner]: pending:
+buzz requests list --channel "$O"   # [authority]: only the join made after the upgrade
+# {"complete":true,...,"requests":[{"action":"join","kind":9021,...,"pending_confirmed":true,"pubkey":"$JOINER","request_id":"b2c56596…",...}]}
+# The join the relay applied before the upgrade is no request, so the authority
+# is not served it; a plain member reads it as an event and sees it listed with
+# pending_confirmed false, as every best-effort row is, and `requests list`
+# prints a note on stderr about those rows, which starts
+# `note: some entries (pending_confirmed: false) are requests no decision you can read names, ...`
+# Both reads of `requests list` are from the writer, the channel's authority
+# first and then the request pages, so a page from before this upgrade is never
+# paired with the authority it set. It pages back past settled requests (the
+# authority's own included) by `until`; one that stops at the 20-page cap, or at
+# a page of requests all in one second, prints "complete":false with a "reason"
+# ("page_cap" or "same_second") and a "message", in the same object, and the
+# same warning on stderr as a {"warning":"requests_incomplete",...} line.
+# The current list is still the creator's upgrade list naming $AUTHORITY: it leaves
+# $AUTHORITY the authority, so --from-current builds on it.
+buzz members publish --channel "$O" --from-current --valid-until 1d --hand-off "$MEMBER"   # [authority]
+# {"accepted":true,"event_id":"87862d46…","message":""}
+buzz members publish --channel "$O" --from-current --valid-until 1d   # [authority]: exit 1
+# {"error":"user_error","message":"channel 377174b1-…'s membership authority is $MEMBER, not this identity ($AUTHORITY)","retryable":false}
+buzz members publish --channel "$O" --from-current --valid-until 1d --hand-off none   # [member]
+# {"accepted":true,"event_id":"fa017eb6…","message":""}
+buzz channels join --channel "$O"   # [creator]: applied again, message "" (not pending:)
+```
+
 ---
 
 ## 7. Error Path Testing
@@ -640,3 +805,7 @@ buzz channels delete --channel "$FORUM_ID" | jq .
 | 62 | `users set-status` | ☐ | Text+emoji, text only, emoji-only (`--text ""`), `--clear`, `--clear` + `--text` → exit 1 |
 | 63 | `raw query` | ☐ | Single filter, filter array, stdin (`-`), non-object filter → exit 1 |
 | 64 | `raw publish` | ☐ | `--kind/--tag/--content`, `--event-json`, `auth` tag refused → exit 1 |
+| 65 | `channels create --membership-authority` | ☐ | Open and private; refused without the NIP-11 extension |
+| 66 | `members publish` | ☐ | Named members, `--from-current`/`--remove`, `--type`/`--creator` for a non-member's first list, `--hand-off <key\|none>`, `--upgrade` |
+| 67 | `requests list` | ☐ | Pending join and add; empty after decide |
+| 68 | `requests decide` | ☐ | `--approve-all` after a list, before a list → exit 2, `--decline` with no list, unknown target → exit 1 |

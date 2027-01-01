@@ -13,6 +13,7 @@ mod huddle_tracker;
 pub mod huddles;
 pub mod issues;
 pub mod mem;
+pub mod membership_authority;
 pub mod message_report;
 pub mod messages;
 pub mod moderation;

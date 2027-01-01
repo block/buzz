@@ -23,7 +23,8 @@ use nostr::{EventBuilder, Kind, Tag};
 use uuid::Uuid;
 
 use crate::{
-    ChannelKind, CustomEmoji, DiffMeta, MemberRole, SdkError, ThreadRef, Visibility, VoteDirection,
+    ChannelKind, CustomEmoji, DiffMeta, MemberRole, NextAuthority, RequestVerdict, SdkError,
+    ThreadRef, Visibility, VoteDirection,
 };
 
 /// Parse a tag slice, mapping errors to `SdkError::InvalidTag`.
@@ -3001,6 +3002,292 @@ pub fn build_delete_addressable(
     let coord = format!("{kind}:{pk}:{d}");
     let tags = vec![tag(&["a", &coord])?];
     Ok(EventBuilder::new(Kind::Custom(KIND_DELETION as u16), "").tags(tags))
+}
+
+// ── NIP-MA: membership authority ───────────────────────────────────────────
+
+/// A key a membership authority tag may name: 64 lowercase hex characters
+/// that decode to a point on the curve. The relay refuses any other key as an
+/// authority, because a key that is no point can never sign a list.
+fn check_authority_key(key: &str, field: &str) -> Result<String, SdkError> {
+    let key = check_pubkey_hex(key, field)?;
+    nostr::PublicKey::from_hex(&key)
+        .ok()
+        .filter(|parsed| parsed.xonly().is_ok())
+        .ok_or_else(|| SdkError::InvalidInput(format!("{field} is not a valid public key")))?;
+    Ok(key)
+}
+
+/// Build a create-group event (kind 9007) for a channel with a membership
+/// authority (NIP-MA, "Naming the authority"): [`build_create_channel`]'s tags
+/// plus one `["membership_authority", <authority hex>]`.
+///
+/// `channel_type` must be a stream, forum or group. A group is created open
+/// with `admin_adds` on, as [`build_create_group`] does. The channel starts
+/// with no members, its creator included: the authority's first member list
+/// (see [`build_member_list`]) names them, so the event carries no `p` tags.
+/// A creator that wants to be the authority passes its own key.
+///
+/// Check the relay's NIP-11 `buzz-membership-authority` extension first: a
+/// relay without it ignores the tag and creates an ordinary channel. After
+/// creating, check that the channel's kind:39000 names the authority.
+#[allow(clippy::too_many_arguments)]
+pub fn build_create_authority_channel(
+    channel_id: Uuid,
+    name: &str,
+    visibility: Option<Visibility>,
+    channel_type: ChannelKind,
+    about: Option<&str>,
+    ttl: Option<i32>,
+    unlisted: bool,
+    authority: &str,
+) -> Result<EventBuilder, SdkError> {
+    let authority = check_authority_key(authority, "membership_authority")?;
+    let (visibility, admin_adds) = match channel_type {
+        ChannelKind::Stream | ChannelKind::Forum => (visibility, false),
+        ChannelKind::Group => (Some(Visibility::Open), true),
+        other => {
+            return Err(SdkError::InvalidInput(format!(
+                "only a stream, forum or group can have a membership authority (got {})",
+                other.as_str()
+            )))
+        }
+    };
+    Ok(build_create_channel(
+        channel_id,
+        name,
+        visibility,
+        Some(channel_type),
+        about,
+        ttl,
+        unlisted,
+        admin_adds,
+    )?
+    .tag(tag(&[
+        buzz_core::membership_authority::MEMBERSHIP_AUTHORITY_TAG,
+        &authority,
+    ])?))
+}
+
+/// A channel's member list as a membership authority publishes it (NIP-MA,
+/// "The member list"): the whole list, never a diff.
+///
+/// `channel_type`, `creator` and `community` must equal the channel's own
+/// (its kind:39000 `t`, `P` and `community` tags), or the relay refuses the
+/// list.
+#[derive(Debug, Clone)]
+pub struct MemberList<'a> {
+    /// The channel id: the list's `d` tag.
+    pub channel_id: Uuid,
+    /// The channel's community UUID: the list's `community` tag.
+    pub community: Uuid,
+    /// The channel type: the list's `t` tag. A stream, forum or group.
+    pub channel_type: ChannelKind,
+    /// The key that created the channel (64-char hex): the list's `P` tag.
+    pub creator: &'a str,
+    /// Unix second until which a reader outside the relay may rely on the
+    /// list: the `valid_until` tag. Without it such a reader takes the list
+    /// but grants nothing from it; the relay applies it either way.
+    pub valid_until: Option<u64>,
+    /// Every member with its role, one `["p", <key>, "", <role>]` each. A key
+    /// may appear once, and at least one member must be an `owner`.
+    pub members: &'a [(&'a str, MemberRole)],
+}
+
+/// The tags every member list carries, in order: `d`, `t`, `P`,
+/// `community`, `valid_until`, then `membership_authority` when `next` is
+/// set, then one `p` per member. Refuses a list the NIP-MA reader would call
+/// malformed.
+fn member_list_tags(list: &MemberList<'_>, next: Option<&str>) -> Result<Vec<Tag>, SdkError> {
+    let channel_type = match list.channel_type {
+        ChannelKind::Stream | ChannelKind::Forum | ChannelKind::Group => list.channel_type.as_str(),
+        other => {
+            return Err(SdkError::InvalidInput(format!(
+                "only a stream, forum or group has a membership authority (got {})",
+                other.as_str()
+            )))
+        }
+    };
+    let creator = check_pubkey_hex(list.creator, "creator")?;
+    if list.valid_until.is_some_and(|secs| secs > i64::MAX as u64) {
+        return Err(SdkError::InvalidInput(
+            "valid_until must be at most 2^63-1".into(),
+        ));
+    }
+    if !list
+        .members
+        .iter()
+        .any(|(_, role)| *role == MemberRole::Owner)
+    {
+        return Err(SdkError::InvalidInput(
+            "a member list must name at least one owner".into(),
+        ));
+    }
+    let mut tags = vec![
+        tag(&["d", &list.channel_id.to_string()])?,
+        tag(&["t", channel_type])?,
+        tag(&["P", &creator])?,
+        tag(&[
+            buzz_core::membership_authority::COMMUNITY_TAG,
+            &list.community.hyphenated().to_string(),
+        ])?,
+    ];
+    if let Some(valid_until) = list.valid_until {
+        tags.push(tag(&[
+            buzz_core::membership_authority::VALID_UNTIL_TAG,
+            &valid_until.to_string(),
+        ])?);
+    }
+    if let Some(next) = next {
+        tags.push(tag(&[
+            buzz_core::membership_authority::MEMBERSHIP_AUTHORITY_TAG,
+            next,
+        ])?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (pubkey, role) in list.members {
+        let pubkey = check_pubkey_hex(pubkey, "member")?;
+        if !seen.insert(pubkey.clone()) {
+            return Err(SdkError::InvalidInput(format!(
+                "member {pubkey} is listed more than once"
+            )));
+        }
+        tags.push(tag(&["p", &pubkey, "", role.as_str()])?);
+    }
+    Ok(tags)
+}
+
+/// A kind:39002 with `tags`. The signer may list itself, so its own `p` tag
+/// is kept.
+fn member_list_event(tags: Vec<Tag>) -> EventBuilder {
+    EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as u16),
+        "",
+    )
+    .tags(tags)
+    .allow_self_tagging()
+}
+
+/// Build the member list (kind 39002) a channel's membership authority signs
+/// (NIP-MA, "The member list"). `signer` is the authority's own key, the key
+/// that will sign the event.
+///
+/// `next` hands the channel on (NIP-MA, "Handoff"): a key, from this list on,
+/// signs the channel's lists, and [`NextAuthority::Relay`] gives the channel
+/// back to the relay. Both emit `["membership_authority", <key or none>]`.
+///
+/// Without `next`, the signer stays the authority. When the signer is also
+/// the channel's creator, the list still names the signer's own key: the
+/// spec requires every list a creator-authority signs to carry it, so a
+/// reader pinned to the creator can find it. This builder adds that tag, so
+/// a caller can't leave it off.
+pub fn build_member_list(
+    list: &MemberList<'_>,
+    signer: &str,
+    next: Option<&NextAuthority>,
+) -> Result<EventBuilder, SdkError> {
+    let signer = check_pubkey_hex(signer, "signer")?;
+    let creator = check_pubkey_hex(list.creator, "creator")?;
+    let next = match next {
+        Some(NextAuthority::Key(key)) => Some(check_authority_key(key, "next authority")?),
+        Some(NextAuthority::Relay) => Some("none".to_owned()),
+        None if signer == creator => Some(signer),
+        None => None,
+    };
+    Ok(member_list_event(member_list_tags(list, next.as_deref())?))
+}
+
+/// Build an owner's upgrade list (kind 39002, NIP-MA "Upgrade"): a full
+/// member list, signed by an owner of a channel that has no membership
+/// authority, whose `["membership_authority", <authority hex>]` gives the
+/// channel one. The authority may be the owner's own key or any other key,
+/// which need not be a member. An upgrade always names a key, never `none`.
+///
+/// The relay takes it only from a current owner, for a channel that has no
+/// authority, isn't a default channel and isn't archived, and only when it is
+/// newer than every list the relay has signed or accepted for the channel.
+pub fn build_upgrade_list(
+    list: &MemberList<'_>,
+    authority: &str,
+) -> Result<EventBuilder, SdkError> {
+    let authority = check_authority_key(authority, "membership_authority")?;
+    Ok(member_list_event(member_list_tags(list, Some(&authority))?))
+}
+
+/// Build a membership authority's decision on a pending request (kind 9023,
+/// NIP-MA "Decision").
+///
+/// Tags, in order: `["h", <channel>]`, `["e", <request>, "", "request"]`,
+/// `["e", <list>, "", "list"]` when `list` is set, then one
+/// `["p", <key>, "", "approved"|"declined"]` per verdict. `reason` is the
+/// content and may be empty.
+///
+/// `verdicts` must give each person the request names exactly one verdict:
+/// the author of a kind:9021 or 9022, every `p` of a kind:9000 or 9001. The
+/// relay checks that against the request; this builder checks that no key is
+/// repeated and that there is at least one. `list` is the authority's list
+/// that carries the approved changes: required when anything is approved, and
+/// refused when everything is declined. The relay also requires that list to
+/// be one it accepted after it stored the request.
+pub fn build_request_decision(
+    channel_id: Uuid,
+    request: nostr::EventId,
+    list: Option<nostr::EventId>,
+    verdicts: &[(&str, RequestVerdict)],
+    reason: &str,
+) -> Result<EventBuilder, SdkError> {
+    use buzz_core::membership_authority::decision::{
+        APPROVED, DECLINED, LIST_MARKER, REQUEST_MARKER,
+    };
+    if verdicts.is_empty() {
+        return Err(SdkError::InvalidInput(
+            "a decision must give at least one verdict".into(),
+        ));
+    }
+    let approves = verdicts
+        .iter()
+        .any(|(_, verdict)| *verdict == RequestVerdict::Approved);
+    match (approves, list.is_some()) {
+        (true, false) => {
+            return Err(SdkError::InvalidInput(
+                "a decision that approves anyone must cite the list that carries the change".into(),
+            ))
+        }
+        (false, true) => {
+            return Err(SdkError::InvalidInput(
+                "a decision that declines everyone must not cite a list".into(),
+            ))
+        }
+        _ => {}
+    }
+    let mut tags = vec![
+        tag(&["h", &channel_id.to_string()])?,
+        tag(&["e", &request.to_hex(), "", REQUEST_MARKER])?,
+    ];
+    if let Some(list) = list {
+        tags.push(tag(&["e", &list.to_hex(), "", LIST_MARKER])?);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (pubkey, verdict) in verdicts {
+        let pubkey = check_pubkey_hex(pubkey, "target")?;
+        if !seen.insert(pubkey.clone()) {
+            return Err(SdkError::InvalidInput(format!(
+                "{pubkey} has more than one verdict"
+            )));
+        }
+        let verdict = match verdict {
+            RequestVerdict::Approved => APPROVED,
+            RequestVerdict::Declined => DECLINED,
+        };
+        tags.push(tag(&["p", &pubkey, "", verdict])?);
+    }
+    // The authority may decide a request that names itself.
+    Ok(EventBuilder::new(
+        Kind::Custom(buzz_core::kind::KIND_NIP29_REQUEST_DECISION as u16),
+        reason,
+    )
+    .tags(tags)
+    .allow_self_tagging())
 }
 
 #[cfg(test)]
@@ -6745,5 +7032,474 @@ mod tests {
 
         assert_eq!(accept_count, 11, "expected 11 accept cases");
         assert_eq!(reject_count, 20, "expected 20 reject cases");
+    }
+}
+
+/// NIP-MA builders, checked tag by tag against the spec and through the same
+/// parsers the relay judges them with.
+#[cfg(test)]
+mod membership_authority_tests {
+    use super::*;
+    use buzz_core::membership_authority::decision::{parse_decision, Verdict};
+    use buzz_core::membership_authority::{parse_list, ListPin, MalformedList};
+    use nostr::{EventId, Keys, PublicKey};
+
+    fn tags(event: &nostr::Event) -> Vec<Vec<String>> {
+        event.tags.iter().map(|t| t.as_slice().to_vec()).collect()
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    struct Fixture {
+        authority: Keys,
+        creator: Keys,
+        owner: String,
+        member: String,
+        channel_id: Uuid,
+        community: Uuid,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                authority: Keys::generate(),
+                creator: Keys::generate(),
+                owner: Keys::generate().public_key().to_hex(),
+                member: Keys::generate().public_key().to_hex(),
+                channel_id: Uuid::new_v4(),
+                community: Uuid::new_v4(),
+            }
+        }
+
+        fn creator_hex(&self) -> String {
+            self.creator.public_key().to_hex()
+        }
+
+        fn pin<'a>(&'a self, authority: &'a PublicKey, channel_id: &'a str) -> ListPin<'a> {
+            ListPin {
+                authority,
+                channel_id,
+                community: &self.community,
+                channel_type: Some(ChannelKind::Stream),
+                creator: None,
+            }
+        }
+    }
+
+    fn list<'a>(
+        f: &Fixture,
+        creator: &'a str,
+        members: &'a [(&'a str, MemberRole)],
+    ) -> MemberList<'a> {
+        MemberList {
+            channel_id: f.channel_id,
+            community: f.community,
+            channel_type: ChannelKind::Stream,
+            creator,
+            valid_until: Some(1_770_076_400),
+            members,
+        }
+    }
+
+    /// The exact tags of the spec's member list example, in order, and the
+    /// list passes the relay's own well-formed check.
+    /// Mutation: drop any of the d/t/P/community/valid_until tags, or the
+    /// empty relay hint in `p` → RED.
+    #[test]
+    fn member_list_has_the_spec_tags() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let members = [
+            (f.owner.as_str(), MemberRole::Owner),
+            (f.member.as_str(), MemberRole::Member),
+        ];
+        let authority = f.authority.public_key().to_hex();
+        let event = build_member_list(&list(&f, &creator, &members), &authority, None)
+            .expect("build")
+            .sign_with_keys(&f.authority)
+            .expect("sign");
+        assert_eq!(event.kind.as_u16(), 39002);
+        assert_eq!(event.content, "");
+        let channel = f.channel_id.to_string();
+        let community = f.community.to_string();
+        assert_eq!(
+            tags(&event),
+            vec![
+                strings(&["d", &channel]),
+                strings(&["t", "stream"]),
+                strings(&["P", &creator]),
+                strings(&["community", &community]),
+                strings(&["valid_until", "1770076400"]),
+                strings(&["p", &f.owner, "", "owner"]),
+                strings(&["p", &f.member, "", "member"]),
+            ]
+        );
+        let key = f.authority.public_key();
+        let parsed = parse_list(&event, &f.pin(&key, &channel)).expect("well formed");
+        assert_eq!(parsed.valid_until, Some(1_770_076_400));
+        assert_eq!(parsed.next_authority, None);
+        assert_eq!(parsed.members.len(), 2);
+    }
+
+    /// The authority may list itself: its own `p` tag survives signing.
+    /// Mutation: drop `allow_self_tagging()` → RED.
+    #[test]
+    fn member_list_keeps_the_signers_own_p_tag() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let authority = f.authority.public_key().to_hex();
+        let members = [(authority.as_str(), MemberRole::Owner)];
+        let event = build_member_list(&list(&f, &creator, &members), &authority, None)
+            .expect("build")
+            .sign_with_keys(&f.authority)
+            .expect("sign");
+        assert!(tags(&event).contains(&strings(&["p", &authority, "", "owner"])));
+    }
+
+    /// A creator that is the authority names its own key on every list
+    /// (spec: "every list it signs MUST carry membership_authority naming its
+    /// own key"), and a non-creator authority adds no such tag.
+    /// Mutation: drop the `None if signer == creator` arm → RED.
+    #[test]
+    fn a_creator_authority_names_itself_on_every_list() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let members = [(f.owner.as_str(), MemberRole::Owner)];
+        let event = build_member_list(&list(&f, &creator, &members), &creator, None)
+            .expect("build")
+            .sign_with_keys(&f.creator)
+            .expect("sign");
+        let named: Vec<_> = tags(&event)
+            .into_iter()
+            .filter(|t| t[0] == "membership_authority")
+            .collect();
+        assert_eq!(named, vec![strings(&["membership_authority", &creator])]);
+        let channel = f.channel_id.to_string();
+        let key = f.creator.public_key();
+        let parsed = parse_list(&event, &f.pin(&key, &channel)).expect("well formed");
+        assert_eq!(
+            parsed.next_authority,
+            Some(NextAuthority::Key(creator.clone()))
+        );
+
+        let authority = f.authority.public_key().to_hex();
+        let event = build_member_list(&list(&f, &creator, &members), &authority, None)
+            .expect("build")
+            .sign_with_keys(&f.authority)
+            .expect("sign");
+        assert!(!tags(&event).iter().any(|t| t[0] == "membership_authority"));
+    }
+
+    /// A handoff names the next key, or `none`, in one two-element tag after
+    /// `valid_until`. A creator that is the authority self-tags every list
+    /// except a handoff, which carries exactly one `membership_authority`
+    /// tag: the next key or `none`, never its own key as well.
+    /// Mutation: also emit the creator's self-tag on a handoff → RED.
+    #[test]
+    fn a_handoff_names_the_next_key_or_none() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let next = Keys::generate().public_key().to_hex();
+        let members = [(f.owner.as_str(), MemberRole::Owner)];
+        for (signer, hand_off, expected) in [
+            (
+                f.authority.public_key().to_hex(),
+                NextAuthority::Key(next.clone()),
+                next.as_str(),
+            ),
+            (
+                creator.clone(),
+                NextAuthority::Key(next.clone()),
+                next.as_str(),
+            ),
+            (
+                f.authority.public_key().to_hex(),
+                NextAuthority::Relay,
+                "none",
+            ),
+            (creator.clone(), NextAuthority::Relay, "none"),
+        ] {
+            let event = build_member_list(&list(&f, &creator, &members), &signer, Some(&hand_off))
+                .expect("build")
+                .sign_with_keys(&Keys::generate())
+                .expect("sign");
+            let all = tags(&event);
+            let named: Vec<_> = all
+                .iter()
+                .filter(|t| t[0] == "membership_authority")
+                .cloned()
+                .collect();
+            assert_eq!(named, vec![strings(&["membership_authority", expected])]);
+            assert_eq!(all[5], strings(&["membership_authority", expected]));
+        }
+    }
+
+    /// An upgrade list names a key, signed by an owner, and is otherwise a
+    /// full well-formed list.
+    /// Mutation: drop the `membership_authority` tag from the upgrade → RED.
+    #[test]
+    fn an_upgrade_list_names_the_new_authority() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let authority = f.authority.public_key().to_hex();
+        let members = [(creator.as_str(), MemberRole::Owner)];
+        let event = build_upgrade_list(&list(&f, &creator, &members), &authority)
+            .expect("build")
+            .sign_with_keys(&f.creator)
+            .expect("sign");
+        assert!(tags(&event).contains(&strings(&["membership_authority", &authority])));
+        assert!(tags(&event).contains(&strings(&["p", &creator, "", "owner"])));
+        let channel = f.channel_id.to_string();
+        let key = f.creator.public_key();
+        let parsed = parse_list(&event, &f.pin(&key, &channel)).expect("well formed");
+        assert_eq!(parsed.next_authority, Some(NextAuthority::Key(authority)));
+        assert!(build_upgrade_list(&list(&f, &creator, &members), "none").is_err());
+    }
+
+    /// Lists the reader would call malformed are refused before signing: no
+    /// owner, a key twice, a non-channel type, a bad key, an authority that is
+    /// no point on the curve, a valid_until past 2^63-1.
+    #[test]
+    fn malformed_member_lists_are_refused() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let signer = f.authority.public_key().to_hex();
+        let no_owner = [(f.member.as_str(), MemberRole::Member)];
+        assert!(build_member_list(&list(&f, &creator, &no_owner), &signer, None).is_err());
+        let twice = [
+            (f.owner.as_str(), MemberRole::Owner),
+            (f.owner.as_str(), MemberRole::Member),
+        ];
+        assert!(build_member_list(&list(&f, &creator, &twice), &signer, None).is_err());
+        let ok = [(f.owner.as_str(), MemberRole::Owner)];
+        let mut dm = list(&f, &creator, &ok);
+        dm.channel_type = ChannelKind::Dm;
+        assert!(build_member_list(&dm, &signer, None).is_err());
+        let bad_key = [("abc", MemberRole::Owner)];
+        assert!(build_member_list(&list(&f, &creator, &bad_key), &signer, None).is_err());
+        let mut late = list(&f, &creator, &ok);
+        late.valid_until = Some(u64::MAX);
+        assert!(build_member_list(&late, &signer, None).is_err());
+        let zero = NextAuthority::Key("0".repeat(64));
+        assert!(build_member_list(&list(&f, &creator, &ok), &signer, Some(&zero)).is_err());
+        assert!(build_upgrade_list(&list(&f, &creator, &ok), &"0".repeat(64)).is_err());
+    }
+
+    /// Without `valid_until` the tag is left off; the list stays well formed.
+    #[test]
+    fn valid_until_is_optional() {
+        let f = Fixture::new();
+        let creator = f.creator_hex();
+        let ok = [(f.owner.as_str(), MemberRole::Owner)];
+        let mut open_ended = list(&f, &creator, &ok);
+        open_ended.valid_until = None;
+        let authority = f.authority.public_key().to_hex();
+        let event = build_member_list(&open_ended, &authority, None)
+            .expect("build")
+            .sign_with_keys(&f.authority)
+            .expect("sign");
+        assert!(!tags(&event).iter().any(|t| t[0] == "valid_until"));
+        let channel = f.channel_id.to_string();
+        let key = f.authority.public_key();
+        assert_ne!(
+            parse_list(&event, &f.pin(&key, &channel)).err(),
+            Some(MalformedList::ValidUntil)
+        );
+    }
+
+    /// The create carries exactly one `membership_authority` tag with the
+    /// key, no `p` tags, and a group is open with admin_adds.
+    /// Mutation: drop the authority tag → RED.
+    #[test]
+    fn create_authority_channel_names_the_authority() {
+        let authority = Keys::generate().public_key().to_hex();
+        let channel = Uuid::new_v4();
+        let event = build_create_authority_channel(
+            channel,
+            "ops",
+            Some(Visibility::Private),
+            ChannelKind::Stream,
+            None,
+            None,
+            false,
+            &authority,
+        )
+        .expect("build")
+        .sign_with_keys(&Keys::generate())
+        .expect("sign");
+        assert_eq!(event.kind.as_u16(), 9007);
+        let all = tags(&event);
+        assert_eq!(
+            all.iter()
+                .filter(|t| t[0] == "membership_authority")
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec![strings(&["membership_authority", &authority])]
+        );
+        assert!(all.contains(&strings(&["h", &channel.to_string()])));
+        assert!(all.contains(&strings(&["visibility", "private"])));
+        assert!(!all.iter().any(|t| t[0] == "p"));
+
+        let group = build_create_authority_channel(
+            channel,
+            "people",
+            Some(Visibility::Private),
+            ChannelKind::Group,
+            None,
+            None,
+            false,
+            &authority,
+        )
+        .expect("build")
+        .sign_with_keys(&Keys::generate())
+        .expect("sign");
+        let all = tags(&group);
+        assert!(all.contains(&strings(&["visibility", "open"])));
+        assert!(all.contains(&strings(&["admin_adds", "true"])));
+
+        let upper = authority.to_uppercase();
+        let lowered = build_create_authority_channel(
+            channel,
+            "ops",
+            None,
+            ChannelKind::Forum,
+            None,
+            None,
+            false,
+            &upper,
+        )
+        .expect("build")
+        .sign_with_keys(&Keys::generate())
+        .expect("sign");
+        assert!(tags(&lowered).contains(&strings(&["membership_authority", &authority])));
+        for bad in ["", "abc", &"0".repeat(64)] {
+            assert!(build_create_authority_channel(
+                channel,
+                "ops",
+                None,
+                ChannelKind::Stream,
+                None,
+                None,
+                false,
+                bad,
+            )
+            .is_err());
+        }
+        assert!(build_create_authority_channel(
+            channel,
+            "ops",
+            None,
+            ChannelKind::Dm,
+            None,
+            None,
+            false,
+            &authority,
+        )
+        .is_err());
+    }
+
+    fn id() -> EventId {
+        EventBuilder::new(Kind::Custom(1), "x")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign")
+            .id
+    }
+
+    /// The decision's tags are exactly the spec's, in order, and pass the
+    /// relay's own parser.
+    /// Mutation: emit `["p", key, verdict]` (no relay hint), drop the list
+    /// `e`, or misname a marker → RED.
+    #[test]
+    fn decision_has_the_spec_tags() {
+        let channel = Uuid::new_v4();
+        let (request, list) = (id(), id());
+        let (yes, no) = (
+            Keys::generate().public_key().to_hex(),
+            Keys::generate().public_key().to_hex(),
+        );
+        let authority = Keys::generate();
+        let event = build_request_decision(
+            channel,
+            request,
+            Some(list),
+            &[
+                (yes.as_str(), RequestVerdict::Approved),
+                (no.as_str(), RequestVerdict::Declined),
+            ],
+            "welcome",
+        )
+        .expect("build")
+        .sign_with_keys(&authority)
+        .expect("sign");
+        assert_eq!(event.kind.as_u16(), 9023);
+        assert_eq!(event.content, "welcome");
+        assert_eq!(
+            tags(&event),
+            vec![
+                strings(&["h", &channel.to_string()]),
+                strings(&["e", &request.to_hex(), "", "request"]),
+                strings(&["e", &list.to_hex(), "", "list"]),
+                strings(&["p", &yes, "", "approved"]),
+                strings(&["p", &no, "", "declined"]),
+            ]
+        );
+        let parsed = parse_decision(&event).expect("well formed");
+        assert_eq!(parsed.channel, channel);
+        assert_eq!(parsed.request, request);
+        assert_eq!(parsed.list, Some(list));
+        assert_eq!(parsed.verdicts.len(), 2);
+        assert_eq!(parsed.approved().count(), 1);
+        assert!(parsed.verdicts.values().any(|v| *v == Verdict::Declined));
+    }
+
+    /// The authority may decide a request that names itself: its own `p`
+    /// tag survives signing.
+    #[test]
+    fn decision_keeps_the_signers_own_verdict() {
+        let authority = Keys::generate();
+        let me = authority.public_key().to_hex();
+        let event = build_request_decision(
+            Uuid::new_v4(),
+            id(),
+            None,
+            &[(me.as_str(), RequestVerdict::Declined)],
+            "",
+        )
+        .expect("build")
+        .sign_with_keys(&authority)
+        .expect("sign");
+        assert!(tags(&event).contains(&strings(&["p", &me, "", "declined"])));
+        assert!(!tags(&event)
+            .iter()
+            .any(|t| t.get(3).map(String::as_str) == Some("list")));
+        parse_decision(&event).expect("well formed");
+    }
+
+    /// The list is required when anything is approved and refused when all
+    /// is declined; no verdict, or one key twice, is refused.
+    #[test]
+    fn malformed_decisions_are_refused() {
+        let channel = Uuid::new_v4();
+        let key = Keys::generate().public_key().to_hex();
+        let approve = [(key.as_str(), RequestVerdict::Approved)];
+        let decline = [(key.as_str(), RequestVerdict::Declined)];
+        assert!(build_request_decision(channel, id(), None, &approve, "").is_err());
+        assert!(build_request_decision(channel, id(), Some(id()), &decline, "").is_err());
+        assert!(build_request_decision(channel, id(), None, &[], "").is_err());
+        let twice = [
+            (key.as_str(), RequestVerdict::Approved),
+            (key.as_str(), RequestVerdict::Declined),
+        ];
+        assert!(build_request_decision(channel, id(), Some(id()), &twice, "").is_err());
+        assert!(build_request_decision(
+            channel,
+            id(),
+            None,
+            &[("abc", RequestVerdict::Declined)],
+            ""
+        )
+        .is_err());
     }
 }
