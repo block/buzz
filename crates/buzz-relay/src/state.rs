@@ -1979,6 +1979,8 @@ pub struct AppState {
     /// `BUZZ_GIT_RELAY_TRACE=<new path>` at relay startup; tests bind a
     /// collector directly on `AppState`.
     pub git_auth_tracer: Option<crate::conformance::GitAuthSink>,
+    /// The Git read doors' conformance trace (`buzz_conformance::git_read`).
+    pub read_tracer: Arc<dyn buzz_conformance::git_read::ReadTracer>,
     /// The NIP-FI allowlist conformance trace (`buzz_conformance::nip_fi`).
     pub fi_tracer: Arc<dyn buzz_conformance::nip_fi::FiTracer>,
 
@@ -2345,6 +2347,7 @@ impl AppState {
             land_tracer: Arc::new(buzz_conformance::git_land::NoopLandTracer),
             #[cfg(any(test, feature = "git-auth-trace"))]
             git_auth_tracer: None,
+            read_tracer: Arc::new(buzz_conformance::git_read::NoopReadTracer),
             fi_tracer: Arc::new(buzz_conformance::nip_fi::NoopFiTracer),
             mesh: Arc::new(std::sync::OnceLock::new()),
             nip_fi_verifier,

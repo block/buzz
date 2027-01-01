@@ -273,6 +273,31 @@ These reads produce no `git_read` entry:
 Other logging may also see these reads. The audit log is the record this
 document describes.
 
+### What a fetch can return
+
+During the first rollout, discovery answers in protocol v0 without the
+`filter` capability. Stock Git falls back to a full clone even when asked
+for `--filter=blob:none`. Deploy this release to every relay serving the
+repository before enabling v2 discovery in the second release. Otherwise
+a client can receive a v2 offer and send its next request to an older
+relay that cannot parse it.
+
+This release already accepts direct upload-pack POSTs with a single
+`Git-Protocol: version=2` header. It accepts `blob:none` and `tree:0`
+and refuses other filters. Each deferred fetch is a separate read.
+
+The relay previously spoke only protocol v0, which refused requests by id
+for unadvertised commits. With v2, any authorized reader who knows an
+object's id can fetch it while it remains in the repository's packs. This
+includes readers granted access after a force-push or branch deletion made
+the object unreachable from the current refs.
+
+Compaction rebuilds the packs from the current refs. It runs only when a
+later push finds at least 96 packs, so deleted history may remain fetchable
+indefinitely. Once compaction drops that history, an older partial clone
+may no longer be able to fetch objects it omitted. Operators must take
+separate action to purge sensitive content.
+
 ### NIP-34 ancestry limit
 
 The relay follows at most 16 links to resolve the audience of a NIP-34
@@ -384,6 +409,14 @@ NIP-98 signer. The proof checks are observations from the verifier.
 Cryptography and CI authorization remain outside this replay. See the
 [trace schema](../crates/buzz-conformance/TRACE_SCHEMA.md) and
 [limits](../crates/buzz-conformance/LIMITS.md).
+
+`buzz_conformance::git_read` replays the Git read doors the same way. The
+relay records one `read` step per `info/refs` and `git-upload-pack`
+request. The harness adds the committed `git_read` rows and the
+repository's governance, both read from storage. Each read names the audit
+row it wrote, so a governed read served without its own committed row fails
+replay. That includes a deferred blob fetch after a filtered clone. The
+trace does not see which objects a read delivered.
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

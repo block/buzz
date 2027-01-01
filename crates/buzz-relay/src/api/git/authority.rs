@@ -459,7 +459,7 @@ mod postgres_tests {
             let preflight = credited_role(&state.db, cid, channel, &repo, key.as_bytes(), true)
                 .await
                 .unwrap();
-            let snapshot =
+            let (snapshot, _) =
                 reads::decide(&state, cid, &repo, key.as_bytes(), true, Door::Fetch, None)
                     .await
                     .unwrap();
