@@ -49,10 +49,11 @@ macro_rules! mesh_status_event_predicate {
     };
 }
 
-/// SQL predicate over an `events` row for coordinates that carry no
-/// historical value: NIP-RS read state and Buzz mesh heartbeats. Their
-/// deletion is physical, including the mention index, so soft-deleted payloads
-/// never accumulate. These predicates are the only definition of the class:
+/// SQL predicate over an `events` row for coordinates whose old versions must
+/// not be kept: NIP-RS read state and Buzz mesh heartbeats, which carry no
+/// historical value, and NIP-PMA agent records (30179), which hold an agent's
+/// encrypted private key. Their deletion is physical, including the mention
+/// index, so soft-deleted payloads never accumulate. These predicates are the only definition of the class:
 /// every removal path decides row by row through
 /// [`remove_coordinate_versions_in_tx`] rather than re-implementing them in Rust.
 macro_rules! retention_free_event_predicate {
@@ -62,7 +63,7 @@ macro_rules! retention_free_event_predicate {
             nip_rs_event_predicate!(),
             " OR ",
             mesh_status_event_predicate!(),
-            ")"
+            " OR kind = 30179)"
         )
     };
 }
@@ -70,7 +71,7 @@ macro_rules! retention_free_event_predicate {
 /// Kinds that can hold a retention-free coordinate. Cheap Rust gate so
 /// ordinary writes skip the classification and purge statements entirely.
 fn may_be_retention_free(kind: i32) -> bool {
-    kind == 30078 || kind == 30003
+    matches!(kind, 30003 | 30078 | 30179)
 }
 
 /// Whether an event that has not been written yet is a conforming NIP-RS

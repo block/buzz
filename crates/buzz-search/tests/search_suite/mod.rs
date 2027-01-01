@@ -1597,7 +1597,7 @@ pub async fn very_long_query_is_bounded_before_pg_parse(backend: Backend) {
 /// Set kept in sync with the pre-rewrite skip in `handlers/event.rs:287-290`
 /// on `main`:
 ///   - 1059  = `KIND_GIFT_WRAP`      (NIP-17 ciphertext)
-///   - 30179 = `KIND_PRIVATE_MANAGED_AGENT` (NIP-PMA owner-encrypted aggregate)
+///   - 30179 = `KIND_PRIVATE_MANAGED_AGENT` (NIP-PMA owner-encrypted agent record)
 ///   - 30300 = `KIND_EVENT_REMINDER` (in `AUTHOR_ONLY_KINDS`)
 ///   - 30350 = `KIND_PUSH_LEASE`     (NIP-PL endpoint-bearing ciphertext)
 ///   - 30622 = `KIND_DM_VISIBILITY`  (per-viewer private hide state)

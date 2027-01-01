@@ -33,6 +33,8 @@ pub enum ParameterizedReplacePrecondition<'a> {
     Unconditional,
     /// Require the live head to match this validated event ID.
     ExpectedRevision(&'a [u8]),
+    /// Require that the coordinate has no live head.
+    ExpectNoHead,
     /// Accept only an exact live-head replay and perform no mutation otherwise.
     ExactReplayOnly,
 }
@@ -186,22 +188,27 @@ async fn replace_parameterized_event_in_transaction_impl(
         ));
     }
 
-    if let ParameterizedReplacePrecondition::ExpectedRevision(expected_revision) = precondition {
-        let status = match existing.as_ref() {
-            None => Some(ParameterizedReplaceStatus::RevisionMissing),
-            Some((_, existing_id)) if existing_id.as_slice() != expected_revision => {
-                Some(ParameterizedReplaceStatus::RevisionMismatch)
-            }
-            Some(_) => None,
-        };
-        if let Some(status) = status {
-            return Ok(ParameterizedReplaceResult::new(
-                event,
-                received_at,
-                channel_id,
-                status,
-            ));
+    let revision_failure = match (precondition, existing.as_ref()) {
+        (ParameterizedReplacePrecondition::ExpectedRevision(_), None) => {
+            Some(ParameterizedReplaceStatus::RevisionMissing)
         }
+        (ParameterizedReplacePrecondition::ExpectedRevision(expected), Some((_, head)))
+            if head.as_slice() != expected =>
+        {
+            Some(ParameterizedReplaceStatus::RevisionMismatch)
+        }
+        (ParameterizedReplacePrecondition::ExpectNoHead, Some(_)) => {
+            Some(ParameterizedReplaceStatus::RevisionMismatch)
+        }
+        _ => None,
+    };
+    if let Some(status) = revision_failure {
+        return Ok(ParameterizedReplaceResult::new(
+            event,
+            received_at,
+            channel_id,
+            status,
+        ));
     }
 
     let dominated = existing
@@ -766,13 +773,35 @@ impl Db {
     /// Scope: [`Scope::Channel`] for a channel event, [`Scope::Home`] for an
     /// event with no channel. The key spans channels, so this is a remaining
     /// cross-scope write.
-    #[datastore_span(name = "replace_parameterized_event", system = "postgresql")]
     pub async fn replace_parameterized_event(
         &self,
         scope: Scope,
         event: &nostr::Event,
         d_tag: &str,
     ) -> Result<(StoredEvent, bool)> {
+        let result = self
+            .replace_parameterized_event_checked(
+                scope,
+                event,
+                d_tag,
+                ParameterizedReplacePrecondition::Unconditional,
+            )
+            .await?;
+        let inserted = result.status == ParameterizedReplaceStatus::Inserted;
+        Ok((result.event, inserted))
+    }
+
+    /// [`Db::replace_parameterized_event`] under `precondition`, which is
+    /// checked against the live head in the replacement's own transaction.
+    /// Anything but [`ParameterizedReplaceStatus::Inserted`] stored nothing.
+    #[datastore_span(name = "replace_parameterized_event", system = "postgresql")]
+    pub async fn replace_parameterized_event_checked(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        d_tag: &str,
+        precondition: ParameterizedReplacePrecondition<'_>,
+    ) -> Result<ParameterizedReplaceResult> {
         // Reject a wrong scope kind before waiting for a connection.
         let (community, channel_id) = scope.channel_or_home_key()?;
         let mut tx = crate::begin_community_event_write_transaction_with_legacy_metrics(
@@ -791,16 +820,15 @@ impl Db {
                     event,
                     d_tag,
                     channel_id,
-                    ParameterizedReplacePrecondition::Unconditional,
+                    precondition,
                 )
                 .await?;
-                let was_inserted = result.status == ParameterizedReplaceStatus::Inserted;
-                if was_inserted {
+                if result.status == ParameterizedReplaceStatus::Inserted {
                     tx.commit().await?;
                 } else {
                     tx.rollback().await?;
                 }
-                Ok((result.event, was_inserted))
+                Ok(result)
             })
             .await
     }

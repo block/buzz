@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures_util::future::BoxFuture;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
@@ -239,19 +240,19 @@ fn validate_reaction_emoji(event: &Event, emoji: &str) -> Result<(), IngestError
     Ok(())
 }
 
-/// A validated canvas `expected-revision` precondition.
+/// A validated `expected-revision` precondition.
 ///
-/// The tag value is either the literal `none` (expect no canvas head yet) or a
+/// The tag value is either the literal `none` (expect no head yet) or a
 /// 64-hex event ID (expect the live head to match it).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CanvasRevisionSpec {
-    /// Literal `none` — the writer expects no canvas head to exist.
+pub(crate) enum RevisionSpec {
+    /// Literal `none` — the writer expects no head to exist.
     NoHead,
-    /// A 32-byte event ID the live canvas head must equal.
+    /// A 32-byte event ID the live head must equal.
     Head(Vec<u8>),
 }
 
-/// Parse the optional canvas `expected-revision` precondition from an event.
+/// Parse the optional `expected-revision` precondition from an event.
 ///
 /// Returns `Ok(None)` when the tag is absent (backward-compatible unconditional
 /// append). The tag shape is exactly `["expected-revision", value]`: a
@@ -259,9 +260,7 @@ pub(crate) enum CanvasRevisionSpec {
 /// malformed and rejects `invalid:` — it is never treated as absent. At most
 /// one `expected-revision` tag may be present. A single well-formed tag yields
 /// `Some(spec)`.
-pub(crate) fn parse_canvas_expected_revision(
-    event: &Event,
-) -> Result<Option<CanvasRevisionSpec>, IngestError> {
+pub(crate) fn parse_expected_revision(event: &Event) -> Result<Option<RevisionSpec>, IngestError> {
     let mut tags = event
         .tags
         .iter()
@@ -284,13 +283,123 @@ pub(crate) fn parse_canvas_expected_revision(
     let value = tag[1].as_str();
 
     if value == "none" {
-        return Ok(Some(CanvasRevisionSpec::NoHead));
+        return Ok(Some(RevisionSpec::NoHead));
     }
     let bytes = hex::decode(value)
         .ok()
         .filter(|bytes| bytes.len() == 32)
-        .ok_or_else(|| IngestError::Rejected("invalid: bad expected canvas revision".into()))?;
-    Ok(Some(CanvasRevisionSpec::Head(bytes)))
+        .ok_or_else(|| IngestError::Rejected("invalid: bad expected revision".into()))?;
+    Ok(Some(RevisionSpec::Head(bytes)))
+}
+
+/// Check a NIP-PMA agent record's tags and return the version it replaces.
+///
+/// The record holds the only portable copy of an agent's key and says which
+/// computer runs it, so a write that does not name its predecessor is refused
+/// rather than ordered by time.
+fn agent_record_revision(event: &Event) -> Result<RevisionSpec, IngestError> {
+    let mut agents = event
+        .tags
+        .iter()
+        .map(nostr::Tag::as_slice)
+        .filter(|parts| parts.first().map(String::as_str) == Some("d"));
+    let named = match (agents.next(), agents.next()) {
+        (Some([_, agent]), None) => {
+            agent
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && nostr::PublicKey::from_hex(agent).is_ok()
+        }
+        _ => false,
+    };
+    if !named {
+        return Err(IngestError::Rejected(
+            "invalid: an agent record needs one d tag, the agent's public key".into(),
+        ));
+    }
+    parse_expected_revision(event)?.ok_or_else(|| {
+        IngestError::Rejected("invalid: an agent record needs an expected-revision tag".into())
+    })
+}
+
+/// Store a NIP-33 event, keyed by (kind, pubkey, d tag).
+///
+/// Returns the live event and whether this one was newly stored.
+///
+/// Boxed here rather than by the caller, to keep it out of the frame of
+/// `ingest_event_in_mode`. Accepting a scheduled message runs that function
+/// inside itself, and in a debug build two of its frames nearly fill a worker's
+/// 2 MiB stack.
+fn replace_parameterized<'a>(
+    tenant: &'a TenantContext,
+    state: &'a AppState,
+    event: &'a Event,
+    channel_id: Option<Uuid>,
+) -> BoxFuture<'a, Result<(buzz_core::StoredEvent, bool), IngestError>> {
+    Box::pin(async move {
+        if event_kind_u32(event) == KIND_PRIVATE_MANAGED_AGENT {
+            return replace_agent_record(tenant, state, event).await;
+        }
+        let d_tag = buzz_db::event::extract_d_tag(event).unwrap_or_default();
+        if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
+            return Err(IngestError::Rejected(format!(
+                "invalid: d tag too long ({} bytes, max {})",
+                d_tag.len(),
+                buzz_db::event::D_TAG_MAX_LEN,
+            )));
+        }
+        state
+            .db
+            .replace_parameterized_event(
+                buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
+                event,
+                &d_tag,
+            )
+            .await
+            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))
+    })
+}
+
+/// Store an agent record only if it replaces the version it names.
+///
+/// Returns the live record and whether this event was newly stored.
+async fn replace_agent_record(
+    tenant: &TenantContext,
+    state: &AppState,
+    event: &Event,
+) -> Result<(buzz_core::StoredEvent, bool), IngestError> {
+    use buzz_db::replaceable::{
+        ParameterizedReplacePrecondition as Precondition, ParameterizedReplaceStatus as Status,
+    };
+    let revision = agent_record_revision(event)?;
+    let agent = buzz_db::event::extract_d_tag(event).unwrap_or_default();
+    let result = state
+        .db
+        .replace_parameterized_event_checked(
+            buzz_db::Scope::Home(tenant.community()),
+            event,
+            &agent,
+            match &revision {
+                RevisionSpec::NoHead => Precondition::ExpectNoHead,
+                RevisionSpec::Head(id) => Precondition::ExpectedRevision(id),
+            },
+        )
+        .await
+        .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?;
+    let conflict = match result.status {
+        Status::Inserted => return Ok((result.event, true)),
+        Status::Duplicate => return Ok((result.event, false)),
+        Status::RevisionMissing => "conflict: agent record revision does not exist",
+        Status::RevisionMismatch => "conflict: agent record changed since it was loaded",
+        // Never "duplicate:", which would tell the writer it won.
+        Status::Superseded => "conflict: agent record must be dated later than the one it replaces",
+        Status::ReplayOnlyMiss => {
+            return Err(IngestError::Internal(
+                "error: replay-only replacement was not requested".into(),
+            ));
+        }
+    };
+    Err(IngestError::CanvasConflict(conflict.into()))
 }
 
 /// How the HTTP caller authenticated (for [`IngestAuth::Http`]).
@@ -4406,7 +4515,7 @@ async fn ingest_event_in_mode(
     // dispatch. Malformed or duplicate tags reject here (never reaching the DB);
     // an absent tag yields `None`, routing canvas writes to the generic append.
     let canvas_revision_spec = if kind_u32 == KIND_CANVAS {
-        parse_canvas_expected_revision(&event)?
+        parse_expected_revision(&event)?
     } else {
         None
     };
@@ -4633,24 +4742,7 @@ async fn ingest_event_in_mode(
         ));
         (stored_announcement.event, stored_announcement.inserted)
     } else if is_parameterized_replaceable(kind_u32) {
-        // NIP-33 parameterized replaceable — keyed by (kind, pubkey, d_tag).
-        let d_tag = buzz_db::event::extract_d_tag(&event).unwrap_or_default();
-        if d_tag.len() > buzz_db::event::D_TAG_MAX_LEN {
-            return Err(IngestError::Rejected(format!(
-                "invalid: d tag too long ({} bytes, max {})",
-                d_tag.len(),
-                buzz_db::event::D_TAG_MAX_LEN,
-            )));
-        }
-        state
-            .db
-            .replace_parameterized_event(
-                buzz_db::Scope::channel_or_home(tenant.community(), channel_id),
-                &event,
-                &d_tag,
-            )
-            .await
-            .map_err(|e| IngestError::Internal(format!("error: {}", e.kind())))?
+        replace_parameterized(tenant, state, &event, channel_id).await?
     } else if let Some(spec) = canvas_revision_spec.as_ref() {
         // Canvas write carrying an optimistic-concurrency precondition. Plain
         // canvas writes (no `expected-revision` tag) fall through to the generic
@@ -4660,8 +4752,8 @@ async fn ingest_event_in_mode(
         let channel = channel_id
             .ok_or_else(|| IngestError::Rejected("invalid: canvas event missing channel".into()))?;
         let precondition = match spec {
-            CanvasRevisionSpec::NoHead => buzz_db::ChannelHeadPrecondition::ExpectNoHead,
-            CanvasRevisionSpec::Head(id) => buzz_db::ChannelHeadPrecondition::ExpectedHead(id),
+            RevisionSpec::NoHead => buzz_db::ChannelHeadPrecondition::ExpectNoHead,
+            RevisionSpec::Head(id) => buzz_db::ChannelHeadPrecondition::ExpectedHead(id),
         };
         let (stored_event, status) = state
             .db
@@ -7982,7 +8074,7 @@ mod postgres_tests {
         );
     }
 
-    // ── parse_canvas_expected_revision unit tests ─────────────────────────
+    // ── parse_expected_revision unit tests ─────────────────────────
     //
     // These cover every branch in the parser without requiring Postgres or
     // Redis.  A helper builds a signed kind-40100 event from a tag-list so the
@@ -8005,7 +8097,7 @@ mod postgres_tests {
     #[test]
     fn parse_canvas_revision_absent_returns_none() {
         let event = canvas_event_with_tags([nostr::Tag::parse(["h", "chan-uuid"]).unwrap()]);
-        let result = parse_canvas_expected_revision(&event);
+        let result = parse_expected_revision(&event);
         assert_eq!(result.unwrap(), None);
     }
 
@@ -8017,8 +8109,8 @@ mod postgres_tests {
         let event =
             canvas_event_with_tags([nostr::Tag::parse(["expected-revision", "none"]).unwrap()]);
         assert_eq!(
-            parse_canvas_expected_revision(&event).unwrap(),
-            Some(CanvasRevisionSpec::NoHead),
+            parse_expected_revision(&event).unwrap(),
+            Some(RevisionSpec::NoHead),
         );
     }
 
@@ -8030,10 +8122,10 @@ mod postgres_tests {
         let hex_id = "a".repeat(64);
         let event =
             canvas_event_with_tags([nostr::Tag::parse(["expected-revision", &hex_id]).unwrap()]);
-        let spec = parse_canvas_expected_revision(&event)
+        let spec = parse_expected_revision(&event)
             .expect("valid hex must parse")
             .expect("must be Some");
-        assert_eq!(spec, CanvasRevisionSpec::Head(vec![0xaa; 32]));
+        assert_eq!(spec, RevisionSpec::Head(vec![0xaa; 32]));
     }
 
     /// Two `expected-revision` tags → `Rejected("invalid: duplicate …")`.
@@ -8048,7 +8140,7 @@ mod postgres_tests {
         ]);
         assert!(
             matches!(
-                parse_canvas_expected_revision(&event),
+                parse_expected_revision(&event),
                 Err(IngestError::Rejected(msg)) if msg.contains("duplicate expected-revision tag")
             ),
             "duplicate tags must be rejected",
@@ -8065,7 +8157,7 @@ mod postgres_tests {
         let event = canvas_event_with_tags([nostr::Tag::parse(["expected-revision"]).unwrap()]);
         assert!(
             matches!(
-                parse_canvas_expected_revision(&event),
+                parse_expected_revision(&event),
                 Err(IngestError::Rejected(msg)) if msg.contains("expected-revision tag must have exactly one value")
             ),
             "tag with no value must be rejected",
@@ -8084,7 +8176,7 @@ mod postgres_tests {
             ]);
         assert!(
             matches!(
-                parse_canvas_expected_revision(&event),
+                parse_expected_revision(&event),
                 Err(IngestError::Rejected(msg)) if msg.contains("expected-revision tag must have exactly one value")
             ),
             "tag with extra value must be rejected",
@@ -8101,14 +8193,14 @@ mod postgres_tests {
             canvas_event_with_tags([nostr::Tag::parse(["expected-revision", &short_hex]).unwrap()]);
         assert!(
             matches!(
-                parse_canvas_expected_revision(&event),
-                Err(IngestError::Rejected(msg)) if msg.contains("bad expected canvas revision")
+                parse_expected_revision(&event),
+                Err(IngestError::Rejected(msg)) if msg.contains("bad expected revision")
             ),
             "too-short hex must be rejected",
         );
     }
 
-    /// A non-hex value → `Rejected("invalid: bad expected canvas revision")`.
+    /// A non-hex value → `Rejected("invalid: bad expected revision")`.
     /// Mutation: removing `hex::decode(value).ok()` makes this panic instead.
     #[test]
     fn parse_canvas_revision_non_hex_rejects() {
@@ -8117,8 +8209,8 @@ mod postgres_tests {
             canvas_event_with_tags([nostr::Tag::parse(["expected-revision", &not_hex]).unwrap()]);
         assert!(
             matches!(
-                parse_canvas_expected_revision(&event),
-                Err(IngestError::Rejected(msg)) if msg.contains("bad expected canvas revision")
+                parse_expected_revision(&event),
+                Err(IngestError::Rejected(msg)) if msg.contains("bad expected revision")
             ),
             "non-hex value must be rejected",
         );

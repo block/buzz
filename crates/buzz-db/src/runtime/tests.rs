@@ -809,14 +809,17 @@ async fn match_nothing_reads_take_no_connection() {
     );
 }
 
-/// Routed reads naming NIP-SL schedule kinds (`30360` or `30361`) must pin
+/// Routed reads naming NIP-SL schedule kinds (`30360` or `30361`) or NIP-PMA
+/// agent records (`30179`) must pin
 /// directly to the writer pool without touching the reader pool across all
 /// three routed entry points (`query_events_routed`,
 /// `query_events_routed_bounded`, and `count_events_routed`), while a normal
 /// kind (`9`) still routes through the reader first.
 #[tokio::test]
-async fn schedule_kind_routed_reads_skip_reader_pool() {
-    use buzz_core::kind::{KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS};
+async fn current_state_kind_routed_reads_skip_reader_pool() {
+    use buzz_core::kind::{
+        KIND_PRIVATE_MANAGED_AGENT, KIND_SCHEDULE_INSTRUCTION, KIND_SCHEDULE_STATUS,
+    };
     use metrics_util::debugging::DebuggingRecorder;
 
     let dead_pool = || {
@@ -840,6 +843,7 @@ async fn schedule_kind_routed_reads_skip_reader_pool() {
     for (label, kinds) in [
         ("instruction", vec![KIND_SCHEDULE_INSTRUCTION as i32]),
         ("status", vec![KIND_SCHEDULE_STATUS as i32]),
+        ("agent record", vec![KIND_PRIVATE_MANAGED_AGENT as i32]),
         ("mixed", vec![9, KIND_SCHEDULE_INSTRUCTION as i32]),
     ] {
         let recorder = DebuggingRecorder::new();

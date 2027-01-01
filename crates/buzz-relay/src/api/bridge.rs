@@ -6122,6 +6122,113 @@ pub(crate) mod postgres_tests {
         );
     }
 
+    /// A NIP-PMA agent record names the version it replaces. Two computers
+    /// changing one agent cannot undo each other, and no replaced version,
+    /// which holds the agent's encrypted key, stays in the database.
+    #[test]
+    #[ignore = "requires Postgres"]
+    fn an_agent_record_replaces_only_the_version_it_names_and_leaves_no_copy() {
+        use axum::http::StatusCode;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("current_thread runtime");
+        let state = rt
+            .block_on(bridge_handler_test_state())
+            .expect("local Postgres");
+        let host = format!("agent-record-{}.local", uuid::Uuid::new_v4().simple());
+        rt.block_on(state.db.ensure_configured_community(Scope::Fleet, &host))
+            .expect("ensure community");
+
+        let owner = Keys::generate();
+        let agent = Keys::generate().public_key().to_hex();
+        let now = chrono::Utc::now().timestamp() as u64;
+        let record = |content: &str, at: u64, tags: &[&[&str]]| {
+            EventBuilder::new(
+                Kind::Custom(buzz_core::kind::KIND_PRIVATE_MANAGED_AGENT as u16),
+                content,
+            )
+            .tags(
+                tags.iter()
+                    .map(|tag| Tag::parse(tag.iter().copied()).expect("tag")),
+            )
+            .custom_created_at(nostr::Timestamp::from(at))
+            .sign_with_keys(&owner)
+            .expect("sign agent record")
+        };
+        let owner_hex = owner.public_key().to_hex();
+        let post = |event: &nostr::Event| {
+            let body = serde_json::to_vec(event).expect("serialize");
+            rt.block_on(post_events_with_body(
+                state.clone(),
+                &host,
+                &owner_hex,
+                &body,
+            ))
+        };
+        let stored = || -> Vec<String> {
+            rt.block_on(
+                sqlx::query_scalar(
+                    "SELECT encode(id, 'hex') FROM events WHERE pubkey = $1 AND kind = 30179",
+                )
+                .bind(owner.public_key().to_bytes().to_vec())
+                .fetch_all(state.db.pool()),
+            )
+            .expect("stored agent records")
+        };
+        let d: &[&str] = &["d", &agent];
+
+        let upper = agent.to_uppercase();
+        for tags in [
+            &[d][..],
+            &[d, &["expected-revision"]],
+            &[d, &["expected-revision", "latest"]],
+            &[
+                d,
+                &["expected-revision", "none"],
+                &["expected-revision", "none"],
+            ],
+            &[&["expected-revision", "none"]],
+            &[&["d", "helper"], &["expected-revision", "none"]],
+            &[&["d", &upper], &["expected-revision", "none"]],
+            &[d, d, &["expected-revision", "none"]],
+        ] {
+            let (status, body) = post(&record("bad", now, tags));
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{tags:?}: {body}");
+        }
+        assert!(stored().is_empty());
+
+        let first = record("first", now, &[d, &["expected-revision", "none"]]);
+        assert_eq!(post(&first).0, StatusCode::OK);
+        let first_id = first.id.to_hex();
+        let moved = record("moved", now + 1, &[d, &["expected-revision", &first_id]]);
+        assert_eq!(post(&moved).0, StatusCode::OK);
+        let moved_id = moved.id.to_hex();
+
+        for (late, why) in [
+            (
+                record("stale", now + 2, &[d, &["expected-revision", &first_id]]),
+                "it was prepared before the move",
+            ),
+            (
+                record("new", now + 2, &[d, &["expected-revision", "none"]]),
+                "a record already exists",
+            ),
+            (
+                record("early", now, &[d, &["expected-revision", &moved_id]]),
+                "it is dated before the one it replaces",
+            ),
+            (first, "its first send was already replaced"),
+        ] {
+            let (status, body) = post(&late);
+            assert_eq!(status, StatusCode::CONFLICT, "{why}: {body}");
+        }
+        // A lost answer: sending the current version again still succeeds.
+        assert_eq!(post(&moved).0, StatusCode::OK);
+        assert_eq!(stored(), [moved_id], "only the current version is stored");
+    }
+
     /// The channel-window aux closure is one lookup, from one day before the
     /// oldest retained row, not before the newest row or the wall clock. The
     /// window holds a row from now and one from 40 days ago; aux on the old
