@@ -72,6 +72,11 @@ pub(super) async fn fixture_with_roles(roles: &[&str]) -> Fixture {
 }
 
 pub(super) async fn approved_fixture(roles: &[&str]) -> Fixture {
+    approved_fixture_at_version(roles, None).await
+}
+
+/// Approve a plan saved with `version` instead of the current workflow version.
+pub(super) async fn approved_fixture_at_version(roles: &[&str], version: Option<u64>) -> Fixture {
     let url = std::env::var("BUZZ_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("DATABASE_URL"))
         .unwrap();
@@ -101,11 +106,24 @@ pub(super) async fn approved_fixture(roles: &[&str]) -> Fixture {
         .bind(Uuid::from_u128(11)).bind("a".repeat(64)).bind(&target)
         .execute(&pool).await.unwrap();
     let store = db.entity_deletion_store();
-    let request = db
+    let mut request = db
         .user_deletion_store()
         .submit(&target, "submitter", None)
         .await
         .unwrap();
+    if let Some(version) = version {
+        let mut manifest = request.inventory_manifest.clone().unwrap();
+        manifest["workflow_version"] = version.into();
+        if version == 3 {
+            // Version 3 always carries the operator's skip-account choice.
+            manifest["skip_account"] = true.into();
+        }
+        let digest = buzz_db::entity_deletion::inventory_digest(&manifest).unwrap();
+        sqlx::query("UPDATE entity_deletion_requests SET inventory_manifest = $2, inventory_digest = $3 WHERE id = $1")
+            .bind(request.id).bind(&manifest).bind(&digest)
+            .execute(&pool).await.unwrap();
+        request.inventory_digest = Some(digest);
+    }
     store
         .approve(
             request.id,

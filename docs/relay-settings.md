@@ -125,14 +125,14 @@ Read once at startup.
 | `BUZZ_OPENSEARCH_URL` | `not set` | OpenSearch URL; unset turns OpenSearch off. |
 | `BUZZ_OPENSEARCH_USERNAME` | `not set` | OpenSearch basic-auth user. |
 | `BUZZ_OPENSEARCH_PASSWORD` | secret | OpenSearch basic-auth password. |
-| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service (es or aoss). |
+| `BUZZ_OPENSEARCH_AWS_SIGV4_SERVICE` | `not set` | Sign OpenSearch requests with AWS SigV4 for this service: es (Amazon OpenSearch Service). Serverless (aoss) is not supported. |
 | `BUZZ_OPENSEARCH_AWS_REGION` | `not set` | SigV4 region; defaults to AWS_REGION, then AWS_DEFAULT_REGION. |
-| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. Not with aoss. |
-| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. Not with aoss. |
+| `BUZZ_OPENSEARCH_INDEX_SHARDS` | `not set` | Primary shards of each new index; unset takes the cluster's default. |
+| `BUZZ_OPENSEARCH_INDEX_REPLICAS` | `not set` | Replicas of each new index; unset takes the cluster's default. |
 | `BUZZ_OPENSEARCH_INDEX_REFRESH_INTERVAL` | `not set` | Refresh interval of each new index (positive, default 30s). |
 | `AWS_REGION` | `not set` | AWS region, the fallback for SigV4 and S3. |
 | `AWS_DEFAULT_REGION` | `not set` | AWS region used when AWS_REGION is blank. |
-| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, at most half the primary pool. |
+| `BUZZ_SEARCH_INDEXER_WORKERS` | `1` | OpenSearch indexer workers, 1 to 32, each holding a connection from the indexer's own pool (workers + 2). |
 | `BUZZ_SEARCH_INDEXER_BATCH_SIZE` | `2000` | Outbox rows claimed per OpenSearch indexer batch, 1 to 10000 (default 2000). |
 
 ### Media
@@ -171,6 +171,7 @@ Read once at startup.
 | `BUZZ_GIT_MAX_REPOS_PER_PUBKEY` | `100` | Repositories per pubkey. |
 | `BUZZ_GIT_MAX_CONCURRENT_OPS` | `20` | Concurrent git operations. |
 | `BUZZ_GIT_HOOK_HMAC_SECRET` | secret | Git hook HMAC secret, at least 32 characters; random when unset. |
+| `BUZZ_GIT_LEGACY_ROOT_PROOFS` | `true` | Allow legacy repository-root proofs as a fallback in NIP-FI Enforce. Set false to require exact Git endpoint and method proofs. |
 | `BUZZ_SERVE_GIT_WEB_GUI` | `false` | Serve the git web GUI. |
 
 ### Push notifications
@@ -247,6 +248,7 @@ Read once at startup.
 | `BUZZ_AUTO_MIGRATE` | `false` | Run database migrations at startup. |
 | `BUZZ_AUTOMATIC_BACKFILLS` | `false` | Run registered data backfills automatically (docs/data-backfills.md). |
 | `BUZZ_EXAMPLE_BACKFILL` | `false` | Register the read-only example backfill (docs/data-backfills.md). |
+| `BUZZ_GIT_RELAY_TRACE` | `not set` | New JSONL file for Git authorization traces in builds with the git-auth-trace feature. Unset or empty disables tracing. |
 | `BUZZ_GIT_CONFORMANCE_PROBE` | `true` | Run the git storage conformance probe before the mesh boots. |
 | `BUZZ_GIT_PROBE_WRITERS` | `32` | Concurrent writers in the git probe race. |
 | `BUZZ_GIT_PROBE_ROUNDS` | `3` | Rounds in the git probe race. |

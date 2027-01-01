@@ -518,7 +518,7 @@ async fn accepted_check_noops_survive_the_freshness_window() {
 
 /// Within a run, a re-signed status and a late pending are accepted and
 /// append nothing; a contradicting terminal is refused; a lower run is
-/// history. A new version 1 check result is refused.
+/// history.
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn check_runs_admit_each_status_once() {
@@ -571,24 +571,78 @@ async fn check_runs_admit_each_status_once() {
         .await
         .unwrap();
     assert_eq!(evidence_rows(&state, &tenant).await, 4);
-    let legacy = EventBuilder::new(
+}
+
+/// A v1 producer can reach either relay during the rolling upgrade.
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn replaying_a_v1_pass_preserves_the_failure_in_both_queries() {
+    let (state, tenant, keys, subject) = fixture().await;
+    let repo = subject.repo.parse().unwrap();
+    let submit = |event| ingest_event(&state, &tenant, event, auth(&keys));
+
+    // Use the old producer's literal wire format, with no context or run.
+    let pass = EventBuilder::new(
         Kind::Custom(buzz_core::kind::KIND_GIT_EVIDENCE as u16),
         r#"{"version":1,"body":{"type":"check","name":"ci","passed":true}}"#,
     )
     .tags(
-        statement(3, Pending)
+        subject
+            .builder()
+            .unwrap()
+            .sign_with_keys(&keys)
+            .unwrap()
             .tags
             .iter()
-            .filter(|t| t.as_slice()[0] != "context")
             .cloned(),
     )
     .sign_with_keys(&keys)
     .unwrap();
-    assert!(
-        submit(legacy).await.is_err(),
-        "a new version 1 check result"
+    assert!(submit(pass.clone()).await.unwrap().accepted);
+    let failure = Evidence {
+        body: EvidenceBody::Check {
+            name: "ci".into(),
+            passed: false,
+        },
+        ..subject.clone()
+    };
+    let event = failure.builder().unwrap().sign_with_keys(&keys).unwrap();
+    assert!(submit(event).await.unwrap().accepted);
+
+    // Replaying the original pass must not supersede the failure.
+    assert!(submit(pass).await.unwrap().accepted);
+    assert_eq!(evidence_rows(&state, &tenant).await, 2);
+    let mut tx = state
+        .db
+        .begin_event_write_transaction(buzz_db::WriteScope::Community(tenant.community()))
+        .await
+        .unwrap();
+    let rows = read_fixture_evidence(&mut tx, &repo, &[subject.head])
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].evidence, failure);
+    tx.rollback().await.unwrap();
+
+    // The old relay selects the latest check row and ignores check_run.
+    let old_view: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail->'evidence' FROM audit_log
+         WHERE community_id=$1 AND action='git_evidence'
+           AND detail->'evidence'->'body'->>'type'='check'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(tenant.community().as_uuid())
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        old_view,
+        serde_json::json!({
+            "community": failure.community, "repo": failure.repo, "git_ref": failure.git_ref,
+            "head": failure.head, "base": failure.base,
+            "body": {"type": "check", "name": "ci", "passed": false},
+        })
     );
-    assert_eq!(evidence_rows(&state, &tenant).await, 4);
 }
 
 /// The subject limit counts what the gate judges: the merge in merge context.
@@ -747,6 +801,23 @@ async fn legacy_check_can_fail_at_the_subject_limit() {
         .unwrap();
         ingest_event(&state, &tenant, event, auth(&keys))
     };
+    let legacy_failure = Evidence {
+        body: EvidenceBody::Check {
+            name: "ci".into(),
+            passed: false,
+        },
+        ..subject.clone()
+    }
+    .builder()
+    .unwrap()
+    .sign_with_keys(&keys)
+    .unwrap();
+    assert!(
+        ingest_event(&state, &tenant, legacy_failure, auth(&keys))
+            .await
+            .unwrap()
+            .accepted
+    );
     submit("ci").await.unwrap();
     let Err(error) = submit("new").await else {
         panic!("admitted a new subject at capacity");

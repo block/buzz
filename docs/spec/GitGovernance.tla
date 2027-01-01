@@ -134,7 +134,7 @@ CONSTANTS
     Content,       \* Content[b]: what the governance body named b says
     NoCommit, None,
     \* The instance: its starting state and the choices each actor has.
-    Init_,         \* starting values, optionally including stored check rows
+    Init_,         \* starting values
     GovChoices,    \* <<key, document, body>>: commands a key may sign
     RoleChanges,   \* <<channel, key, role>> a channel admin may apply
     Bans,          \* <<admin, key>>
@@ -250,7 +250,7 @@ Init ==
     /\ pending = {}
     /\ reserved = {}
     /\ approvals = {}
-    /\ posts = IF "posts" \in DOMAIN Init_ THEN Init_.posts ELSE {}
+    /\ posts = {}
     /\ receipts = {}
     /\ audit = {}
     /\ act = [kind |-> "init"]
@@ -692,10 +692,13 @@ PostRow(e, seq) ==
 \* Exact repeats and pending after terminal succeed without changing state.
 \* They are stuttering steps, already allowed by Spec. Conflicting terminal
 \* results are refused. Finishing an older run still appends to history.
+\* A signed v1 event has no run number. Its model run identifies the event.
+\* Exact repeats are no-ops. Every v2 run outranks every v1 event.
 \* The wire's integer bound is outside this model; the instances fix small runs.
 Post(e) ==
-    LET run == {q \in posts : q.signed /\ q.run = e.run /\ CheckKey(q) = CheckKey(e)} IN
-    /\ e.signed /\ e.run \in Nat /\ 1 <= e.run
+    LET run == {q \in posts : q.signed = e.signed /\ q.run = e.run /\ CheckKey(q) = CheckKey(e)} IN
+    /\ e.run \in Nat /\ 1 <= e.run
+    /\ e.signed \/ (e.context = "commit" /\ e.status \in {"passed", "failed"})
     /\ ~Fenced(e.repo) \/ "check-admission-unfenced" \in Faults
     /\ ~\E q \in run : q.status = e.status
     /\ \/ ~\E q \in run : q.status # "pending"

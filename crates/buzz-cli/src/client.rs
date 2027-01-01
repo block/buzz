@@ -587,7 +587,7 @@ pub struct BuzzClient {
 }
 
 /// A credential header value, marked sensitive so `Debug` output redacts it.
-fn sensitive(value: String) -> Result<reqwest::header::HeaderValue, CliError> {
+pub(crate) fn sensitive(value: String) -> Result<reqwest::header::HeaderValue, CliError> {
     let mut value = reqwest::header::HeaderValue::try_from(value)
         .map_err(|_| CliError::Auth("credential is not a valid header value".into()))?;
     value.set_sensitive(true);

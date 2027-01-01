@@ -5,10 +5,12 @@
 **Phase 2 warning.** During cleanup, relays without write enforcement can still accept writes and uploads from the user and their agents, even after the provider revokes access. After deletion, an old key can reconnect wherever relay admission rules allow it. Relay-side enforcement is planned for Phase 3.
 
 In delete mode with a configured provider, the worker blocks the login, waits for media uploads to drain,
-and runs the media and per-community cleanup stages. It then deletes the external
+and runs the media, per-community and global cleanup stages. It then deletes the external
 login and account and checks outstanding community deletions. Read-only previews
-skip both identity stages. Global operator roles, listener registrations and
-feedback can remain after completion.
+skip both identity stages. Requests submitted before workflow version 4 skip
+global cleanup, so their database operator roles, listener registrations and
+feedback with no community can remain after completion; see
+[Global cleanup](#global-cleanup).
 The workflow enforces stage order. Standalone content, account, profile and media
 commands also support explicit deletion. Finish the prerequisite stages before
 calling a handler directly. Use a disposable database and versioned storage bucket for tests.
@@ -218,7 +220,8 @@ Without that option, a matching provider `404 account_not_found` at either stage
 New requests run `gate_user`, `wait_for_draining`, then `purge_media` across communities.
 For each participant the order is `purge_content`, `purge_account`, then
 `purge_profile`. For an owner it is `delete_owned_community`. The worker picks
-the next uncovered community from the frozen inventory. After the last one it
+the next uncovered community from the frozen inventory. After the last one, or
+straight after `purge_media` when there are none, it runs `purge_global`, then
 reaches `delete_account`. After independently verifying the Buzz cleanup for
 this request, rerun with `--delete --cleanup-verified`. The worker asks the provider to finish account deletion. A matching
 receipt advances the request to `wait_for_completion`. Read-only mode records a
@@ -315,9 +318,13 @@ and automatic retries.
 Each call sends the request ID and the saved target key. The block response
 must match both and confirm that the login was blocked and access revoked.
 The final response must match the request ID and key and confirm account deletion.
-The operator's cleanup verification stays local to Buzz. If a call has an uncertain
-outcome, the worker saves an inspection marker and stops. Check the original
-account before taking further action. If a saved stage is unrecognized or the block receipt cannot be tied to the
+The operator's cleanup verification stays local to Buzz. An uncertain access block
+leaves an inspection marker. An unconfirmed final deletion records a failed stage
+and a retry deadline. Once due, an explicit `--delete --cleanup-verified` retries
+the original request and key at the recorded provider. Verify that the key still
+identifies the original account or that the adapter can confirm its absence.
+Prevent reassignment during the attempt if the adapter does not bind requests to
+an immutable account. If a saved stage is unrecognized or the block receipt cannot be tied to the
 configured provider, the worker stops before contacting the provider again.
 A saved `delete_account` result with a matching deletion receipt advances to
 final review without another call.
@@ -333,8 +340,7 @@ transition to media resume from their saved position.
 
 The routing requires saved gate success before media, and saved media success
 before community cleanup. For a stage with a scheduled retry, fix its reported error and rerun
-the same request after its retry deadline. An uncertain identity-provider outcome
-requires inspection of the original account and stays paused. Reuse the same report path to append the next attempt.
+the same request after its retry deadline. An uncertain access block stays paused for inspection. Reuse the same report path to append the next attempt.
 
 ```bash
 ./target/debug/buzz-admin user-deletions run "$REQUEST_ID" --delete --write-row-ids rows.ndjson
@@ -501,3 +507,41 @@ The drain counts the user's own tickets and tickets from agents they currently
 own in the upload's community, matching media cleanup's ownership rule.
 If a blocking ticket is active, the worker exits with code 3. Keep the gate
 closed and rerun the same request later.
+
+## Global cleanup
+
+`purge_global` removes the target's deployment-wide rows: their database
+operator or moderator role, operator-listener registrations naming them as
+listener or target, and all feedback they submitted, including feedback with
+no community. It runs the same operations as
+`buzz-admin user-deletions account-batches --global` and covers only the human's
+key; agents' global rows stay until their ownership is established separately.
+
+Only requests whose saved inventory has `workflow_version: 4` run it, because
+role revocation must be part of the plan the operator approved. Requests saved
+as version 2 or 3 keep their original path, whenever they are approved or
+resumed. Their `delete_account` warning lists the three skipped tables as
+`not_in_plan`, so the operator sees them before verifying cleanup, and their
+final summary sets `global_cleanup_not_in_plan: true`. To clean their global
+rows, run the standalone command, or submit and approve a new request before
+starting deletion.
+
+In delete mode the stage records the relay's signing key
+(`BUZZ_RELAY_PRIVATE_KEY`) as the revocation actor; `--relay-pubkey` is used
+only when no signing key is configured. It records the request ID in
+`relay_operator_audit.deletion_request_id`, in the same transaction as the role
+removal, so a retry after a crash neither loses the link nor revokes twice. It
+refuses a target listed in `RELAY_OPERATOR_PUBKEYS` or `RELAY_OWNER_PUBKEY` in
+the worker's environment until that configuration is removed; it cannot see
+other relays' configuration, so check those yourself. Like the standalone
+command, it refuses to remove the target's role, operator or moderator, unless
+another operator remains in the database. An operator set only in relay
+configuration does not count. Add a database operator, then rerun. A batch limit
+stops the stage before it completes. In delete mode, rerunning continues from
+the remaining rows.
+
+A read-only preview restarts from the first row on every run, so if it reaches
+the limit, rerun it with a higher `--max-items`. It skips feedback in
+communities whose `purge_account` already counted it. If the worker's
+environment lists the target as an operator, the preview prints a warning and
+saves it in the stage result, because deletion would stop at this stage.

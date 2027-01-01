@@ -73,6 +73,11 @@ CREATE INDEX idx_channels_community_visibility ON channels (community_id, visibi
 CREATE INDEX idx_channels_artifact_access_loss ON channels
     (community_id, GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at))
     WHERE GREATEST(artifact_listed_access_lost_at, artifact_open_access_lost_at, artifact_member_access_lost_at) IS NOT NULL;
+-- Artifact sync reads channels deleted, or given to readers, inside a window.
+CREATE INDEX idx_channels_deleted ON channels (community_id, deleted_at)
+    WHERE deleted_at IS NOT NULL;
+CREATE INDEX idx_channels_artifact_access_gain ON channels (community_id, artifact_access_modified_at)
+    WHERE artifact_access_modified_at > 'epoch';
 CREATE INDEX idx_channels_created_by ON channels (community_id, created_by);
 CREATE INDEX idx_channels_ttl_expiry ON channels (ttl_deadline)
     WHERE ttl_seconds IS NOT NULL AND archived_at IS NULL AND deleted_at IS NULL;

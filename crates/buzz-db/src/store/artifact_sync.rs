@@ -69,7 +69,7 @@ impl Db {
         )
         .await?;
         let mut tx = sqlx::Transaction::begin(connection, None).await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
+        sqlx::raw_sql(super::artifact_query::QUERY_SETTINGS_SQL)
             .execute(&mut *tx)
             .await?;
         let types = query
@@ -146,7 +146,7 @@ impl Db {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .execute(&mut *tx)
             .await?;
-        sqlx::query("SET LOCAL statement_timeout='2s'")
+        sqlx::raw_sql(super::artifact_query::QUERY_SETTINGS_SQL)
             .execute(&mut *tx)
             .await?;
         // scope-lint: manual: predicates() pushes WHERE e.community_id=$; joins/subqueries match it
@@ -179,8 +179,10 @@ impl Db {
 
 // Keep candidate access rules aligned with artifact_query::predicates, which owns
 // current-state visibility. This query also reads retained move, membership and
-// deleted channel rows, and settings that took away access.
-const CANDIDATES: &str = r#"
+// deleted channel rows, and settings that took away access. A client repeats this
+// read while nothing changes, so each time-window branch needs an index that
+// starts from the window: a branch without one reads every channel.
+pub(super) const CANDIDATES: &str = r#"
 WITH visible AS NOT MATERIALIZED (
     SELECT c.id,c.deleted_at,c.artifact_access_modified_at FROM channels c
     WHERE c.community_id=$1 AND c.ttl_seconds IS NULL
@@ -230,7 +232,9 @@ WITH visible AS NOT MATERIALIZED (
     UNION ALL
     SELECT r.artifact_access_modified_at,5,a.artifact_id::text,a.artifact_id,NULL::uuid
     FROM readable r JOIN artifact_heads a ON a.community_id=$1 AND a.channel_id=r.id
-    WHERE $3::timestamptz IS NOT NULL AND r.artifact_access_modified_at >= $3
+    -- Always true for a real window. It lets the partial index serve this branch.
+    WHERE r.artifact_access_modified_at > 'epoch'
+      AND $3::timestamptz IS NOT NULL AND r.artifact_access_modified_at >= $3
       AND r.artifact_access_modified_at <= $4
       AND (cardinality($8::text[])=0 OR a.artifact_type=ANY($8))
     UNION ALL

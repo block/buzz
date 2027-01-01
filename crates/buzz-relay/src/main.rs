@@ -772,6 +772,20 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         media_storage,
     );
     app_state.feature_flags = Arc::clone(&feature_flags);
+    #[cfg(feature = "git-auth-trace")]
+    if let Some(path) = env
+        .var_os(settings::GIT_RELAY_TRACE.name)
+        .filter(|p| !p.is_empty())
+    {
+        let trace_path = std::path::Path::new(&path);
+        let sink = buzz_relay::conformance::open_git_auth_jsonl_sink(trace_path).map_err(|e| {
+            anyhow::anyhow!(
+                "BUZZ_GIT_RELAY_TRACE failed to open {}: {e}",
+                trace_path.display()
+            )
+        })?;
+        app_state.git_auth_tracer = Some(sink);
+    }
     #[cfg(feature = "nip-fi-conformance-breakpoint")]
     if process_setting(&env, &settings::NIP_FI_CONFORMANCE_BREAKPOINT) {
         let synthetic_fault = match env.var(settings::NIP_FI_CONFORMANCE_SYNTHETIC_FAULT.name) {
@@ -4510,16 +4524,14 @@ fn search_indexer_flags_getter(
 fn search_backend_getter(
     feature_flags: &Arc<buzz_relay::settings::provider::FeatureFlags>,
 ) -> buzz_search::BackendGetter {
-    use settings::{BackendMode, SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
+    use settings::{SEARCH_BACKEND_MODE, SEARCH_SHADOW_SAMPLE_PERCENT};
     let flags = Arc::clone(feature_flags);
     Arc::new(move || {
         let context = buzz_relay::settings::flags::EvaluationContext::for_process();
         let settings = flags.settings();
-        let mode = match settings.get(&SEARCH_BACKEND_MODE, &context).0 {
-            BackendMode::Postgres => buzz_search::BackendSetting::Postgres,
-            BackendMode::Shadow => buzz_search::BackendSetting::Shadow,
-            BackendMode::OpenSearch => buzz_search::BackendSetting::OpenSearch,
-        };
-        (mode, settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context))
+        (
+            settings.get(&SEARCH_BACKEND_MODE, &context).0,
+            settings.get(&SEARCH_SHADOW_SAMPLE_PERCENT, &context),
+        )
     })
 }

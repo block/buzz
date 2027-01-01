@@ -351,6 +351,33 @@ tag also travels on artifact revisions (kind 45010), where the relay checks its
 `kind=` conditions against the revision, so a credential scoped to other kinds
 gets `artifact auth kind mismatch`.
 
+## Operator commands
+
+`buzz operator` signs relay operator calls with the CLI's key (`--private-key`,
+`BUZZ_PRIVATE_KEY`, or the desktop signer). The desktop signer signs only for
+its bound relay origin, so a separate admin host needs an explicit operator key. Each call is one NIP-98 request
+with no automatic retry. `--origin` (or `BUZZ_OPERATOR_ORIGIN`) is the base
+origin, without a path; `--api` picks which API to call:
+
+- `--api operator` (default): the relay's `RELAY_OPERATOR_API_ORIGIN`. Policy
+  reads need this one.
+- `--api admin`: the relay's `BUZZ_ADMIN_HOST`. Backfill controls need this
+  one.
+
+`backfill list|show <id>|pause|resume|retry|validate <id> [--request-id <uuid>]`
+calls `/api/admin/v1/backfills` directly (see `docs/data-backfills.md`).
+On the operator API, `nip-fi-policy status --operation-id <uuid>` (or
+`--community-id <uuid> --host <host>`) and `membership-policy status
+--community-id <uuid> --host <host>` are signed reads of
+`/operator/communities/{nip-fi,membership}-policy`. An operation read exits 0
+for `applied`, 10 `pending`, 11 `superseded`, 12 `unavailable`.
+
+```sh
+buzz operator --origin https://operator.example.org \
+  nip-fi-policy status --community-id <uuid> --host team.example.org
+buzz operator --api admin --origin https://admin.example.org backfill list
+```
+
 ## Huddles
 
 `huddles list` and `huddles participants` rebuild huddle state from the relay-signed lifecycle

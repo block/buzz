@@ -15,7 +15,7 @@ use tokio_tungstenite::{
 
 use super::{
     nip_fi_harness::*,
-    postgres_tests::{reserve_closed_port, wait_for_readiness},
+    postgres_tests::{reserve_closed_ports, wait_for_readiness},
     RelayProcess, VALID_RELAY_PRIVATE_KEY,
 };
 
@@ -70,10 +70,10 @@ impl Relay {
 
     fn spawn_process(redis_url: &str, extra: &[(&str, &str)]) -> (RelayProcess, String, u16, Keys) {
         let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-        let health_port = reserve_closed_port();
+        let [health_port, metrics_port, bind_port] = reserve_closed_ports();
         let health = health_port.to_string();
-        let metrics = reserve_closed_port().to_string();
-        let addr = format!("127.0.0.1:{}", reserve_closed_port());
+        let metrics = metrics_port.to_string();
+        let addr = format!("127.0.0.1:{bind_port}");
         let operator = Keys::generate();
         let operator_key = operator.public_key().to_hex();
         let operator_origin = format!("http://{OPERATOR}");

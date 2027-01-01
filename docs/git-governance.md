@@ -158,7 +158,7 @@ ORDER BY seq;
 ## Check scope
 
 **A check rule is met by the current run of its trusted producers on exactly
-the subject its context names, never by arrival order or timestamp.**
+the subject its context names. Version 2 orders runs by signed run number.**
 
 A trusted producer signs a kind:9061 `check_run` (evidence version 2,
 `crates/buzz-core/src/governance/evidence.rs`, [NIP-GG](nips/NIP-GG.md)).
@@ -194,9 +194,29 @@ and subject, the land reads only the current run's rows
 
 A decision credits each passed row of a passing current run whose producer
 is in a rule's set. A veto from another producer denies the rule but keeps
-that credit, as with approvals when the review count is short. New version 1
-check events are refused. A rule without a context is a `commit` rule, so
-existing documents keep their meaning.
+that credit, as with approvals when the review count is short. A rule without a
+context is a `commit` rule, so existing documents keep their meaning.
+
+### Upgrading check producers
+
+This release accepts both version 1 and version 2 checks. Keep every
+producer on version 1 and keep existing rule syntax until every relay
+serving the community runs this release and old instances have drained.
+Lands can continue, but relays can disagree when several keys are trusted
+for one check. If A fails and B then passes, an older relay counts only B.
+This release blocks land until A passes or the policy changes.
+
+An older relay ignores version 2 runs and could land
+on a stale version 1 pass despite a newer pending or failed check.
+
+Then switch producers to version 2 and enable the new rule fields as
+needed. Switch all runners sharing a signing key together and keep them
+on version 2. A later version 1 failure gets `OK true` but cannot supersede
+a version 2 pass. This release is the oldest safe
+rollback target after the switch. Verify that a pending run blocks land
+and that its matching pass allows it. Move all producers before the
+follow-up release, which will refuse version 1 checks. Approvals stay on
+version 1.
 
 ## Receipts
 
@@ -402,6 +422,16 @@ completeness in the receipt. Six limits apply:
   can't see a preflight that refuses wrongly. The final land decision,
   under its own snapshot, is traced. A test that lowers a cap mid-push
   replays it.
+
+Desktop Git auth replay joins the scoped provider’s issuance to each enforce-mode
+proof acceptance by public NIP-98 event ID. The repository authorization door
+can subsequently refuse the authenticated request. The checker compares the routed repo and
+service with the stored handle scope and balances relay decisions against an
+independent ingress count. It also compares the observed FI subject with the
+NIP-98 signer. The proof checks are observations from the verifier.
+Cryptography and CI authorization remain outside this replay. See the
+[trace schema](../crates/buzz-conformance/TRACE_SCHEMA.md) and
+[limits](../crates/buzz-conformance/LIMITS.md).
 
 **Limits the decision keeps on purpose.** Each one fails closed or is
 documented as unsupported:

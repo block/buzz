@@ -58,9 +58,9 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
 - Content is JSON of at most 65,536 bytes. A relay MUST reject content with a
   duplicate object key at any depth, an unknown field, an unknown `type` or
   `op`, or a `version` not defined for that kind and body type. Version `2`
-  is for `9061` check runs (`check_run`) only. Other client commands and
-  approvals use version `1`. Two clients must never read different meanings
-  from the same bytes.
+  is for `9061` check runs (`check_run`) only. Checks without a run (`check`),
+  approvals and other client commands use version `1`. Two clients must
+  never read different meanings from the same bytes.
 - Each named tag appears exactly once with exactly one value. A relay MUST
   reject a missing, repeated or malformed one, and any tag not listed for the
   kind. The three client kinds may carry an optional NIP-OA `auth` tag.
@@ -68,7 +68,9 @@ tag. See the [governance guide](../git-governance.md#nip-34-ancestry-limit).
   attestation under [NIP-OA](NIP-OA.md). The relay still applies the
   normal authorization checks, including any recorded owner link.
 - A relay MUST reject a command or evidence whose `created_at` is more than
-  120 seconds from its own clock, with two exceptions. A relay MUST answer
+  120 seconds from its own clock, with two exceptions. Both exceptions
+  apply only within 15 minutes of the relay clock. Live ingest rejects
+  events outside that window. Within it, a relay MUST answer
   `OK true` for an event it already accepted. It MUST also answer `OK true`
   for a check status that repeats a recorded status or reports `pending`
   after a terminal status for the same producer, check, bound subject and
@@ -259,7 +261,7 @@ same length, 40 or 64 lowercase hex. An approval is version 1:
 - `{"type":"approval","approved":true|false}`. `false` withdraws this
   signer's approval of the subject.
 
-A check result is version 2 and names one run of the check:
+A version 2 check result names one run of the check:
 
 - `{"type":"check_run","name":"<check>","run":N,"status":"pending|passed|failed"}`.
   `run` is the producer's own sequence for this check and subject, 1 to
@@ -278,8 +280,8 @@ those are judged when the change lands:
 | `target` | `head`, `ref`, `base` | |
 | `merge` | `merge`, `ref`, `base` | `head` |
 
-A version 1 `check` body (`{"type":"check","name":...,"passed":...}`) is no
-longer accepted. A relay that stored such results before reads each as a
+A version 1 `check` body (`{"type":"check","name":...,"passed":...}`) is
+also accepted during the transition. The relay reads each as a
 `commit` result in a run of its own, ordered by when it was accepted and
 older than any version 2 run.
 
@@ -373,7 +375,8 @@ A relay that implements this NIP:
 - MUST apply each command atomically with its audit entry. If the entry
   cannot be written, nothing changes and the client gets an error.
 - MUST answer `OK true` for an accepted event, or for a resubmission of an
-  event already accepted, and `OK false` with a reason otherwise. A
+  event already accepted, and `OK false` with a reason otherwise. Live
+  resubmissions are also subject to the 15-minute clock limit above. A
   `conflict:` reason means `prev` no longer names the head: read it again.
 - MUST NOT return a `9060`, `9061` or `9062` from any read, or deliver one
   live.

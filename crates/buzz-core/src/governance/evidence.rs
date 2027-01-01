@@ -19,7 +19,7 @@ pub struct Evidence {
     pub head: String,
     /// Target commit the producer observed.
     pub base: String,
-    /// What a check result binds. Stored v1 rows and approvals omit it.
+    /// What a check result binds. Version 1 checks and approvals omit it.
     #[serde(default, skip_serializing_if = "CheckContext::is_commit")]
     pub context: CheckContext,
     /// The merge result under test; present exactly in merge context.
@@ -95,8 +95,7 @@ pub enum EvidenceBody {
         /// False withdraws this producer's approval.
         approved: bool,
     },
-    /// A version 1 check result. Read from stored rows only: admission
-    /// refuses new ones. Each reads as its own run, ordered by audit sequence.
+    /// A version 1 check result. Each is its own run, ordered by audit sequence.
     Check {
         /// Name matched to the current trusted-producer policy.
         name: String,
@@ -196,10 +195,9 @@ impl Evidence {
         UniqueJson::deserialize(&mut decoder).map_err(|e| e.to_string())?;
         decoder.end().map_err(|e| e.to_string())?;
         let content: Content = serde_json::from_str(&event.content).map_err(|e| e.to_string())?;
-        // Version 1 carries approvals; version 2 carries check runs. A new
-        // version 1 check result is refused: it has no run to order it by.
+        // Accept version 1 checks while producers still serve older relays.
         let v2 = match (content.version, &content.body) {
-            (1, EvidenceBody::Approval { .. }) => false,
+            (1, EvidenceBody::Approval { .. } | EvidenceBody::Check { .. }) => false,
             (2, EvidenceBody::CheckRun { .. }) => true,
             _ => return Err("unsupported evidence version".into()),
         };
@@ -247,9 +245,8 @@ impl Evidence {
     pub fn builder(&self) -> Result<EventBuilder, String> {
         self.validate()?;
         let version = match self.body {
-            EvidenceBody::Approval { .. } => 1,
+            EvidenceBody::Approval { .. } | EvidenceBody::Check { .. } => 1,
             EvidenceBody::CheckRun { .. } => 2,
-            EvidenceBody::Check { .. } => return Err("unsupported evidence version".into()),
         };
         let mut tags = vec![
             ("community", self.community.to_string()),
@@ -397,7 +394,6 @@ mod tests {
     #[test]
     fn check_runs_bind_exactly_one_context() {
         let keys = Keys::generate();
-        // A new version 1 check result has no run, so it is refused.
         let legacy = Evidence {
             body: EvidenceBody::Check {
                 name: "ci/test".into(),
@@ -405,7 +401,8 @@ mod tests {
             },
             ..subject()
         };
-        assert!(legacy.builder().is_err());
+        let event = legacy.builder().unwrap().sign_with_keys(&keys).unwrap();
+        assert_eq!(Evidence::parse(&event).unwrap(), legacy);
         let approval = subject().builder().unwrap().sign_with_keys(&keys).unwrap();
         let signed = |content: &str, extra: &[[&str; 2]]| {
             let tags = approval.tags.iter().cloned().chain(
@@ -426,7 +423,7 @@ mod tests {
             (
                 r#"{"version":1,"body":{"type":"check","name":"ci/test","passed":true}}"#
                     .to_string(),
-                vec![],
+                vec![["context", "commit"]],
             ),
             (
                 v2.replace("\"version\":2", "\"version\":1"),

@@ -10,6 +10,11 @@ mod credentials;
 mod desktop_provider;
 mod error;
 mod federated_identity;
+pub mod git_carrier;
+#[cfg(unix)]
+mod git_ci;
+#[cfg(unix)]
+mod git_launcher;
 mod help_tree;
 mod links;
 mod validate;
@@ -362,12 +367,23 @@ enum Cmd {
     /// Persona pack operations (local, no relay connection needed)
     #[command(subcommand)]
     Pack(PackCmd),
+    /// Run stock Git with a credential limited to one Buzz repository and
+    /// one operation (local; asks the Buzz desktop for the scoped handle)
+    #[cfg(unix)]
+    #[command(disable_help_flag = true)]
+    Git {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Credentials: pair this CLI with the running Buzz desktop
     #[command(subcommand)]
     Auth(AuthCmd),
     /// Community moderation — reports queue, bans, timeouts, audit trail
     #[command(subcommand)]
     Moderation(ModerationCmd),
+    /// Relay operator policy reads and data backfill controls. Signed with
+    /// this CLI's key.
+    Operator(commands::operator::OperatorCmd),
     /// Escape hatch: run any Nostr filter or publish any event with the CLI's own credentials
     #[command(subcommand)]
     Raw(RawCmd),
@@ -2965,6 +2981,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         return Err(commands::agents::retired_draft());
     }
     // Pack commands are local-only — no relay connection needed.
+    #[cfg(unix)]
+    if let Cmd::Git { args } = cli.command {
+        let code = git_launcher::run(args).await?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
     if let Cmd::Pack(ref sub) = cli.command {
         return match sub {
             PackCmd::Validate { path } => commands::pack::cmd_validate(path),
@@ -3025,7 +3049,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Cmd::Mem(sub) => commands::mem::dispatch(sub, &client).await,
         Cmd::Moderation(sub) => commands::moderation::dispatch(sub, &client, &cli.format).await,
         Cmd::Raw(sub) => commands::raw::dispatch(sub, &client).await,
+        Cmd::Operator(sub) => commands::operator::dispatch(sub, client.credentials()).await,
         Cmd::Pack(_) | Cmd::Auth(_) => unreachable!("handled above"),
+        #[cfg(unix)]
+        Cmd::Git { .. } => unreachable!("handled above"),
     }
 }
 
@@ -3332,7 +3359,7 @@ mod tests {
 
     #[test]
     fn command_inventory_is_stable() {
-        let expected_groups: Vec<&str> = vec![
+        let mut expected_groups: Vec<&str> = vec![
             "agents",
             "auth",
             "canvas",
@@ -3350,6 +3377,7 @@ mod tests {
             "messages",
             "moderation",
             "notes",
+            "operator",
             "pack",
             "patches",
             "pr",
@@ -3363,6 +3391,11 @@ mod tests {
             "users",
             "workflows",
         ];
+        // `buzz git` runs the Unix remote helper, so it exists only there.
+        if cfg!(unix) {
+            expected_groups.push("git");
+            expected_groups.sort();
+        }
 
         let cmd = Cli::command();
         let mut actual: Vec<String> = cmd
