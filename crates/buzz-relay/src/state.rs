@@ -2335,7 +2335,7 @@ impl AppState {
     /// Local-only restriction drop. See [`Self::invalidate_membership_local`].
     /// Fences every read in flight, so none refills a pre-write row.
     pub(crate) fn invalidate_restrictions_local(&self, community_id: CommunityId) {
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(community_id);
         self.restriction_cache
             .invalidate_if(move |(entry_community, _)| *entry_community == community_id);
     }
@@ -2349,6 +2349,17 @@ impl AppState {
     pub fn invalidate_membership(&self, tenant: &TenantContext, channel_id: Uuid, pubkey: &[u8]) {
         // Here, not in the local half: one pod's sweep covers the deployment.
         self.request_livekit_community_sweep(tenant.community());
+        self.invalidate_added_membership(tenant, channel_id, pubkey);
+    }
+
+    /// As [`Self::invalidate_membership`], after a write that can only add a
+    /// member. That ends no huddle seat, so it asks for no sweep.
+    pub(crate) fn invalidate_added_membership(
+        &self,
+        tenant: &TenantContext,
+        channel_id: Uuid,
+        pubkey: &[u8],
+    ) {
         self.invalidate_membership_local(tenant.community(), channel_id, pubkey);
         self.spawn_cache_invalidation(
             tenant,
@@ -2416,7 +2427,7 @@ impl AppState {
         community_id: CommunityId,
         channel_id: Uuid,
     ) {
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(community_id);
         self.channel_visibility_cache
             .invalidate(&(community_id, channel_id));
     }
@@ -2435,7 +2446,7 @@ impl AppState {
 
     /// Local-only channel-deleted drop. See [`invalidate_membership_local`].
     pub(crate) fn invalidate_channel_deleted_local(&self, community_id: CommunityId) {
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(community_id);
         self.membership_cache.invalidate_community(community_id);
         self.invalidate_all_accessible_channels_local(community_id);
         if let Err(error) = self
@@ -2477,7 +2488,7 @@ impl AppState {
             CacheInvalidation::CommunityHost { host } => {
                 self.tenant_host_cache.invalidate(&host);
                 self.community_active.invalidate(&community_id);
-                self.request_livekit_sweep();
+                self.request_livekit_community_sweep(community_id);
             }
             CacheInvalidation::Membership { channel_id, pubkey } => {
                 self.invalidate_membership_local(community_id, channel_id, &pubkey);
@@ -2503,7 +2514,7 @@ impl AppState {
     pub fn invalidate_community_host(&self, tenant: &TenantContext) {
         self.tenant_host_cache.invalidate(tenant.host());
         self.community_active.invalidate(&tenant.community());
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(tenant.community());
         self.spawn_cache_invalidation(
             tenant,
             CacheInvalidation::CommunityHost {
@@ -2527,7 +2538,7 @@ impl AppState {
         reason: &str,
         unowned_only: bool,
     ) -> usize {
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(community);
         self.conn_manager
             .disconnect_pubkey(community, pubkey, event_id, reason, unowned_only)
     }
@@ -2908,7 +2919,7 @@ impl AppState {
         community_id: CommunityId,
         archived_at: Option<DateTime<Utc>>,
     ) -> Result<Option<usize>, buzz_db::DbError> {
-        self.request_livekit_sweep();
+        self.request_livekit_community_sweep(community_id);
         self.tenant_host_cache.invalidate_community(community_id);
         // Before the sweep, so a socket registered after it reads afresh.
         self.community_active.invalidate(&community_id);

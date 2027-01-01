@@ -104,7 +104,7 @@ pub async fn set_community_membership_policy(
             }
             // Unconditional when closed, so a retry after a failed sweep converges.
             if policy.require_relay_membership {
-                state.request_livekit_sweep();
+                state.request_livekit_community_sweep(community);
                 state
                     .disconnect_non_members(community)
                     .await

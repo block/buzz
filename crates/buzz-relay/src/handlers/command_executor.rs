@@ -399,7 +399,7 @@ async fn announce_dm_additions(
         return;
     }
     for pk in added {
-        state.invalidate_membership(tenant, channel_id, pk);
+        state.invalidate_added_membership(tenant, channel_id, pk);
     }
     let actor_hex = hex::encode(actor);
     for pk in added {
@@ -454,7 +454,7 @@ async fn announce_dm_created(
     .increment(1);
 
     for pk in participants {
-        state.invalidate_membership(tenant, channel_id, pk);
+        state.invalidate_added_membership(tenant, channel_id, pk);
     }
 
     let participant_hexes: Vec<String> = participants.iter().map(hex::encode).collect();

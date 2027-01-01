@@ -263,6 +263,17 @@ async fn lease_script(
 #[cfg(test)]
 mod postgres_tests {
     use super::*;
+
+    async fn eventually(done: impl Fn() -> bool, why: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(why);
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
     async fn startup_exposes_only_probed_control_with_running_eviction() {
@@ -395,24 +406,15 @@ mod postgres_tests {
                 Err(ControlError::Denied) => panic!("a passing seat was denied"),
             }
         };
-        let until = |want: bool, why: &'static str| async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while mints() != want {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect(why);
-        };
         assert!(mints(), "a probed control mints");
         // Revocation stops being enforced while the process runs.
         mock.fail_probes
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        until(false, "a failing probe must stop mint").await;
+        eventually(|| !mints(), "a failing probe must stop mint").await;
         assert!(!mints(), "mint stays refused while the probe fails");
         mock.fail_probes
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        until(true, "a passing probe must restore mint").await;
+        eventually(mints, "a passing probe must restore mint").await;
         shutdown.cancel();
         worker.await.unwrap();
         mock.server.abort();
@@ -466,23 +468,23 @@ mod postgres_tests {
             .unwrap(),
             axum::http::StatusCode::NO_CONTENT
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if mock
-                    .removed
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(_, id)| id == "invalid")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("notification must bypass the other pod's tick lease");
-        // The same owned worker handles local and received authority-change hooks.
+        let removed = |who: &str| mock.removed.lock().unwrap().iter().any(|(_, id)| id == who);
+        eventually(|| removed("invalid"), "a webhook must bypass the lease").await;
+        // The same owned worker handles local and received authority-change hooks,
+        // each for its own community only.
+        mock.rooms.lock().unwrap().insert(
+            buzz_huddle_gate::room_name(
+                "buzz-http-test",
+                buzz_huddle_gate::Name::Main {
+                    community: 1,
+                    huddle: 1,
+                },
+            ),
+            vec![livekit_protocol::ParticipantInfo {
+                identity: "elsewhere".into(),
+                ..Default::default()
+            }],
+        );
         let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let tenant = buzz_core::TenantContext::resolved(community, "hooks.local");
         let room = buzz_huddle_gate::room_name(
@@ -521,23 +523,9 @@ mod postgres_tests {
                 }
                 _ => unreachable!(),
             }
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    if mock
-                        .removed
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|(_, id)| id == &who)
-                    {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("authority hook must request fresh eviction work");
+            eventually(|| removed(&who), "an authority change must ask for a sweep").await;
         }
+        assert!(!removed("elsewhere"), "a hook swept another community");
         shutdown.cancel();
         worker.await.unwrap();
         assert_eq!(
@@ -582,11 +570,12 @@ mod postgres_tests {
             acquire(&state.redis_pool, &key, "dead-pod", tick / 2).await,
             Ok(None)
         );
+        let started = tokio::time::Instant::now();
         let first = pod();
         tokio::time::sleep(tick / 4).await;
         assert_eq!(passes(), 0, "the dead pod's lease still stands");
-        tokio::time::sleep(tick / 2).await;
-        assert_eq!(passes(), 1, "the pass must not wait for the next tick");
+        eventually(|| passes() > 0, "the lease must be taken over").await;
+        assert!(started.elapsed() < tick, "it must not wait for a tick");
         let second = pod();
         tokio::time::sleep(tick * 3).await;
         let shared = passes();
@@ -714,13 +703,13 @@ mod postgres_tests {
         assert!(removed().is_empty(), "{:?}", removed());
         let tenant = buzz_core::TenantContext::resolved(here, "here.local");
         state.invalidate_membership(&tenant, channel, &[1; 32]);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        eventually(|| !removed().is_empty(), "a change here must sweep").await;
         assert_eq!(removed(), ["here"]);
         // A full request in the same batch is never narrowed.
         state.invalidate_membership(&tenant, channel, &[1; 32]);
         state.request_livekit_sweep();
-        tokio::time::sleep(TRIGGER_GAP + Duration::from_millis(500)).await;
-        assert!(removed().contains(&"elsewhere".into()), "{:?}", removed());
+        let everywhere = || removed().contains(&"elsewhere".into());
+        eventually(everywhere, "a full request must sweep every room").await;
         shutdown.cancel();
         worker.await.unwrap();
         assert_eq!(
@@ -769,25 +758,16 @@ mod postgres_tests {
             }],
         );
         let passes = || mock.removed.lock().unwrap().len();
-        let reaches = |want: usize| async move {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while passes() < want {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("a request must get its pass");
-        };
         let shutdown = CancellationToken::new();
         let worker = tokio::spawn(mock.control.clone().run(state.clone(), shutdown.clone()));
         mock.control.request_sweep(None);
-        reaches(1).await;
+        eventually(|| passes() == 1, "a request must get its pass").await;
         for _ in 0..25 {
             mock.control.request_sweep(None);
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(passes(), 1, "a burst must wait out the gap");
-        reaches(2).await;
+        eventually(|| passes() == 2, "a burst must get its pass").await;
         tokio::time::sleep(TRIGGER_GAP + Duration::from_millis(500)).await;
         assert_eq!(passes(), 2, "a burst must share one pass");
         shutdown.cancel();

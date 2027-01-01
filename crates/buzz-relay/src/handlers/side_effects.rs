@@ -3182,7 +3182,7 @@ async fn handle_create_group(
     };
 
     // Creator becomes owner — evict any stale negative membership lookup.
-    state.invalidate_membership(tenant, channel.id, &actor_bytes);
+    state.invalidate_added_membership(tenant, channel.id, &actor_bytes);
     // Open channels appear in everyone's accessible set; a private channel only
     // affects its initial members, whose entries the invalidations here drop.
     if visibility == buzz_db::channel::ChannelVisibility::Open {
@@ -3230,7 +3230,7 @@ async fn handle_create_group(
     };
     let group = channel_type == buzz_core::channel::ChannelType::Group;
     for member in members {
-        state.invalidate_membership(tenant, channel.id, &member);
+        state.invalidate_added_membership(tenant, channel.id, &member);
         if let Err(e) = emit_member_notice(
             tenant,
             state,
@@ -3447,7 +3447,7 @@ async fn announce_self_join(
     pubkey: &[u8],
     group: bool,
 ) -> anyhow::Result<()> {
-    state.invalidate_membership(tenant, channel_id, pubkey);
+    state.invalidate_added_membership(tenant, channel_id, pubkey);
 
     let actor_hex = hex::encode(pubkey);
     emit_member_notice(

@@ -297,7 +297,7 @@ impl ActionSink for RelayActionSink {
             // Refresh on every attempt: a prior attempt may have persisted the
             // channel but failed before publishing its discovery events.
             for participant in &participants {
-                state.invalidate_membership(&tenant, channel.id, participant);
+                state.invalidate_added_membership(&tenant, channel.id, participant);
             }
             emit_group_discovery_events(&tenant, &state, channel.id)
                 .await

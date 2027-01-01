@@ -342,16 +342,19 @@ The sweep runs `valid` on LiveKit participants and removes the invalid ones.
 It runs:
 
 - on a verified `participant_joined` webhook;
-- on a ban, NIP-FI disconnect, owner revoke or membership or role change
-  (the existing disconnect hooks);
+- on a change that can end a seat: a NIP-FI disconnect or revocation, a ban,
+  leaving the community, an owner revoke, a member removal or role change, a
+  channel visibility change or deletion, or a community policy change or archive;
 - on a jittered 30 s tick.
 
 A tick covers every `<prefix>:` room (`ListRooms`, `ListParticipants`), with
 eight concurrent operations, so its work scales with all rooms on the
-deployment. A webhook or a membership or role change covers only the rooms of
-its community, and only the pod that handled it sweeps. The other triggers cover
-every room on every pod. If that pod dies or cannot reach RoomService, the
-removal waits for the next tick.
+deployment. A NIP-FI disconnect or revocation does too. Every other trigger
+covers only the rooms of its community. A webhook, a member removal or a role
+change is swept by the pod that handled it; if that pod dies or cannot reach
+RoomService, the removal waits for the next tick. The rest are swept by every
+pod. A write that only adds a member, such as joining a huddle's chat, asks for
+no sweep, since it ends no seat.
 
 With Redis configured, the deployment runs one tick pass per interval. The pod
 that runs it keeps a lease until one interval after the pass began. If the pass
@@ -416,9 +419,10 @@ still use the removed audio path post a start before they connect, so without
 the tag they would leave an invitation nobody can accept. The relay refuses such
 a start, and any start while LiveKit is not configured or its revocation probe
 fails. Over HTTP the first two are `400`; a failed probe is `503` with
-`"sent": false`. All three mean nothing was written, so the app can archive the
-channel it made for the huddle. An end (`48103`) needs no tag and is accepted
-during an outage.
+`"sent": false`. All three mean this attempt wrote nothing, so the app can
+archive the channel it made for the huddle. An app that lost the reply to an
+earlier attempt must first check whether that start was written. An end
+(`48103`) needs no tag and is accepted during an outage.
 
 A join by a member of the parent channel adds them to a private huddle's
 channel, which gives them its chat. The relay does this before it answers, so it

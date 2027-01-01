@@ -302,7 +302,7 @@ pub(crate) async fn handle(
     if matches!(admission, MembershipAdmission::AutoAddRequired { .. }) {
         // Admission cached this key as a non-member. Drop that on every pod, or
         // the huddle's chat refuses the new member until the entry expires.
-        state.invalidate_membership(&principal.tenant, huddle, &actor);
+        state.invalidate_added_membership(&principal.tenant, huddle, &actor);
     }
     // A slow commit cannot release an already-expired bearer credential.
     recheck_fi(&state, &evidence)?;

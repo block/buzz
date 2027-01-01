@@ -331,9 +331,12 @@ async fn a_full_room_adds_no_member_and_a_join_is_visible_to_chat_at_once() {
     assert!(!f.member().await, "a refused join must add no member");
 
     cap(2);
+    let sweeps = || std::mem::take(&mut *f.mock.control.wanted.lock().unwrap());
+    sweeps();
     let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert!(f.member().await);
+    assert!(sweeps().is_empty(), "the join webhook asks, not the grant");
     // Admission cached "not a member" a moment ago; chat reads this cache.
     assert!(f
         .state
