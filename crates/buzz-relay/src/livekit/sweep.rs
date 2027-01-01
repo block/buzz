@@ -16,10 +16,29 @@ use uuid::Uuid;
 const CONCURRENCY: usize = 8;
 type Mains = HashMap<(String, String), Seat>;
 
+/// The community a room belongs to, if its name is canonical.
+pub(super) fn community(room: &Parsed) -> Option<u128> {
+    match room {
+        Parsed::Ours(Name::Main { community, .. } | Name::Side { community, .. }) => {
+            Some(*community)
+        }
+        Parsed::Foreign | Parsed::Malformed => None,
+    }
+}
+
 impl Control {
     /// Inspect owned rooms with bounded concurrency, evicting invalid seats.
     /// Foreign rooms are untouched; failures propagate after other evictions.
     pub async fn sweep(&self, state: &AppState) -> Result<(), ControlError> {
+        self.sweep_communities(state, &HashSet::from([None])).await
+    }
+
+    /// [`Self::sweep`], limited to the rooms of `wanted` unless it holds `None`.
+    pub(super) async fn sweep_communities(
+        &self,
+        state: &AppState,
+        wanted: &HashSet<Option<u128>>,
+    ) -> Result<(), ControlError> {
         let rooms = self.rooms.list_rooms(vec![]).await.map_err(|error| {
             tracing::warn!(
                 operation = "ListRooms",
@@ -34,7 +53,8 @@ impl Control {
             .into_iter()
             .filter_map(|room| {
                 let parsed = parse_room(&self.config.prefix, &room.name);
-                (!matches!(parsed, Parsed::Foreign)).then_some((room.name, parsed))
+                let asked = wanted.contains(&None) || wanted.contains(&community(&parsed));
+                (asked && !matches!(parsed, Parsed::Foreign)).then_some((room.name, parsed))
             })
             .collect();
         self.emit(HuddleAction::Pass {

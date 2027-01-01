@@ -46,6 +46,8 @@ pub struct Control {
     pub(super) config: LiveKitConfig,
     pub(super) rooms: RoomClient,
     pub(super) wake: tokio::sync::Notify,
+    /// Communities the next triggered pass must cover. `None` is every room.
+    pub(super) wanted: std::sync::Mutex<std::collections::HashSet<Option<u128>>>,
     /// The latest revocation probe passed. Mint refuses while it is false.
     revocable: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -74,6 +76,7 @@ impl Control {
             config,
             rooms,
             wake: tokio::sync::Notify::new(),
+            wanted: Default::default(),
             revocable: true.into(),
             #[cfg(test)]
             unavailable_main: std::sync::Mutex::new(None),
@@ -113,6 +116,26 @@ impl Control {
             .load(std::sync::atomic::Ordering::SeqCst)
             .then_some(())
             .ok_or(ControlError::Unavailable)
+    }
+
+    /// Whether LiveKit would refuse this huddle's main room another seat.
+    pub(super) async fn full(&self, community: u128, huddle: u128) -> Result<bool, ControlError> {
+        let name = room_name(&self.config.prefix, Name::Main { community, huddle });
+        let rooms = self
+            .rooms
+            .list_rooms(vec![name.clone()])
+            .await
+            .map_err(|_| ControlError::Unavailable)?;
+        let Some(room) = rooms.into_iter().find(|room| room.name == name) else {
+            return Ok(false);
+        };
+        // `num_participants` can lag a join, so count the seats themselves.
+        let seats = self
+            .rooms
+            .list_participants(&name)
+            .await
+            .map_err(|_| ControlError::Unavailable)?;
+        Ok(room.max_participants > 0 && seats.len() >= room.max_participants as usize)
     }
 
     /// Remove with an explicit future cutoff in seconds, regardless of sweep rate.

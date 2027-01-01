@@ -304,6 +304,119 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
 /// behind the 503.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
+async fn a_full_room_adds_no_member_and_a_join_is_visible_to_chat_at_once() {
+    let f = Fixture::new().await;
+    f.role(f.parent, &f.actor, Some("member")).await;
+    let room = buzz_huddle_gate::room_name(
+        "buzz-http-test",
+        buzz_huddle_gate::Name::Main {
+            community: f.community.as_uuid().as_u128(),
+            huddle: f.child.as_u128(),
+        },
+    );
+    f.mock.rooms.lock().unwrap().insert(
+        room,
+        vec![livekit_protocol::ParticipantInfo {
+            identity: "seated".into(),
+            ..Default::default()
+        }],
+    );
+    let cap = |seats| {
+        f.mock
+            .cap
+            .store(seats, std::sync::atomic::Ordering::Relaxed)
+    };
+    cap(1);
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(response["error"]["code"], "huddle_full");
+    assert!(!f.member().await, "a refused join must add no member");
+
+    cap(2);
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(f.member().await);
+    // Admission cached "not a member" a moment ago; chat reads this cache.
+    assert!(f
+        .state
+        .is_member_cached(f.community, f.child, &f.actor.public_key().to_bytes())
+        .await
+        .unwrap());
+
+    // Someone who is already a member gains nothing here, so LiveKit decides.
+    cap(1);
+    let (status, response) = f.join(f.child, Some(f.parent), &f.actor, None).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+}
+
+/// An invitation nobody can accept must not be posted.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_start_is_refused_unless_someone_could_join() {
+    let f = Fixture::new().await;
+    let post = |state: &crate::state::AppState, kind: u16, media: bool| {
+        let mut tags = vec![nostr::Tag::parse(["h", &f.parent.to_string()]).unwrap()];
+        if media {
+            tags.push(nostr::Tag::parse(["media", "livekit"]).unwrap());
+        }
+        let content = json!({"ephemeral_channel_id":f.child.to_string()}).to_string();
+        let event = nostr::EventBuilder::new(nostr::Kind::Custom(kind), content)
+            .tags(tags)
+            .sign_with_keys(&f.creator)
+            .unwrap();
+        let body = serde_json::to_vec(&event).unwrap();
+        let signed = proof(&f.creator, &f.host, "/events", &body);
+        let state = Arc::new(state.clone());
+        let host = f.host.clone();
+        async move { request_with_tag(state, &host, "/events", &signed, &body, None).await }
+    };
+    let mut state = (*f.state).clone();
+    Arc::make_mut(&mut state.config).ephemeral_ttl_override = Some(600);
+    Arc::make_mut(&mut state.config).livekit = None;
+    let (status, body) = post(&state, 48100, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "invalid: Huddles are not available on this relay"
+    );
+
+    Arc::make_mut(&mut state.config).livekit = Some(f.mock.control.config.clone());
+    let (status, body) = post(&state, 48100, false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid: update Buzz to start a Huddle");
+
+    f.mock
+        .fail_probes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(f.mock.control.reprobe().await.is_err());
+    let (status, body) = post(&state, 48100, true).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(
+        body,
+        json!({"error":"error: Huddles are unavailable right now, try again","sent":false})
+    );
+    // An outage must not keep a huddle open.
+    let (status, body) = post(&state, 48103, false).await;
+    assert_eq!(
+        (status, &body["accepted"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+
+    f.mock
+        .fail_probes
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    f.mock.control.reprobe().await.unwrap();
+    let (status, body) = post(&state, 48100, true).await;
+    assert_eq!(
+        (status, &body["accepted"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
 async fn http_join_without_revocation_adds_no_member() {
     let f = Fixture::new().await;
     f.role(f.parent, &f.actor, Some("member")).await;

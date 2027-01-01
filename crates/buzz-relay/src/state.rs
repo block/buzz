@@ -2347,6 +2347,8 @@ impl AppState {
     /// publish is spawned, not awaited: the local drop is already done, and a
     /// dropped publish is backstopped by the REQ denial-path DB confirmation.
     pub fn invalidate_membership(&self, tenant: &TenantContext, channel_id: Uuid, pubkey: &[u8]) {
+        // Here, not in the local half: one pod's sweep covers the deployment.
+        self.request_livekit_community_sweep(tenant.community());
         self.invalidate_membership_local(tenant.community(), channel_id, pubkey);
         self.spawn_cache_invalidation(
             tenant,
@@ -2365,7 +2367,6 @@ impl AppState {
         _channel_id: Uuid,
         pubkey: &[u8],
     ) {
-        self.request_livekit_sweep();
         self.membership_cache.invalidate(community_id, pubkey);
         let key = (community_id, pubkey.to_vec());
         self.member_channels_loads

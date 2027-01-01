@@ -171,7 +171,8 @@ pub enum HuddleAction {
         /// What `decide` was given.
         decision: Decision,
     },
-    /// A sweep began: every non-foreign room `ListRooms` returned.
+    /// A sweep began: every non-foreign room `ListRooms` returned, or only
+    /// those of the communities a trigger named.
     Pass {
         /// Unique per pass.
         pass: String,

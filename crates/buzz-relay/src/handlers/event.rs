@@ -1175,6 +1175,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
             let (message, reason) = match e.into_legacy() {
                 // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
                 IngestError::Internal(_)
+                | IngestError::Unavailable(_)
                 | IngestError::Migration(_)
                 | IngestError::Ban { .. }
                 | IngestError::NipFiDenied(_) => (
@@ -1317,7 +1318,9 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                     IngestError::Rejected(message) => (message, "invalid"),
                     IngestError::CanvasConflict(message) => (message, "invalid"),
                     IngestError::AuthFailed(message) => (message, "auth"),
-                    IngestError::Internal(message) => (message, "error"),
+                    IngestError::Internal(message) | IngestError::Unavailable(message) => {
+                        (message, "error")
+                    }
                     IngestError::Migration(refusal) => (refusal.message(), "rate-limited"),
                     // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
                     IngestError::Ban { .. } | IngestError::NipFiDenied(_) => {
@@ -1433,6 +1436,7 @@ pub async fn handle_event(event: Event, conn: Arc<ConnectionState>, state: Arc<A
                 IngestError::Rejected(m) => (m.clone(), "invalid"),
                 IngestError::CanvasConflict(m) => (m.clone(), "invalid"),
                 IngestError::AuthFailed(m) => (m.clone(), "auth"),
+                IngestError::Unavailable(m) => (m.clone(), "error"),
                 IngestError::Migration(refusal) => (refusal.message(), "rate-limited"),
                 // `into_legacy` never returns `Ban` or `NipFiDenied`; fail closed here.
                 IngestError::Internal(_)
@@ -1855,6 +1859,7 @@ async fn handle_agent_observer_event(
                 // Admission refusals that cannot reach the observer handler fail closed.
                 IngestError::Ban { .. }
                 | IngestError::NipFiDenied(_)
+                | IngestError::Unavailable(_)
                 | IngestError::Migration(_) => ("error", "error: internal error".to_string()),
             };
             reject(reason);

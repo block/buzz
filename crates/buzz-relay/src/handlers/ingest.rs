@@ -79,6 +79,18 @@ fn expected_huddle_backing_ttl(ephemeral_ttl_override: Option<i32>) -> i32 {
     ephemeral_ttl_override.unwrap_or(3600)
 }
 
+/// Apps that still use the removed audio path announce a huddle before they
+/// fail to connect, which would leave an invitation nobody can accept. This tag
+/// is how a Start shows that its app can join over LiveKit.
+fn starts_livekit_huddle(event: &Event) -> bool {
+    let mut media = event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|tag| tag.first().is_some_and(|name| name == "media"));
+    media.next().is_some_and(|tag| tag == ["media", "livekit"]) && media.next().is_none()
+}
+
 async fn validate_huddle_lifecycle_event(
     tenant: &TenantContext,
     state: &AppState,
@@ -87,6 +99,23 @@ async fn validate_huddle_lifecycle_event(
 ) -> Result<(), IngestError> {
     if kind != KIND_HUDDLE_STARTED && kind != KIND_HUDDLE_ENDED {
         return Ok(());
+    }
+    if kind == KIND_HUDDLE_STARTED {
+        if !starts_livekit_huddle(event) {
+            return Err(IngestError::Rejected(
+                "invalid: update Buzz to start a Huddle".into(),
+            ));
+        }
+        if state.config.livekit.is_none() {
+            return Err(IngestError::Rejected(
+                "invalid: Huddles are not available on this relay".into(),
+            ));
+        }
+        if !state.livekit_ready() {
+            return Err(IngestError::Unavailable(
+                "error: Huddles are unavailable right now, try again".into(),
+            ));
+        }
     }
 
     let backing_channel_id = huddle_backing_channel_id(event)?;
@@ -521,6 +550,10 @@ pub enum IngestError {
     AuthFailed(String),
     /// Server error — WS: OK false, HTTP: 500.
     Internal(String),
+    /// A dependency is down and nothing was written, so a client may undo its
+    /// own setup or try again. The text reaches the client — WS: OK false,
+    /// HTTP: 503 with `sent: false`.
+    Unavailable(String),
     /// Shared migration admission refusal. HTTP returns 429 or 503 with Retry-After.
     Migration(crate::admission::migration::Refusal),
     /// A durable community-ban refusal, or the failed lookup that decides
@@ -548,6 +581,7 @@ impl buzz_db::error::DatastoreSpanError for IngestError {
             Self::CanvasConflict(_) => "ingest_canvas_conflict",
             Self::AuthFailed(_) => "ingest_auth_failed",
             Self::Internal(_) => "ingest_internal",
+            Self::Unavailable(_) => "ingest_unavailable",
             Self::Migration(_) => "ingest_migration",
             Self::Ban { .. } => "ingest_ban",
             Self::NipFiDenied(_) => "ingest_nip_fi_denied",
@@ -5059,6 +5093,28 @@ mod postgres_tests {
     fn huddle_backing_ttl_honors_the_ephemeral_override() {
         assert_eq!(expected_huddle_backing_ttl(None), 3600);
         assert_eq!(expected_huddle_backing_ttl(Some(60)), 60);
+    }
+
+    #[test]
+    fn huddle_start_needs_exactly_one_livekit_media_tag() {
+        let starts = |tags: &[&[&str]]| {
+            let event = EventBuilder::new(Kind::Custom(KIND_HUDDLE_STARTED as u16), "{}")
+                .tags(
+                    tags.iter()
+                        .map(|tag| nostr::Tag::parse(tag.iter().copied()).expect("tag")),
+                )
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign Huddle event");
+            starts_livekit_huddle(&event)
+        };
+        let livekit: &[&str] = &["media", "livekit"];
+        assert!(starts(&[&["h", "parent"], livekit]));
+        assert!(!starts(&[&["h", "parent"]]), "a released app sends no tag");
+        assert!(!starts(&[&["media", "mesh"]]));
+        assert!(!starts(&[&["media"]]));
+        assert!(!starts(&[&["media", "livekit", "extra"]]));
+        assert!(!starts(&[livekit, &["media", "mesh"]]));
+        assert!(!starts(&[livekit, livekit]));
     }
 
     #[test]

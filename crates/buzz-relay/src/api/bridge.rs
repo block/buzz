@@ -1769,6 +1769,12 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
+        Err(IngestError::Unavailable(msg)) => {
+            crate::handlers::ingest::reject_with_transport("http", "error");
+            SubmitOutcome::Err {
+                response: unavailable_before_write(&msg),
+            }
+        }
         Err(IngestError::Internal(msg)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
             let e = internal_error(&msg);
@@ -1779,18 +1785,23 @@ async fn submit_event_authed(
     }
 }
 
+/// A 503 that is definitive: publishers treat other HTTP 503s as ambiguous, so
+/// this one says the event was not applied.
+fn unavailable_before_write(message: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": message, "sent": false})),
+    )
+        .into_response()
+}
+
 fn migration_refusal_response(refusal: crate::admission::migration::Refusal) -> Response {
     use crate::admission::migration::Refusal;
 
     let message = refusal.message();
     let mut response = match refusal {
-        // Admission always runs before event application. Make the refusal
-        // definitive for publishers that treat other HTTP 503s as ambiguous.
-        Refusal::Unavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": message, "sent": false})),
-        )
-            .into_response(),
+        // Admission always runs before event application.
+        Refusal::Unavailable => unavailable_before_write(&message),
         Refusal::Throttled(_) | Refusal::Paused => {
             api_error(StatusCode::TOO_MANY_REQUESTS, &message).into_response()
         }

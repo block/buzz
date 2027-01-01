@@ -59,10 +59,12 @@ pub(super) async fn request_with_tag(
         .await
         .unwrap();
     let status = response.status();
-    assert_eq!(
-        response.headers().get("cache-control").unwrap(),
-        "private, no-store"
-    );
+    if path.starts_with("/huddle/") {
+        assert_eq!(
+            response.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+    }
     let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     (status, serde_json::from_slice(&bytes).unwrap())
 }

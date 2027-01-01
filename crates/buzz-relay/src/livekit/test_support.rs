@@ -22,6 +22,8 @@ pub(super) struct Mock {
     pub fail_rooms: Arc<std::sync::atomic::AtomicBool>,
     pub fail_probes: Arc<std::sync::atomic::AtomicBool>,
     pub fail_lists: Arc<Mutex<HashSet<String>>>,
+    /// Every room's `max_participants`; 0 is no cap.
+    pub cap: Arc<std::sync::atomic::AtomicU32>,
     /// One-shot listings, served before `rooms`: a room read before a change.
     pub stale_lists: Arc<Mutex<HashMap<String, Vec<ParticipantInfo>>>>,
     /// One-shot: after a current (not stale) listing of this room, replace
@@ -78,6 +80,8 @@ impl Mock {
         let replace = replace_after_list.clone();
         let fail_rooms = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let room_failure = fail_rooms.clone();
+        let cap = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let room_cap = cap.clone();
         let fail_removals = Arc::new(Mutex::new(HashSet::<(String, String)>::new()));
         let removal_failures = fail_removals.clone();
         let fail_probes = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -113,6 +117,8 @@ impl Mock {
                                         .cloned()
                                         .unwrap_or_else(|| format!("RM_{name}")),
                                     name,
+                                    max_participants: room_cap
+                                        .load(std::sync::atomic::Ordering::Relaxed),
                                     ..Default::default()
                                 })
                                 .collect();
@@ -312,6 +318,7 @@ impl Mock {
             fail_updates,
             fail_removals,
             fail_lists,
+            cap,
             stale_lists,
             change_after_list,
             sids,

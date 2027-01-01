@@ -91,6 +91,7 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     state.nip_fi_deny_map = Some(deny_map());
     let mock = Mock::configured(super::test_support::TestConfig {
         lease: std::time::Duration::from_secs(120),
+        tick: std::time::Duration::from_secs(1),
         ..Default::default()
     })
     .await;
@@ -1272,8 +1273,8 @@ async fn sweep_requires_exact_main_dependencies_and_owner_fi_authority() {
     mock.fail_removals.lock().unwrap().clear();
     mock.control.sweep(&state).await.unwrap();
     assert_eq!(removals(&mock), all, "restore still fails closed");
-    // The real periodic runner reaches this same production eviction path and
-    // releases its coordination lease on graceful shutdown.
+    // The real periodic runner reaches this same production eviction path. Its
+    // first pass may wait out the tick the earlier runner completed.
     state.nip_fi_deny_map = Some(deny_map());
     let mut expired = agent_main.clone();
     expired

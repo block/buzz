@@ -558,13 +558,14 @@ jobs:
         run: |
           # The LiveKit fixture uses 127.0.0.1; the general suite uses localhost.
           ./scripts/seed-local-community.sh
-          cargo test --locked -p buzz-test-client --test e2e_livekit -- \
-            --ignored --exact --nocapture \
-            relay_mints_only_the_contract_grant_to_members \
-            only_the_owner_publishes_in_a_side_room_and_only_a_microphone \
-            leave_revokes_exactly_that_admission 2>&1 | tee "$RUNNER_TEMP/livekit-wire.log"
-          # libtest exits successfully when a requested name stops matching.
-          grep -Fxq 'running 3 tests' "$RUNNER_TEMP/livekit-wire.log"
+          cargo nextest run \
+            --archive-file target/ci/test-archive.tar.zst \
+            -E 'binary(e2e_livekit) & (test(=relay_mints_only_the_contract_grant_to_members) | test(=only_the_owner_publishes_in_a_side_room_and_only_a_microphone) | test(=leave_revokes_exactly_that_admission))' \
+            --run-ignored ignored-only \
+            --no-fail-fast \
+            --color never 2>&1 | tee "$RUNNER_TEMP/livekit-wire.log"
+          # nextest exits successfully when one of several names stops matching.
+          grep -Fq '3 tests run: 3 passed' "$RUNNER_TEMP/livekit-wire.log"
       - name: Relay E2E tests
         run: |
           cargo nextest run \

@@ -1,5 +1,8 @@
 //! Signed notifications are triggers; only current presence and Buzz grant authority.
-use super::{sweep::main_seat, Control, ControlError};
+use super::{
+    sweep::{community, main_seat},
+    Control, ControlError,
+};
 use crate::state::AppState;
 use axum::{
     body::Bytes,
@@ -48,15 +51,13 @@ pub(crate) async fn handle(
     let Some(room) = event.room else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    if matches!(
-        parse_room(&control.config.prefix, &room.name),
-        Parsed::Foreign
-    ) {
+    let parsed = parse_room(&control.config.prefix, &room.name);
+    if matches!(parsed, Parsed::Foreign) {
         return Ok(StatusCode::NO_CONTENT);
     }
     match event.event.as_str() {
         "participant_joined" => {
-            control.request_sweep();
+            control.request_sweep(community(&parsed));
             if let Some(participant) = event.participant {
                 control
                     .hint_owner(&state, &room.name, &participant.identity, &participant.sid)
@@ -64,7 +65,7 @@ pub(crate) async fn handle(
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             }
         }
-        "participant_left" | "room_finished" => control.request_sweep(),
+        "participant_left" | "room_finished" => control.request_sweep(community(&parsed)),
         _ => {}
     }
     Ok(StatusCode::NO_CONTENT)
@@ -72,7 +73,12 @@ pub(crate) async fn handle(
 
 impl Control {
     /// Coalesce triggers into the existing owned worker; no task per webhook.
-    pub(crate) fn request_sweep(&self) {
+    /// `None` asks for every room.
+    pub(crate) fn request_sweep(&self, community: Option<u128>) {
+        self.wanted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(community);
         self.wake.notify_one();
     }
 

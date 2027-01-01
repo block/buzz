@@ -1890,6 +1890,7 @@ mod postgres_tests {
             }
             Err(IngestError::AuthFailed(message)) => panic!("unexpected auth failure: {message}"),
             Err(IngestError::Internal(message)) => panic!("unexpected internal failure: {message}"),
+            Err(IngestError::Unavailable(message)) => panic!("unexpected outage: {message}"),
             Err(IngestError::Migration(refusal)) => {
                 panic!("unexpected migration refusal: {refusal:?}")
             }

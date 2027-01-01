@@ -203,6 +203,16 @@ pub(crate) async fn handle(
     } else {
         None
     };
+    // LiveKit refuses a seat past the cap only after this relay has answered.
+    // Ask first, so someone who can't join doesn't become a member.
+    if matches!(admission, MembershipAdmission::AutoAddRequired { .. })
+        && control
+            .full(party.community, huddle.as_u128())
+            .await
+            .map_err(control_error)?
+    {
+        return Err(Error::new(StatusCode::CONFLICT, "huddle_full"));
+    }
     // Shared HTTP admission may persist an owner link. Finish that precheck
     // before taking channel locks or retaining a pooled connection.
     auth::recheck(&state, &headers, &principal).await?;
@@ -289,6 +299,11 @@ pub(crate) async fn handle(
     }
     let _permit = gate.acquire_effect().await.map_err(|_| denied())?;
     tx.commit().await.map_err(|_| Error::unavailable())?;
+    if matches!(admission, MembershipAdmission::AutoAddRequired { .. }) {
+        // Admission cached this key as a non-member. Drop that on every pod, or
+        // the huddle's chat refuses the new member until the entry expires.
+        state.invalidate_membership(&principal.tenant, huddle, &actor);
+    }
     // A slow commit cannot release an already-expired bearer credential.
     recheck_fi(&state, &evidence)?;
     if let Some(mut plan) = renewal {

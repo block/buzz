@@ -346,13 +346,20 @@ It runs:
   (the existing disconnect hooks);
 - on a jittered 30 s tick.
 
-Every trigger runs a full pass over every `<prefix>:` room (`ListRooms`,
-`ListParticipants`), with eight concurrent operations. Total work scales with
-all rooms on the deployment. With Redis configured, one pod at a time holds
-the periodic tick through a short `SET NX EX` lease; each pass is idempotent.
-Each pod leaves at least 2 s between the end of a triggered pass and the start
-of its next one. Triggers during that gap share the next pass, so a busy
-deployment does not run full passes back to back.
+A tick covers every `<prefix>:` room (`ListRooms`, `ListParticipants`), with
+eight concurrent operations, so its work scales with all rooms on the
+deployment. A webhook or a membership or role change covers only the rooms of
+its community, and only the pod that handled it sweeps. The other triggers cover
+every room on every pod. If that pod dies or cannot reach RoomService, the
+removal waits for the next tick.
+
+With Redis configured, the deployment runs one tick pass per interval. The pod
+that runs it keeps a lease until one interval after the pass began, and gives it
+up early if the pass fails. A pod that finds the lease taken tries again when it
+runs out, so a pod that dies holding it delays the next pass by at most one
+interval. Each pass is idempotent. Each pod leaves at least 2 s between the end
+of a triggered pass and the start of its next one. Triggers during that gap
+share the next pass, so a busy deployment does not run full passes back to back.
 
 A NIP-FI disconnect closes sessions even when its `until` has already passed,
 and then it leaves no deny for a later pass to read. So each pod also remembers
@@ -399,6 +406,27 @@ It reports only a currently valid main participant, uses the LiveKit room SID
 as `generation`, and returns unavailable on RoomService errors rather than
 falling back to legacy media state. Join authority never comes from either.
 
+### Starting and joining
+
+A start (`48100`) must carry exactly one `["media","livekit"]` tag. Apps that
+still use the removed audio path post a start before they connect, so without
+the tag they would leave an invitation nobody can accept. The relay refuses such
+a start, and any start while LiveKit is not configured or its revocation probe
+fails. Over HTTP the first two are `400`; a failed probe is `503` with
+`"sent": false`. All three mean nothing was written, so the app can archive the
+channel it made for the huddle. An end (`48103`) needs no tag and is accepted
+during an outage.
+
+A join by a member of the parent channel adds them to a private huddle's
+channel, which gives them its chat. The relay does this before it answers, so it
+first asks LiveKit whether the room is full and refuses with `409 huddle_full`.
+Someone who is already a member still gets a grant, and LiveKit refuses them.
+Two limits remain. People racing for the last seat can both become members, and
+so can someone who gets a grant and never connects. They gain nothing that
+joining for a moment would not give, but `48101` and the participant list never
+name them: **neither shows everyone who can read a huddle's chat**; the
+channel's member list does.
+
 ## Configuration
 
 | Variable | Meaning |
@@ -416,7 +444,7 @@ same in production):
 | LiveKit setting | Value | Why |
 |---|---|---|
 | `token_revocation.enabled` | `true` | Load-bearing; see [Revocation](#revocation). The relay's startup probe refuses to enable huddles without it. |
-| `room.max_participants` | `25` | Caps seats per room. Every main-room `join` creates a new admission (side grants reuse it), so without a cap one member could open unbounded seats. It applies to every room, side rooms included, but a side room holds only its agent and its owner's admissions. Buzz agents count toward it, because their tokens never set LiveKit's agent kind. A join past the cap is refused by LiveKit, not the relay, as HTTP 500 on the signal upgrade (`room has exceeded its max participants`), so clients see a failed connect, not a `403`. |
+| `room.max_participants` | `25` | Caps seats per room. Every main-room `join` creates a new admission (side grants reuse it), so without a cap one member could open unbounded seats. It applies to every room, side rooms included, but a side room holds only its agent and its owner's admissions. Buzz agents count toward it, because their tokens never set LiveKit's agent kind. A join past the cap is refused by LiveKit, not the relay, as HTTP 500 on the signal upgrade (`room has exceeded its max participants`), so clients see a failed connect, not a `403`. The exception is a join that would also add the caller to the huddle's channel: see [Starting and joining](#starting-and-joining). |
 | `room.auto_create` | `true` (LiveKit's default) | Kept. LiveKit can admit a previously issued, still-valid token into an auto-created room. Token possession alone does not determine room lifetime, and authority never depends on it: the sweep revalidates that seat as it would in any room, and removes it once it can establish the loss of authority and complete the removal. Deferrals on unavailable reads and failed removal RPCs carry over to later passes, as for any seat. Turning it off would add a `CreateRoom` call to every main and side join, and it would still allow a join into a room that is empty but not yet closed. It would not remove the room-recreation race in [the sweep](#the-sweep), because the relay would recreate the room itself. |
 
 The executable probes LiveKit before enabling huddle requests and starts the
