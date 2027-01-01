@@ -22,6 +22,8 @@
 //!
 //! The repository's `git_repo_names.manifest` is the committed state; the
 //! object-store pointer is a cache written after commit.
+use std::collections::BTreeMap;
+
 use crate::{CommunityTx, Db, Result};
 use buzz_core::governance::{GrantAction, RepoCoordinate};
 use buzz_core::CommunityId;
@@ -699,7 +701,7 @@ const INTRODUCERS_SQL: &str = "WITH RECURSIVE attribution(key) AS (
         unnest(ARRAY[a.actor_pubkey,decode(a.detail->>'for','hex')]) AS seed
     WHERE a.community_id=$1 AND a.object_id=$2 AND a.action='git_landed' AND a.detail->>'kind'='push'
       AND seed IS NOT NULL
-      AND ($3::text[] IS NULL OR NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])
+      AND (NOT (a.detail ? 'brought') OR (a.detail->'brought') ?| $3::text[])
     UNION
     SELECT u.agent_owner_pubkey FROM attribution a JOIN users u
         ON u.community_id=$1 AND u.pubkey=a.key WHERE u.agent_owner_pubkey IS NOT NULL
@@ -707,12 +709,11 @@ const INTRODUCERS_SQL: &str = "WITH RECURSIVE attribution(key) AS (
 
 /// All principals who brought any of these commits on any ref. For legacy
 /// push receipts without commit lists, conservatively exclude that pusher.
-/// Without a complete commit list, exclude every prior pusher.
 /// Resolve later ownership registrations under the land's admission fence.
 pub async fn introducers(
     tx: &mut CommunityTx,
     repo: &RepoCoordinate,
-    commits: Option<&[String]>,
+    commits: &[String],
 ) -> Result<Vec<String>> {
     // UNION over keys visits a shared ancestor or a historical cycle just once.
     Ok(sqlx::query_scalar(INTRODUCERS_SQL)
@@ -721,6 +722,39 @@ pub async fn introducers(
         .bind(commits)
         .fetch_all(tx.conn())
         .await?)
+}
+
+/// Each key and every owner recorded above it, each with its recorded
+/// owner. A cycle is visited once.
+const OWNER_EDGES_SQL: &str = "WITH RECURSIVE closure(key) AS (
+    SELECT unnest($2::bytea[])
+    UNION
+    SELECT u.agent_owner_pubkey FROM closure c JOIN users u
+        ON u.community_id=$1 AND u.pubkey=c.key WHERE u.agent_owner_pubkey IS NOT NULL
+) SELECT encode(c.key,'hex'), encode(u.agent_owner_pubkey,'hex') FROM closure c
+    LEFT JOIN users u ON u.community_id=$1 AND u.pubkey=c.key";
+
+/// `keys` (hex) and every owner recorded above them, each mapped to its
+/// recorded owner (`None` for none), read in the land's transaction so an
+/// ownership registered since a commit was signed counts.
+pub async fn owner_edges(
+    tx: &mut CommunityTx,
+    keys: &[String],
+) -> Result<BTreeMap<String, Option<String>>> {
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let keys = keys
+        .iter()
+        .map(hex::decode)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| crate::DbError::InvalidData("invalid signer key".into()))?;
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(OWNER_EDGES_SQL)
+        .bind(tx.community().as_uuid())
+        .bind(&keys)
+        .fetch_all(tx.conn())
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Authority and committed state of a pinned, ungoverned repository from one

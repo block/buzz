@@ -156,6 +156,7 @@ requirement must then pass:
 | `{"type":"fresh_target","required":true\|false}` | Whether approvals must have seen the current tip. Strict when absent; at most one per rule |
 | `{"type":"check","name":"<check>","context":"commit\|target\|merge","producer":"<key>"}` | A current run of that check passed, from the producers below. `context` defaults to `commit`; `producer` is optional |
 | `{"type":"codeowners"}` | Reserved |
+| `{"type":"signed_commits"}` | Every commit the update brings to the ref carries a valid [NIP-GS](NIP-GS.md) signature, by any key |
 
 Limits: at most 128 rules, each with 1-32 patterns and 1-32 requirements,
 and unique `id`s. `labels` on a rule selects repositories by label and is
@@ -176,6 +177,22 @@ floor's schema.
 `codeowners` and a `review` with a non-null `group` parse, but a relay that
 cannot evaluate them MUST reject a new command naming them. A stored document
 that names one denies the refs it covers.
+
+For `signed_commits`, the commits an update brings are `new ^old`: when a ref
+is created, every commit reachable from its new tip. A tag that resolves to a
+blob or tree brings no commits and satisfies this requirement. Only a NIP-GS commit
+signature satisfies it; an OpenPGP, SSH or X.509 signature does not, and a
+NIP-GS owner attestation neither satisfies nor alters it. It proves each
+commit is intact under some key, not that the key belongs to a member. A relay
+that cannot list or read every such commit MUST refuse the update. A relay
+MAY bound how many commits it reads per update. Under this rule, the relay
+MUST refuse a new matching ref if its tip reaches any unsigned commit.
+Unsigned history unreachable from that tip does not affect the new ref.
+
+A verified signer is the author of what it signed. Wherever approvals must be
+independent, an approval by a signer of a commit the update brings, or by an
+owner the relay has recorded for that signer, does not count. A relay that
+cannot list or read every such commit counts no approval for that update.
 
 ## Governance state (`kind:39010`)
 

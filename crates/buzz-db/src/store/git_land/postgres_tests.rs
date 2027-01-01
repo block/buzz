@@ -918,7 +918,7 @@ async fn introducers_read_only_this_repositorys_receipts() {
     let mut tx = f.tx().await;
     let commits = vec!["c".to_owned()];
     assert_eq!(
-        introducers(&mut tx, &f.repo, Some(&commits))
+        introducers(&mut tx, &f.repo, &commits)
             .await
             .expect("introducers"),
         vec![alice.clone()]
@@ -928,7 +928,7 @@ async fn introducers_read_only_this_repositorys_receipts() {
     let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(explain.as_str()))
         .bind(f.community.as_uuid())
         .bind(f.repo.to_string())
-        .bind(Some(&commits))
+        .bind(&commits)
         .fetch_one(tx.conn())
         .await
         .expect("explain");
@@ -1178,7 +1178,7 @@ async fn historical_git_attribution_resolves_the_controlling_person() {
         .await
         .unwrap();
         let mut tx = f.tx().await;
-        assert!(introducers(&mut tx, &f.repo, None)
+        assert!(introducers(&mut tx, &f.repo, &["a".repeat(40)])
             .await
             .unwrap()
             .contains(&hex::encode(person)));
@@ -1251,7 +1251,9 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
         .execute(tx.conn())
         .await
         .unwrap();
-    let excluded = introducers(&mut tx, &f.repo, None).await.unwrap();
+    let excluded = introducers(&mut tx, &f.repo, &["a".repeat(40)])
+        .await
+        .unwrap();
     assert!(excluded.contains(&root));
     assert!(!excluded.contains(&independent));
     sqlx::query("INSERT INTO users (community_id,pubkey,agent_owner_pubkey) VALUES ($1,$2,$3)")
@@ -1267,4 +1269,62 @@ async fn git_controller_bounds_depth_and_rejects_cycles() {
             .unwrap(),
         Err("agent ownership chain is cyclic or longer than 16 edges")
     );
+}
+
+/// `owner_edges` returns each key and every owner recorded above it, each
+/// with its own recorded owner: a chain ends at an unowned key, a cycle is
+/// visited once, and another community's ownership adds no edge.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owner_edges_follow_recorded_owners_in_this_community() {
+    let f = fixture().await;
+    let other = fixture().await;
+    let (agent, owner, top, x, y, lone) = (pk(), pk(), pk(), pk(), pk(), pk());
+    let record = |pool: &PgPool, community: CommunityId, key: [u8; 32], to: [u8; 32]| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO users (community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)",
+            )
+            .bind(community.as_uuid())
+            .bind(key.as_slice())
+            .bind(to.as_slice())
+            .execute(&pool)
+            .await
+            .expect("record owner");
+        }
+    };
+    record(&f.pool, f.community, agent, owner).await;
+    record(&f.pool, f.community, owner, top).await;
+    record(&f.pool, f.community, x, y).await;
+    record(&f.pool, f.community, y, x).await;
+    // Elsewhere `lone` is owned and `top` has an owner; neither counts here.
+    record(&other.pool, other.community, lone, agent).await;
+    record(&other.pool, other.community, top, lone).await;
+
+    let mut tx = f.tx().await;
+    let edges = owner_edges(&mut tx, &[agent, x, lone].map(hex::encode))
+        .await
+        .expect("owner edges");
+    tx.rollback().await.expect("rollback");
+    let h = hex::encode;
+    assert_eq!(
+        edges,
+        BTreeMap::from([
+            (h(agent), Some(h(owner))),
+            (h(owner), Some(h(top))),
+            (h(top), None),
+            (h(x), Some(h(y))),
+            (h(y), Some(h(x))),
+            (h(lone), None),
+        ])
+    );
+
+    let mut tx = f.tx().await;
+    assert!(owner_edges(&mut tx, &[]).await.expect("empty").is_empty());
+    assert!(
+        owner_edges(&mut tx, &["not hex".into()]).await.is_err(),
+        "a malformed key is refused"
+    );
+    tx.rollback().await.expect("rollback");
 }

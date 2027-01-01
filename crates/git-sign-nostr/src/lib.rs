@@ -91,6 +91,9 @@ use nostr::secp256k1::{Keypair, Message, XOnlyPublicKey};
 use nostr::{FromBech32, PublicKey, SecretKey, SECP256K1};
 use zeroize::Zeroize;
 
+pub mod verify;
+use verify::{OwnerStatus, Rejection};
+
 /// RAII guard that calls `non_secure_erase()` on drop, ensuring the keypair's
 /// secret material is overwritten even on early-return error paths.
 struct KeypairGuard(Keypair);
@@ -156,30 +159,6 @@ impl std::fmt::Display for Error {
             Error::Fatal(msg) => write!(f, "{msg}"),
             Error::VerifyFailed { pk: Some(pk), msg } => write!(f, "{msg} [key: {pk}]"),
             Error::VerifyFailed { pk: None, msg } => write!(f, "{msg}"),
-        }
-    }
-}
-
-/// Result of NIP-OA verification during signature verification.
-enum OaVerifyResult {
-    /// No OA present in the signature (optional field).
-    Absent,
-    /// OA present, signature valid, conditions satisfied.
-    Valid,
-    /// OA present but cryptographic verification failed.
-    InvalidSignature,
-    /// OA present, signature valid, but temporal conditions violated.
-    ConditionsViolated,
-}
-
-impl OaVerifyResult {
-    /// Return the machine-readable status string for NOTATION_DATA output.
-    fn as_status_str(&self) -> &'static str {
-        match self {
-            OaVerifyResult::Absent => "none",
-            OaVerifyResult::Valid => "valid",
-            OaVerifyResult::InvalidSignature => "invalid_signature",
-            OaVerifyResult::ConditionsViolated => "expired",
         }
     }
 }
@@ -1032,7 +1011,8 @@ fn do_sign(key_id: &str, status: &mut StatusWriter) -> Result<(), Error> {
             ));
         }
         // Verify the owner's signature over the auth credential
-        if !verify_oa(&pk_hex, oa_val) {
+        if let Err(why) = verify_oa(&pk_hex, oa_val) {
+            eprintln!("warning: {why}");
             return Err(Error::Fatal(
                 "auth tag owner signature (oa[2]) verification failed — \
                  the configured BUZZ_AUTH_TAG is invalid or stale"
@@ -1104,195 +1084,52 @@ fn do_verify(sig_file: &str, status: &mut StatusWriter) -> Result<(), Error> {
     let sig_content = read_bounded_file(sig_file, MAX_SIG_FILE).inspect_err(|_e| {
         write_errsig(status, None);
     })?;
-
-    // Parse armor
-    let b64 = parse_armor(&sig_content).map_err(|e| {
-        write_errsig(status, None);
-        Error::VerifyFailed {
-            pk: None,
-            msg: e.to_string(),
-        }
-    })?;
-
-    // Validate base64 line length
-    if b64.len() > MAX_BASE64_LINE {
-        write_errsig(status, None);
-        return Err(Error::VerifyFailed {
-            pk: None,
-            msg: format!("base64 line exceeds {MAX_BASE64_LINE} bytes"),
-        });
-    }
-
-    // Decode base64
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(b64.as_bytes())
-        .map_err(|e| {
-            write_errsig(status, None);
-            Error::VerifyFailed {
-                pk: None,
-                msg: format!("invalid base64: {e}"),
-            }
-        })?;
-
-    // Check decoded size limit
-    if decoded.len() > MAX_JSON_DECODED {
-        write_errsig(status, None);
-        return Err(Error::VerifyFailed {
-            pk: None,
-            msg: format!("decoded JSON exceeds {MAX_JSON_DECODED} bytes"),
-        });
-    }
-
-    // Validate UTF-8
-    let json_str = std::str::from_utf8(&decoded).map_err(|_| {
-        write_errsig(status, None);
-        Error::VerifyFailed {
-            pk: None,
-            msg: "decoded bytes are not valid UTF-8".to_string(),
-        }
-    })?;
-
-    // Reject whitespace outside string values (compact JSON check)
-    if has_non_string_whitespace(json_str) {
-        let early_pk = extract_pk_best_effort(json_str);
-        write_errsig(status, early_pk.as_deref());
-        return Err(Error::VerifyFailed {
-            pk: early_pk,
-            msg: "JSON contains whitespace outside string values".to_string(),
-        });
-    }
-
-    // Best-effort pk extraction for ERRSIG before full parse
-    let early_pk = extract_pk_best_effort(json_str);
-
-    // Parse JSON envelope
-    let envelope = parse_envelope(json_str).map_err(|e| {
-        write_errsig(status, early_pk.as_deref());
-        Error::VerifyFailed {
-            pk: early_pk.clone(),
-            msg: e.to_string(),
-        }
-    })?;
-
-    // Canonical JSON reconstruction check — ensures no field reordering or
-    // extra whitespace was present in the original.
-    let reconstructed = build_envelope(
-        &envelope.pk,
-        &envelope.sig,
-        envelope.t,
-        envelope.oa.as_ref(),
-    );
-    if reconstructed != json_str {
-        write_errsig(status, Some(&envelope.pk));
-        return Err(Error::VerifyFailed {
-            pk: Some(envelope.pk),
-            msg: "JSON is not in canonical form".to_string(),
-        });
-    }
-
-    // Validate pk is a valid BIP-340 x-only public key
-    let pk = PublicKey::from_hex(&envelope.pk).map_err(|e| {
-        write_errsig(status, Some(&envelope.pk));
-        Error::VerifyFailed {
-            pk: Some(envelope.pk.clone()),
-            msg: format!("pk is not a valid BIP-340 public key: {e}"),
-        }
-    })?;
+    let signature = verify::parse(sig_content.as_bytes()).map_err(|r| reject(status, r))?;
 
     // Read payload from stdin (bounded). Emit ERRSIG on failure since we
     // already have the pk from the envelope.
     let payload = read_payload_stdin().inspect_err(|_e| {
-        write_errsig(status, Some(&envelope.pk));
+        write_errsig(status, Some(signature.pk()));
     })?;
+    let verified = signature.verify(&payload).map_err(|r| reject(status, r))?;
 
-    // Compute signing hash
-    let hash = compute_signing_hash(envelope.t, envelope.oa.as_ref(), &payload);
-    let message = Message::from_digest(hash);
-
-    // Parse signature
-    let sig_bytes = hex::decode(&envelope.sig).map_err(|_| {
-        write_errsig(status, Some(&envelope.pk));
-        Error::VerifyFailed {
-            pk: Some(envelope.pk.clone()),
-            msg: "invalid signature hex".to_string(),
-        }
-    })?;
-    let sig = Signature::from_slice(&sig_bytes).map_err(|_| {
-        write_errsig(status, Some(&envelope.pk));
-        Error::VerifyFailed {
-            pk: Some(envelope.pk.clone()),
-            msg: "invalid BIP-340 signature".to_string(),
-        }
-    })?;
-
-    // Verify BIP-340 signature
-    let xonly = pk.xonly().map_err(|_| {
-        write_errsig(status, Some(&envelope.pk));
-        Error::VerifyFailed {
-            pk: Some(envelope.pk.clone()),
-            msg: "invalid public key xonly conversion".to_string(),
-        }
-    })?;
-    if SECP256K1.verify_schnorr(&sig, &message, &xonly).is_err() {
-        status.write_line("NEWSIG");
-        status.write_line(&format!("BADSIG {} {}", envelope.pk, envelope.pk));
-        return Err(Error::VerifyFailed {
-            pk: Some(envelope.pk),
-            msg: "BIP-340 signature verification failed".to_string(),
-        });
-    }
-
-    // Signature is valid — check NIP-OA if present and track result.
-    let oa_result = if let Some(ref oa) = envelope.oa {
-        // Validate oa[0] is a valid BIP-340 public key. Per NIP-GS spec,
-        // an invalid owner pubkey is a structural error → ERRSIG.
-        if PublicKey::from_hex(&oa.0).is_err() {
-            write_errsig(status, Some(&envelope.pk));
-            return Err(Error::VerifyFailed {
-                pk: Some(envelope.pk),
-                msg: "oa[0] owner pubkey is not a valid BIP-340 key".to_string(),
-            });
-        }
-
-        if !verify_oa(&envelope.pk, oa) {
-            eprintln!(
-                "warning: NIP-OA owner attestation verification failed (signature still valid)"
-            );
-            OaVerifyResult::InvalidSignature
-        } else if let Err(msg) = enforce_conditions(&oa.1, envelope.t) {
-            eprintln!("warning: NIP-OA conditions not satisfied: {msg}");
-            OaVerifyResult::ConditionsViolated
-        } else {
-            // kind= clauses are valid NIP-OA but not enforceable in NIP-GS.
-            // We still report Valid here — callers check nostr-oa-status for
-            // the full picture. The kind_not_applicable status is preserved
-            // via the NOTATION_DATA line below.
-            if has_kind_clause(&oa.1) {
-                eprintln!(
-                    "warning: auth tag contains kind= constraints which are not enforced in git signing context"
-                );
+    let oa_status = match &verified.owner {
+        None => "none",
+        Some(owner) => match &owner.status {
+            OwnerStatus::Valid => {
+                // kind= clauses are valid NIP-OA but not enforceable in NIP-GS.
+                if has_kind_clause(&owner.conditions) {
+                    eprintln!(
+                        "warning: auth tag contains kind= constraints which are not enforced in git signing context"
+                    );
+                }
+                "valid"
             }
-            OaVerifyResult::Valid
-        }
-    } else {
-        OaVerifyResult::Absent
+            OwnerStatus::InvalidSignature(why) => {
+                eprintln!("warning: {why}");
+                eprintln!(
+                    "warning: NIP-OA owner attestation verification failed (signature still valid)"
+                );
+                "invalid_signature"
+            }
+            OwnerStatus::ConditionsViolated(msg) => {
+                eprintln!("warning: NIP-OA conditions not satisfied: {msg}");
+                "expired"
+            }
+        },
     };
 
     // Determine trust level.
     //
-    // Direct key match takes priority: if the verified key matches
-    // `user.signingkey` in git config, that is TRUST_FULLY regardless of OA
-    // status. OA delegation is only a secondary attestation path — it does not
-    // affect the primary trust determination.
-    //
     // NOTE: This is NOT a PKI trust root — it simply tells git "this is the
-    // key I expect for this repo." A proper trust model would use a keyring or
-    // web-of-trust, but git's signing interface only supports TRUST_FULLY /
-    // TRUST_UNDEFINED.
-    let trust = determine_trust(&envelope.pk);
+    // key I expect for this repo." OA delegation does not affect it. A proper
+    // trust model would use a keyring or web-of-trust, but git's signing
+    // interface only supports TRUST_FULLY / TRUST_UNDEFINED.
+    let pk = &verified.signer.to_hex();
+    let trust = determine_trust(pk);
 
     // Format date from timestamp (for VALIDSIG status line)
-    let date_str = timestamp_to_date(envelope.t);
+    let date_str = timestamp_to_date(verified.t);
 
     // Write GnuPG success status lines:
     // - NEWSIG: signals start of a new signature check
@@ -1303,14 +1140,14 @@ fn do_verify(sig_file: &str, status: &mut StatusWriter) -> Result<(), Error> {
     // These are critical — git reads them to determine signature validity.
     // Use status_or_fail! so a broken status-fd is surfaced as an error.
     status_or_fail!(status, "NEWSIG");
-    status_or_fail!(status, "GOODSIG {} {}", envelope.pk, envelope.pk);
+    status_or_fail!(status, "GOODSIG {} {}", pk, pk);
     status_or_fail!(
         status,
         "VALIDSIG {} {} {} 0 - - - - - {}",
-        envelope.pk,
+        pk,
         date_str,
-        envelope.t,
-        envelope.pk
+        verified.t,
+        pk
     );
     status_or_fail!(status, "{} 0 shell", trust);
     // Clarify that TRUST_FULLY is advisory — it only means the verified key
@@ -1320,21 +1157,39 @@ fn do_verify(sig_file: &str, status: &mut StatusWriter) -> Result<(), Error> {
     status_or_fail!(status, "NOTATION_NAME nostr-trust-model");
     status_or_fail!(status, "NOTATION_DATA advisory-config-match-only");
 
-    // Emit machine-readable OA status via NOTATION lines.
-    // This allows callers to distinguish "valid sig + valid OA" from
-    // "valid sig + invalid/missing OA" without parsing stderr warnings.
-    // NOTATION_NAME/NOTATION_DATA pairs are part of the GnuPG status protocol.
-    if let Some(ref oa) = envelope.oa {
-        status_or_fail!(status, "NOTATION_NAME nostr-oa-status");
-        status_or_fail!(status, "NOTATION_DATA {}", oa_result.as_status_str());
+    // Emit machine-readable OA status via NOTATION lines, so callers can
+    // distinguish "valid sig + valid OA" from "valid sig + invalid/missing OA"
+    // without parsing stderr warnings.
+    status_or_fail!(status, "NOTATION_NAME nostr-oa-status");
+    status_or_fail!(status, "NOTATION_DATA {}", oa_status);
+    if let Some(owner) = &verified.owner {
         status_or_fail!(status, "NOTATION_NAME nostr-oa-owner");
-        status_or_fail!(status, "NOTATION_DATA {}", oa.0);
-    } else {
-        status_or_fail!(status, "NOTATION_NAME nostr-oa-status");
-        status_or_fail!(status, "NOTATION_DATA none");
+        status_or_fail!(status, "NOTATION_DATA {}", owner.key.to_hex());
     }
 
     Ok(())
+}
+
+/// Report a rejection on the status fd the way git expects: BADSIG for a
+/// signature that does not verify, ERRSIG for one that cannot be processed.
+fn reject(status: &mut StatusWriter, rejection: Rejection) -> Error {
+    let msg = rejection.to_string();
+    let pk = match rejection {
+        Rejection::BadSignature { pk } => {
+            status.write_line("NEWSIG");
+            status.write_line(&format!("BADSIG {pk} {pk}"));
+            Some(pk)
+        }
+        Rejection::Malformed { pk, .. } => {
+            write_errsig(status, pk.as_deref());
+            pk
+        }
+        Rejection::Unsigned => {
+            write_errsig(status, None);
+            None
+        }
+    };
+    Error::VerifyFailed { pk, msg }
 }
 
 #[derive(Debug)]
@@ -1502,55 +1357,28 @@ fn parse_armor(content: &str) -> Result<&str, String> {
 
 /// Verify the owner attestation signature.
 ///
-/// Returns `true` if the attestation is cryptographically valid, `false`
-/// otherwise. Per NIP-GS spec, OA failure does NOT invalidate the commit
-/// signature — it only means the delegation claim is unverified.
-fn verify_oa(agent_pk_hex: &str, oa: &(String, String, String)) -> bool {
+/// Returns why the attestation is invalid, if it is. Per NIP-GS spec, OA
+/// failure does NOT invalidate the commit signature — it only means the
+/// delegation claim is unverified.
+fn verify_oa(agent_pk_hex: &str, oa: &(String, String, String)) -> Result<(), &'static str> {
     let (owner_pk_hex, conditions, owner_sig_hex) = oa;
-
-    // Parse owner pubkey
-    let owner_pk = match PublicKey::from_hex(owner_pk_hex) {
-        Ok(p) => p,
-        Err(_) => {
-            eprintln!("warning: oa owner pubkey is not a valid BIP-340 key");
-            return false;
-        }
-    };
+    let owner_pk = PublicKey::from_hex(owner_pk_hex)
+        .map_err(|_| "oa owner pubkey is not a valid BIP-340 key")?;
 
     // Compute NIP-OA preimage: "nostr:agent-auth:" || agent_pk || ":" || conditions
     let preimage = format!("nostr:agent-auth:{agent_pk_hex}:{conditions}");
     let digest = Sha256Hash::hash(preimage.as_bytes());
     let message = Message::from_digest(digest.to_byte_array());
 
-    // Parse and verify owner signature
-    let sig_bytes = match hex::decode(owner_sig_hex) {
-        Ok(b) => b,
-        Err(_) => {
-            eprintln!("warning: oa owner signature is invalid hex");
-            return false;
-        }
-    };
-    let sig = match Signature::from_slice(&sig_bytes) {
-        Ok(s) => s,
-        Err(_) => {
-            eprintln!("warning: oa owner signature is not a valid BIP-340 signature");
-            return false;
-        }
-    };
-
-    let xonly = match owner_pk.xonly() {
-        Ok(x) => x,
-        Err(_) => {
-            eprintln!("warning: oa owner pubkey conversion to xonly failed");
-            return false;
-        }
-    };
-    if SECP256K1.verify_schnorr(&sig, &message, &xonly).is_err() {
-        eprintln!("warning: NIP-OA owner attestation signature verification failed");
-        return false;
-    }
-
-    true
+    let sig_bytes = hex::decode(owner_sig_hex).map_err(|_| "oa owner signature is invalid hex")?;
+    let sig = Signature::from_slice(&sig_bytes)
+        .map_err(|_| "oa owner signature is not a valid BIP-340 signature")?;
+    let xonly = owner_pk
+        .xonly()
+        .map_err(|_| "oa owner pubkey conversion to xonly failed")?;
+    SECP256K1
+        .verify_schnorr(&sig, &message, &xonly)
+        .map_err(|_| "NIP-OA owner attestation signature verification failed")
 }
 
 /// Read payload from stdin with a bounded allocation.
