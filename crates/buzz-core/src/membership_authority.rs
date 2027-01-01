@@ -17,6 +17,11 @@
 //! authority. [`Reader`](crate::membership_authority::Reader) holds that
 //! state and applies reader algorithm steps 0 to 4 to each list it sees;
 //! its `observe` also verifies the event's id and signature.
+//!
+//! [`decision`] holds the rules for requests and the authority's kind:9023
+//! decisions on them.
+
+pub mod decision;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

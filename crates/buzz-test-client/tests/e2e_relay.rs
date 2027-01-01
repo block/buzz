@@ -5913,3 +5913,210 @@ async fn test_membership_authority_list_wire() {
     let (accepted, message) = post_ws(&url, &channel_id, &owner, "just us").await;
     assert!(accepted, "the remaining owner posts: {message}");
 }
+
+/// The community UUID an authority channel advertises on its kind:39000, which
+/// an open channel serves to anyone. A relay with the flag off made an
+/// ordinary channel, which has no `community` tag.
+async fn authority_community(url: &str, creator: &Keys, authority: &Keys, reader: &Keys) -> String {
+    let probe = create_authority_channel_ws(url, creator, authority, "open").await;
+    let metadata = read_filter_lenient(
+        url,
+        reader,
+        Filter::new()
+            .kind(Kind::Custom(39000))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::D), probe.as_str()),
+    )
+    .await;
+    metadata
+        .iter()
+        .flat_map(|event| event.tags.iter())
+        .find(|tag| tag.as_slice().first().map(String::as_str) == Some("community"))
+        .and_then(|tag| tag.as_slice().get(1).cloned())
+        .expect("kind:39000 carries a community tag: start the relay with BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true")
+}
+
+/// The authority's kind:9023 for `request`, citing `list` when it approves
+/// anyone, with one verdict per (key, verdict) and `reason` as its content.
+fn authority_decision(
+    signer: &Keys,
+    reason: &str,
+    channel_id: &str,
+    request: &nostr::Event,
+    list: Option<&nostr::Event>,
+    verdicts: &[(&Keys, &str)],
+) -> nostr::Event {
+    let mut tags = vec![
+        Tag::parse(["h", channel_id]).unwrap(),
+        Tag::parse(["e", &request.id.to_hex(), "", "request"]).unwrap(),
+    ];
+    if let Some(list) = list {
+        tags.push(Tag::parse(["e", &list.id.to_hex(), "", "list"]).unwrap());
+    }
+    for (key, verdict) in verdicts {
+        tags.push(Tag::parse(["p", &key.public_key().to_hex(), "", verdict]).unwrap());
+    }
+    EventBuilder::new(Kind::Custom(9023), reason)
+        .tags(tags)
+        .sign_with_keys(signer)
+        .unwrap()
+}
+
+/// A join request in a channel whose membership an authority sets (NIP-MA),
+/// through the real relay: it is stored `pending:` and the person is no member
+/// until the authority's list says so; the authority, who is no member, reads
+/// the pending request; a decision that cites the list that carries the join
+/// settles it, and the person then posts; a decline settles a second request
+/// without a list and changes nothing; a decision anyone else signs is
+/// refused, and so is one for a request that is no longer pending.
+///
+/// Needs `BUZZ_MEMBERSHIP_AUTHORITY_ENABLED=true` on the relay.
+#[tokio::test]
+#[ignore]
+async fn test_membership_authority_request_wire() {
+    let url = relay_url();
+    let (creator, authority) = (Keys::generate(), Keys::generate());
+    let (owner, joiner, decliner, outsider) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let community = authority_community(&url, &creator, &authority, &outsider).await;
+    let channel_id = create_authority_channel_ws(&url, &creator, &authority, "open").await;
+    let list = |at: i64, members: &[(&Keys, &str)]| {
+        authority_list(&authority, &creator, &community, &channel_id, at, members)
+    };
+    let first = list(-20, &[(&owner, "owner")]);
+    let (accepted, message) = submit_event_ws(&url, &authority, first).await;
+    assert!(accepted, "the authority's list is accepted: {message}");
+
+    let join_filter = || {
+        Filter::new()
+            .kind(Kind::Custom(9021))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel_id.as_str())
+    };
+    let request_of = |keys: &Keys| {
+        EventBuilder::new(Kind::Custom(9021), "")
+            .tags([Tag::parse(["h", &channel_id]).unwrap()])
+            .sign_with_keys(keys)
+            .unwrap()
+    };
+
+    // A join is stored for the authority to decide, not applied.
+    let join = request_of(&joiner);
+    let (accepted, message) = submit_event_ws(&url, &joiner, join.clone()).await;
+    assert!(
+        accepted && message.starts_with("pending:"),
+        "a join is stored as pending: {accepted} {message:?}"
+    );
+    // Membership is read from the channel's list: it names `who` or it does not.
+    let listed = |who: &Keys| {
+        let (url, channel_id, who) = (url.clone(), channel_id.clone(), who.public_key().to_hex());
+        let reader = authority.clone();
+        async move {
+            !read_filter_lenient(
+                &url,
+                &reader,
+                Filter::new()
+                    .kind(Kind::Custom(39002))
+                    .custom_tag(SingleLetterTag::lowercase(Alphabet::D), channel_id.as_str())
+                    .custom_tag(SingleLetterTag::lowercase(Alphabet::P), who.as_str()),
+            )
+            .await
+            .is_empty()
+        }
+    };
+    assert!(
+        !listed(&joiner).await,
+        "a pending request makes nobody a member"
+    );
+    let seen = |events: Vec<nostr::Event>| events.iter().map(|event| event.id).collect::<Vec<_>>();
+    assert_eq!(
+        seen(read_filter_lenient(&url, &authority, join_filter()).await),
+        vec![join.id],
+        "the authority, who is no member, reads the pending request"
+    );
+    assert_eq!(
+        seen(read_filter_lenient(&url, &joiner, join_filter()).await),
+        vec![join.id],
+        "the requester reads its own request"
+    );
+
+    // The authority answers: publish the list that carries the join, then
+    // decide the request citing it.
+    let second = list(-10, &[(&owner, "owner"), (&joiner, "member")]);
+    let (accepted, message) = submit_event_ws(&url, &authority, second.clone()).await;
+    assert!(
+        accepted,
+        "the list that adds the joiner is accepted: {message}"
+    );
+    let impostor = authority_decision(
+        &outsider,
+        "",
+        &channel_id,
+        &join,
+        Some(&second),
+        &[(&joiner, "approved")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &outsider, impostor).await;
+    assert!(
+        !accepted && message.contains("restricted"),
+        "a decision anyone else signs is refused: {message}"
+    );
+    let approval = authority_decision(
+        &authority,
+        "",
+        &channel_id,
+        &join,
+        Some(&second),
+        &[(&joiner, "approved")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &authority, approval.clone()).await;
+    assert!(accepted, "the decision is accepted: {message}");
+    let decisions = || {
+        Filter::new()
+            .kind(Kind::Custom(9023))
+            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel_id.as_str())
+    };
+    assert_eq!(
+        seen(read_filter_lenient(&url, &joiner, decisions()).await),
+        vec![approval.id],
+        "the person the decision names reads it"
+    );
+    assert!(
+        listed(&joiner).await,
+        "the person the list names is a member"
+    );
+    let again = authority_decision(
+        &authority,
+        "decide it again",
+        &channel_id,
+        &join,
+        Some(&second),
+        &[(&joiner, "approved")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &authority, again).await;
+    assert!(
+        !accepted && message.contains("not a pending request"),
+        "a decided request is not decided twice: {message}"
+    );
+
+    // A decline needs no list and changes nothing.
+    let request = request_of(&decliner);
+    let (accepted, message) = submit_event_ws(&url, &decliner, request.clone()).await;
+    assert!(accepted && message.starts_with("pending:"), "{message:?}");
+    let decline = authority_decision(
+        &authority,
+        "",
+        &channel_id,
+        &request,
+        None,
+        &[(&decliner, "declined")],
+    );
+    let (accepted, message) = submit_event_ws(&url, &authority, decline).await;
+    assert!(accepted, "a decline is accepted: {message}");
+    assert!(
+        !listed(&decliner).await,
+        "a declined request makes nobody a member"
+    );
+}

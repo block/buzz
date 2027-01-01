@@ -7,6 +7,8 @@ use uuid::Uuid;
 use super::group_state_postgres_tests::{community, state};
 use super::membership_authority_list_postgres_tests::{key, list, lists_of, now, publish, Sealed};
 use super::membership_authority_postgres_tests::with_flag;
+use super::membership_request_postgres_tests::plant_request;
+use super::membership_request_store_postgres_tests::{hex as keyhex, pending, send};
 
 /// A token limited to channel X is no wider than X for the readers of a
 /// channel's member list outside the channel: a key that is the authority of
@@ -132,5 +134,124 @@ async fn a_channel_scoped_token_reads_no_other_channels_list_by_grant() {
     .await
     .expect("a newer list");
     assert_eq!(live_events(&mut unscoped).await.len(), 1);
+    assert!(live_events(&mut scoped).await.is_empty(), "scoped live");
+}
+
+/// The same bound holds for the requests and decisions of an authority channel
+/// read outside it: the authority reads its channels' pending requests, and a
+/// requester reads its own, with an unscoped token but not Y's with one limited
+/// to X, over REQ (by `#h` and without), COUNT and live delivery.
+/// Mutation: return the reads unnarrowed from `RequestReads::within_token_scope`
+/// (or drop the call in the REQ handler, or in the COUNT handler) → the
+/// matching path goes RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_channel_scoped_token_reads_no_other_channels_requests_by_grant() {
+    use super::authority_metadata_postgres_tests::{
+        count_scoped, live_events, live_reader_scoped, req_ids_scoped,
+    };
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "authority-request-token").await;
+    let (creator, authority, requester, member) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let owner = key();
+    let t = now();
+    let mut sealeds = Vec::new();
+    let mut planted = Vec::new();
+    for _ in 0..2 {
+        let channel = super::group_state_postgres_tests::create_channel(
+            &state,
+            &tenant,
+            &creator,
+            &[
+                &["visibility", "private"],
+                &["membership_authority", &authority.public_key().to_hex()],
+            ],
+        )
+        .await;
+        let sealed = Sealed {
+            authority: authority.clone(),
+            creator: creator.clone(),
+            channel,
+        };
+        publish(
+            &state,
+            &tenant,
+            &authority,
+            list(
+                &tenant,
+                &sealed,
+                t - 100,
+                &[(&owner, "owner"), (&member.public_key().to_hex(), "member")],
+            ),
+        )
+        .await
+        .expect("list");
+        planted.push(plant_request(&state, &tenant, channel, &requester, 9021).await);
+        sealeds.push(sealed);
+    }
+    let (x, y) = (sealeds[0].channel, sealeds[1].channel);
+    let (x_req, y_req) = (planted[0].id.to_hex(), planted[1].id.to_hex());
+    let kinds = [9000, 9001, 9021, 9022];
+    let anywhere = serde_json::json!({"kinds": kinds});
+    let named_y = serde_json::json!({"kinds": kinds, "#h": [y.to_string()]});
+    // The authority reads its channels' pending requests, the requester its own.
+    for (who, name) in [(&authority, "the authority"), (&requester, "a requester")] {
+        let mut got = super::group_state_postgres_tests::req_event_ids(
+            &state,
+            &tenant,
+            who,
+            anywhere.clone(),
+        )
+        .await;
+        got.sort();
+        let mut both = vec![x_req.clone(), y_req.clone()];
+        both.sort();
+        assert_eq!(got, both, "{name}: unscoped REQ");
+        assert_eq!(
+            req_ids_scoped(&state, &tenant, who, anywhere.clone(), vec![x]).await,
+            vec![x_req.clone()],
+            "{name}: scoped REQ"
+        );
+        assert!(
+            req_ids_scoped(&state, &tenant, who, named_y.clone(), vec![x])
+                .await
+                .is_empty(),
+            "{name}: scoped REQ naming Y"
+        );
+        assert_eq!(
+            count_scoped(&state, &tenant, who, anywhere.clone(), Some(vec![x])).await,
+            1,
+            "{name}: scoped COUNT"
+        );
+        assert_eq!(
+            count_scoped(&state, &tenant, who, named_y.clone(), Some(vec![x])).await,
+            0,
+            "{name}: scoped COUNT naming Y"
+        );
+    }
+
+    // Live: a new request in Y reaches the authority's unscoped subscription
+    // and not one limited to X that names Y.
+    let mut scoped =
+        live_reader_scoped(&state, &tenant, &authority, named_y.clone(), Some(vec![x])).await;
+    let mut unscoped = live_reader_scoped(&state, &tenant, &authority, named_y, None).await;
+    let newcomer = Keys::generate();
+    pending(
+        send(
+            &state,
+            &tenant,
+            &member,
+            9000,
+            y,
+            &[&["p", &keyhex(&newcomer)]],
+        )
+        .await,
+    );
+    assert_eq!(live_events(&mut unscoped).await.len(), 1, "unscoped live");
     assert!(live_events(&mut scoped).await.is_empty(), "scoped live");
 }

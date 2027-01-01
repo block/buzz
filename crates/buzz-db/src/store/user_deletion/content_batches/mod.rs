@@ -202,7 +202,6 @@ async fn plan(
     writer: &mut impl Write,
     collect: bool,
 ) -> Result<Plan> {
-    // scope-lint: manual: authored.sql has e.community_id=$1; events branch adds it too
     if !(1..=100).contains(&options.batch_size) || !(1..=1_000_000).contains(&options.max_items) {
         return Err(invalid(
             "batch size must be 1–100 and max items must be 1–1,000,000",
@@ -267,13 +266,20 @@ async fn plan(
     let mut cursor = Cursor::default();
     let mut selected = Vec::new();
     loop {
+        // scope-lint: manual: authored.sql has e.community_id=$1; content_selected! joins on request.community_id=e.community_id
         let query = format!(
-            "WITH authored AS ({}) SELECT {EVENT_COLUMNS} FROM authored e
-                WHERE e.kind=ANY($4) AND ($5::timestamptz IS NULL OR (e.created_at,e.id)>($5,$6))
-                ORDER BY e.created_at,e.id LIMIT 100",
-            include_str!("authored.sql")
+            concat!(
+                "WITH authored AS ({}) SELECT {} FROM authored e
+                WHERE ",
+                content_selected!("e"),
+                " AND ($5::timestamptz IS NULL OR (e.created_at,e.id)>($5,$6))
+                ORDER BY e.created_at,e.id LIMIT 100"
+            ),
+            include_str!("authored.sql"),
+            EVENT_COLUMNS
         );
         // Only static SQL fragments are interpolated; every value is bound.
+        // scope-lint: manual: authored.sql has e.community_id=$1; content_selected! joins on request.community_id=e.community_id
         let events: Vec<Event> = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind(options.community)
             .bind(&targets)
@@ -321,14 +327,19 @@ async fn plan(
             )?;
         }
     }
+    // scope-lint: manual: authored.sql and the events branch both filter community_id = $1; content_selected! joins on request.community_id=e.community_id
     let query = format!(
-        "WITH authored AS ({}), excluded AS (
-            SELECT kind FROM authored WHERE NOT(kind=ANY($4))
+        concat!(
+            "WITH authored AS ({}), excluded AS (
+            SELECT e.kind FROM authored e WHERE NOT",
+            content_selected!("e"),
+            "
             UNION ALL
             SELECT kind FROM events WHERE community_id=$1 AND kind=30622
                 AND pubkey=ANY($2::bytea[])
         ) SELECT jsonb_build_object('kind',kind,'count',count(*))
-            FROM excluded GROUP BY kind ORDER BY kind",
+            FROM excluded GROUP BY kind ORDER BY kind"
+        ),
         include_str!("authored.sql")
     );
     // scope-lint: manual: authored.sql and the events branch both filter community_id = $1
@@ -365,6 +376,8 @@ const REPAIRED_TABLES: &[&str] = &[
     "channel_heads",
     "thread_heads",
     "search_outbox",
+    // A request's identity goes with its event, in the same transaction.
+    "membership_authority_request_events",
 ];
 
 /// Every table content cleanup changes, for the table registry's check.
@@ -417,3 +430,6 @@ mod parent_locks_postgres_tests;
 
 #[cfg(test)]
 mod timeouts_postgres_tests;
+
+#[cfg(test)]
+mod request_rows_postgres_tests;
