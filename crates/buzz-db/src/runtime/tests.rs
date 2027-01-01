@@ -4379,6 +4379,9 @@ mod auto_join_index_postgres_tests;
 #[path = "tests/virtual_allowlist_index_postgres_tests.rs"]
 mod virtual_allowlist_index_postgres_tests;
 
+#[path = "tests/fresh_search_artifacts_postgres_tests.rs"]
+mod fresh_search_artifacts_postgres_tests;
+
 #[path = "tests/moderation_not_null_postgres_tests.rs"]
 mod moderation_not_null_postgres_tests;
 
