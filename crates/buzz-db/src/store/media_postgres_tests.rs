@@ -701,6 +701,8 @@ async fn media_reference_full_query_plans() {
             ])
             .unwrap(),
         ])
+        // 2026-12-15: inside the fixture's last partition, whatever today's date is.
+        .custom_created_at(Timestamp::from(1_797_292_800))
         .sign_with_keys(&Keys::generate())
         .unwrap();
     sqlx::query("INSERT INTO media_access_plan.events(community_id,id,pubkey,created_at,kind,tags,content,sig,channel_id) VALUES($1,$2,$3,$4,9,$5,$6,$7,$8)")
