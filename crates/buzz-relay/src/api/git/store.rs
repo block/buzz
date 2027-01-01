@@ -634,7 +634,9 @@ impl GitStore {
         // -- Phase 1: sequential --------------------------------------------------
         for round in 0..cfg.race_rounds {
             let body = format!("probe-sequential-{nonce}-{round}").into_bytes();
-            let key = self.put_pack(&body).await?;
+            let key = self
+                .put_immutable("probe/sequential", &body, "application/x-git-pack")
+                .await?;
             let got = self
                 .get_verified(&key, &Self::digest_hex(&body))
                 .await
@@ -1316,11 +1318,23 @@ mod fault_probe {
     }
 
     async fn run(faults: Faults) -> Result<ProbeReport, StoreError> {
+        run_with_state(faults, 1).await.0
+    }
+
+    async fn run_with_state(
+        faults: Faults,
+        rounds: usize,
+    ) -> (
+        Result<ProbeReport, StoreError>,
+        HashMap<String, (Bytes, String)>,
+    ) {
         let fake = Arc::new(Fake {
             faults,
             state: Mutex::default(),
         });
-        let app = axum::Router::new().fallback(serve).with_state(fake);
+        let app = axum::Router::new()
+            .fallback(serve)
+            .with_state(Arc::clone(&fake));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1336,11 +1350,12 @@ mod fault_probe {
         let result = store
             .run_conformance_probe(ProbeConfig {
                 race_width: 3,
-                race_rounds: 1,
+                race_rounds: rounds,
             })
             .await;
         server.abort();
-        result
+        let objects = std::mem::take(&mut fake.state.lock().unwrap().objects);
+        (result, objects)
     }
 
     fn clean() -> Faults {
@@ -1360,6 +1375,28 @@ mod fault_probe {
                 assert!(f.reason.contains(reason), "{f}");
             }
             other => panic!("expected {phase} probe failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_writes_only_under_the_probe_namespace() {
+        let (result, objects) = run_with_state(clean(), 2).await;
+        result.expect("clean probe passes");
+        let outside: Vec<&String> = objects
+            .keys()
+            .filter(|key| !key.starts_with("probe/"))
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "probe wrote outside probe/: {outside:?}"
+        );
+        let sequential: Vec<_> = objects
+            .iter()
+            .filter(|(_, (body, _))| body.starts_with(b"probe-sequential-"))
+            .collect();
+        assert_eq!(sequential.len(), 2);
+        for (key, (body, _)) in sequential {
+            assert_eq!(key, &GitStore::content_key("probe/sequential", body));
         }
     }
 
