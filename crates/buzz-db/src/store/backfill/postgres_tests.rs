@@ -178,14 +178,14 @@ impl Backfill for Items {
             if let Some(stall) = sql_stall {
                 sqlx::query("SELECT pg_sleep($1)")
                     .bind(stall.as_secs_f64())
-                    .execute(tx.conn())
+                    .execute(tx.conn()?)
                     .await?;
             }
             if let Some(error) = fail {
                 return Err(error);
             }
             Ok(sqlx::query_scalar("SELECT max(id) FROM backfill_items")
-                .fetch_one(tx.conn())
+                .fetch_one(tx.conn()?)
                 .await?)
         })
     }
@@ -214,7 +214,7 @@ impl Backfill for Items {
             .bind(batch.after.copied().unwrap_or(i64::MIN))
             .bind(*batch.through)
             .bind(i64::from(batch.limit.get()))
-            .fetch_all(tx.conn())
+            .fetch_all(tx.conn()?)
             .await?;
             let (fail, overcount, stall, gate) = {
                 let mut faults = self.faults();
@@ -277,7 +277,7 @@ impl Items {
             };
             if write {
                 sqlx::query("UPDATE backfill_items SET fixed = false")
-                    .execute(tx.conn())
+                    .execute(tx.conn()?)
                     .await?;
             }
             if let Some(gate) = gate {
@@ -297,7 +297,7 @@ impl Items {
                 "SELECT count(*) FROM backfill_items WHERE id <= $1 AND NOT fixed",
             )
             .bind(*bound)
-            .fetch_one(tx.conn())
+            .fetch_one(tx.conn()?)
             .await?;
             Ok(if unfixed == 0 {
                 Validation::Holds
@@ -1135,6 +1135,71 @@ async fn a_commit_past_the_batch_time_bound_still_counts() {
     assert_eq!(fixed(&pool).await, 10);
 }
 
+/// The community-write bridge is entered only for a community that
+/// `admit_community` admitted on this transaction, and hands the transaction
+/// back whether or not the write succeeds.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn community_write_bridge_requires_an_admitted_community() {
+    let (_store, pool) = setup(0).await;
+    let active = community(&pool, "active", false).await;
+    let other = community(&pool, "active", false).await;
+    let mut tx = BackfillTx::new(pool.begin().await.expect("begin"), pool.clone());
+
+    // Not admitted yet: refused as a definition defect, nothing runs.
+    let error = tx
+        .with_admitted_scope(crate::WriteScope::Community(active), |_| {
+            Box::pin(async {
+                Err::<(), _>(crate::DbError::InvalidData("the write must not run".into()))
+            })
+        })
+        .await
+        .expect_err("not admitted");
+    assert_eq!(error.kind, StepErrorKind::Blocked, "{error:?}");
+    // The refusal hands the transaction back: the constructor took it to
+    // check, and the batch can go on with it.
+    sqlx::query("SELECT 1")
+        .execute(&mut **tx.txn().expect("transaction handed back"))
+        .await
+        .expect("usable after the refusal");
+
+    assert!(tx.admit_community(active).await.expect("active"));
+    // Admitting one community does not admit another.
+    let error = tx
+        .with_admitted_scope(crate::WriteScope::Community(other), |_| {
+            Box::pin(async {
+                Err::<(), _>(crate::DbError::InvalidData("the write must not run".into()))
+            })
+        })
+        .await
+        .expect_err("other not admitted");
+    assert_eq!(error.kind, StepErrorKind::Blocked, "{error:?}");
+
+    // Admitted: the write runs on the batch's transaction, and the transaction
+    // comes back after a failed write as well as a successful one.
+    let ran: i32 = tx
+        .with_admitted_scope(crate::WriteScope::Community(active), |writer| {
+            Box::pin(async move {
+                Ok(sqlx::query_scalar("SELECT 1")
+                    .fetch_one(writer.conn())
+                    .await?)
+            })
+        })
+        .await
+        .expect("admitted write");
+    assert_eq!(ran, 1);
+    let failed = tx
+        .with_admitted_scope(crate::WriteScope::Community(active), |_| {
+            Box::pin(async { Err::<(), _>(crate::DbError::InvalidData("no".into())) })
+        })
+        .await;
+    assert!(failed.is_err());
+    sqlx::query("SELECT 1")
+        .execute(&mut **tx.txn().expect("transaction handed back"))
+        .await
+        .expect("usable");
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
@@ -1144,9 +1209,7 @@ async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
     let deleted = community(&pool, "tombstone", true).await;
     let missing = CommunityId::from_uuid(uuid::Uuid::new_v4());
 
-    let mut tx = BackfillTx {
-        tx: pool.begin().await.expect("begin"),
-    };
+    let mut tx = BackfillTx::new(pool.begin().await.expect("begin"), pool.clone());
     assert!(tx.admit_community(active).await.expect("active"));
     let error = tx.admit_community(fenced).await.expect_err("fenced");
     assert_eq!(error.kind, StepErrorKind::Deferred, "{error:?}");
@@ -1154,11 +1217,9 @@ async fn community_admission_admits_active_retries_fenced_and_skips_gone() {
     assert!(!tx.admit_community(missing).await.expect("missing"));
     drop(tx);
 
-    let mut tx = BackfillTx {
-        tx: pool.begin().await.expect("begin"),
-    };
+    let mut tx = BackfillTx::new(pool.begin().await.expect("begin"), pool.clone());
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        .execute(&mut *tx.tx)
+        .execute(&mut **tx.txn().expect("transaction"))
         .await
         .expect("isolation");
     let error = tx

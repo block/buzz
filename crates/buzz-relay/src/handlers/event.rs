@@ -461,6 +461,13 @@ async fn check_channel_fanout_access(
     threaded: Option<&crate::state::ThreadedChannelVisibility>,
 ) -> FanoutAccess {
     let kind = event_kind_u32(&stored_event.event);
+    let (matches, unverified_list) = match stored_event.channel_id {
+        Some(channel_id) if kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS => {
+            gate_current_list_recipients(state, community_id, channel_id, stored_event, matches)
+                .await
+        }
+        _ => (matches, Vec::new()),
+    };
     let (matches, unverified_authority) = match stored_event.channel_id {
         Some(channel_id) if buzz_core::membership_authority::decision::is_request_kind(kind) => {
             gate_authority_request_recipients(
@@ -478,7 +485,65 @@ async fn check_channel_fanout_access(
         check_channel_fanout_access_ungated(state, community_id, stored_event, matches, threaded)
             .await;
     access.unverified.extend(unverified_authority);
+    access.unverified.extend(unverified_list);
     access
+}
+
+/// A member list (kind:39002) goes live to a subscription that names no author
+/// only while it is its channel's current list, as the history read serves it
+/// (NIP-MA): the chain of earlier lists stays behind an `authors` filter, and a
+/// list that is not the current one reaches only those subscriptions. Returns
+/// the matches that may continue and those dropped because the lookup failed
+/// (fail closed).
+async fn gate_current_list_recipients(
+    state: &AppState,
+    community_id: CommunityId,
+    channel_id: uuid::Uuid,
+    stored_event: &StoredEvent,
+    matches: Vec<FanoutMatch>,
+) -> (Vec<FanoutMatch>, Vec<FanoutMatch>) {
+    let names_authors = |found: &FanoutMatch| {
+        let Some(filters) = state
+            .sub_registry
+            .get_filters(found.conn_id(), &found.key.1)
+        else {
+            return false;
+        };
+        filters
+            .iter()
+            .filter(|filter| {
+                buzz_core::filter::filters_match(std::slice::from_ref(filter), stored_event)
+            })
+            .any(|filter| {
+                filter
+                    .authors
+                    .as_ref()
+                    .is_some_and(|authors| !authors.is_empty())
+            })
+    };
+    let (by_author, others): (Vec<_>, Vec<_>) = matches.into_iter().partition(names_authors);
+    if others.is_empty() {
+        return (by_author, Vec::new());
+    }
+    match state
+        .db
+        .is_current_channel_list(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            stored_event.event.id.as_bytes(),
+        )
+        .await
+    {
+        Ok(true) => {
+            let mut passed = by_author;
+            passed.extend(others);
+            (passed, Vec::new())
+        }
+        Ok(false) => (by_author, Vec::new()),
+        Err(e) => {
+            warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: current-list lookup failed");
+            (by_author, others)
+        }
+    }
 }
 
 /// Take the channel's current authority out of `matches` unless it may read
@@ -790,10 +855,12 @@ fn is_authority_list(state: &AppState, stored: &StoredEvent) -> bool {
 }
 
 /// Which of `outsiders` (recipients who are not members of the list's channel)
-/// may still read the authority list `stored`: its signer, unless the list
-/// names the signer a writer, and a key that this very list removed unless it
-/// was then a writer. The flag is set when a lookup failed, so none of them
-/// could be told apart.
+/// may still read the authority list `stored` (NIP-MA, "Who can read the list"):
+/// the channel's authority as the database has it now, a key the list names or
+/// removed, none of them a key the list names a `writer` or removed while one.
+/// The authority is read at delivery, so a handoff list reaches the key it
+/// hands the channel to. The flag is set when the lookup failed, so none of
+/// them could be told apart.
 async fn member_list_readers(
     state: &AppState,
     community_id: CommunityId,
@@ -801,50 +868,22 @@ async fn member_list_readers(
     stored: &StoredEvent,
     outsiders: &[(FanoutMatch, Vec<u8>)],
 ) -> (std::collections::HashSet<Vec<u8>>, bool) {
-    let scope = buzz_db::Scope::Channel(community_id, channel_id);
-    let authority = stored.event.pubkey.to_bytes().to_vec();
-    let mut readers = std::collections::HashSet::new();
-    let mut failed = false;
-    let mut candidates: Vec<Vec<u8>> = Vec::new();
-    let mut authority_listed = false;
-    for (_, pubkey) in outsiders {
-        if *pubkey == authority {
-            authority_listed = true;
-        } else {
-            candidates.push(pubkey.clone());
-        }
-    }
-    if authority_listed {
-        match state
-            .db
-            .authority_may_read_member_list(scope.clone(), stored.event.id.as_bytes(), &authority)
-            .await
-        {
-            Ok(true) => {
-                readers.insert(authority);
-            }
-            Ok(false) => {}
-            Err(e) => {
-                warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: authority lookup failed");
-                failed = true;
-            }
-        }
-    }
-    if candidates.is_empty() {
-        return (readers, failed);
-    }
+    let candidates: Vec<Vec<u8>> = outsiders.iter().map(|(_, key)| key.clone()).collect();
     match state
         .db
-        .keys_removed_by_member_list(scope, stored.event.id.as_bytes(), &candidates)
+        .member_list_readers(
+            buzz_db::Scope::Channel(community_id, channel_id),
+            stored.event.id.as_bytes(),
+            &candidates,
+        )
         .await
     {
-        Ok(removed) => readers.extend(removed),
+        Ok(readers) => (readers.into_iter().collect(), false),
         Err(e) => {
-            warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: removal lookup failed");
-            failed = true;
+            warn!(%channel_id, error_kind = %e.kind(), "member list fan-out: reader lookup failed");
+            (std::collections::HashSet::new(), true)
         }
     }
-    (readers, failed)
 }
 
 /// Pass fan-out matches through the access gate, and return the ones that

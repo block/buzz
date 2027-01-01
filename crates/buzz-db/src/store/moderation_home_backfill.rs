@@ -103,7 +103,7 @@ impl Backfill for ModerationHomeChannel {
         Box::pin(async move {
             // The bound is the last row of the last table that has any.
             for table in [Table::Actions, Table::Reports] {
-                if let Some((community_id, id)) = last_key(tx.conn(), table).await? {
+                if let Some((community_id, id)) = last_key(tx.conn()?, table).await? {
                     return Ok(Some(ModerationHomePosition {
                         table,
                         community_id,
@@ -139,7 +139,7 @@ impl Backfill for ModerationHomeChannel {
                     MAX_KEY
                 };
                 let page = page_keys(
-                    tx.conn(),
+                    tx.conn()?,
                     table,
                     from,
                     from_inclusive,
@@ -179,7 +179,7 @@ impl Backfill for ModerationHomeChannel {
                         ids.push(id);
                     }
                 }
-                set_home_channel(tx.conn(), table, &communities, &ids).await?;
+                set_home_channel(tx.conn()?, table, &communities, &ids).await?;
                 let items = u32::try_from(page.len())
                     .map_err(|_| StepError::blocked("batch read more rows than its limit"))?;
                 return Ok(BatchProgress {
@@ -217,7 +217,7 @@ impl Backfill for ModerationHomeChannel {
                 } else {
                     MAX_KEY
                 };
-                unrepaired += count_null_channels(tx.conn(), table, through).await?;
+                unrepaired += count_null_channels(tx.conn()?, table, through).await?;
             }
             Ok(if unrepaired == 0 {
                 Validation::Holds

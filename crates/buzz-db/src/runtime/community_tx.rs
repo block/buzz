@@ -90,6 +90,18 @@ use crate::{DbError, Result};
 /// }
 /// ```
 ///
+/// A data backfill's batch transaction does not give one out either: the
+/// bridge from [`crate::backfill::BackfillTx`] is crate-private:
+///
+/// ```compile_fail
+/// async fn bridge(
+///     tx: &mut buzz_db::backfill::BackfillTx,
+///     scope: buzz_db::WriteScope,
+/// ) {
+///     let _ = tx.with_admitted_scope(scope, |_| Box::pin(async { Ok(()) })).await;
+/// }
+/// ```
+///
 /// and cannot reach the connection to swap it out, through a dereference:
 ///
 /// ```compile_fail
@@ -160,6 +172,50 @@ impl CommunityTx {
             push_enqueue: None,
             push_events: Vec::new(),
         })
+    }
+
+    /// Wrap the transaction of a data backfill batch, for the one community
+    /// of `scope`, which `admitted` must hold: the communities
+    /// [`crate::backfill::BackfillTx::admit_community`] has admitted on this
+    /// very transaction (it took the shared deletion lock and found the
+    /// lifecycle active). The check is made here, in the constructor, so the
+    /// proof is the value's own: a community that is not in `admitted` gets no
+    /// `CommunityTx`, and the transaction comes back with the refusal. The
+    /// value never commits. The batch takes the transaction back with
+    /// [`CommunityTx::into_backfill_transaction`].
+    pub(crate) fn within_admitted_backfill(
+        admitted: &BTreeSet<CommunityId>,
+        tx: Transaction<'static, Postgres>,
+        scope: WriteScope,
+        pool: sqlx::PgPool,
+    ) -> std::result::Result<Self, (Transaction<'static, Postgres>, DbError)> {
+        if !admitted.contains(&scope.community()) {
+            return Err((
+                tx,
+                DbError::AccessDenied(format!(
+                    "community {} was not admitted on this transaction",
+                    scope.community()
+                )),
+            ));
+        }
+        Ok(Self {
+            tx,
+            scope,
+            ttl_refresh_channels: BTreeSet::new(),
+            activity: BTreeMap::new(),
+            arrivals: Vec::new(),
+            pool,
+            push_enqueue: None,
+            push_events: Vec::new(),
+        })
+    }
+
+    /// Give back the transaction of [`CommunityTx::within_admitted_backfill`]
+    /// without ending it. The channel activity and push work staged on it is
+    /// dropped: it is handed off only by a commit, and a backfill's writes are
+    /// not new messages.
+    pub(crate) fn into_backfill_transaction(self) -> Transaction<'static, Postgres> {
+        self.tx
     }
 
     /// Validate `lease` on `tx` under the community admission lock and wrap

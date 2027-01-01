@@ -1216,6 +1216,18 @@ pub(crate) async fn admitted_writer(tx: &mut CommunityTx) {
     );
 }
 
+/// The one constructor that does not take the admission lock itself: the
+/// backfill bridge, whose transaction `BackfillTx::admit_community` already
+/// admitted. Its proof is that it builds a value only for a community in the
+/// `admitted` set it is handed, and refuses the transaction otherwise. This is
+/// the only function the scan accepts that proof from, so another constructor
+/// cannot borrow it.
+fn admits_by_backfill_proof(function: &str) -> bool {
+    function.contains("fn within_admitted_backfill(")
+        && function.contains("if !admitted.contains(&scope.community()) {")
+        && function.contains("return Err((")
+}
+
 /// Every function in `source` that builds a `CommunityTx`, paired with whether
 /// it admits the transaction it wraps. The scan deliberately does not strip
 /// `#[cfg(test)]` items: a test-only forge would let crate tests run follow-ups
@@ -1233,7 +1245,8 @@ fn community_tx_constructors(source: &str) -> Vec<(String, bool)> {
         .filter(|function| function.contains("Self {") || function.contains("CommunityTx {"))
         .map(|function| {
             let admits = function.contains(".guard_transaction(&mut tx, community)")
-                || function.contains(".guard_transaction_with_serving_lease(&mut tx, lease)");
+                || function.contains(".guard_transaction_with_serving_lease(&mut tx, lease)")
+                || admits_by_backfill_proof(function);
             (function.to_string(), admits)
         })
         .collect()
@@ -1247,8 +1260,9 @@ fn community_tx_is_constructed_only_by_admitting_constructors() {
     let constructors = community_tx_constructors(include_str!("../src/runtime/community_tx.rs"));
     assert_eq!(
         constructors.len(),
-        2,
-        "CommunityTx must have exactly the two admitting constructors"
+        3,
+        "CommunityTx must have exactly the two admitting constructors and the \
+         backfill bridge, which admits by the `admitted` set"
     );
     for (constructor, admits) in constructors {
         assert!(
@@ -1256,6 +1270,51 @@ fn community_tx_is_constructed_only_by_admitting_constructors() {
             "CommunityTx constructor must admit the transaction it wraps: {constructor}"
         );
     }
+}
+
+#[test]
+fn the_backfill_bridge_is_admitted_only_by_its_admitted_set_check() {
+    let bridge = |check: &str| {
+        format!(
+            r#"
+impl CommunityTx {{
+    pub(crate) fn within_admitted_backfill(
+        admitted: &BTreeSet<CommunityId>,
+        tx: Tx,
+        scope: WriteScope,
+    ) -> Result<Self, (Tx, DbError)> {{
+        {check}
+        Ok(Self {{ tx, scope }})
+    }}
+}}
+"#
+        )
+    };
+    let admitted = |source: &str| {
+        let constructors = community_tx_constructors(source);
+        assert_eq!(constructors.len(), 1);
+        constructors[0].1
+    };
+    assert!(admitted(&bridge(
+        "if !admitted.contains(&scope.community()) {\n return Err((tx, DbError::AccessDenied(String::new())));\n }"
+    )));
+    assert!(
+        !admitted(&bridge("")),
+        "a bridge that builds the value without the admitted-set check is unadmitted"
+    );
+    // The proof is the bridge's alone: another constructor with the same
+    // lines is no admitting one.
+    let borrowed = r#"
+impl CommunityTx {
+    pub(crate) fn forge(admitted: &BTreeSet<CommunityId>, tx: Tx, scope: WriteScope) -> Self {
+        if !admitted.contains(&scope.community()) {
+            return Err((tx, DbError::AccessDenied(String::new())));
+        }
+        Self { tx, scope }
+    }
+}
+"#;
+    assert!(!admitted(borrowed));
 }
 
 #[test]

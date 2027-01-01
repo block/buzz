@@ -402,7 +402,7 @@ impl BackfillStore {
                 tx
             }
         };
-        let mut tx = BackfillTx { tx };
+        let mut tx = BackfillTx::new(tx, self.pool.clone());
         // scope-lint: manual: operator-global backfills table; macros add only columns and predicates
         let row = sqlx::query(concat!(
             "SELECT ",
@@ -411,11 +411,11 @@ impl BackfillStore {
              FROM backfills WHERE id = $1"
         ))
         .bind(id.as_str())
-        .fetch_optional(&mut *tx.tx)
+        .fetch_optional(&mut **tx.txn()?)
         .await?;
         let Some(row) = row else {
             return self
-                .settle(tx.tx, request, action, id, None, Control::Missing)
+                .settle(tx.into_txn()?, request, action, id, None, Control::Missing)
                 .await;
         };
         let current = record(&row)?;
@@ -424,11 +424,11 @@ impl BackfillStore {
             let prior = Some(current.state);
             let control = not_startable(current, request.is_some());
             return self
-                .settle(tx.tx, request, action, id, prior, control)
+                .settle(tx.into_txn()?, request, action, id, prior, control)
                 .await;
         }
         sqlx::query("SAVEPOINT backfill_capture")
-            .execute(&mut *tx.tx)
+            .execute(&mut **tx.txn()?)
             .await?;
         let captured = tokio::time::timeout(
             limits.batch_timeout + CAPTURE_GRACE,
@@ -471,10 +471,10 @@ impl BackfillStore {
             Ok(bound) => bound,
             Err(error) => {
                 sqlx::query("ROLLBACK TO SAVEPOINT backfill_capture")
-                    .execute(&mut *tx.tx)
+                    .execute(&mut **tx.txn()?)
                     .await?;
                 let failed = record_start_failure(
-                    &mut tx.tx,
+                    tx.txn()?,
                     &current,
                     &error,
                     &limits.retry,
@@ -482,7 +482,9 @@ impl BackfillStore {
                 )
                 .await?;
                 let prior = Some(current.state);
-                return self.settle(tx.tx, request, action, id, prior, failed).await;
+                return self
+                    .settle(tx.into_txn()?, request, action, id, prior, failed)
+                    .await;
             }
         };
         let state = if bound.is_some() {
@@ -501,11 +503,11 @@ impl BackfillStore {
         .bind(id.as_str())
         .bind(state.as_str())
         .bind(&bound)
-        .fetch_one(&mut *tx.tx)
+        .fetch_one(&mut **tx.txn()?)
         .await?;
         let started = Control::Applied(record(&row)?);
         let prior = Some(current.state);
-        self.settle(tx.tx, request, action, id, prior, started)
+        self.settle(tx.into_txn()?, request, action, id, prior, started)
             .await
     }
 
@@ -752,7 +754,7 @@ impl BackfillStore {
         if let Some(delay) = self.commit_delay {
             tokio::time::sleep(delay).await;
         }
-        tx.tx.commit().await?;
+        tx.into_txn()?.commit().await?;
         Ok(())
     }
 
@@ -762,10 +764,8 @@ impl BackfillStore {
         claim: &Claim,
         limits: &ExecutionLimits,
     ) -> StepResult<Prepared> {
-        let mut tx = BackfillTx {
-            tx: self.pool.begin().await?,
-        };
-        set_batch_timeouts(&mut tx.tx, limits).await?;
+        let mut tx = BackfillTx::new(self.pool.begin().await?, self.pool.clone());
+        set_batch_timeouts(tx.txn()?, limits).await?;
         let Some(current) = self.current(&mut tx, claim).await? else {
             return Ok(Prepared::Done(BatchOutcome::Stale));
         };
@@ -822,7 +822,7 @@ impl BackfillStore {
             (None, Some(bound)) => Some(encode(bound)?),
             (None, None) => None,
         };
-        lock_row(&mut tx.tx, &claim.id).await?;
+        lock_row(tx.txn()?, &claim.id).await?;
         let committed = sqlx::query(
             "UPDATE backfills SET checkpoint = COALESCE($5, checkpoint), state = $6, \
                  batches = batches + 1, items = items + $7, attempts = 0, retry_at = NULL, \
@@ -841,7 +841,7 @@ impl BackfillStore {
         .bind(state.as_str())
         .bind(i64::from(items))
         .bind(seconds(limits.lease))
-        .execute(&mut *tx.tx)
+        .execute(&mut **tx.txn()?)
         .await?
         .rows_affected();
         if committed != 1 {
@@ -869,7 +869,7 @@ impl BackfillStore {
         .bind(claim.id.as_str())
         .bind(claim.generation)
         .bind(&claim.owner)
-        .fetch_optional(&mut *tx.tx)
+        .fetch_optional(&mut **tx.txn()?)
         .await?;
         row.as_ref().map(record).transpose()
     }
@@ -1018,11 +1018,9 @@ impl BackfillStore {
         claim: &Claim,
         limits: &ExecutionLimits,
     ) -> StepResult<ValidationRead> {
-        let mut tx = BackfillTx {
-            tx: self.pool.begin().await?,
-        };
-        set_statement_timeout(&mut tx.tx, limits.validation_timeout).await?;
-        if !try_validation_lock(&mut tx.tx, &claim.id).await? {
+        let mut tx = BackfillTx::new(self.pool.begin().await?, self.pool.clone());
+        set_statement_timeout(tx.txn()?, limits.validation_timeout).await?;
+        if !try_validation_lock(tx.txn()?, &claim.id).await? {
             return Ok(ValidationRead::Busy);
         }
         let Some(current) = self.current(&mut tx, claim).await? else {
@@ -1033,7 +1031,7 @@ impl BackfillStore {
         }
         let bound: Option<B::Position> = decode(current.upper_bound.as_ref(), "bound")?;
         let verdict = validate_read_only(&mut tx, definition, bound.as_ref()).await??;
-        Ok(ValidationRead::Verdict(tx.tx, verdict))
+        Ok(ValidationRead::Verdict(tx.into_txn()?, verdict))
     }
 }
 

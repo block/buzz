@@ -61,7 +61,8 @@ CREATE TABLE channels (
     artifact_member_access_lost_at TIMESTAMPTZ,
     -- The key that signs this channel's member list (NIP-MA), 32-byte x-only
     -- like `created_by`. NULL for an ordinary channel. Set when the channel is
-    -- created and never changed; every membership rule keys on this column.
+    -- created or by an owner's upgrade list, changed or cleared by a handoff
+    -- list, never by a settings event; every membership rule keys on it.
     membership_authority BYTEA,
     -- The id of the member list (kind:39002) the relay last accepted for the
     -- channel from its authority; NULL until the first one, and never cleared

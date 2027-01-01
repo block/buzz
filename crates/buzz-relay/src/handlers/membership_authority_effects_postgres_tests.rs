@@ -13,6 +13,15 @@ use super::membership_authority_list_postgres_tests::{key, list, now, publish, s
 use super::membership_authority_postgres_tests::with_flag;
 use crate::state::AppState;
 
+/// The policy a list is applied under: no upgrades, the relay's key.
+fn policy(state: &AppState) -> buzz_db::membership_authority::AuthorityListPolicy<'_> {
+    buzz_db::membership_authority::AuthorityListPolicy {
+        relay_keys: &state.relay_keypair,
+        allow_upgrade: false,
+        mentionable_groups: false,
+    }
+}
+
 /// What a live connection was sent since the last read: each frame's verb and,
 /// for an EVENT, its id.
 async fn live_frames(
@@ -160,6 +169,7 @@ async fn a_failed_discovery_refresh_after_a_list_is_retried_by_the_worker() {
             buzz_db::Scope::Channel(tenant.community(), channel),
             &second,
             now(),
+            policy(&state),
         )
         .await
         .expect("the list commits");
@@ -248,6 +258,7 @@ async fn two_changes_in_one_second_with_a_lost_refresh_are_still_repaired() {
             buzz_db::Scope::Channel(tenant.community(), channel),
             &second,
             now(),
+            policy(&state),
         )
         .await
         .expect("the second list commits");
@@ -352,7 +363,7 @@ async fn the_live_effects_of_a_list_wait_for_a_later_lists_lock_and_see_its_resu
         let one = list(&tenant, &sealed, t - 80, &pairs);
         let write = state
             .db
-            .apply_authority_list(scope.clone(), &one, now())
+            .apply_authority_list(scope.clone(), &one, now(), policy(&state))
             .await
             .expect("list one commits");
         let buzz_db::membership_authority::AuthorityListWrite::Applied(applied) = write else {
@@ -376,6 +387,7 @@ async fn the_live_effects_of_a_list_wait_for_a_later_lists_lock_and_see_its_resu
                     &authority,
                     &applied.channel_type,
                     &applied.changes,
+                    &applied.resigned,
                 )
                 .await
             }

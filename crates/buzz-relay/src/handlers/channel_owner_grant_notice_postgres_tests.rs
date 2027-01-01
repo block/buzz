@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use buzz_core::TenantContext;
 use buzz_db::channel_owner_grant::{
-    ChannelSelector, GrantRequest, OwnerGrant, OwnerGrantInput, GRANT_NOTICE_KIND,
+    ChannelSelector, GrantRequest, OwnerGrant, OwnerGrantInput, OwnerGrantRefusal,
+    GRANT_NOTICE_KIND,
 };
 use buzz_db::{EventQuery, Scope};
 use buzz_outbox::{ClaimedItem, Handler, Outcome};
@@ -19,6 +20,10 @@ use uuid::Uuid;
 
 use super::channel_owner_grant_notice::GrantNoticeHandler;
 use super::group_state_postgres_tests::{community, create_channel, state};
+use super::membership_authority_list_postgres_tests::{
+    list_signed, lists_of, naming, now, ordinary_of, publish,
+};
+use super::membership_authority_postgres_tests::with_flag;
 use crate::state::AppState;
 
 #[tokio::test]
@@ -765,4 +770,143 @@ async fn a_failed_metadata_publish_retries_only_the_metadata() {
         "the retry sends only the current metadata"
     );
     assert_eq!(discovery_heads(&state, &tenant, channel).await, heads);
+}
+
+/// A grant whose channel names a membership authority before the notices are
+/// delivered, for the first time or again: the relay stores and publishes no
+/// member list of its own, the authority's list stays the only one, and the
+/// grant's notices still go out. The same request still returns its receipt
+/// and a new one is refused.
+async fn a_grant_then_an_authority(delivered_first: bool) {
+    use futures_util::StreamExt as _;
+
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "owner-grant-upgrade").await;
+    let channel = ordinary_of(&state, &tenant).await;
+    let receiver = Keys::generate().public_key();
+    let receiver_bytes = receiver.to_bytes();
+    state
+        .db
+        .ensure_user(Scope::Home(tenant.community()), &receiver_bytes)
+        .await
+        .expect("receiver user record");
+    let scope = Scope::Channel(tenant.community(), channel.channel);
+    let grant = |request_id: Uuid| {
+        let input = OwnerGrantInput {
+            request: GrantRequest {
+                community_id: tenant.community(),
+                request_id,
+                actor_pubkey: &[0xa0; 32],
+                receiver: &receiver_bytes,
+                reason: None,
+                channel: ChannelSelector::Id(channel.channel),
+            },
+            channel_id: channel.channel,
+        };
+        let db = state.db.clone();
+        let scope = scope.clone();
+        async move { db.grant_channel_owner(scope, &input).await.expect("grant") }
+    };
+    let request_id = Uuid::new_v4();
+    let OwnerGrant::Granted(receipt) = grant(request_id).await else {
+        panic!("the grant is refused");
+    };
+    let relay = state.relay_keypair.public_key();
+    if delivered_first {
+        // Redis is down, so the roster and the notices are stored and retried.
+        let item = claim(&state, &tenant, channel.channel).await;
+        let outcome = GrantNoticeHandler::new(state.clone()).handle(&item).await;
+        assert!(matches!(outcome, Outcome::Retry { .. }), "{outcome:?}");
+        let lists = lists_of(&state, &tenant, channel.channel).await;
+        assert_eq!(lists.len(), 1, "the relay's list");
+        assert_eq!(lists[0].0, relay.to_hex());
+    }
+
+    let service = Keys::generate();
+    let owner = channel.creator.public_key().to_hex();
+    let upgrade = list_signed(
+        &tenant,
+        &channel,
+        &channel.creator,
+        now() + 100,
+        &[(&owner, "owner"), (&receiver.to_hex(), "owner")],
+        naming(&service.public_key().to_hex()),
+    );
+    publish(&state, &tenant, &channel.creator, upgrade.clone())
+        .await
+        .expect("the owner's upgrade is accepted");
+
+    let mut subscriber = redis::Client::open(redis_url())
+        .expect("redis client")
+        .get_async_pubsub()
+        .await
+        .expect("redis subscriber");
+    subscriber
+        .subscribe(&[
+            format!("buzz:{}:channel:{}", tenant.community(), channel.channel),
+            format!("buzz:{}:global", tenant.community()),
+        ])
+        .await
+        .expect("subscribe");
+    let mut heard = subscriber.into_on_message();
+
+    let item = claim(&state, &tenant, channel.channel).await;
+    let outcome = handler_signing_as(&state, redis_url())
+        .await
+        .handle(&item)
+        .await;
+    assert!(matches!(outcome, Outcome::Done), "{outcome:?}");
+
+    let mut published = Vec::new();
+    while let Ok(Some(message)) =
+        tokio::time::timeout(Duration::from_millis(500), heard.next()).await
+    {
+        let payload: String = message.get_payload().expect("payload");
+        published.push(nostr::Event::from_json(payload).expect("event"));
+    }
+    assert!(
+        !published
+            .iter()
+            .any(|event| event.kind.as_u16() == 39002 && event.pubkey == relay),
+        "no relay member list: {published:?}"
+    );
+    assert_eq!(
+        lists_of(&state, &tenant, channel.channel).await,
+        vec![(owner.clone(), upgrade.id.as_bytes().to_vec())],
+        "the authority channel's only list"
+    );
+    let notices = state
+        .db
+        .channel_owner_grant_notices(scope.clone(), receipt.action_id)
+        .await
+        .expect("notice lookup")
+        .expect("both notices stored");
+    for stored in [&notices.channel, &notices.receiver] {
+        assert!(
+            published.iter().any(|event| event.id == stored.event.id),
+            "a grant notice was not published: {published:?}"
+        );
+    }
+
+    assert_eq!(grant(request_id).await, OwnerGrant::Replayed(receipt));
+    assert_eq!(
+        grant(Uuid::new_v4()).await,
+        OwnerGrant::Refused(OwnerGrantRefusal::ChannelNotGrantable)
+    );
+}
+
+/// Mutation: drop the authority return in `store_group_members_event`, or
+/// keep the relay's list at upgrade (`retire_relay_member_list`) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_notice_first_delivered_after_an_upgrade_publishes_no_relay_list() {
+    a_grant_then_an_authority(false).await;
+}
+
+/// Mutation: keep the relay's list at upgrade (`retire_relay_member_list`)
+/// → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_notice_redelivered_after_an_upgrade_publishes_no_relay_list() {
+    a_grant_then_an_authority(true).await;
 }

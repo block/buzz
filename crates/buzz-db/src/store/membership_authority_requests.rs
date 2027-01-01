@@ -379,8 +379,9 @@ async fn decide_request(
 pub struct RequestReads {
     /// Live channels whose membership authority is the reader.
     pub authority_of: Vec<Uuid>,
-    /// Live authority channels where the reader has a request, or a decision
-    /// names it.
+    /// Live channels, with an authority or handed back to `none`, where the
+    /// reader has a request or a decision names it. A decision is the reader's
+    /// to read whether or not its request still exists.
     pub involved_in: Vec<Uuid>,
 }
 
@@ -406,18 +407,27 @@ impl RequestReads {
 
 /// `$1` is the community, `$2` the reader's key, `$3` its hex. The first
 /// column is the channel, the second whether the reader is its authority.
-/// Every half seeks: the channels with an authority through their partial
-/// index, the reader's own requests through the index on the requests' own
+/// A channel the relay has taken back from its authority keeps its decided
+/// requests and their decisions, and a decision outlives its request: the
+/// operator's moderation and the requester's account deletion take a request
+/// out and leave the decision, which its `p` tags still make the reader's to
+/// read. So a channel counts for the second half through the reader's own
+/// ties alone, a request of its own or a decision that names it, and not
+/// through what else the channel holds (a request row or an authority). Every
+/// half seeks: the channels with an authority through their partial index, the
+/// reader's own requests through the index on the requests' own
 /// `(community, pubkey)` (a withdrawn request's row is deleted, so it no longer
 /// ties the reader to the channel), the decisions naming it through the
-/// mention index on `(community, key, kind)`. No half names `events`: this read
-/// runs on the writer for every request-kind filter, and a statement that names
-/// a table waits behind any lock on it when it is planned.
-const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
+/// mention index on `(community, key, kind)`, and the channels they lead to by
+/// primary key: the work is the reader's requests and decisions, not the
+/// community's channels. No half names `events`: this read runs on the writer
+/// for every request-kind filter, and a statement that names a table waits
+/// behind any lock on it when it is planned.
+pub(crate) const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
      WHERE c.community_id = $1 AND c.membership_authority = $2 AND c.deleted_at IS NULL \
      UNION ALL \
      SELECT c.id, FALSE FROM channels c \
-     WHERE c.community_id = $1 AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
+     WHERE c.community_id = $1 AND c.deleted_at IS NULL \
        AND c.id IN (SELECT r.channel_id FROM membership_authority_requests r \
                     WHERE r.community_id = $1 AND r.pubkey = $2 \
                     UNION \
@@ -733,6 +743,28 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?
         .flatten())
+    }
+
+    /// Whether the member list `list_id` of the channel is its current one
+    /// ([`crate::event::current_list_sql`]), and live.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "is_current_channel_list", system = "postgresql")]
+    pub async fn is_current_channel_list(&self, scope: Scope, list_id: &[u8]) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        // scope-lint: manual: tests one row by community_id, channel_id and id
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM events \
+             WHERE community_id = $1 AND channel_id = $2 AND id = $3 AND kind = 39002 \
+               AND deleted_at IS NULL AND {})",
+            crate::event::current_list_sql("events.")
+        );
+        Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(list_id)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     /// Store `event` as a pending request of the channel (see
