@@ -830,6 +830,7 @@ pub async fn execute_kick_with_marker(
         return Ok(KickWithMarkerResult::AlreadyMarked);
     }
 
+    crate::git_visibility::trace::stage_member(&mut tx, target_pubkey, channel_id, false);
     tx.commit().await?;
     Ok(KickWithMarkerResult::Removed)
 }
@@ -1771,6 +1772,7 @@ pub async fn deploy_kick_member(
     .await?;
     if result.rows_affected() > 0 {
         crate::dm::release_dm_identity(tx.conn(), community_id, channel_id, target_pubkey).await?;
+        crate::git_visibility::trace::stage_member(&mut tx, target_pubkey, channel_id, false);
     }
     tx.commit().await?;
 

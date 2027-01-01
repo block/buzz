@@ -280,6 +280,7 @@ impl ChannelMembershipLocks<'_> {
         .bind(invited_by)
         .execute(self.tx.conn())
         .await?;
+        crate::git_visibility::trace::stage_member(self.tx, pubkey, channel_id, true);
         Ok(())
     }
 }

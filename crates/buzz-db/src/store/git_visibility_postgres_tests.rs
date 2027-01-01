@@ -1020,3 +1020,324 @@ async fn owner_grant_to_a_nonmember_traces_membership() {
         })]
     );
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn operator_kick_traces_eviction_only_once() {
+    use crate::relay_admin_actions::{
+        acquire_action_lease, begin_enforcing, claim_report, execute_kick_with_marker, ClaimResult,
+        KickWithMarkerResult, LeaseResult,
+    };
+    use tracing_subscriber::prelude::*;
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "kick_trace").await;
+    let community = Db::from_pool(pool.clone())
+        .ensure_configured_community(Scope::Fleet, "kick-trace.example")
+        .await
+        .unwrap()
+        .id;
+    let operator = Keys::generate().public_key().to_bytes();
+    let target = Keys::generate().public_key().to_bytes();
+    let channel = crate::channel::create_channel(
+        &pool,
+        community,
+        "private",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Private,
+        None,
+        &operator,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+
+    crate::channel::add_member(
+        &pool,
+        community,
+        channel,
+        &target,
+        crate::channel::MemberRole::Member,
+        Some(&operator),
+    )
+    .await
+    .unwrap();
+
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    let reader = trace::actor(&target);
+    for first in [true, false] {
+        let report: Uuid = sqlx::query_scalar(
+            "INSERT INTO moderation_reports (community_id, report_event_id, reporter_pubkey,
+                target_kind, target_pubkey, channel_id, report_type)
+             VALUES ($1, $2, $3, 'pubkey', $4, $5, 'harassment') RETURNING id",
+        )
+        .bind(community.as_uuid())
+        .bind(Keys::generate().public_key().to_bytes().to_vec())
+        .bind(operator.as_slice())
+        .bind(target.as_slice())
+        .bind(channel)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let ClaimResult::Claimed(action) = claim_report(
+            &pool,
+            community,
+            report,
+            Uuid::new_v4(),
+            &operator,
+            "operator",
+            "kick",
+            None,
+            None,
+            "resolve:kick",
+            "relay_operator",
+            Some(&target),
+            None,
+            Some(channel),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected kick claim")
+        };
+        assert!(begin_enforcing(&pool, action.id).await.unwrap());
+        let until = chrono::Utc::now() + chrono::Duration::seconds(60);
+        let LeaseResult::Acquired(token) =
+            acquire_action_lease(&pool, action.id, until).await.unwrap()
+        else {
+            panic!("expected kick lease")
+        };
+        let result = execute_kick_with_marker(
+            &pool, action.id, token, community, channel, &target, &operator,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            (first, result),
+            (true, KickWithMarkerResult::Removed) | (false, KickWithMarkerResult::AlreadyGone)
+        ));
+        let actions: Vec<_> = records
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].clone())
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                serde_json::json!({"type":"member","community":community.as_uuid(),"channel":channel,"reader":reader,"present":false}),
+                serde_json::json!({"type":"evict","community":community.as_uuid(),"channel":channel,"reader":reader}),
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn huddle_join_traces_committed_membership() {
+    use crate::channel_members::lock_channel_memberships_in_transaction;
+    use tracing_subscriber::prelude::*;
+
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "huddle_trace").await;
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(Scope::Fleet, "huddle-trace.example")
+        .await
+        .unwrap()
+        .id;
+    let owner = Keys::generate().public_key().to_bytes();
+    let member = Keys::generate().public_key().to_bytes();
+    let channel = crate::channel::create_channel(
+        &pool,
+        community,
+        "huddle",
+        crate::channel::ChannelType::Stream,
+        crate::channel::ChannelVisibility::Private,
+        None,
+        &owner,
+        None,
+        &[],
+        false,
+    )
+    .await
+    .unwrap()
+    .id;
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    let mut tx = db
+        .begin_event_write_transaction(crate::WriteScope::Community(community))
+        .await
+        .unwrap();
+    lock_channel_memberships_in_transaction(&mut tx, &[channel])
+        .await
+        .unwrap()
+        .insert_auto_membership(channel, &member, &owner)
+        .await
+        .unwrap();
+    assert!(records.0.lock().unwrap().is_empty());
+    tx.commit().await.unwrap();
+    let actions: Vec<_> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].clone())
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            serde_json::json!({"type":"member","community":community.as_uuid(),"channel":channel,"reader":trace::actor(&member),"present":true})
+        ]
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn dm_traces_creation_and_only_new_members_on_growth() {
+    use crate::dm::{create_dm_if_missing, grow_dm, DmGrowMode, DmGrowth};
+    use tracing_subscriber::prelude::*;
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "dm_trace").await;
+    let community = Db::from_pool(pool.clone())
+        .ensure_configured_community(Scope::Fleet, "dm-trace.example")
+        .await
+        .unwrap()
+        .id;
+    let [a, b, c] = [[1u8; 32], [2; 32], [3; 32]];
+    for key in [&a, &b, &c] {
+        crate::user::ensure_user(&pool, community, key)
+            .await
+            .unwrap();
+    }
+    let participants: &[&[u8]] = &[&a, &b];
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    let take = || {
+        records
+            .0
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|r| serde_json::from_str::<serde_json::Value>(&r).unwrap()["action"].clone())
+            .collect::<Vec<_>>()
+    };
+    let (dm, created) = create_dm_if_missing(&pool, community, participants, &a)
+        .await
+        .unwrap();
+    assert!(created);
+    let member = |key: &[u8]| serde_json::json!({"type":"member","community":community.as_uuid(),"channel":dm.id,"reader":trace::actor(key),"present":true});
+    assert_eq!(
+        take(),
+        [
+            serde_json::json!({"type":"visibility","community":community.as_uuid(),"channel":dm.id,"private":true}),
+            member(&a),
+            member(&b)
+        ]
+    );
+    let (again, created) = create_dm_if_missing(&pool, community, participants, &a)
+        .await
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, dm.id);
+    assert!(take().is_empty());
+    let growth = grow_dm(
+        &pool,
+        community,
+        dm.id,
+        &a,
+        &[&b, &c],
+        &|_: &str, _: &[u8]| Ok(()),
+        DmGrowMode::Include,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(growth,DmGrowth::Grown{added,..} if added == [c.to_vec()]));
+    assert_eq!(take(), [member(&c)]);
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn losing_dm_create_race_emits_no_phantom_channel() {
+    use tracing_subscriber::prelude::*;
+    let (pool, _database) =
+        test_support::ScratchDb::migrated(&test_support::database_url(), "dm_race_trace").await;
+    let community = Db::from_pool(pool.clone())
+        .ensure_configured_community(Scope::Fleet, "dm-race-trace.example")
+        .await
+        .unwrap()
+        .id;
+    let (a, b) = ([1u8; 32], [2u8; 32]);
+    let participants: &[&[u8]] = &[&a, &b];
+    let mut rival = pool.begin().await.unwrap();
+    let winner = Uuid::new_v4();
+    sqlx::query("INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by, participant_hash)
+        VALUES ($1, $2, 'DM', 'dm', 'private', $3, $4)")
+        .bind(winner).bind(community.as_uuid()).bind(a.as_slice())
+        .bind(crate::dm::compute_participant_hash(participants).as_slice()).execute(&mut *rival).await.unwrap();
+    for pk in participants {
+        sqlx::query("INSERT INTO channel_members (community_id, channel_id, pubkey, role) VALUES ($1, $2, $3, 'member')")
+            .bind(community.as_uuid()).bind(winner).bind(*pk).execute(&mut *rival).await.unwrap();
+    }
+    trace::set_enabled(true);
+    let records = TraceRecords::default();
+    let _trace =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(records.clone()));
+    assert!(trace::enabled());
+    // Commit only after the competing insert has reached the unique constraint.
+    let release = async move {
+        for _ in 0..200 {
+            let blocked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))")
+                .fetch_one(&mut *rival).await.unwrap();
+            if blocked {
+                rival.commit().await.unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("DM insert never blocked on rival");
+    };
+    let (result, ()) = tokio::join!(
+        crate::dm::create_dm_if_missing(&pool, community, participants, &a),
+        release
+    );
+    let (channel, created) = result.unwrap();
+    assert!(!created);
+    assert_eq!(channel.id, winner);
+    assert!(
+        records.0.lock().unwrap().is_empty(),
+        "lost DM insert emitted trace records"
+    );
+
+    // A different DM must reach the same subscriber.
+    let c = [3u8; 32];
+    let (other, created) = crate::dm::create_dm_if_missing(&pool, community, &[&a, &c], &a)
+        .await
+        .unwrap();
+    assert!(created);
+    let actions: Vec<_> = records
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_str::<serde_json::Value>(r).unwrap()["action"].clone())
+        .collect();
+    assert_eq!(actions.len(), 3);
+    assert!(actions.iter().all(|a| a["channel"] == other.id.to_string()));
+    assert_eq!(actions[0]["type"], "visibility");
+    assert_eq!(actions[1]["type"], "member");
+    assert_eq!(actions[2]["type"], "member");
+}
