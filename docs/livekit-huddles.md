@@ -216,8 +216,8 @@ request:
   admission a side seat depends on;
 - no active NIP-FI deny covers `buzz.fi` (fail closed while the deny set
   restores), and its allowlist grant, if it names one, is current;
-- no NIP-FI disconnect received in the last 120 s (the longest lease) covers
-  `buzz.fi` and arrived at or after `buzz.admitted`;
+- no NIP-FI disconnect this pod received in the last 240 s (twice the longest
+  lease) covers `buzz.fi`, unless `buzz.admitted` is over 5 s after it arrived;
 - for an agent, the FI or NIP-OA owner link, and the owner's own authority.
 
 The sweep takes the community and huddle from the room name alone, never from
@@ -356,13 +356,25 @@ deployment does not run full passes back to back.
 
 A NIP-FI disconnect closes sessions even when its `until` has already passed,
 and then it leaves no deny for a later pass to read. So each pod also remembers
-the disconnects it received, in memory, for the longest lease. Until then they
-end every seat admitted before them, including one whose client was
+the disconnects it received, in memory, for twice the longest lease. Until then
+they end every seat admitted before they arrived, including one whose client was
 reconnecting during the first pass or had not used its token yet, and refuse
-its renewal, so nothing it covers is left when they are forgotten. A seat
-admitted later stays. A pod that restarts forgets them, so a disconnect with a
-past `until` can miss a seat if every pod that received it restarts before
-evicting. An active deny is durable and has no such gap.
+its renewal. The second lease is margin for a slow mint and for clocks that
+differ between pods.
+
+Any pod may judge a seat that another one stamped, by its own clock and its own
+arrival time. So the clocks of relay pods must agree within 5 s, and a
+disconnect also ends the seats admitted up to 5 s after it arrived: otherwise a
+seat stamped just before it by a faster pod would look newer elsewhere and
+could renew there. The cost is that someone who rejoins too soon can be removed
+again, more than once: until 5 s after the last pod has heard, or 10 s if that
+pod's clock is the full 5 s ahead. That spares someone who signed in after a
+disconnect's `revoke_through` cutoff, since it does not cover them.
+
+A pod that restarts, or never receives a disconnect, does not know about it. If
+its `until` is past, that pod can keep renewing a seat the disconnect should
+have ended, unless a pod that remembers it evicts the seat first. An active deny
+is durable, so a restarted pod loads it again.
 
 The webhook endpoint is `POST /livekit/webhook`, authenticated by LiveKit’s
 body-hash JWT in `Authorization`, using the configured API key and secret.
@@ -605,6 +617,8 @@ have no shared write fence.
 - A LiveKit server whose clock is more than 30 s behind the relay's, or more
   than 90 s ahead: every removal then fails loudly, mint answers 503, and
   existing seats outlive their deadlines while the sweep keeps retrying.
+- Relay pods whose clocks differ by more than 5 s: a disconnect with a past
+  `until` can then miss a seat the faster pod admitted just before it.
 - RoomService removal cannot fence its deciding reads. An exact main seat
   can reconnect between revalidation and the removal RPC
   (`livekit-sweep-unfenced`, an expected TLC counterexample). A side

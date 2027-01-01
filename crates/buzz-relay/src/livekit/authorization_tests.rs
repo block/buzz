@@ -996,11 +996,12 @@ async fn http_allowlist_removal_refuses_the_mint_and_evicts_the_seat() {
 }
 
 /// A disconnect whose `until` is already past leaves no deny, yet still ends
-/// every seat admitted before it, and only those: the same key may come back.
-/// Mutations: a bare sweep request keeps and renews the old seat; forgetting a
-/// close once it ends a seat keeps one that reconnects; trusting a seat with no
-/// admission time keeps it; ignoring that time evicts the rejoin; rounding the
-/// issue time down puts it before its assertion.
+/// every seat admitted before it or within `CLOCK_SKEW` after it, and only
+/// those: the same key may come back. Mutations: a bare sweep request keeps and
+/// renews the old seat; forgetting a close once it ends a seat keeps one that
+/// reconnects; trusting a seat with no admission time keeps it; ignoring that
+/// time evicts the rejoin; no clock allowance keeps the seat a faster pod
+/// stamped; rounding the issue time down puts it before its assertion.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_past_fi_disconnect_ends_only_earlier_seats() {
@@ -1086,23 +1087,32 @@ async fn a_past_fi_disconnect_ends_only_earlier_seats() {
         crate::api::nip_fi::apply_nip_fi_disconnect(&starting, &message, chrono::Utc::now);
         let deny = f.state.nip_fi_deny_map.as_ref().unwrap();
         assert!(!deny.is_denied("test-issuer", &target, chrono::Utc::now()));
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
 
         let (status, response) = f.with_fi().await;
         assert_eq!(status, StatusCode::OK, "{response}");
         let new = &response["grant"];
+        // Admitted right after the close, as a faster pod stamps an old seat.
+        let ahead = seat(new);
+        let admitted = ahead.attributes[super::presence::ADMITTED]
+            .parse::<i64>()
+            .unwrap();
+        let mut later = ahead.clone();
+        later.attributes.insert(
+            super::presence::ADMITTED.into(),
+            (admitted + 6_000).to_string(),
+        );
 
         // The old seat's client is reconnecting, so the first pass misses it.
-        assert!(pass(vec![seat(new)], room).await.is_empty());
+        assert!(pass(vec![later.clone()], room).await.is_empty());
         let mut unstamped = seat(new);
         unstamped
             .attributes
             .remove(super::presence::ADMITTED)
             .unwrap();
-        for mut covered in [seat(old), seat(old), unstamped] {
+        for mut covered in [seat(old), seat(old), unstamped, ahead] {
             covered.identity = old["identity"].as_str().unwrap().into();
             assert_eq!(
-                pass(vec![covered, seat(new)], room).await,
+                pass(vec![covered, later.clone()], room).await,
                 [old["identity"].as_str().unwrap()],
                 "delegated={delegated}"
             );
