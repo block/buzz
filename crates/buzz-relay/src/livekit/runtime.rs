@@ -132,7 +132,12 @@ impl Control {
                         interval.reset_after(left.min(tick));
                         Ok(())
                     }
-                    result => result.map(drop),
+                    // Wait a whole tick, so a healthy pod asks before this one.
+                    Err(error) => {
+                        interval.reset();
+                        Err(error)
+                    }
+                    Ok(None) => Ok(()),
                 }
             };
             if let Err(error) = result {
@@ -542,15 +547,15 @@ mod postgres_tests {
         mock.server.abort();
     }
 
-    /// Two pods share one pass per tick, and a pod that dies holding the lease
-    /// delays the next pass by no more than a tick.
+    /// A refused pod takes over when the lease ends, not at its own next tick,
+    /// and two live pods share one pass per tick.
     #[tokio::test]
     #[ignore = "requires Postgres and Redis"]
-    async fn pods_share_one_scheduled_pass_per_tick_and_survive_a_dead_holder() {
+    async fn a_dead_pods_lease_is_taken_over_and_live_pods_share_each_tick() {
         let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .unwrap();
-        let tick = Duration::from_secs(1);
+        let tick = Duration::from_secs(2);
         let mock = crate::livekit::test_support::Mock::configured(
             crate::livekit::test_support::TestConfig {
                 tick,
@@ -572,16 +577,92 @@ mod postgres_tests {
         let passes = || mock.removed.lock().unwrap().len();
         let shutdown = CancellationToken::new();
         let pod = || tokio::spawn(mock.control.clone().run(state.clone(), shutdown.clone()));
+        let key = mock.control.lease_key();
+        assert_eq!(
+            acquire(&state.redis_pool, &key, "dead-pod", tick / 2).await,
+            Ok(None)
+        );
         let first = pod();
+        tokio::time::sleep(tick / 4).await;
+        assert_eq!(passes(), 0, "the dead pod's lease still stands");
         tokio::time::sleep(tick / 2).await;
+        assert_eq!(passes(), 1, "the pass must not wait for the next tick");
         let second = pod();
-        tokio::time::sleep(tick * 4).await;
+        tokio::time::sleep(tick * 3).await;
         let shared = passes();
-        assert!((4..=5).contains(&shared), "{shared} passes in 4.5 ticks");
-        first.abort();
-        tokio::time::sleep(tick * 3 / 2).await;
-        assert!(passes() > shared, "the other pod must take over");
+        assert!((3..=5).contains(&shared), "{shared} passes in 3.75 ticks");
         shutdown.cancel();
+        first.await.unwrap();
+        second.await.unwrap();
+        mock.server.abort();
+    }
+
+    /// A pod whose passes keep failing must not keep every tick from the others.
+    #[tokio::test]
+    #[ignore = "requires Postgres and Redis"]
+    async fn a_failing_pod_yields_the_next_tick_to_a_healthy_one() {
+        let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
+            .await
+            .unwrap();
+        let tick = Duration::from_secs(3);
+        let mock = crate::livekit::test_support::Mock::configured(
+            crate::livekit::test_support::TestConfig {
+                tick,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut healthy = (*fixture).clone();
+        healthy.livekit = Arc::new(mock.control.clone().into());
+        // No free connection: authority reads time out late in the pass.
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(tick.mul_f64(0.7))
+            .connect(&fixture.config.database_url)
+            .await
+            .unwrap();
+        let _held = pool.acquire().await.unwrap();
+        let mut failing = healthy.clone();
+        failing.db = buzz_db::Db::from_pool(pool.clone());
+        // No such huddle, so a pass that can read authority removes this seat.
+        let (community, huddle) = (1, 2);
+        let party = buzz_huddle_gate::Party {
+            key: buzz_huddle_gate::Key::from_bytes([7; 32]),
+            admission: 1,
+            community,
+            owner: None,
+            authorized: true,
+            timed_out: false,
+        };
+        let seat = crate::livekit::sweep_postgres_tests::participant(
+            &mock,
+            &party,
+            &buzz_huddle_gate::Room::Main { community, huddle },
+            uuid::Uuid::new_v4(),
+            vec![],
+            true,
+            (chrono::Utc::now().timestamp() + 20) as u64,
+        );
+        let room = buzz_huddle_gate::room_name(
+            "buzz-http-test",
+            buzz_huddle_gate::Name::Main { community, huddle },
+        );
+        mock.rooms.lock().unwrap().insert(room, vec![seat]);
+        let passes = || mock.removed.lock().unwrap().len();
+        let shutdown = CancellationToken::new();
+        let pod = |state: AppState| {
+            tokio::spawn(mock.control.clone().run(Arc::new(state), shutdown.clone()))
+        };
+        let first = pod(failing);
+        // Ask after the failing pass renews its lease and before it ends.
+        tokio::time::sleep(tick.mul_f64(0.45)).await;
+        let second = pod(healthy);
+        tokio::time::sleep(tick.mul_f64(0.4)).await;
+        assert_eq!(passes(), 0, "the failing pod must hold the first tick");
+        tokio::time::sleep(tick.mul_f64(0.9)).await;
+        assert_eq!(passes(), 1, "the healthy pod must get the second");
+        shutdown.cancel();
+        first.await.unwrap();
         second.await.unwrap();
         mock.server.abort();
     }

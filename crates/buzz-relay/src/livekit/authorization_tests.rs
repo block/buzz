@@ -300,8 +300,6 @@ async fn http_huddle_authority_requires_both_scopes_and_commits_auto_add_only_on
     );
 }
 
-/// Mutation: dropping the readiness check before commit leaves a member row
-/// behind the 503.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn a_full_room_adds_no_member_and_a_join_is_visible_to_chat_at_once() {
@@ -415,6 +413,8 @@ async fn a_start_is_refused_unless_someone_could_join() {
     );
 }
 
+/// Mutation: dropping the readiness check before commit leaves a member row
+/// behind the 503.
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
 async fn http_join_without_revocation_adds_no_member() {

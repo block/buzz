@@ -354,12 +354,15 @@ every room on every pod. If that pod dies or cannot reach RoomService, the
 removal waits for the next tick.
 
 With Redis configured, the deployment runs one tick pass per interval. The pod
-that runs it keeps a lease until one interval after the pass began, and gives it
-up early if the pass fails. A pod that finds the lease taken tries again when it
-runs out, so a pod that dies holding it delays the next pass by at most one
-interval. Each pass is idempotent. Each pod leaves at least 2 s between the end
-of a triggered pass and the start of its next one. Triggers during that gap
-share the next pass, so a busy deployment does not run full passes back to back.
+that runs it keeps a lease until one interval after the pass began. If the pass
+fails, the pod gives the lease up early and waits a full interval before it
+tries again, so a healthy pod goes first. A pod that finds the lease taken tries
+again when it runs out. If the pod holding it stops, the lease delays the others
+by at most one interval from then. Each pass is idempotent.
+
+Each pod leaves at least 2 s between the end of a triggered pass and the start
+of its next one. Triggers during that gap share the next pass, so a busy
+deployment does not run full passes back to back.
 
 A NIP-FI disconnect closes sessions even when its `until` has already passed,
 and then it leaves no deny for a later pass to read. So each pod also remembers
@@ -420,12 +423,13 @@ during an outage.
 A join by a member of the parent channel adds them to a private huddle's
 channel, which gives them its chat. The relay does this before it answers, so it
 first asks LiveKit whether the room is full and refuses with `409 huddle_full`.
+The new member can post at once on the pod that answered. Other pods drop their
+cached answer as soon as they hear of the change.
 Someone who is already a member still gets a grant, and LiveKit refuses them.
 Two limits remain. People racing for the last seat can both become members, and
 so can someone who gets a grant and never connects. They gain nothing that
 joining for a moment would not give, but `48101` and the participant list never
-name them: **neither shows everyone who can read a huddle's chat**; the
-channel's member list does.
+name them: **neither shows everyone who can read a huddle's chat**.
 
 ## Configuration
 
