@@ -1,4 +1,4 @@
-//! Fixtures shared by management, live use and audio tests.
+//! Fixtures shared by management and live use tests.
 use super::*;
 
 pub(super) async fn assert_read_served(socket: &mut Socket) {

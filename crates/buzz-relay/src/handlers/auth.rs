@@ -138,11 +138,6 @@ pub(crate) struct BanVerdict {
 }
 
 impl BanVerdict {
-    pub(crate) const CLEAR: Self = Self {
-        outcome: BanOutcome::Clear,
-        source: BanSource::Own,
-    };
-
     /// Shadow's `owner` reason when an owner's row decided the refusal.
     pub(crate) fn owner_reason(self) -> Option<&'static str> {
         match (self.source, self.outcome) {
@@ -2110,7 +2105,14 @@ mod tests {
             verdict(BanOutcome::Banned, BanSource::Own).owner_reason(),
             None
         );
-        assert_eq!(BanVerdict::CLEAR.owner_reason(), None);
+        assert_eq!(
+            BanVerdict {
+                outcome: BanOutcome::Clear,
+                source: BanSource::Own
+            }
+            .owner_reason(),
+            None
+        );
     }
 
     const HOUR: chrono::Duration = chrono::Duration::hours(1);
@@ -2723,23 +2725,16 @@ mod tests {
             let client = nostr::Keys::generate();
             f.edit(&client, true).await;
             let key = client.public_key();
-            use crate::nip_fi_virtual_trust::{
-                live_grant_current, AudioFrameVerdict, AudioLiveGrant,
-            };
+            use crate::nip_fi_virtual_trust::live_grant_current;
             let session =
                 crate::nip_fi_core::NipFiSession::from_assertion(&f.assertion(&client, None).await);
             let (conn, _ctrl) = registered_pending_conn(&f.state, f.community, "live");
             f.state.conn_manager.set_authenticated_identity(
                 conn.conn_id,
                 key.to_bytes().to_vec(),
-                Some(session.clone()),
+                Some(session),
             );
-            conn.community_control
-                .set_proven_identity(key.to_bytes().to_vec(), Some(session));
-            let audio =
-                AudioLiveGrant::new(&f.state, f.community, &conn.community_control).unwrap();
             assert!(live_grant_current(&f.state, conn.conn_id).await.unwrap());
-            assert!(matches!(audio.check().await, AudioFrameVerdict::Admitted));
             let scope = Scope::Home(f.community);
             for user in [key, f.owner.public_key()] {
                 f.state
@@ -2754,9 +2749,7 @@ mod tests {
                 .set_agent_owner(scope, key.as_bytes(), f.owner.public_key().as_bytes())
                 .await
                 .unwrap());
-            let root_current = live_grant_current(&f.state, conn.conn_id).await.unwrap();
-            let audio_current = matches!(audio.check().await, AudioFrameVerdict::Admitted);
-            assert_eq!((root_current, audio_current), (false, false));
+            assert!(!live_grant_current(&f.state, conn.conn_id).await.unwrap());
         }
 
         /// An owner ban landing after AUTH's first checks but before its final
@@ -4210,10 +4203,6 @@ mod tests {
             ));
             let pubkey_bytes = key.public_key().to_bytes().to_vec();
             let closed = state.conn_manager.disconnect_nip_fi(
-                ISSUER_A,
-                &pubkey_bytes,
-                buzz_auth::DenyScope::WholeKey,
-            ) + state.community_connections.disconnect_nip_fi(
                 ISSUER_A,
                 &pubkey_bytes,
                 buzz_auth::DenyScope::WholeKey,

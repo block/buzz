@@ -461,3 +461,43 @@ async fn publish_revocation(client: &Keys, generation: i64) {
         .unwrap();
     assert!(heard >= 2, "the revocation reached {heard} pods");
 }
+
+// A failed first AUTH must neither persist the delegated owner nor evict
+// an existing ownerless session of the same key.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn revoked_before_root_auth_leaves_agent_ownerless() {
+    let relay = Relay::start(VIRTUAL_ONLY);
+    let community = seed(A, false).await;
+    let agent = Keys::generate();
+    let owner = Keys::generate();
+    relay.set_enabled(&community, true).await;
+    relay.edit_key(&community, ADD, &agent).await;
+    relay.edit_key(&community, ADD, &owner).await;
+    let mut existing = relay
+        .assert_admitted(A, &agent, &self_evidence(&agent, A))
+        .await;
+    assert_read_served(&mut existing).await;
+    let database_url = std::env::var("DATABASE_URL").unwrap();
+    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
+    let evidence = agent_evidence(&agent, &owner);
+    let (mut pending, challenge) = relay.ws_upgrade(A, &evidence).await.unwrap();
+    relay.edit_key(&community, REMOVE, &owner).await;
+    assert_eq!(
+        ws_answer(&mut pending, &challenge, A, &agent).await,
+        json!(["NOTICE", DENIED_NOTICE])
+    );
+    let stored = db
+        .get_agent_channel_policy(
+            buzz_db::Scope::Home(community.id),
+            agent.public_key().as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.and_then(|(_, owner)| owner),
+        None,
+        "revoked grant linked an owner"
+    );
+    assert_read_served(&mut existing).await;
+}

@@ -5,7 +5,7 @@
 //!   are ignored completely and pre-existing grants serve normally.
 //! - With the feature armed (`BUZZ_NIP_FI_CONFORMANCE_BREAKPOINT=true`):
 //!   - a valid closed-scenario lifecycle (HTTP, concurrent in-flight WS,
-//!     pairing denial, huddle audio, removal, disable) keeps the relay alive;
+//!     pairing denial, removal, disable) keeps the relay alive;
 //!   - restarting armed against pre-existing grants refuses startup cleanly
 //!     (exit `1`, never a false invariant halt `86`);
 //!   - a controlled synthetic invalid step (`admit_disabled` or `impl_bug`)
@@ -75,30 +75,13 @@ fn armed_env(fault: Option<&'static str>) -> Vec<(&'static str, &'static str)> {
 /// Valid-trace control at real process level: an armed conformance relay
 /// started on a closed empty-allowlist database must stay alive across a full
 /// valid NIP-FI lifecycle, including concurrent in-flight WS verification
-/// while HTTP completes, refused edits, pairing denial, huddle audio join,
-/// removal, and disable.
+/// while HTTP completes, refused edits, pairing denial, removal, and disable.
 #[cfg(feature = "nip-fi-conformance-breakpoint")]
 #[tokio::test]
 #[ignore = "requires PostgreSQL and Redis"]
 async fn valid_nip_fi_lifecycle_does_not_stop_conformance_relay() {
     let mut relay = Relay::start(&armed_env(None));
     let community = seed(A, false).await;
-
-    let database_url = std::env::var("DATABASE_URL").expect("isolated test database");
-    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
-    let channel = db
-        .create_channel(
-            buzz_db::Scope::Home(community.id),
-            "huddle",
-            buzz_db::channel::ChannelType::Stream,
-            buzz_db::channel::ChannelVisibility::Open,
-            None,
-            community.owner.public_key().as_bytes(),
-            None,
-        )
-        .await
-        .unwrap()
-        .id;
 
     let client = Keys::generate();
     let stranger = Keys::generate();
@@ -145,40 +128,13 @@ async fn valid_nip_fi_lifecycle_does_not_stop_conformance_relay() {
     let mis_reply = ws_answer(&mut mis_ws, &mis_challenge, A, &stranger).await;
     assert_ne!(mis_reply[2], true, "mispaired AUTH must deny: {mis_reply}");
 
-    // 9. Huddle audio WS join succeeds (`Verified` + `Admit { Allow }` on Audio).
-    let mut audio_req = format!("ws://{}/huddle/{channel}/audio", relay.addr)
-        .into_client_request()
-        .unwrap();
-    audio_req.headers_mut().insert("host", A.parse().unwrap());
-    audio_req
-        .headers_mut()
-        .insert(EVIDENCE_HEADER, evidence[0].parse().unwrap());
-    let (mut audio_ws, _) = tokio::time::timeout(TIMEOUT, connect_async(audio_req))
-        .await
-        .expect("audio upgrade deadline")
-        .expect("audio upgrade");
-    let audio_challenge = ws_frame(&mut audio_ws, |f| f["type"] == "challenge").await;
-    let audio_auth = EventBuilder::auth(
-        audio_challenge["challenge"].as_str().unwrap(),
-        format!("ws://{A}").parse().unwrap(),
-    )
-    .sign_with_keys(&client)
-    .unwrap();
-    send(
-        &mut audio_ws,
-        json!({"type": "auth", "event": audio_auth, "protocol_version": 1}),
-    )
-    .await;
-    let joined = ws_frame(&mut audio_ws, |f| f["type"] == "joined").await;
-    assert_eq!(joined["type"], "joined");
-
-    // 10. Remove client -> HTTP 403 -> disable allowlist.
+    // 9. Remove client -> HTTP 403 -> disable allowlist.
     relay.edit_key(&community, REMOVE, &client).await;
     let (status, _) = relay.query(A, &client, &evidence).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     relay.set_enabled(&community, false).await;
 
-    // 11. Relay remains alive and ready.
+    // 10. Relay remains alive and ready.
     assert!(
         relay.process.try_wait().is_none(),
         "armed conformance relay must stay alive across a valid lifecycle"

@@ -37,7 +37,7 @@ pub mod wire;
 //   membership.rs, status.rs,
 //   telemetry.rs                — Max (membership + /_mesh + metrics)
 // Session directory + tunnel routing live relay-side (Perci), consuming the
-// seams below; huddle fan-out lives in buzz-relay's audio module (Dawn).
+// seams below. Huddle media runs on LiveKit, outside the mesh.
 
 use std::future::Future;
 use std::pin::Pin;

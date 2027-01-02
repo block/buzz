@@ -13,7 +13,7 @@ use buzz_db::Scope;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-pub(super) enum Error {
+pub(crate) enum Error {
     Application {
         status: StatusCode,
         code: &'static str,
@@ -21,10 +21,10 @@ pub(super) enum Error {
     Admission(Box<Response>),
 }
 impl Error {
-    pub(super) fn new(status: StatusCode, code: &'static str) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str) -> Self {
         Self::Application { status, code }
     }
-    pub(super) fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     }
     pub(super) fn terminal_denial(&self) -> bool {
@@ -34,7 +34,7 @@ impl Error {
         };
         matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
     }
-    pub(super) fn invalid() -> Self {
+    pub(crate) fn invalid() -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request")
     }
 }
@@ -77,11 +77,11 @@ pub(super) fn bridge_error((status, _): (StatusCode, Json<Value>)) -> Error {
     Error::new(status, code)
 }
 
-pub(super) struct Principal {
-    pub(super) tenant: TenantContext,
-    pub(super) actor: nostr::PublicKey,
-    pub(super) signed_at: Option<u64>,
-    pub(super) token_owner: Option<crate::nip_fi_http::TokenOwner>,
+pub(crate) struct Principal {
+    pub(crate) tenant: TenantContext,
+    pub(crate) actor: nostr::PublicKey,
+    pub(crate) signed_at: Option<u64>,
+    pub(crate) token_owner: Option<crate::nip_fi_http::TokenOwner>,
 }
 
 pub(super) async fn authorize(
@@ -92,17 +92,30 @@ pub(super) async fn authorize(
     method: &'static str,
     body: Option<&[u8]>,
 ) -> Result<Principal, Error> {
+    authorize_with_evidence(state, slot, headers, uri, method, body)
+        .await
+        .map(|(principal, _)| principal)
+}
+
+/// Verified material retained by long-lived huddle leases, never reconstructed
+/// from untrusted HTTP headers after admission.
+pub(crate) struct Evidence {
+    pub(crate) assertion: Option<buzz_auth::VerifiedAssertion>,
+    pub(crate) request: [u8; 32],
+}
+
+pub(crate) async fn authorize_with_evidence(
+    state: &Arc<AppState>,
+    slot: &crate::access::AccessSlot,
+    headers: &HeaderMap,
+    uri: &Uri,
+    method: &'static str,
+    body: Option<&[u8]>,
+) -> Result<(Principal, Evidence), Error> {
     let tenant = match crate::nip_fi_shadow::bind_tenant_result(state, headers).await {
         Ok(Some(tenant)) => tenant,
-        Err(error)
-            if buzz_db::has_request_deadline()
-                && (error.is_statement_cancelled()
-                    || error.is_lock_timeout()
-                    || error.is_connection_unavailable()) =>
-        {
-            return Err(Error::unavailable())
-        }
-        _ => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+        Ok(None) => return Err(Error::new(StatusCode::NOT_FOUND, "not_found")),
+        Err(_) => return Err(Error::unavailable()),
     };
     let path = uri
         .path_and_query()
@@ -135,6 +148,10 @@ pub(super) async fn authorize(
             bridge_error((response.status(), Json(Value::Null)))
         }
     })?;
+    let evidence = Evidence {
+        assertion: admission.assertion().cloned(),
+        request: admission.extra().0,
+    };
     let mut caller = bridge::ProvenCaller::new(admission, slot, &tenant);
     caller
         .rate_limit_and_replay(state, &tenant)
@@ -152,11 +169,11 @@ pub(super) async fn authorize(
             |(_, refusal)| *refusal,
         )
         .map_err(|(error, _)| error)?;
-    Ok(principal)
+    Ok((principal, evidence))
 }
 
 /// Re-run the per-request admission checks for an authorized principal.
-pub(super) async fn recheck(
+pub(crate) async fn recheck(
     state: &AppState,
     headers: &HeaderMap,
     principal: &Principal,
@@ -242,7 +259,7 @@ async fn admission_checks(
 /// a 503.
 pub(super) const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-pub(super) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
+pub(crate) fn response(value: impl serde::Serialize) -> Result<Response, Error> {
     json_response(
         serde_json::to_vec(&value).map_err(|_| Error::unavailable())?,
         MAX_RESPONSE_BYTES,

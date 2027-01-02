@@ -1769,6 +1769,12 @@ async fn submit_event_authed(
                 response: e.into_response(),
             }
         }
+        Err(IngestError::Unavailable(msg)) => {
+            crate::handlers::ingest::reject_with_transport("http", "error");
+            SubmitOutcome::Err {
+                response: unavailable_before_write(&msg),
+            }
+        }
         Err(IngestError::Internal(msg)) => {
             crate::handlers::ingest::reject_with_transport("http", "error");
             let e = internal_error(&msg);
@@ -1779,18 +1785,23 @@ async fn submit_event_authed(
     }
 }
 
+/// A 503 that is definitive: publishers treat other HTTP 503s as ambiguous, so
+/// this one says the event was not applied.
+fn unavailable_before_write(message: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({"error": message, "sent": false})),
+    )
+        .into_response()
+}
+
 fn migration_refusal_response(refusal: crate::admission::migration::Refusal) -> Response {
     use crate::admission::migration::Refusal;
 
     let message = refusal.message();
     let mut response = match refusal {
-        // Admission always runs before event application. Make the refusal
-        // definitive for publishers that treat other HTTP 503s as ambiguous.
-        Refusal::Unavailable => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({"error": message, "sent": false})),
-        )
-            .into_response(),
+        // Admission always runs before event application.
+        Refusal::Unavailable => unavailable_before_write(&message),
         Refusal::Throttled(_) | Refusal::Paused => {
             api_error(StatusCode::TOO_MANY_REQUESTS, &message).into_response()
         }
@@ -12524,7 +12535,6 @@ pub(crate) mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn late_owner_link_closes_ownerless_agent_sockets_on_owner_revoke() {
-        use crate::state::CommunityConnectionControl;
         use sqlx::postgres::PgConnectOptions;
         use tokio_util::sync::CancellationToken;
 
@@ -12606,16 +12616,9 @@ pub(crate) mod postgres_tests {
                 .conn_manager
                 .set_authenticated_pubkey(root_id, agent_bytes.to_vec());
             let bound = |community| {
-                let control = CommunityConnectionControl::new(CancellationToken::new());
-                control.bind_pubkey(agent_bytes);
-                let guard = state.community_connections.register(
-                    uuid::Uuid::new_v4(),
-                    community,
-                    control.clone(),
-                );
-                (control, guard)
+                crate::test_support::root_connection(&state, community, agent_bytes, None)
             };
-            let (audio, _g1) = bound(tenant.community());
+            let (second_root, _g1) = bound(tenant.community());
             let (elsewhere, _g2) = bound(other.community());
 
             // The real HTTP submit path records the owner from `x-auth-tag`.
@@ -12716,8 +12719,8 @@ pub(crate) mod postgres_tests {
                 "{action}: the agent's main socket closes"
             );
             assert!(
-                audio.cancellation_token().is_cancelled(),
-                "{action}: the agent's audio socket closes"
+                second_root.cancellation_token().is_cancelled(),
+                "{action}: the agent's second root socket closes"
             );
             assert!(
                 !elsewhere.cancellation_token().is_cancelled(),

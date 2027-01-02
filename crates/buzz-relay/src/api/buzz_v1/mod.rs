@@ -1,6 +1,6 @@
 //! Private accessory API. Conversation authority remains signed Nostr events.
 
-mod auth;
+pub(crate) mod auth;
 mod eligible;
 mod handlers;
 mod signal;

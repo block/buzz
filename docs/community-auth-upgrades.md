@@ -133,7 +133,7 @@ inside the `BUZZ_NIP_FI_ENFORCE_PERCENT` cohort, or any community under global
 `enforce`, stays required: its non-FI sockets keep closing on revalidation, and
 reconnects still need FI. FI-admitted sockets retain their finite lifetime and then
 reconnect under current policy. Disable does not reopen or force-logout sessions.
-Re-enable repeats the optional-lease drain; non-FI root/audio sockets close through
+Re-enable repeats the optional-lease drain; non-FI root sockets close through
 existing revalidation. Valid FI-admitted sockets retain existing rules.
 
 ## Mistaken acceptance and containment

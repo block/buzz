@@ -119,6 +119,8 @@ pub const MAX_DRAIN_JITTER_MS: u64 = 20_000;
 /// Relay runtime configuration, loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// LiveKit control plane; absent means LiveKit huddles are disabled.
+    pub livekit: Option<crate::livekit::LiveKitConfig>,
     /// Address the relay HTTP/WebSocket server binds to.
     pub bind_addr: SocketAddr,
     /// Postgres database connection URL.
@@ -257,23 +259,6 @@ pub struct Config {
     /// When false (default), the check is a no-op and all authenticated callers
     /// are permitted regardless of auth method (API token, NIP-42).
     pub require_relay_membership: bool,
-
-    /// Whether this deployment can serve huddle (voice) audio.
-    ///
-    /// Huddle audio frames are relayed peer-to-peer *within a single pod*
-    /// (`AudioRoomManager` is an in-process map; only huddle lifecycle events
-    /// cross pods via Redis). Under horizontal scaling (any-pod-any-connection,
-    /// plan §4 fork B) two peers in the same huddle can land on different pods
-    /// and never hear each other. Rather than sticky-route huddles or ship a
-    /// silent split-room (plan §5b, decided by Tyler), a horizontally-scaled
-    /// deployment sets this `false` and the relay surfaces a clear, client-
-    /// handleable "huddle audio unavailable" signal on join.
-    ///
-    /// Defaults to `true` so single-pod deployments (the N=1 case) keep today's
-    /// behavior unchanged. Operators running multiple relay pods MUST set
-    /// `BUZZ_HUDDLE_AUDIO_AVAILABLE=false` until the out-of-relay media/SFU
-    /// service lands.
-    pub huddle_audio_available: bool,
 
     /// Turn on the per-user mentions index (`BUZZ_USER_MENTIONS_INDEX`). Off
     /// by default. A relay with it on activates the index at startup (a
@@ -805,10 +790,6 @@ impl Config {
         let require_auth_token = env.get(&settings::REQUIRE_AUTH_TOKEN).map_err(get)?;
         let pubkey_allowlist_enabled = env.get(&settings::PUBKEY_ALLOWLIST).map_err(get)?;
         let require_relay_membership = env.get(&settings::REQUIRE_RELAY_MEMBERSHIP).map_err(get)?;
-        // Defaults true → single-pod (N=1) keeps today's huddle behavior. A
-        // horizontally-scaled deployment sets this false; see the field doc.
-        let huddle_audio_available = env.get(&settings::HUDDLE_AUDIO_AVAILABLE).map_err(get)?;
-
         // The index worker is the table's only writer; see the field doc.
         let user_mentions_index = env.get(&settings::USER_MENTIONS_INDEX).map_err(get)?;
 
@@ -1138,6 +1119,7 @@ impl Config {
             ));
         }
         Ok(Self {
+            livekit: crate::livekit::LiveKitConfig::from_env(env)?,
             bind_addr,
             database_url,
             read_database_url,
@@ -1181,7 +1163,6 @@ impl Config {
             partition_manager_advance_enabled,
             pubkey_allowlist_enabled,
             require_relay_membership,
-            huddle_audio_available,
             user_mentions_index,
             mesh,
             mesh_demo_echo,
@@ -1926,10 +1907,6 @@ mod tests {
         assert!(
             config.join_policy.is_none(),
             "join_policy should default to None so policy prompts and acceptance receipts are opt-in"
-        );
-        assert!(
-            config.huddle_audio_available,
-            "huddle_audio_available should default to true so single-pod (N=1) keeps today's huddle behavior"
         );
         assert!(
             !config.user_mentions_index,
@@ -3285,18 +3262,6 @@ mod tests {
             Err(ConfigError::InvalidValue(ref message))
                 if message.contains("BUZZ_PUSH_EXECUTOR_KEY_ID")
         ));
-    }
-
-    #[test]
-    fn huddle_audio_available_can_be_disabled_for_horizontal_scaling() {
-        let _guards = env_guards();
-        std::env::set_var("BUZZ_HUDDLE_AUDIO_AVAILABLE", "false");
-        let config = Config::from_env().expect("config");
-        std::env::remove_var("BUZZ_HUDDLE_AUDIO_AVAILABLE");
-        assert!(
-            !config.huddle_audio_available,
-            "BUZZ_HUDDLE_AUDIO_AVAILABLE=false must disable huddle audio (multi-pod deployments)"
-        );
     }
 
     #[test]

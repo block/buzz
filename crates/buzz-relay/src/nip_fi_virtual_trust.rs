@@ -17,6 +17,10 @@
 //! without waiting for any notification. Closing idle sockets is asynchronous
 //! and matches the retired generation, so a session admitted after a regrant
 //! stays open.
+//!
+//! LiveKit huddle seats have no socket here. Applying a revocation requests a
+//! LiveKit sweep, which rechecks each seat's grant; the periodic sweep covers a
+//! missed one.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -120,65 +124,8 @@ impl Grant {
     }
 }
 
-mod audio_batch;
-pub(crate) use audio_batch::{drain_audio_batch, AudioFrameVerdict, VirtualGrantBatcher};
-
-/// An audio socket's admitted virtual grant, checked before each media frame
-/// or drained frame batch it sends or receives, the audio twin of the root
-/// per-frame gate.
-#[derive(Clone)]
-pub(crate) struct AudioLiveGrant {
-    state: Arc<AppState>,
-    control: crate::state::CommunityConnectionControl,
-    community: buzz_core::CommunityId,
-    grant: Grant,
-}
-
-impl AudioLiveGrant {
-    /// The gate for a socket authenticated in `community`; `None` for a JWT
-    /// or Off session, which this does not govern.
-    pub(crate) fn new(
-        state: &Arc<AppState>,
-        community: buzz_core::CommunityId,
-        control: &crate::state::CommunityConnectionControl,
-    ) -> Option<Self> {
-        let grant = control.virtual_grant()?;
-        Some(Self {
-            state: Arc::clone(state),
-            control: control.clone(),
-            community,
-            grant,
-        })
-    }
-
-    /// Check the socket's grant via the pod's zero-TTL community batcher. A
-    /// withdrawn grant closes the socket through the NIP-FI denial transition;
-    /// a failed read drops the frame(s) and keeps the socket open.
-    pub(crate) async fn check(&self) -> AudioFrameVerdict {
-        match self
-            .state
-            .nip_fi_virtual_grant_batcher
-            .check(&self.state.db, self.community, self.grant)
-            .await
-        {
-            Ok(true) => AudioFrameVerdict::Admitted,
-            Ok(false) => {
-                self.control.disconnect_nip_fi();
-                AudioFrameVerdict::Revoked
-            }
-            Err(()) => AudioFrameVerdict::Unavailable,
-        }
-    }
-}
-
-/// Checks whether the frame (or drained frame batch) may pass when `gate` is
-/// present; returns [`AudioFrameVerdict::Admitted`] for non-virtual sessions.
-pub(crate) async fn audio_frame_admitted(gate: Option<&AudioLiveGrant>) -> AudioFrameVerdict {
-    match gate {
-        Some(gate) => gate.check().await,
-        None => AudioFrameVerdict::Admitted,
-    }
-}
+mod grant_batch;
+pub(crate) use grant_batch::VirtualGrantBatcher;
 
 /// Close this pod's sockets admitted under a removed grant, then tell peers
 /// to do the same. Call after the removing transaction commits.
@@ -254,6 +201,7 @@ pub(crate) fn apply_virtual_revocation(
     if !buzz_auth::nip_fi::virtual_issuer::is_virtual_issuer(issuer) {
         return Some(0);
     }
+    state.request_livekit_sweep();
     // Exactly one shape: a whole-issuer cutoff without a key, or one key's
     // generation. A mixed message closes nothing; the poll still applies.
     let key = <[u8; 32]>::try_from(message.pubkey_bytes.as_slice());
@@ -322,7 +270,7 @@ pub(crate) async fn consume_revocations(
     }
 }
 
-/// Close root and audio sockets whose virtual grant is one of `retired`.
+/// Close sockets whose virtual grant is one of `retired`.
 fn close_retired(state: &AppState, retired: &[RetiredGrant]) -> usize {
     let retired: HashSet<(&str, [u8; 32], i64)> = retired
         .iter()
@@ -335,13 +283,12 @@ fn close_retired(state: &AppState, retired: &[RetiredGrant]) -> usize {
 /// admitted while the query runs must wait for its own snapshot.
 pub(crate) async fn close_withdrawn_sessions(state: &AppState) -> Result<usize, buzz_db::DbError> {
     let mut local = HashSet::new();
-    let mut collect = |session: &NipFiSession, proven: &[u8]| {
+    let collect = |session: &NipFiSession, proven: &[u8]| {
         if let Some((issuer, key, generation)) = session.virtual_grant(proven) {
             local.insert((issuer.to_owned(), key, generation));
         }
     };
-    state.conn_manager.visit_nip_fi_sessions(&mut collect);
-    state.community_connections.visit_nip_fi_sessions(collect);
+    state.conn_manager.visit_nip_fi_sessions(collect);
     if local.is_empty() {
         return Ok(0);
     }
@@ -349,13 +296,11 @@ pub(crate) async fn close_withdrawn_sessions(state: &AppState) -> Result<usize, 
     Ok(close_retired(state, &retired))
 }
 
-/// The existing NIP-FI disconnect scan on both registries, matching virtual
-/// sessions by `(issuer, principal, generation)`.
+/// The existing NIP-FI disconnect scan, matching virtual sessions by `(issuer, principal, generation)`.
 fn close_where(state: &AppState, retired: impl Fn((&str, [u8; 32], i64)) -> bool) -> usize {
     let matches =
         |session: &NipFiSession, proven: &[u8]| session.virtual_grant(proven).is_some_and(&retired);
     state.conn_manager.disconnect_nip_fi_where(matches)
-        + state.community_connections.disconnect_nip_fi_where(matches)
 }
 
 /// Delay before the next grant-table rescan: the 30 s poll after a success,
@@ -455,22 +400,6 @@ mod tests {
         (conn_id, cancel)
     }
 
-    fn audio(
-        state: &AppState,
-        proven: [u8; 32],
-        session: NipFiSession,
-    ) -> (CancellationToken, crate::state::CommunityConnectionGuard) {
-        let cancel = CancellationToken::new();
-        let control = CommunityConnectionControl::new(cancel.clone());
-        control.set_proven_identity(proven.to_vec(), Some(session));
-        let guard = state.community_connections.register(
-            Uuid::new_v4(),
-            CommunityId::from_uuid(Uuid::from_u128(0xa)),
-            control,
-        );
-        (cancel, guard)
-    }
-
     fn retired(pubkey: [u8; 32], generation: i64) -> RetiredGrant {
         RetiredGrant {
             issuer: ISSUER.to_owned(),
@@ -479,14 +408,14 @@ mod tests {
         }
     }
 
-    /// A retired grant closes its signer's and its delegated agents' root and
-    /// audio sockets, and only those admitted under the retired generation:
+    /// A retired grant closes its signer's and its delegated agents' sockets,
+    /// and only those admitted under the retired generation:
     /// a regranted session, another community's issuer and a JWT session of
     /// the same key stay open.
     /// Mutations: dropping the generation from `virtual_grant` closes the
     /// regranted sockets; matching the proven key only spares the agents.
     #[tokio::test]
-    async fn retired_grant_closes_only_its_generation_on_root_and_audio() {
+    async fn retired_grant_closes_only_its_generation() {
         let state = crate::state::tests::test_state().await;
         let (block, agent, other) = ([1u8; 32], [2u8; 32], [3u8; 32]);
         let mgr = &state.conn_manager;
@@ -505,30 +434,12 @@ mod tests {
         let (_, other_issuer) = root(mgr, block, NipFiSession::virtual_for_test(OTHER, None, 7));
         let (_, jwt) = root(mgr, block, NipFiSession::new(ISSUER, None));
         let (_, unrelated) = root(mgr, other, NipFiSession::virtual_for_test(ISSUER, None, 7));
-        let (audio_old, _g1) = audio(
-            &state,
-            agent,
-            NipFiSession::virtual_for_test(ISSUER, Some(block), 7),
-        );
-        let (audio_new, _g2) = audio(
-            &state,
-            block,
-            NipFiSession::virtual_for_test(ISSUER, None, 9),
-        );
+        assert_eq!(close_retired(&state, &[retired(block, 7)]), 2);
 
-        assert_eq!(close_retired(&state, &[retired(block, 7)]), 3);
-
-        for closed in [&self_old, &agent_old, &audio_old] {
+        for closed in [&self_old, &agent_old] {
             assert!(closed.is_cancelled());
         }
-        for open in [
-            &self_new,
-            &agent_new,
-            &other_issuer,
-            &jwt,
-            &unrelated,
-            &audio_new,
-        ] {
+        for open in [&self_new, &agent_new, &other_issuer, &jwt, &unrelated] {
             assert!(!open.is_cancelled());
         }
     }
@@ -605,12 +516,11 @@ mod tests {
         assert!(live_grant_current(&state, virt).await.is_err());
     }
 
-    /// A pod with no virtual sessions (empty, or holding only JWT root and
-    /// audio sockets) skips the grant-table read completely; adding either a
-    /// root or an audio virtual socket reaches the database.
-    /// Mutations: removing the empty snapshot guard makes the idle and
-    /// JWT cases error against the unreachable DB; dropping either registry
-    /// makes that transport's virtual socket return `Ok(0)`.
+    /// A pod with no virtual sessions (empty, or holding only JWT sockets)
+    /// skips the grant-table read completely; adding a virtual socket reaches
+    /// the database.
+    /// Mutation: removing the empty snapshot guard makes the idle and JWT
+    /// cases error against the unreachable DB.
     #[tokio::test]
     async fn close_withdrawn_sessions_skips_database_without_virtual_sessions() {
         let root_state = crate::state::tests::test_state_with_unreachable_database_url(
@@ -624,11 +534,6 @@ mod tests {
             [1u8; 32],
             NipFiSession::new("https://idp.example.org", None),
         );
-        let (_jwt_audio_cancel, _jwt_audio_guard) = audio(
-            &root_state,
-            [2u8; 32],
-            NipFiSession::new("https://idp.example.org", None),
-        );
         assert_eq!(close_withdrawn_sessions(&root_state).await.unwrap(), 0);
 
         let _virt_root = root(
@@ -638,27 +543,12 @@ mod tests {
         );
         assert!(
             close_withdrawn_sessions(&root_state).await.is_err(),
-            "root virtual session must trigger the grant-table read"
-        );
-
-        let audio_state = crate::state::tests::test_state_with_unreachable_database_url(
-            "postgres://u@127.0.0.1:1/x",
-        )
-        .await;
-        let (_virt_audio_cancel, _virt_audio_guard) = audio(
-            &audio_state,
-            [4u8; 32],
-            NipFiSession::virtual_for_test(ISSUER, None, 8),
-        );
-        assert!(
-            close_withdrawn_sessions(&audio_state).await.is_err(),
-            "audio virtual session must trigger the grant-table read"
+            "a virtual session must trigger the grant-table read"
         );
     }
 
     /// A community disable is one message: every generation of the issuer
-    /// up to `through` closes on root and audio, here and on a peer after
-    /// the wire round trip, while a later generation and another issuer's
+    /// up to `through` closes, here and on a peer after the wire round trip, while a later generation and another issuer's
     /// session stay open.
     /// Mutations: matching `g < through` spares the newest retired socket;
     /// dropping the issuer check closes the other community's session.
@@ -673,11 +563,6 @@ mod tests {
             agent,
             NipFiSession::virtual_for_test(ISSUER, Some(block), 8),
         );
-        let (audio_retired, _g1) = audio(
-            &state,
-            agent,
-            NipFiSession::virtual_for_test(ISSUER, None, 5),
-        );
         let (_, fresh) = root(mgr, block, NipFiSession::virtual_for_test(ISSUER, None, 9));
         let (_, other) = root(mgr, block, NipFiSession::virtual_for_test(OTHER, None, 3));
         let (_, jwt) = root(mgr, block, NipFiSession::new(ISSUER, None));
@@ -691,9 +576,9 @@ mod tests {
 
         assert_eq!(
             crate::api::nip_fi::apply_nip_fi_disconnect(&state, &decoded, chrono::Utc::now),
-            crate::api::nip_fi::NipFiDisconnectApplyResult::VirtualRevoked(3)
+            crate::api::nip_fi::NipFiDisconnectApplyResult::VirtualRevoked(2)
         );
-        for closed in [&oldest, &newest, &audio_retired] {
+        for closed in [&oldest, &newest] {
             assert!(closed.is_cancelled());
         }
         for open in [&fresh, &other, &jwt] {

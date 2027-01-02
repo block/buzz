@@ -216,6 +216,8 @@ const scenarios = [
   ["relay", ["crates/buzz-relay/src/main.rs"], ["rust"]],
   ["Git gate", ["crates/buzz-git-gate/src/lib.rs"], ["git-gate", "rust"]],
   ["Git gate script", ["scripts/verify-git-gate.sh"], ["git-gate", "rust"]],
+  ["huddle gate", ["crates/buzz-huddle-gate/src/lib.rs"], ["git-gate", "rust"]],
+  ["huddle gate script", ["scripts/verify-huddle-gate.sh"], ["git-gate", "rust"]],
   ["Verus pin", ["bin/.verus-0.2026.10.04.426d8b0.pkg"], ["git-gate", "rust"]],
   ["Cargo lock", ["Cargo.lock"], ["git-gate", "rust"]],
   ["toolchain", ["rust-toolchain.toml"], ["git-gate", "rust"]],
@@ -241,6 +243,7 @@ const scenarios = [
   ],
   ["integration services", ["docker-compose.yml"], ["rust"]],
   ["CI integration images", ["docker-compose.ci.yml"], ["rust"]],
+  ["LiveKit wire fixture", ["deploy/livekit/dev.yaml"], ["rust"]],
   ["web", ["web/src/main.tsx"], ["web"]],
   ["documentation", ["README.md"], []],
   [
@@ -355,7 +358,7 @@ test("Verus steps run on push or a git-gate selection only", () => {
     new URL("../.github/workflows/_ci-rust.yml", import.meta.url),
     "utf8",
   );
-  for (const step of ["Fetch Verus", "Verify Git gate"]) {
+  for (const step of ["Fetch Verus", "Verify huddle gate", "Verify Git gate"]) {
     assert.match(
       rust,
       new RegExp(
@@ -364,7 +367,7 @@ test("Verus steps run on push or a git-gate selection only", () => {
       step,
     );
   }
-  assert.equal(rust.match(/inputs\.git_gate/g).length, 2);
+  assert.equal(rust.match(/inputs\.git_gate/g).length, 3);
   for (const job of ["rust", "rust-cross-compile-domain"]) {
     const call = workflow.match(new RegExp(`^  ${job}:\\n([\\s\\S]*?)(?=^  [\\w-]+:)`, "m"))[1];
     assert.match(

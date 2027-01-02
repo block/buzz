@@ -79,6 +79,18 @@ fn expected_huddle_backing_ttl(ephemeral_ttl_override: Option<i32>) -> i32 {
     ephemeral_ttl_override.unwrap_or(3600)
 }
 
+/// Apps that still use the removed audio path announce a huddle before they
+/// fail to connect, which would leave an invitation nobody can accept. This tag
+/// is how a Start shows that its app can join over LiveKit.
+fn starts_livekit_huddle(event: &Event) -> bool {
+    let mut media = event
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|tag| tag.first().is_some_and(|name| name == "media"));
+    media.next().is_some_and(|tag| tag == ["media", "livekit"]) && media.next().is_none()
+}
+
 async fn validate_huddle_lifecycle_event(
     tenant: &TenantContext,
     state: &AppState,
@@ -87,6 +99,23 @@ async fn validate_huddle_lifecycle_event(
 ) -> Result<(), IngestError> {
     if kind != KIND_HUDDLE_STARTED && kind != KIND_HUDDLE_ENDED {
         return Ok(());
+    }
+    if kind == KIND_HUDDLE_STARTED {
+        if !starts_livekit_huddle(event) {
+            return Err(IngestError::Rejected(
+                "invalid: update Buzz to start a Huddle".into(),
+            ));
+        }
+        if state.config.livekit.is_none() {
+            return Err(IngestError::Rejected(
+                "invalid: Huddles are not available on this relay".into(),
+            ));
+        }
+        if !state.livekit_ready() {
+            return Err(IngestError::Unavailable(
+                "error: Huddles are unavailable right now, try again".into(),
+            ));
+        }
     }
 
     let backing_channel_id = huddle_backing_channel_id(event)?;
@@ -521,6 +550,10 @@ pub enum IngestError {
     AuthFailed(String),
     /// Server error — WS: OK false, HTTP: 500.
     Internal(String),
+    /// A dependency is down and nothing was written, so a client may undo its
+    /// own setup or try again. The text reaches the client — WS: OK false,
+    /// HTTP: 503 with `sent: false`.
+    Unavailable(String),
     /// Shared migration admission refusal. HTTP returns 429 or 503 with Retry-After.
     Migration(crate::admission::migration::Refusal),
     /// A durable community-ban refusal, or the failed lookup that decides
@@ -548,6 +581,7 @@ impl buzz_db::error::DatastoreSpanError for IngestError {
             Self::CanvasConflict(_) => "ingest_canvas_conflict",
             Self::AuthFailed(_) => "ingest_auth_failed",
             Self::Internal(_) => "ingest_internal",
+            Self::Unavailable(_) => "ingest_unavailable",
             Self::Migration(_) => "ingest_migration",
             Self::Ban { .. } => "ingest_ban",
             Self::NipFiDenied(_) => "ingest_nip_fi_denied",
@@ -2671,10 +2705,11 @@ fn write_restriction_denial(
             IngestError::AuthFailed("blocked: you are banned from this community".to_string()),
         ));
     }
-    match restriction.muted_until {
-        Some(until) if until > now && !allowed_during_timeout => Some(IngestError::AuthFailed(
-            format!("restricted: you are timed out until {}", until.timestamp()),
-        )),
+    match restriction.active_timeout(now) {
+        Some(until) if !allowed_during_timeout => Some(IngestError::AuthFailed(format!(
+            "restricted: you are timed out until {}",
+            until.timestamp()
+        ))),
         _ => None,
     }
 }
@@ -5058,6 +5093,28 @@ mod postgres_tests {
     fn huddle_backing_ttl_honors_the_ephemeral_override() {
         assert_eq!(expected_huddle_backing_ttl(None), 3600);
         assert_eq!(expected_huddle_backing_ttl(Some(60)), 60);
+    }
+
+    #[test]
+    fn huddle_start_needs_exactly_one_livekit_media_tag() {
+        let starts = |tags: &[&[&str]]| {
+            let event = EventBuilder::new(Kind::Custom(KIND_HUDDLE_STARTED as u16), "{}")
+                .tags(
+                    tags.iter()
+                        .map(|tag| nostr::Tag::parse(tag.iter().copied()).expect("tag")),
+                )
+                .sign_with_keys(&nostr::Keys::generate())
+                .expect("sign Huddle event");
+            starts_livekit_huddle(&event)
+        };
+        let livekit: &[&str] = &["media", "livekit"];
+        assert!(starts(&[&["h", "parent"], livekit]));
+        assert!(!starts(&[&["h", "parent"]]), "a released app sends no tag");
+        assert!(!starts(&[&["media", "mesh"]]));
+        assert!(!starts(&[&["media"]]));
+        assert!(!starts(&[&["media", "livekit", "extra"]]));
+        assert!(!starts(&[livekit, &["media", "mesh"]]));
+        assert!(!starts(&[livekit, livekit]));
     }
 
     #[test]
@@ -9710,21 +9767,16 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn revoke_live_access_closes_owned_agent_sockets() {
-        use crate::state::CommunityConnectionControl;
-        use tokio_util::sync::CancellationToken;
-
         let state = ingest_state().await;
         let (tenant, owner, agent) = owned_agent_fixture(&state, "revoke").await;
         let bystander = nostr::Keys::generate();
         let bound = |keys: &nostr::Keys| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            let guard = state.community_connections.register(
-                Uuid::new_v4(),
+            crate::test_support::root_connection(
+                &state,
                 tenant.community(),
-                control.clone(),
-            );
-            (control, guard)
+                keys.public_key().to_bytes(),
+                None,
+            )
         };
         let (owner_socket, _g1) = bound(&owner);
         let (agent_socket, _g2) = bound(&agent);
@@ -9755,7 +9807,6 @@ mod postgres_tests {
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn owner_revoke_closes_recorded_agent_sockets_without_a_lookup() {
-        use crate::state::CommunityConnectionControl;
         use sqlx::postgres::PgConnectOptions;
         use tokio_util::sync::CancellationToken;
 
@@ -9799,21 +9850,16 @@ mod postgres_tests {
             nostr::Keys::generate(),
             nostr::Keys::generate(),
         );
-        let bound = |keys: &nostr::Keys, owner: Option<&nostr::Keys>| {
-            let control = CommunityConnectionControl::new(CancellationToken::new());
-            control.bind_pubkey(keys.public_key().to_bytes());
-            if let Some(owner) = owner {
-                control.bind_owner(owner.public_key().to_bytes());
-            }
-            let guard =
-                state
-                    .community_connections
-                    .register(Uuid::new_v4(), community, control.clone());
-            (control, guard)
+        let bound = |keys: &nostr::Keys| {
+            crate::test_support::root_connection(
+                &state,
+                community,
+                keys.public_key().to_bytes(),
+                None,
+            )
         };
-        let (owner_socket, _g1) = bound(&owner, None);
-        let (agent_audio, _g2) = bound(&agent, Some(&owner));
-        let (bystander_socket, _g3) = bound(&bystander, None);
+        let (owner_socket, _g1) = bound(&owner);
+        let (bystander_socket, _g3) = bound(&bystander);
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(4);
         let (terminal, _terminal_rx) = tokio::sync::mpsc::channel(1);
@@ -9867,10 +9913,6 @@ mod postgres_tests {
             "the failed agent lookup is still reported"
         );
         assert!(owner_socket.cancellation_token().is_cancelled());
-        assert!(
-            agent_audio.cancellation_token().is_cancelled(),
-            "the agent's audio socket closes by its recorded owner"
-        );
         assert!(
             agent_root.is_cancelled(),
             "the agent's root socket closes by its recorded owner"

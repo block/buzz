@@ -129,11 +129,6 @@ fn on_true_or_1(raw: &str) -> Option<bool> {
     Some(raw.eq_ignore_ascii_case("on") || raw == "true" || raw == "1")
 }
 
-/// `false` only for exactly `false` or `0`.
-fn not_false_or_0(raw: &str) -> Option<bool> {
-    Some(!(raw == "false" || raw == "0"))
-}
-
 /// The relay's strict boolean: `true|1|on`, `false|0|off|""`, any case,
 /// trimmed; non-Unicode and anything else fail startup.
 pub(crate) fn strict_bool<const DEFAULT: bool>(
@@ -338,17 +333,60 @@ pub static MULTI_COMMUNITY_RELAY: Startup<bool> = startup(
     }),
     "Serve many communities by host; false serves only RELAY_URL's host.",
 );
-pub static HUDDLE_AUDIO_AVAILABLE: Startup<bool> = startup(
-    "BUZZ_HUDDLE_AUDIO_AVAILABLE",
-    SERVER,
-    Parse::Lenient(true, not_false_or_0),
-    "Advertise huddle audio; set false on horizontally scaled relays.",
-);
 pub static EPHEMERAL_TTL_OVERRIDE: Startup<Option<i32>> = startup(
     "BUZZ_EPHEMERAL_TTL_OVERRIDE",
     SERVER,
     Parse::Lenient(None, some_positive),
     "Force every ephemeral channel to this TTL in seconds (testing).",
+);
+
+// ── Huddles ────────────────────────────────────────────────────────────────
+
+const HUDDLES: &str = "Huddles (LiveKit)";
+
+// Declared as raw text: `LiveKitConfig` validates the whole group together,
+// and an invalid or incomplete one fails startup.
+pub static LIVEKIT_URL: Startup<Option<Text>> = startup(
+    "BUZZ_LIVEKIT_URL",
+    HUDDLES,
+    Parse::Lenient(None, opt_text),
+    "Client-facing LiveKit WebSocket origin; huddles are off when unset.",
+);
+pub static LIVEKIT_API_URL: Startup<Option<Text>> = startup(
+    "BUZZ_LIVEKIT_API_URL",
+    HUDDLES,
+    Parse::Lenient(None, opt_text),
+    "LiveKit server API origin; defaults to BUZZ_LIVEKIT_URL over HTTP(S).",
+);
+pub static LIVEKIT_API_KEY: Startup<Option<Text>> = secret(
+    "BUZZ_LIVEKIT_API_KEY",
+    HUDDLES,
+    Parse::Lenient(None, opt_text),
+    "LiveKit API key; required with BUZZ_LIVEKIT_URL.",
+);
+pub static LIVEKIT_API_SECRET: Startup<Option<Text>> = secret(
+    "BUZZ_LIVEKIT_API_SECRET",
+    HUDDLES,
+    Parse::Lenient(None, opt_text),
+    "LiveKit API secret; required with BUZZ_LIVEKIT_URL.",
+);
+pub static LIVEKIT_ROOM_PREFIX: Startup<Text> = startup(
+    "BUZZ_LIVEKIT_ROOM_PREFIX",
+    HUDDLES,
+    Parse::Lenient(Cow::Borrowed("buzz"), text),
+    "Room name prefix; give each relay installation sharing LiveKit its own.",
+);
+pub static LIVEKIT_LEASE_SECONDS: Startup<Text> = startup(
+    "BUZZ_LIVEKIT_LEASE_SECONDS",
+    HUDDLES,
+    Parse::Lenient(Cow::Borrowed("120"), text),
+    "Seconds a huddle seat lasts without renewal, 1 to 120.",
+);
+pub static LIVEKIT_SWEEP_SECONDS: Startup<Text> = startup(
+    "BUZZ_LIVEKIT_SWEEP_SECONDS",
+    HUDDLES,
+    Parse::Lenient(Cow::Borrowed("30"), text),
+    "Seconds between sweeps that remove unauthorized participants, 1 to 30.",
 );
 
 // ── Database and Redis ─────────────────────────────────────────────────────
@@ -1218,7 +1256,7 @@ pub static LAUNCHDARKLY_RELAY_PROXY_URL: Startup<Option<Text>> = startup(
 // ── Inert ──────────────────────────────────────────────────────────────────
 
 /// Vars that are no longer read.
-pub static RETIRED: [Retired; 4] = [
+pub static RETIRED: [Retired; 5] = [
     Retired {
         name: "BUZZ_RATE_LIMIT_AGENT_STANDARD_API_CALLS_PER_MIN",
         note: "agent API calls are not rate limited",
@@ -1236,6 +1274,10 @@ pub static RETIRED: [Retired; 4] = [
     Retired {
         name: "BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS",
         note: "set `maximum_assertion_age_seconds` on each issuer in BUZZ_NIP_FI_ISSUERS instead",
+    },
+    Retired {
+        name: "BUZZ_HUDDLE_AUDIO_AVAILABLE",
+        note: "huddles run on LiveKit; set BUZZ_LIVEKIT_URL to enable them",
     },
 ];
 
@@ -1807,8 +1849,14 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &METRICS_PORT,
     &DRAIN_JITTER_MS,
     &MULTI_COMMUNITY_RELAY,
-    &HUDDLE_AUDIO_AVAILABLE,
     &EPHEMERAL_TTL_OVERRIDE,
+    &LIVEKIT_URL,
+    &LIVEKIT_API_URL,
+    &LIVEKIT_API_KEY,
+    &LIVEKIT_API_SECRET,
+    &LIVEKIT_ROOM_PREFIX,
+    &LIVEKIT_LEASE_SECONDS,
+    &LIVEKIT_SWEEP_SECONDS,
     &DATABASE_URL,
     &READ_DATABASE_URL,
     &REPLICA_HEAD_MAX_AGE_SECS,

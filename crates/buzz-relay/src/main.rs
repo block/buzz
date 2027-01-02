@@ -197,11 +197,18 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     // TLS connection (rediss:// to ElastiCache, wss://, S3 over TLS): both
     // aws-lc-rs and ring are compiled in transitively, so rustls can't
     // auto-select a provider and would panic at first use without this.
+    //
+    // jsonwebtoken has its own process-wide provider. Install the full one
+    // before LiveKit's client installs its HMAC-only one, which would refuse
+    // every NIP-FI assertion.
     let (mut boot, ()) = boot
         .run_required(
             StartupPhase::CryptoInit,
             || {
                 rustls::crypto::ring::default_provider()
+                    .install_default()
+                    .map_err(|_provider| ())?;
+                jsonwebtoken::crypto::aws_lc::DEFAULT_PROVIDER
                     .install_default()
                     .map_err(|_provider| ())
             },
@@ -209,7 +216,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         )
         .map_err(|()| {
             anyhow::anyhow!(
-                "failed to install rustls crypto provider: another provider is already installed"
+                "failed to install a crypto provider: another provider is already installed"
             )
         })?;
 
@@ -895,7 +902,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
                 anyhow::anyhow!("Backfill startup failed: {e:#}")
             })?,
     );
-    let state = Arc::new(app_state);
+    let (state, livekit_runtime) = buzz_relay::livekit::Runtime::start(app_state).await;
     // Concurrency caps follow their flags from the first request: apply them
     // once before serving, then keep re-reading them.
     let concurrency_gates = buzz_relay::concurrency_limits::relay_gates(&state);
@@ -1068,11 +1075,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     .await?
     {
         let runtime_id = handle.local_runtime_id;
-        // Register the per-profile inbound consumers (huddle datagram fan-in,
-        // HuddleControl accept loop, reliable-stream accept + optional
-        // BUZZ_MESH_DEMO_ECHO) before peers can route traffic here.
+        // Register reliable-stream consumers before peers route traffic here.
         handle.wire_consumers(
-            Arc::clone(&state.audio_rooms),
             state.config.mesh_demo_echo,
             Arc::clone(&state.shutting_down),
         );
@@ -1743,6 +1747,9 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     .await;
     outbox_shutdown.cancel();
     let outbox_drain_deadline = tokio::time::Instant::now() + OUTBOX_DRAIN_TIMEOUT;
+    if let Some(runtime) = livekit_runtime {
+        runtime.shutdown().await;
+    }
     state.push_cancel.cancel();
     state.scheduled_release_cancel.cancel();
     state.db.cancel_push_enqueue();

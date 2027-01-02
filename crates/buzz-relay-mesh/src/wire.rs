@@ -97,12 +97,13 @@ pub struct FencedHeader {
 pub enum Profile {
     /// Ordered, reliable, backpressured (goose/berd). Rides `open_bi()`.
     ReliableStream,
-    /// Lossy-by-design realtime media (huddle Opus). Rides QUIC datagrams.
+    /// Lossy realtime datagrams. No producer since huddle media moved to
+    /// LiveKit; kept so a pod from an older rollout still decodes, and removed
+    /// after rollout (docs/livekit-huddles.md, Follow-ups).
     RealtimeMedia,
-    /// Huddle roster/join/leave control. State-bearing — a dropped roster
-    /// delta is an unrecoverable peer-index desync, so this rides a reliable
-    /// stream like `ReliableStream`, never datagrams. Separate variant so
-    /// routing intent and `/_mesh` counters stay legible.
+    /// Retired huddle control stream. No producer since huddle media moved to
+    /// LiveKit; the relay drops it on receipt. Kept and removed like
+    /// `RealtimeMedia`.
     HuddleControl,
 }
 

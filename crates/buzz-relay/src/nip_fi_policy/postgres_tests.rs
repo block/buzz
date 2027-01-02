@@ -383,7 +383,7 @@ async fn bound_row_policy_wins_when_required_host_becomes_serving_after_initial_
     for (stored, cohort) in [(true, false), (false, true), (false, false)] {
         for global in [NipFiMode::Shadow, NipFiMode::Enforce] {
             let required = stored || cohort || global.enforces();
-            for path in ["/", "/huddle/00000000-0000-4000-8000-000000000001/audio"] {
+            for path in ["/"] {
                 for assertion in [false, true] {
                     sqlx::query("UPDATE communities SET archived_at = now(), requires_nip_fi = $2 WHERE id = $1")
                     .bind(community.id.as_uuid())
@@ -538,7 +538,7 @@ async fn real_required_root_audio_upgrades_retain_policy_during_pending_deletion
                 .await
                 .unwrap();
             }
-            for path in ["/", "/huddle/00000000-0000-4000-8000-000000000001/audio"] {
+            for path in ["/"] {
                 for assertion in [false, true] {
                     let mut request = format!("ws://{address}{path}")
                         .into_client_request()

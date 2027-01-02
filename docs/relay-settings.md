@@ -51,9 +51,20 @@ Read once at startup.
 | `BUZZ_METRICS_PORT` | `9102` | Prometheus metrics port. |
 | `BUZZ_DRAIN_JITTER_MS` | `0` | Spread connection closes on drain over this many ms (capped); 0 is off. |
 | `BUZZ_MULTI_COMMUNITY_RELAY` | `true` | Serve many communities by host; false serves only RELAY_URL's host. |
-| `BUZZ_HUDDLE_AUDIO_AVAILABLE` | `true` | Advertise huddle audio; set false on horizontally scaled relays. |
 | `BUZZ_EPHEMERAL_TTL_OVERRIDE` | `not set` | Force every ephemeral channel to this TTL in seconds (testing). |
 | `BUZZ_LIVE_MENTIONS_ENABLED` | `false` | Serve live mention subscriptions across readable channels (exactly true). |
+
+### Huddles (LiveKit)
+
+| Env var | Default | Description |
+| --- | --- | --- |
+| `BUZZ_LIVEKIT_URL` | `not set` | Client-facing LiveKit WebSocket origin; huddles are off when unset. |
+| `BUZZ_LIVEKIT_API_URL` | `not set` | LiveKit server API origin; defaults to BUZZ_LIVEKIT_URL over HTTP(S). |
+| `BUZZ_LIVEKIT_API_KEY` | secret | LiveKit API key; required with BUZZ_LIVEKIT_URL. |
+| `BUZZ_LIVEKIT_API_SECRET` | secret | LiveKit API secret; required with BUZZ_LIVEKIT_URL. |
+| `BUZZ_LIVEKIT_ROOM_PREFIX` | `buzz` | Room name prefix; give each relay installation sharing LiveKit its own. |
+| `BUZZ_LIVEKIT_LEASE_SECONDS` | `120` | Seconds a huddle seat lasts without renewal, 1 to 120. |
+| `BUZZ_LIVEKIT_SWEEP_SECONDS` | `30` | Seconds between sweeps that remove unauthorized participants, 1 to 30. |
 
 ### Database and Redis
 
@@ -276,3 +287,4 @@ Setting one logs a warning.
 - `BUZZ_REQUIRE_MEDIA_GET_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads
 - `BUZZ_REQUIRE_MEDIA_READ_AUTH`: GET/HEAD /media/* always require Blossom t=get auth plus relay membership; a value of `false` does not re-open unauthenticated media reads
 - `BUZZ_NIP_FI_MAXIMUM_ASSERTION_AGE_SECS`: set `maximum_assertion_age_seconds` on each issuer in BUZZ_NIP_FI_ISSUERS instead
+- `BUZZ_HUDDLE_AUDIO_AVAILABLE`: huddles run on LiveKit; set BUZZ_LIVEKIT_URL to enable them

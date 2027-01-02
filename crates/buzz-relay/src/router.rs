@@ -25,7 +25,6 @@ use tower_http::trace::TraceLayer;
 
 use crate::access::{AuthMethod, AuthResult};
 use crate::api;
-use crate::audio;
 use crate::connection::handle_connection;
 use crate::metrics::track_metrics;
 use crate::nip11::{nip11_response, relay_info_handler};
@@ -128,8 +127,8 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/api/join-policy",
     // Webhook trigger — secret-header auth; subtree for /hooks/{id}
     "/hooks/",
-    // Huddle audio WebSocket — WS-NIP-FI governs WebSocket; subtree
-    "/huddle/",
+    // LiveKit body-hash JWT authentication runs in its handler.
+    "/livekit/webhook",
     // Testbed-only mesh probe — no auth; subtree
     "/_mesh/",
     // Operator admin plane — keypair-in-config auth; subtree
@@ -661,10 +660,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Mesh demo echo probe — testbed-only; 404 unless BUZZ_MESH=on and
         // BUZZ_MESH_DEMO_ECHO=on (see api::mesh_demo).
         .route("/_mesh/demo/echo", post(api::mesh_demo::demo_echo))
-        // Huddle audio WebSocket route
+        .route("/livekit/webhook", post(crate::livekit::webhook::handle))
+        // Private LiveKit control.
         .route(
-            "/huddle/{channel_id}/audio",
-            get(audio::handler::ws_audio_handler),
+            "/huddle/{channel_id}",
+            post(crate::livekit::http::handle).layer(axum::middleware::map_response(
+                crate::livekit::http::retry_within_lease,
+            )),
         )
         // Reject request bodies larger than 1 MB to prevent resource exhaustion.
         .layer(RequestBodyLimitLayer::new(1024 * 1024))
@@ -1007,7 +1009,7 @@ async fn nip11_or_ws_handler(
                 .unwrap_or(false);
         // HTTP/2 extended-CONNECT (RFC 8441), latent until Axum's `http2` is
         // enabled. Gated here too so an unmapped Host gets 503 before the
-        // tenant lookup's 404, matching h1 and audio. [F3-H2-GATE]
+        // tenant lookup's 404, matching h1. [F3-H2-GATE]
         let is_h2_ws_connect = req.version() == axum::http::Version::HTTP_2
             && req.method() == axum::http::Method::CONNECT;
         if is_h1_ws_upgrade || is_h2_ws_connect {
@@ -2704,49 +2706,8 @@ mod tests {
         );
     }
 
-    // ── NIP-FI built-router gate: both WS ingresses ───────────────────────────
-    //
-    // Drive the REAL built router (via tower `oneshot`) for both the root `/`
-    // and the huddle audio `/huddle/{id}/audio` WebSocket ingresses in NIP-FI
-    // enforce mode. These tests prove that both gate call sites live in
-    // production: deleting either gate call (the pre-extractor h1 block in
-    // `nip11_or_ws_handler`, or at the top of `ws_audio_handler` in
-    // `audio/handler.rs`) causes the request to proceed past the pre-101 check
-    // and receive a 404 (tenant not found) instead of the expected denial,
-    // turning these tests red.
-    //
-    // ## F3 structural proof
-    //
-    // The NIP-FI gate uses a belt-and-suspenders approach. The HTTP/1.1
-    // path is the only currently live WebSocket upgrade shape (workspace
-    // Axum does not enable `http2`; the route uses `get()` not CONNECT routing):
-    //
-    // HTTP/1.1 WebSocket (RFC 6455, currently live): the gate fires BEFORE
-    // `WebSocketUpgrade::from_request` using the `Upgrade: websocket` +
-    // `Connection: Upgrade` header predicate. These tests drive this path via
-    // tower `oneshot` — `oneshot` provides no real hyper `OnUpgrade` extension
-    // so the extractor would return `ConnectionNotUpgradable`; the pre-extractor
-    // gate catches the denial first and returns it before the extractor runs.
-    //
-    // HTTP/2 extended-CONNECT (latent, future-proofing): Axum's `http2`
-    // feature is NOT currently enabled (workspace `axum = { features = ["ws",
-    // "macros"] }` — no `http2`). The `[F3-H2-GATE]` backstop inside `Ok(ws)`
-    // is structural hardening: if `http2` is ever enabled, any h2 CONNECT that
-    // the extractor accepts but the pre-extractor predicate misses (no `Upgrade`
-    // header) is caught at the backstop. A live integration test for h2 CONNECT
-    // is not provided because the path is currently latent.
-    //
-    // Mutation evidence:
-    //   A) Delete the pre-extractor gate call in `nip11_or_ws_handler` → root
-    //      request returns 404 (no community) instead of 401/503 → assert_eq
-    //      panics.
-    //   B) Delete the [F3-H2-GATE] backstop in the `Ok(ws)` arm → h2 extended-
-    //      CONNECT upgrades would bypass the gate when `http2` is eventually
-    //      enabled; h1 tests still pass but the latent path loses its safety net.
-    //   C) Delete the gate call in `ws_audio_handler` → audio request returns
-    //      404 (no community) instead of 401/503 → assert_eq panics.
-    //   D) Switch `Enforce` to `Off` in the test state → both ingresses skip
-    //      the gate and return 404 (no community) → status assertions panic.
+    // Drive the built root WebSocket router in enforce mode. The gate must
+    // reject before the WebSocket extractor and tenant lookup run.
 
     /// Build AppState with NIP-FI enforce mode and no verifier (simulates
     /// startup with no JWKS yet warmed). The verifier is `None` because
@@ -2990,18 +2951,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nip_fi_off_audio_passes_without_header() {
-        let path = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
-        assert_off_mode_ignores_header(&path, false).await;
-    }
-
-    #[tokio::test]
-    async fn nip_fi_off_audio_ignores_malformed_header() {
-        let path = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
-        assert_off_mode_ignores_header(&path, true).await;
-    }
-
-    #[tokio::test]
     async fn nip_fi_enforce_root_denies_missing_assertion_401() {
         let state = nip_fi_enforce_state().await;
         let status = nip_fi_gate_status(state, "/", None, None).await;
@@ -3009,19 +2958,6 @@ mod tests {
             status,
             axum::http::StatusCode::UNAUTHORIZED,
             "root WebSocket upgrade without assertion must be denied 401 in enforce mode"
-        );
-    }
-
-    #[tokio::test]
-    async fn nip_fi_enforce_audio_denies_missing_assertion_401() {
-        let state = nip_fi_enforce_state().await;
-        let channel_id = uuid::Uuid::new_v4();
-        let path = format!("/huddle/{channel_id}/audio");
-        let status = nip_fi_gate_status(state, &path, None, None).await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::UNAUTHORIZED,
-            "audio WebSocket upgrade without assertion must be denied 401 in enforce mode"
         );
     }
 
@@ -3041,25 +2977,6 @@ mod tests {
             status,
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "root WebSocket upgrade with token but no verifier must be denied 503 in enforce mode"
-        );
-    }
-
-    #[tokio::test]
-    async fn nip_fi_enforce_audio_denies_token_when_no_verifier_503() {
-        let state = nip_fi_enforce_state().await;
-        let channel_id = uuid::Uuid::new_v4();
-        let path = format!("/huddle/{channel_id}/audio");
-        let status = nip_fi_gate_status(
-            state,
-            &path,
-            Some("Nostr-Federated-Identity"),
-            Some("Bearer eyJhbGciOiJFUzI1NiJ9.e30.sig"),
-        )
-        .await;
-        assert_eq!(
-            status,
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "audio WebSocket upgrade with token but no verifier must be denied 503 in enforce mode"
         );
     }
 
@@ -4064,6 +3981,10 @@ mod tests {
             "/info-extra must NOT match /info"
         );
         assert!(!is_exempt("/healthz"), "/healthz must NOT match /health");
+
+        assert!(!is_exempt(
+            "/huddle/00000000-0000-4000-8000-000000000001/audio"
+        ));
 
         // Probes
         assert!(is_exempt("/health"));
@@ -5218,14 +5139,13 @@ mod tests {
     }
 
     // Pins ruling: in enforce, an unmapped Host is 503 at the router guard
-    // (protected HTTP) and at the upgrade (root and audio WS) — with or
+    // (protected HTTP) and at the upgrade (root WS) — with or
     // without an assertion, and before any verification.
     // Mutation: dropping `resolve_community` at either site lets the
     // verifier run (or a 401 through).
     #[tokio::test]
     async fn nip_fi_enforce_unmapped_host_is_503_before_verification() {
-        let audio = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
-        for path in [GUARD_PROTECTED_PATH, "/", audio.as_str()] {
+        for path in [GUARD_PROTECTED_PATH, "/"] {
             for token in [None, Some("Bearer a.b.c")] {
                 let (state, verifier) = guard_state_with(Ok(None)).await;
                 let mut state = (*state).clone();
@@ -5259,6 +5179,73 @@ mod tests {
                 assert_eq!(verifier.calls(), 0, "{path} token={token:?}");
             }
         }
+    }
+
+    // Pins: the LiveKit control POST has no guard exemption. Its handler's own
+    // answers (404 for an unmapped Host, 400 for an oversized body) never
+    // precede the guard's 503.
+    #[tokio::test]
+    async fn nip_fi_guard_covers_the_huddle_control_post() {
+        use tower::ServiceExt;
+        for (mode, body) in [
+            (buzz_auth::NipFiMode::Enforce, "{}".to_owned()),
+            (buzz_auth::NipFiMode::DenyProtected, "a".repeat(4097)),
+        ] {
+            let (state, verifier) = guard_state_with(Ok(None)).await;
+            let mut state = (*state).clone();
+            let nip_fi = &mut Arc::make_mut(&mut state.config).nip_fi;
+            nip_fi.mode = mode;
+            nip_fi.communities = crate::nip_fi_config::NipFiCommunities::for_test(
+                "https://other.example",
+                &["https://issuer.test"],
+            );
+            let request = Request::post(format!("/huddle/{}", uuid::Uuid::new_v4()))
+                .header(axum::http::header::HOST, "relay.example")
+                .body(Body::from(body))
+                .expect("request");
+            let resp = build_router(Arc::new(state))
+                .oneshot(request)
+                .await
+                .expect("router response");
+            assert_eq!(
+                status_and_body(resp).await,
+                (
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    b"authorization unavailable\n".to_vec()
+                ),
+                "{mode:?}"
+            );
+            assert_eq!(verifier.calls(), 0, "{mode:?}");
+        }
+    }
+
+    // Pins: a database outage during a huddle request is a retryable 503 that
+    // a client can retry several times before its lease ends, never the 404
+    // of an unknown Host, which ends the call.
+    // Mutation: answering a failed Host lookup with 404, or keeping
+    // `/buzz/v1`'s 60 s wait, fails this.
+    #[tokio::test]
+    async fn huddle_control_during_a_database_outage_is_retried_within_the_lease() {
+        use tower::ServiceExt;
+        let (state, _) = guard_state_with(Ok(None)).await;
+        let mut state = (*state).clone();
+        state.db = buzz_db::Db::from_pool(
+            sqlx::postgres::PgPoolOptions::new()
+                .acquire_timeout(Duration::from_millis(200))
+                .connect_lazy("postgres://u@127.0.0.1:1/x")
+                .expect("lazy pool"),
+        );
+        Arc::make_mut(&mut state.config).nip_fi.mode = buzz_auth::NipFiMode::Off;
+        let request = Request::post(format!("/huddle/{}", uuid::Uuid::new_v4()))
+            .header(axum::http::header::HOST, "outage.example")
+            .body(Body::from("{}"))
+            .expect("request");
+        let resp = build_router(Arc::new(state))
+            .oneshot(request)
+            .await
+            .expect("router response");
+        assert_eq!(resp.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[axum::http::header::RETRY_AFTER], "5");
     }
 
     // Pins: a 503 from a mapped Host (here the verifier's key source is
@@ -5322,8 +5309,7 @@ mod tests {
     // into 503.
     #[tokio::test]
     async fn nip_fi_off_unmapped_host_is_byte_identical_404() {
-        let audio = format!("/huddle/{}/audio", uuid::Uuid::new_v4());
-        for path in ["/", audio.as_str()] {
+        for path in ["/"] {
             for token in [None, Some("Bearer a.b.c")] {
                 let mut state = (*nip_fi_off_state().await).clone();
                 Arc::make_mut(&mut state.config).nip_fi.communities = Default::default();

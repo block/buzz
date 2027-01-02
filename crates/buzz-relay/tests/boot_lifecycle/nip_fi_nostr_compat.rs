@@ -1,5 +1,5 @@
-//! Regression coverage for existing relay lifecycle, scheduled sends, and
-//! huddle audio on communities where the NIP-FI virtual allowlist is disabled
+//! Regression coverage for existing relay lifecycle and scheduled sends on
+//! communities where the NIP-FI virtual allowlist is disabled
 //! or enabled with no allowlisted keys.
 
 use super::*;
@@ -34,93 +34,6 @@ async fn publish_ordinary(relay: &Relay, host: &str, author: &Keys, event: &Even
     assert_eq!(status, StatusCode::OK, "{host}: publish failed: {body}");
     let reply: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(reply["accepted"], true, "{host}: publish rejected: {body}");
-}
-
-async fn join_audio_ordinary(
-    relay: &Relay,
-    host: &str,
-    channel: uuid::Uuid,
-    keys: &Keys,
-) -> Socket {
-    let mut request = format!("ws://{}/huddle/{channel}/audio", relay.addr)
-        .into_client_request()
-        .unwrap();
-    request.headers_mut().insert("host", host.parse().unwrap());
-    let (mut socket, _) = tokio::time::timeout(TIMEOUT, connect_async(request))
-        .await
-        .expect("audio upgrade deadline")
-        .expect("audio upgrade");
-    let challenge = audio_text(&mut socket, "challenge").await["challenge"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let auth = EventBuilder::auth(challenge, format!("ws://{host}").parse().unwrap())
-        .sign_with_keys(keys)
-        .unwrap();
-    send(
-        &mut socket,
-        json!({"type": "auth", "event": auth, "protocol_version": 1}),
-    )
-    .await;
-    audio_text(&mut socket, "joined").await;
-    socket
-}
-
-async fn audio_text(socket: &mut Socket, kind: &str) -> Value {
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let frame: Value = serde_json::from_str(&text).unwrap();
-                    if frame["type"] == kind {
-                        return frame;
-                    }
-                    assert_ne!(frame["type"], "restricted", "awaiting {kind}: {frame}");
-                    assert_ne!(frame["type"], "error", "awaiting {kind}: {frame}");
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                other => panic!("awaiting {kind}: {other:?}"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("no {kind} frame"))
-}
-
-async fn next_audio_frame(socket: &mut Socket, wait: Duration) -> Option<Message> {
-    tokio::time::timeout(wait, async {
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Text(text)))
-                    if matches!(
-                        serde_json::from_str::<Value>(&text).unwrap()["type"].as_str(),
-                        Some("joined" | "left" | "roster")
-                    ) => {}
-                Some(Ok(frame)) => return frame,
-                other => panic!("audio socket ended: {other:?}"),
-            }
-        }
-    })
-    .await
-    .ok()
-}
-
-async fn speak_audio(socket: &mut Socket, payload: &[u8]) {
-    tokio::time::timeout(
-        TIMEOUT,
-        socket.send(Message::Binary(payload.to_vec().into())),
-    )
-    .await
-    .expect("audio send deadline")
-    .expect("audio send");
-}
-
-async fn assert_hears_audio(socket: &mut Socket, payload: &[u8], what: &str) {
-    match next_audio_frame(socket, TIMEOUT).await {
-        Some(Message::Binary(frame)) => assert_eq!(&frame[1..], payload, "{what}"),
-        other => panic!("{what}: expected media, got {other:?}"),
-    }
 }
 
 /// On a default-off relay, a disabled community and an enabled-empty community
@@ -418,81 +331,5 @@ async fn ordinary_scheduled_sends_survive_disabled_enabled_empty_and_switch_togg
             "{}: published event id",
             community.host
         );
-    }
-}
-
-/// Ordinary NIP-42 huddle audio joins and streams bidirectionally on both
-/// disabled and enabled-empty communities, and survives operator allowlist
-/// switch toggles without interruption while unlisted virtual evidence on
-/// audio upgrade is still refused identically (403).
-#[tokio::test]
-#[ignore = "requires PostgreSQL and Redis"]
-async fn ordinary_huddle_audio_streams_identically_on_disabled_and_enabled_empty() {
-    let relay = Relay::start(&[]);
-    let disabled = seed(DISABLED, false).await;
-    let enabled_empty = seed(A, false).await;
-    relay.set_enabled(&enabled_empty, true).await;
-
-    let database_url = std::env::var("DATABASE_URL").unwrap();
-    let db = buzz_db::Db::from_pool(sqlx::PgPool::connect(&database_url).await.unwrap());
-    let peer_a = Keys::generate();
-    let peer_b = Keys::generate();
-
-    let mut huddles = Vec::new();
-    for community in [&disabled, &enabled_empty] {
-        let channel = db
-            .create_channel(
-                buzz_db::Scope::Home(community.id),
-                "compat-audio",
-                buzz_db::channel::ChannelType::Stream,
-                buzz_db::channel::ChannelVisibility::Open,
-                None,
-                community.owner.public_key().as_bytes(),
-                None,
-            )
-            .await
-            .unwrap()
-            .id;
-        let mut sock_a = join_audio_ordinary(&relay, community.host, channel, &peer_a).await;
-        let mut sock_b = join_audio_ordinary(&relay, community.host, channel, &peer_b).await;
-
-        speak_audio(&mut sock_a, b"before-a-to-b").await;
-        assert_hears_audio(&mut sock_b, b"before-a-to-b", community.host).await;
-        speak_audio(&mut sock_b, b"before-b-to-a").await;
-        assert_hears_audio(&mut sock_a, b"before-b-to-a", community.host).await;
-
-        huddles.push((community.host, channel, sock_a, sock_b));
-    }
-
-    // Toggling the allowlist switch must not interrupt ordinary audio sockets.
-    relay.set_enabled(&enabled_empty, false).await;
-    relay.set_enabled(&enabled_empty, true).await;
-    relay.set_enabled(&disabled, true).await;
-    relay.set_enabled(&disabled, false).await;
-
-    // Unlisted virtual evidence on audio upgrade returns 403 on both disabled
-    // and enabled-empty without affecting the open ordinary huddles.
-    let stranger = Keys::generate();
-    for (host, channel, sock_a, sock_b) in &mut huddles {
-        let mut req = format!("ws://{}/huddle/{channel}/audio", relay.addr)
-            .into_client_request()
-            .unwrap();
-        req.headers_mut().insert("host", host.parse().unwrap());
-        req.headers_mut().insert(
-            EVIDENCE_HEADER,
-            self_evidence(&stranger, host)[0].parse().unwrap(),
-        );
-        match tokio::time::timeout(TIMEOUT, connect_async(req))
-            .await
-            .expect("stranger audio upgrade deadline")
-        {
-            Err(Error::Http(resp)) => assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{host}"),
-            other => panic!("{host}: expected 403 for unlisted virtual audio, got {other:?}"),
-        }
-
-        speak_audio(sock_a, b"after-a-to-b").await;
-        assert_hears_audio(sock_b, b"after-a-to-b", host).await;
-        speak_audio(sock_b, b"after-b-to-a").await;
-        assert_hears_audio(sock_a, b"after-b-to-a", host).await;
     }
 }

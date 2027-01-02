@@ -440,7 +440,7 @@ pub fn sanitized_reason_for(err: &crate::handlers::ingest::IngestError) -> Sanit
         E::Rejected(_) => SanitizedReason::Invalid,
         E::CanvasConflict(_) => SanitizedReason::Invalid,
         E::AuthFailed(_) | E::NipFiDenied(_) => SanitizedReason::Restricted,
-        E::Internal(_) => SanitizedReason::ServerError,
+        E::Internal(_) | E::Unavailable(_) => SanitizedReason::ServerError,
         E::Migration(crate::admission::migration::Refusal::Unavailable) => {
             SanitizedReason::ServerError
         }
